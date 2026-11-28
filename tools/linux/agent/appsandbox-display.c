@@ -294,6 +294,7 @@ static uint32_t screenshot_capture_frame(void *context,const AsbScreenshotReques
         uint64_t sequence=0;
         int shared=0;
         int result=display_gpu_capture_poll(capture->gpu,&pixels,&width,&height,&stride,&sequence,&shared);
+        int gpu_frame=result==1;
         if (result<0) { error=21;break; }
         if (result==2) {
             if (drm_acquire_fb(&capture->cpu)==0) {
@@ -309,6 +310,7 @@ static uint32_t screenshot_capture_frame(void *context,const AsbScreenshotReques
             if (!display_gpu_capture_valid(capture->gpu)) {
                 free(copy);display_gpu_capture_begin(capture->gpu);continue;
             }
+            if (gpu_frame) display_gpu_capture_convert(capture->gpu,copy,width,height);
             reply->frame_seq=sequence;
             reply->capture_time_ms=screenshot_time();reply->flags=shared?ASB_SCREENSHOT_GPU_SHARED:0;
             *output=copy;error=0;break;
@@ -727,24 +729,6 @@ have_card:
     return ctx.fd;
 }
 
-static void capture_size(int fd, uint32_t *width, uint32_t *height)
-{
-    *width = *height = 0;
-    drmModeRes *resources = drmModeGetResources(fd);
-    if (!resources) return;
-    for (int i = 0; i < resources->count_crtcs; ++i) {
-        drmModeCrtc *crtc = drmModeGetCrtc(fd, resources->crtcs[i]);
-        if (!crtc) continue;
-        if (crtc->mode_valid && crtc->buffer_id) {
-            *width = crtc->width;
-            *height = crtc->height;
-        }
-        drmModeFreeCrtc(crtc);
-        if (*width && *height) break;
-    }
-    drmModeFreeResources(resources);
-}
-
 struct display_config {
     int supported;
     struct drm_asb_display_config current, fallback, previous;
@@ -801,7 +785,7 @@ static int display_config_expire(int fd, struct display_config *config, int clie
     }
     if (config->resize_until && now >= config->resize_until) {
         agent_log("display resize timed out; restoring previous mode");
-        config->previous.flags = ASB_DRM_DISPLAY_SHARED;
+        config->previous.flags &= ~ASB_DRM_DISPLAY_MATCH_WINDOW;
         display_config_set(fd, config, config->previous);
         config->resize_until = 0;
         config->request.status = ETIMEDOUT;
@@ -826,7 +810,8 @@ static int display_resize(int fd, int client_fd, struct display_config *config,
         (request->slot == DISPLAY_SIZE_GUEST ||
          (request->width >= DISPLAY_MIN_WIDTH && request->height >= DISPLAY_MIN_HEIGHT))) {
         struct drm_asb_display_config next = {
-            .flags = ASB_DRM_DISPLAY_SHARED, .width = width, .height = height,
+            .flags = ASB_DRM_DISPLAY_SHARED | (config->current.flags & ASB_DRM_DISPLAY_HDR),
+            .width = width, .height = height,
             .refresh = config->current.refresh ?
                 (request->slot == DISPLAY_SIZE_WINDOW && request->handle ? (uint32_t)request->handle : 60) : 0,
         };
@@ -898,33 +883,34 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
             } else if (query.type != DISPLAY_GPU_QUERY) {
                 break;
             } else if (!*gpu || display_gpu_active(*gpu)) {
-                capture_size(ctx.fd, &width, &height);
-                if (*gpu && (!width || !height)) {
+                resize = config->supported && (query.reserved & DISPLAY_GPU_CAP_RESIZE);
+                uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
+                    ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
+                int result = display_gpu_connect(*gpu, client_fd, &query, &width, &height, resize, size_mode,
+                                             config->current.refresh);
+                if (result == -2) {
                     struct pollfd wait = {.fd = display_gpu_event(*gpu), .events = POLLIN};
                     poll(&wait, 1, 16);
                     continue;
                 }
-                resize = config->supported && (query.reserved & DISPLAY_GPU_CAP_RESIZE);
-                uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
-                    ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
-                shared = display_gpu_connect(*gpu, client_fd, &query, width, height, resize, size_mode,
-                                             config->current.refresh);
-                if (shared < 0) {
-                    shared = 0;
+                if (result < 0) {
                     display_config_fallback(drm_fd, config);
                     break;
                 }
+                shared = result;
                 session = query.session;
                 queried = 1;
                 query_bytes = 0;
                 agent_log("display transport: %s", shared ? "shared GPU textures" : "socket frames");
                 if (shared) {
                     struct drm_asb_display_config mode = config->current;
+                    mode.flags &= ~ASB_DRM_DISPLAY_HDR;
                     if (size_mode == DISPLAY_SIZE_GUEST && mode.flags != ASB_DRM_DISPLAY_SHARED) {
                         mode.flags = ASB_DRM_DISPLAY_SHARED;
                         mode.width = width;
                         mode.height = height;
                     }
+                    if (display_gpu_hdr_ready(*gpu)) mode.flags |= ASB_DRM_DISPLAY_HDR;
                     if (display_config_set(drm_fd, config, mode) < 0) break;
                     if (resize && display_resize_failed(client_fd, session, config) < 0) break;
                     drm_release_fb(&ctx);
