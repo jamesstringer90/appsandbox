@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -786,9 +787,7 @@ int do_prefetch_build_deps(const wchar_t *codename,
 {
     const wchar_t *mirror = mirror_arg ? mirror_arg
                                        : L"http://archive.ubuntu.com/ubuntu";
-
-    log_msg(L"prefetch: codename=%s kver=%s mirror=%s out=%s",
-            codename, kernel_ver, mirror, out_dir);
+    wchar_t snapshot_mirror[128];
 
     /* Direct write to out_dir — no host cache, per-VM staging. */
     u_rmdir_recursive(out_dir);
@@ -805,6 +804,19 @@ int do_prefetch_build_deps(const wchar_t *codename,
     swprintf_s(path, MAX_PATH, L"%s\\casper\\minimal.squashfs", iso_root);
     sqfs_ctx_t *sq = sqfs_open(path);
     if (!sq) goto cleanup;
+    if (!mirror_arg) {
+        __time64_t built = sqfs_sb(sq)->mod_time;
+        struct tm utc;
+        wchar_t stamp[32];
+        if (built && !_gmtime64_s(&utc, &built) &&
+            wcsftime(stamp, ARRAYSIZE(stamp), L"%Y%m%dT%H%M%SZ", &utc)) {
+            swprintf_s(snapshot_mirror, ARRAYSIZE(snapshot_mirror),
+                       L"https://snapshot.ubuntu.com/ubuntu/%s", stamp);
+            mirror = snapshot_mirror;
+        }
+    }
+    log_msg(L"prefetch: codename=%s kver=%s mirror=%s out=%s",
+            codename, kernel_ver, mirror, out_dir);
     installed_packages_t ctx = { sq, &installed };
     sqfs_walk(sq, read_installed_packages, &ctx);
     sqfs_close(sq);
