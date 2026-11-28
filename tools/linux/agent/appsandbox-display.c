@@ -289,21 +289,30 @@ static uint32_t screenshot_capture_frame(void *context,const AsbScreenshotReques
     uint32_t error=1460;
     display_gpu_capture_begin(capture->gpu);
     while (!g_stop && screenshot_time()<deadline) {
-        unsigned char *copy=NULL;
-        int result=display_gpu_capture_poll(capture->gpu,reply,&copy);
-        if (result<0) { error=result==-1?21:(uint32_t)-result;break; }
-        if (result==2 && drm_acquire_fb(&capture->cpu)==0) {
-            reply->width=capture->cpu.width;reply->height=capture->cpu.height;
-            reply->frame_seq=++capture->sequence;reply->flags=0;
-            error=asb_capture_pack(capture->cpu.mem,capture->cpu.stride,reply,&copy);
-            if (error) break;
-            result=1;
+        const void *pixels=NULL;
+        uint32_t width=0,height=0,stride=0;
+        uint64_t sequence=0;
+        int shared=0;
+        int result=display_gpu_capture_poll(capture->gpu,&pixels,&width,&height,&stride,&sequence,&shared);
+        int gpu_frame=result==1;
+        if (result<0) { error=21;break; }
+        if (result==2) {
+            if (drm_acquire_fb(&capture->cpu)==0) {
+                pixels=capture->cpu.mem;width=capture->cpu.width;height=capture->cpu.height;
+                stride=capture->cpu.stride;sequence=++capture->sequence;result=1;
+            } else result=0;
         }
         if (result==1) {
+            reply->width=width;reply->height=height;
+            unsigned char *copy=NULL;
+            error=asb_capture_pack(pixels,stride,reply,&copy);
+            if (error) break;
             if (!display_gpu_capture_valid(capture->gpu)) {
                 free(copy);display_gpu_capture_begin(capture->gpu);continue;
             }
-            reply->capture_time_ms=screenshot_time();
+            if (gpu_frame) display_gpu_capture_convert(capture->gpu,copy,width,height);
+            reply->frame_seq=sequence;
+            reply->capture_time_ms=screenshot_time();reply->flags=shared?ASB_SCREENSHOT_GPU_SHARED:0;
             *output=copy;error=0;break;
         }
         struct timespec delay={.tv_nsec=2000000};

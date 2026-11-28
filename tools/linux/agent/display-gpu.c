@@ -20,7 +20,6 @@
 #include <time.h>
 #include <unistd.h>
 #include "display-gpu.h"
-#include "asb_capture_service.h"
 #include "asb_drm_uapi.h"
 #include "d3dkmthk.h"
 
@@ -811,46 +810,30 @@ int display_gpu_capture_valid(struct display_gpu_capture *capture)
     return capture->offered_generation==__atomic_load_n(&capture->generation,__ATOMIC_ACQUIRE);
 }
 
-static int capture_pack_frame(const void *pixels, uint32_t stride, DXGI_FORMAT format, bool pq,
-                              AsbScreenshotReply *reply, unsigned char **output)
+void display_gpu_capture_convert(struct display_gpu_capture *capture, unsigned char *pixels,
+                                 uint32_t width, uint32_t height)
 {
-    if (format != DXGI_FORMAT_R10G10B10A2_UNORM) {
-        uint32_t error = asb_capture_pack(pixels, stride, reply, output);
-        return error ? -(int)error : 1;
-    }
-    reply->stride = reply->width * sizeof(uint32_t);
-    if (!pixels || stride < reply->stride) return -13;
-    reply->data_size = reply->stride * reply->height;
-    *output = malloc(reply->data_size);
-    if (!*output) return -8;
-    rgb10_to_bgra((uint32_t *)*output, pixels, reply->width, reply->height, stride, pq);
-    return 1;
+    if (capture->format == DXGI_FORMAT_R10G10B10A2_UNORM)
+        rgb10_to_bgra((uint32_t *)pixels, pixels, width, height, width * sizeof(uint32_t), capture->pq);
 }
 
-int display_gpu_capture_poll(struct display_gpu_capture *capture, AsbScreenshotReply *reply,
-                             unsigned char **output)
+int display_gpu_capture_poll(struct display_gpu_capture *capture,const void **pixels,
+    uint32_t *width,uint32_t *height,uint32_t *stride,uint64_t *sequence,int *shared)
 {
     pthread_mutex_lock(&capture->lock);
     int offered=capture->offered;
     pthread_mutex_unlock(&capture->lock);
     if (!offered) return 0;
     if (!capture->device) return 2;
-    const void *pixels;
-    uint32_t stride;
     if (capture->headless) {
         if (capture_reader(capture)<0) return -1;
         struct display_gpu *reader = capture->reader;
         if (!display_gpu_active(reader)) return 2;
         reader->sequence = 0;
-        uint32_t width, height;
-        int result = gpu_readback_raw(reader, &pixels, &width, &height, &stride);
-        if (result!=1) return result;
-        reply->width = width;
-        reply->height = height;
-        reply->frame_seq = reader->sequence;
-        reply->flags = 0;
-        return capture_pack_frame(pixels, stride, reader->readback_format, reader->readback_pq,
-                                  reply, output);
+        int result = gpu_readback_raw(reader,pixels,width,height,stride);
+        capture->format=reader->readback_format;capture->pq=reader->readback_pq;
+        *sequence=reader->sequence;*shared=0;
+        return result;
     }
     uint64_t completed=ID3D12Fence_GetCompletedValue(capture->fence);
     if (completed==UINT64_MAX) return -1;
@@ -860,7 +843,7 @@ int display_gpu_capture_poll(struct display_gpu_capture *capture, AsbScreenshotR
             capture->held=capture->source;ID3D12Resource_AddRef(capture->held);
             if (FAILED(ID3D12Resource_Map(capture->held,0,NULL,&capture->mapped))) return -1;
         }
-        pixels=capture->mapped;stride=capture->stride;
+        *pixels=capture->mapped;*stride=capture->stride;
     } else {
         if (capture_reader(capture)<0) return -1;
         struct display_gpu *reader=capture->reader;
@@ -882,10 +865,9 @@ int display_gpu_capture_poll(struct display_gpu_capture *capture, AsbScreenshotR
         completed=ID3D12Fence_GetCompletedValue(reader->complete);
         if (completed==UINT64_MAX) return -1;
         if (completed<reader->copied) return 0;
-        pixels=reader->pixels;stride=reader->footprint.Footprint.RowPitch;
+        *pixels=reader->pixels;*stride=reader->footprint.Footprint.RowPitch;
     }
-    reply->width=capture->width;reply->height=capture->height;
-    reply->frame_seq=capture->sequence;
-    reply->flags=capture->shared?ASB_SCREENSHOT_GPU_SHARED:0;
-    return capture_pack_frame(pixels, stride, capture->format, capture->pq, reply, output);
+    *width=capture->width;*height=capture->height;
+    *sequence=capture->sequence;*shared=capture->shared;
+    return 1;
 }

@@ -2,7 +2,6 @@
 #define ASB_DISPLAY_GPU_H
 
 #include <stdint.h>
-#include "asb_automation.h"
 #include "protocol.h"
 
 struct display_gpu;
@@ -26,8 +25,10 @@ void display_gpu_capture_destroy(struct display_gpu_capture *);
 void display_gpu_capture_offer(struct display_gpu *,struct display_gpu_capture *,int shared);
 void display_gpu_capture_begin(struct display_gpu_capture *);
 int display_gpu_capture_event(struct display_gpu_capture *);
-int display_gpu_capture_poll(struct display_gpu_capture *,AsbScreenshotReply *,unsigned char **);
+int display_gpu_capture_poll(struct display_gpu_capture *,const void **pixels,
+    uint32_t *width,uint32_t *height,uint32_t *stride,uint64_t *sequence,int *shared);
 int display_gpu_capture_valid(struct display_gpu_capture *);
+void display_gpu_capture_convert(struct display_gpu_capture *,unsigned char *,uint32_t width,uint32_t height);
 void display_gpu_capture_end(struct display_gpu_capture *);
 
 #endif
