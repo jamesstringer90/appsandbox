@@ -2,6 +2,7 @@
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
+#include "api_json.h"
 #include <stdio.h>
 #include <sddl.h>
 #include <aclapi.h>
@@ -124,6 +125,32 @@ static PFN_HcsRegisterComputeSystemCallback pfnRegisterCallback;
 static PFN_HcsUnregisterComputeSystemCallback pfnUnregisterCallback;
 static PFN_HcsSetComputeSystemCallback    pfnSetCallback;  /* V2 fallback */
 static BOOL g_using_v1_callback = FALSE;
+
+typedef enum {
+    HCS_BASIC_UNKNOWN,
+    HCS_BASIC_RUNNING,
+    HCS_BASIC_PAUSED,
+    HCS_BASIC_STOPPED
+} HcsBasicState;
+
+typedef struct {
+    wchar_t id[256];
+    wchar_t state_text[32];
+    GUID runtime_id;
+    HcsBasicState state;
+    BOOL has_id;
+    BOOL has_state;
+    BOOL has_runtime_id;
+} HcsBasicRecord;
+
+typedef struct {
+    HRESULT immediate;
+    HRESULT completion;
+    BOOL completion_valid;
+    HcsBasicRecord record;
+} HcsBasicQuery;
+
+static void query_basic_properties(HCS_SYSTEM handle, DWORD timeout, HcsBasicQuery *query);
 
 /* ---- Helpers ---- */
 
@@ -474,44 +501,28 @@ static DWORD WINAPI vm_monitor_thread_proc(LPVOID param)
         if (!inst->running) break;
         if (!inst->handle) break;
 
-        /* Query HCS properties to check actual VM state */
-        if (pfnCreateOp && pfnGetProps && pfnWaitOp && pfnCloseOp) {
-            HCS_OPERATION op = pfnCreateOp(NULL, NULL);
-            if (op) {
-                PWSTR result_doc = NULL;
-                HRESULT hr = pfnGetProps(inst->handle, op,
-                    L"{\"PropertyTypes\":[\"Basic\"]}");
-                if (SUCCEEDED(hr))
-                    hr = pfnWaitOp(op, 5000, &result_doc);
-                pfnCloseOp(op);
-
-                if (FAILED(hr)) {
-                    /* HcsWaitForOperationResult may allocate an error
-                     * document even on a failure HRESULT; free it here so
-                     * the polling loop does not leak one buffer per failed
-                     * query while the VM is unhealthy. */
-                    if (result_doc) { LocalFree(result_doc); result_doc = NULL; }
-                    hcs_cb_log(L"Monitor: props query failed 0x%08X for \"%s\"",
-                               hr, inst->name);
-                    /* If callbacks are dead and query fails, VM is likely gone */
-                    if (inst->callbacks_dead && inst->running) {
-                        hcs_cb_log(L"Monitor: forcing cleanup for \"%s\" "
-                                   L"(callbacks dead + query failed)", inst->name);
-                        detected_exit = TRUE;
-                        break;
-                    }
-                } else if (result_doc) {
-                    BOOL is_running = (wcsstr(result_doc, L"\"Running\"") != NULL);
-
-                    if (!is_running && inst->running) {
-                        hcs_cb_log(L"Monitor: VM \"%s\" stopped (callback missed). "
-                                   L"State: %.200s", inst->name, result_doc);
-                        LocalFree(result_doc);
-                        detected_exit = TRUE;
-                        break;
-                    }
-                    LocalFree(result_doc);
-                }
+        {
+            HcsBasicQuery query;
+            query_basic_properties(inst->handle, 5000, &query);
+            if (FAILED(query.immediate) ||
+                (query.completion_valid && FAILED(query.completion))) {
+                hcs_cb_log(L"Monitor: props query failed for \"%s\" "
+                           L"(immediate=0x%08X, completion=%s0x%08X)",
+                           inst->name, query.immediate,
+                           query.completion_valid ? L"" : L"not-run/",
+                           query.completion);
+            } else if (!query.record.has_id || _wcsicmp(query.record.id, inst->name)) {
+                hcs_cb_log(L"Monitor: VM \"%s\" query returned no exact identity match.", inst->name);
+            } else if (query.record.state == HCS_BASIC_STOPPED && inst->running) {
+                hcs_cb_log(L"Monitor: VM \"%s\" stopped (callback missed).",
+                           inst->name);
+                detected_exit = TRUE;
+                break;
+            } else if (query.record.state == HCS_BASIC_UNKNOWN) {
+                hcs_cb_log(L"Monitor: VM \"%s\" state is unknown%s%s.",
+                           inst->name,
+                           query.record.has_state ? L": " : L"",
+                           query.record.has_state ? query.record.state_text : L"");
             }
         }
 
@@ -584,23 +595,9 @@ void hcs_stop_monitor(VmInstance *instance)
     }
 }
 
-/* Parse RuntimeId GUID from an HCS Basic properties JSON document.
-   Returns TRUE if found and parsed. */
-static BOOL parse_runtime_id(const wchar_t *doc, GUID *out)
+static BOOL parse_runtime_id_string(const wchar_t *guid_str, GUID *out)
 {
-    const wchar_t *p;
-    wchar_t guid_str[64];
-    int i = 0;
-
-    p = wcsstr(doc, L"\"RuntimeId\":\"");
-    if (!p) return FALSE;
-
-    p += 13; /* skip "RuntimeId":" */
-    while (*p && *p != L'"' && i < 63)
-        guid_str[i++] = *p++;
-    guid_str[i] = L'\0';
-
-    if (i >= 36) {
+    if (wcslen(guid_str) >= 36) {
         unsigned long d1;
         unsigned int d2, d3;
         unsigned int b[8];
@@ -626,34 +623,103 @@ static BOOL parse_runtime_id(const wchar_t *doc, GUID *out)
     return FALSE;
 }
 
-/* Query Basic properties and cache the RuntimeId in the VmInstance. */
-static void cache_runtime_id(VmInstance *instance)
+static BOOL parse_basic_object(const ApiJson *json, int object, HcsBasicRecord *record)
+{
+    wchar_t runtime_id[64];
+    int token;
+
+    ZeroMemory(record, sizeof(*record));
+    if (object < 0 || object >= json->count ||
+        json->tokens[object].type != API_JSON_OBJECT)
+        return FALSE;
+
+    token = api_json_field(json, object, L"Id");
+    if (token >= 0 && api_json_string(json, token, record->id, ARRAYSIZE(record->id)))
+        record->has_id = TRUE;
+
+    token = api_json_field(json, object, L"State");
+    if (token >= 0 && api_json_string(json, token, record->state_text,
+                                      ARRAYSIZE(record->state_text))) {
+        record->has_state = TRUE;
+        if (!wcscmp(record->state_text, L"Running"))
+            record->state = HCS_BASIC_RUNNING;
+        else if (!wcscmp(record->state_text, L"Paused"))
+            record->state = HCS_BASIC_PAUSED;
+        else if (!wcscmp(record->state_text, L"Stopped"))
+            record->state = HCS_BASIC_STOPPED;
+    }
+
+    token = api_json_field(json, object, L"RuntimeId");
+    if (token >= 0 && api_json_string(json, token, runtime_id, ARRAYSIZE(runtime_id)) &&
+        parse_runtime_id_string(runtime_id, &record->runtime_id))
+        record->has_runtime_id = TRUE;
+
+    return record->has_id || record->has_state || record->has_runtime_id;
+}
+
+static BOOL parse_basic_document(const wchar_t *document, HcsBasicRecord *record)
+{
+    ApiJson json;
+    ApiJsonToken *tokens;
+    BOOL parsed;
+    if (!document) return FALSE;
+    tokens = (ApiJsonToken *)calloc(8192, sizeof(*tokens));
+    if (!tokens) return FALSE;
+    parsed = api_json_parse(&json, document, tokens, 8192) &&
+             parse_basic_object(&json, 0, record);
+    free(tokens);
+    return parsed;
+}
+
+static void query_basic_properties(HCS_SYSTEM handle, DWORD timeout, HcsBasicQuery *query)
 {
     HCS_OPERATION op;
-    HRESULT hr;
-    PWSTR result_doc = NULL;
+    PWSTR document = NULL;
+
+    ZeroMemory(query, sizeof(*query));
+    query->immediate = E_NOTIMPL;
+    query->completion = E_PENDING;
+    if (!pfnCreateOp || !pfnGetProps || !pfnWaitOp || !pfnCloseOp || !handle)
+        return;
+
+    op = pfnCreateOp(NULL, NULL);
+    if (!op) {
+        query->immediate = E_OUTOFMEMORY;
+        return;
+    }
+
+    query->immediate = pfnGetProps(handle, op, NULL);
+    if (SUCCEEDED(query->immediate)) {
+        query->completion_valid = TRUE;
+        query->completion = pfnWaitOp(op, timeout, &document);
+    }
+    pfnCloseOp(op);
+
+    if (query->completion_valid && SUCCEEDED(query->completion) && document)
+        parse_basic_document(document, &query->record);
+    if (document) LocalFree(document);
+}
+
+static void cache_runtime_id(VmInstance *instance)
+{
+    HcsBasicQuery query;
 
     if (!pfnGetProps || !instance->handle) return;
 
-    op = pfnCreateOp(NULL, NULL);
-    if (!op) return;
-
-    hr = pfnGetProps(instance->handle, op, L"{\"PropertyTypes\":[\"Basic\"]}");
-    if (SUCCEEDED(hr))
-        hr = pfnWaitOp(op, 5000, &result_doc);
-    pfnCloseOp(op);
-
-    if (SUCCEEDED(hr) && result_doc) {
-        if (parse_runtime_id(result_doc, &instance->runtime_id)) {
-            ui_log(L"Cached VM RuntimeId: %08lx-%04x-%04x-...",
-                   instance->runtime_id.Data1,
-                   instance->runtime_id.Data2,
-                   instance->runtime_id.Data3);
-        }
+    query_basic_properties(instance->handle, 5000, &query);
+    if (query.record.has_id && !_wcsicmp(query.record.id, instance->name) &&
+        query.record.has_runtime_id) {
+        instance->runtime_id = query.record.runtime_id;
+        ui_log(L"Cached VM RuntimeId: %08lx-%04x-%04x-...",
+               instance->runtime_id.Data1,
+               instance->runtime_id.Data2,
+               instance->runtime_id.Data3);
+    } else if (FAILED(query.immediate) ||
+               (query.completion_valid && FAILED(query.completion))) {
+        ui_log(L"RuntimeId query failed (immediate=0x%08X, completion=%s0x%08X)",
+               query.immediate, query.completion_valid ? L"" : L"not-run/",
+               query.completion);
     }
-    /* HcsWaitForOperationResult may allocate an error document even on a
-     * failure HRESULT; free unconditionally on non-NULL to avoid a leak. */
-    if (result_doc) LocalFree(result_doc);
 }
 
 /* ---- Public API ---- */
@@ -760,9 +826,8 @@ void hcs_destroy_stale(const wchar_t *name)
 BOOL hcs_try_open_vm(VmInstance *instance)
 {
     HCS_SYSTEM sys = NULL;
-    HCS_OPERATION op;
     HRESULT hr;
-    PWSTR result_doc = NULL;
+    HcsBasicQuery query;
     BOOL is_running = FALSE;
 
     if (!g_hcs_dll || !pfnOpen || !pfnGetProps) {
@@ -777,23 +842,23 @@ BOOL hcs_try_open_vm(VmInstance *instance)
         return FALSE;
     }
 
-    /* Query properties to check state */
-    op = pfnCreateOp(NULL, NULL);
-    if (op) {
-        hr = pfnGetProps(sys, op, L"{\"PropertyTypes\":[\"Basic\"]}");
-        if (SUCCEEDED(hr))
-            hr = pfnWaitOp(op, 5000, &result_doc);
-        if (SUCCEEDED(hr) && result_doc) {
-            ui_log(L"hcs_try_open: \"%s\" props: %s", instance->name, result_doc);
-            if (wcsstr(result_doc, L"\"Running\""))
-                is_running = TRUE;
-            /* Cache RuntimeId while we have valid properties */
-            parse_runtime_id(result_doc, &instance->runtime_id);
-        } else {
-            ui_log(L"hcs_try_open: \"%s\" query failed (0x%08X)", instance->name, hr);
-        }
-        if (result_doc) LocalFree(result_doc);
-        pfnCloseOp(op);
+    query_basic_properties(sys, 5000, &query);
+    if (query.record.has_id && !_wcsicmp(query.record.id, instance->name)) {
+        is_running = query.record.state == HCS_BASIC_RUNNING;
+        if (query.record.has_runtime_id)
+            instance->runtime_id = query.record.runtime_id;
+        if (!is_running)
+            ui_log(L"hcs_try_open: \"%s\" state is %s.", instance->name,
+                   query.record.has_state ? query.record.state_text : L"unknown");
+    } else if (FAILED(query.immediate) ||
+               (query.completion_valid && FAILED(query.completion))) {
+        ui_log(L"hcs_try_open: \"%s\" query failed "
+               L"(immediate=0x%08X, completion=%s0x%08X)",
+               instance->name, query.immediate,
+               query.completion_valid ? L"" : L"not-run/", query.completion);
+    } else {
+        ui_log(L"hcs_try_open: \"%s\" query returned no exact identity match.",
+               instance->name);
     }
 
     if (is_running) {
@@ -1687,13 +1752,15 @@ wchar_t *hcs_query_properties(VmInstance *instance, const wchar_t *query)
     return doc; /* Caller must LocalFree */
 }
 
-BOOL hcs_is_running_by_enum(const wchar_t *vm_name)
+static BOOL hcs_find_enum_record(const wchar_t *vm_name, HcsBasicRecord *record)
 {
     HCS_OPERATION op;
-    HRESULT hr;
+    HRESULT immediate;
+    HRESULT completion = E_PENDING;
     PWSTR result_doc = NULL;
-    wchar_t needle[300];
-    BOOL running = FALSE;
+    ApiJson json;
+    ApiJsonToken *tokens = NULL;
+    BOOL found = FALSE;
 
     if (!g_hcs_dll || !pfnEnumSystems || !pfnCreateOp || !pfnWaitOp)
         return FALSE;
@@ -1701,70 +1768,58 @@ BOOL hcs_is_running_by_enum(const wchar_t *vm_name)
     op = pfnCreateOp(NULL, NULL);
     if (!op) return FALSE;
 
-    hr = pfnEnumSystems(NULL, op);
-    if (SUCCEEDED(hr))
-        hr = pfnWaitOp(op, 5000, &result_doc);
+    immediate = pfnEnumSystems(NULL, op);
+    if (SUCCEEDED(immediate))
+        completion = pfnWaitOp(op, 5000, &result_doc);
     pfnCloseOp(op);
 
-    if (FAILED(hr) || !result_doc) {
+    if (FAILED(immediate) || FAILED(completion) || !result_doc) {
+        ui_log(L"HCS enumerate failed (immediate=0x%08X, completion=%s0x%08X)",
+               immediate, SUCCEEDED(immediate) ? L"" : L"not-run/", completion);
         if (result_doc) LocalFree(result_doc);
         return FALSE;
     }
 
-    /* Check if our VM appears with "Running" state */
-    swprintf_s(needle, 300, L"\"Id\":\"%s\"", vm_name);
-    {
-        const wchar_t *p = wcsstr(result_doc, needle);
-        if (p && wcsstr(p, L"\"Running\""))
-            running = TRUE;
+    tokens = (ApiJsonToken *)calloc(8192, sizeof(*tokens));
+    if (tokens && api_json_parse(&json, result_doc, tokens, 8192) &&
+        json.tokens[0].type == API_JSON_ARRAY) {
+        int i;
+        for (i = 1; i < json.tokens[0].next; i = json.tokens[i].next) {
+            HcsBasicRecord candidate;
+            if (!parse_basic_object(&json, i, &candidate) || !candidate.has_id ||
+                _wcsicmp(candidate.id, vm_name))
+                continue;
+            if (found) {
+                found = FALSE;
+                break;
+            }
+            *record = candidate;
+            found = TRUE;
+        }
     }
 
+    free(tokens);
     LocalFree(result_doc);
-    return running;
+    return found;
+}
+
+BOOL hcs_is_running_by_enum(const wchar_t *vm_name)
+{
+    HcsBasicRecord record;
+    return hcs_find_enum_record(vm_name, &record) &&
+           record.state == HCS_BASIC_RUNNING;
 }
 
 BOOL hcs_find_runtime_id(const wchar_t *vm_name, GUID *out)
 {
-    HCS_OPERATION op;
-    HRESULT hr;
-    PWSTR result_doc = NULL;
-    wchar_t needle[300];
-    const wchar_t *p;
-
-    if (!g_hcs_dll || !pfnEnumSystems || !pfnCreateOp || !pfnWaitOp)
-        return FALSE;
-
-    op = pfnCreateOp(NULL, NULL);
-    if (!op) return FALSE;
-
-    hr = pfnEnumSystems(NULL, op);
-    if (SUCCEEDED(hr))
-        hr = pfnWaitOp(op, 5000, &result_doc);
-    pfnCloseOp(op);
-
-    if (FAILED(hr) || !result_doc) {
-        ui_log(L"hcs_find_runtime_id: enumerate failed (0x%08X)", hr);
-        if (result_doc) LocalFree(result_doc);
+    HcsBasicRecord record;
+    if (!hcs_find_enum_record(vm_name, &record) || !record.has_runtime_id) {
+        ui_log(L"hcs_find_runtime_id: VM \"%s\" has no exact RuntimeId match",
+               vm_name);
         return FALSE;
     }
-
-    ui_log(L"HCS enumerate: %s", result_doc);
-
-    /* Find our VM by name in the JSON array, then find its RuntimeId */
-    swprintf_s(needle, 300, L"\"%s\"", vm_name);
-    p = wcsstr(result_doc, needle);
-    if (p) {
-        /* Look for RuntimeId after the name match */
-        const wchar_t *rid = wcsstr(p, L"\"RuntimeId\":\"");
-        if (rid && parse_runtime_id(rid - 1, out)) {
-            ui_log(L"hcs_find_runtime_id: found %08lx-%04x-%04x-...",
-                   out->Data1, out->Data2, out->Data3);
-            LocalFree(result_doc);
-            return TRUE;
-        }
-    }
-
-    ui_log(L"hcs_find_runtime_id: VM \"%s\" not found in enumeration", vm_name);
-    LocalFree(result_doc);
-    return FALSE;
+    *out = record.runtime_id;
+    ui_log(L"hcs_find_runtime_id: found %08lx-%04x-%04x-...",
+           out->Data1, out->Data2, out->Data3);
+    return TRUE;
 }
