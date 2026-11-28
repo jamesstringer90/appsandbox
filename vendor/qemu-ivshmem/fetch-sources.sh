@@ -14,7 +14,7 @@ mkdir -p "$OUT"
 
 verify() { echo "$1  $OUT/$2" | shasum -a 256 -c - >/dev/null || { echo "SHA256 MISMATCH: $2"; exit 1; }; }
 get() { # url sha256 dest
-  [ -f "$OUT/$3" ] || curl -fL --retry 3 -o "$OUT/$3" "$1"
+  [ -f "$OUT/$3" ] || curl -fL --proto '=https' --proto-redir '=https' --retry 3 -o "$OUT/$3" "$1"
   verify "$2" "$3"; echo "  ok: $3"
 }
 
