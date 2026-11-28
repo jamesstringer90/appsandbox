@@ -72,13 +72,11 @@ static BOOL u_mkdir_p(const wchar_t *path)
 static int parse_url(const wchar_t *url,
                      wchar_t *host_out, size_t host_cap,
                      INTERNET_PORT *port_out,
-                     wchar_t *path_out, size_t path_cap,
-                     BOOL *secure_out)
+                     wchar_t *path_out, size_t path_cap)
 {
     const wchar_t *p = url;
-    if (_wcsnicmp(p, L"https://", 8) == 0) { p += 8; *port_out = 443; *secure_out = TRUE; }
-    else if (_wcsnicmp(p, L"http://", 7) == 0) { p += 7; *port_out = 80; *secure_out = FALSE; }
-    else { return -1; }
+    if (_wcsnicmp(p, L"https://", 8) != 0) return -1;
+    p += 8; *port_out = 443;
     const wchar_t *slash = wcschr(p, L'/');
     size_t host_len = slash ? (size_t)(slash - p) : wcslen(p);
     if (host_len >= host_cap) return -1;
@@ -95,8 +93,7 @@ static int http_download(const wchar_t *url, const wchar_t *out_path)
 {
     wchar_t host[256], path[2048];
     INTERNET_PORT port = 443;
-    BOOL secure = TRUE;
-    if (parse_url(url, host, ARRAYSIZE(host), &port, path, ARRAYSIZE(path), &secure) != 0) {
+    if (parse_url(url, host, ARRAYSIZE(host), &port, path, ARRAYSIZE(path)) != 0) {
         log_err(L"wsl-deps: bad URL: %s", url);
         return -1;
     }
@@ -112,11 +109,10 @@ static int http_download(const wchar_t *url, const wchar_t *out_path)
     if (!hConn) { log_err(L"wsl-deps: WinHttpConnect %s:%u failed: %lu",
                           host, port, GetLastError()); goto cleanup_sess; }
 
-    DWORD reqFlags = secure ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL,
                                         WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        reqFlags);
+                                        WINHTTP_FLAG_SECURE);
     if (!hReq) { log_err(L"wsl-deps: WinHttpOpenRequest failed: %lu", GetLastError()); goto cleanup_conn; }
 
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,

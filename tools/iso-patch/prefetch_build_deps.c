@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -194,19 +195,14 @@ static int xz_decompress_file_to_file(const wchar_t *src,
  * WinHTTP wrapper: download URL -> file
  * ==================================================================== */
 
-/* Parses "http://host[:port]/path..." into the three components. Only
- * http:// is supported (we point at archive.ubuntu.com which serves
- * the apt archive over plain HTTP; SHA256 verify is the security
- * check, not TLS). */
 static int parse_url(const wchar_t *url,
                      wchar_t *host_out, size_t host_cap,
                      INTERNET_PORT *port_out,
                      wchar_t *path_out, size_t path_cap)
 {
     const wchar_t *p = url;
-    if (_wcsnicmp(p, L"http://", 7) == 0)       { p += 7; *port_out = 80;  }
-    else if (_wcsnicmp(p, L"https://", 8) == 0) { p += 8; *port_out = 443; }
-    else { return -1; }
+    if (_wcsnicmp(p, L"https://", 8) != 0) return -1;
+    p += 8; *port_out = 443;
 
     const wchar_t *slash = wcschr(p, L'/');
     size_t host_len = slash ? (size_t)(slash - p) : wcslen(p);
@@ -231,7 +227,7 @@ static int parse_url(const wchar_t *url,
 static int http_download(const wchar_t *url, const wchar_t *out_path)
 {
     wchar_t host[256], path[2048];
-    INTERNET_PORT port = 80;
+    INTERNET_PORT port = 443;
     if (parse_url(url, host, ARRAYSIZE(host), &port, path, ARRAYSIZE(path)) != 0) {
         log_err(L"prefetch: bad URL: %s", url);
         return -1;
@@ -247,11 +243,10 @@ static int http_download(const wchar_t *url, const wchar_t *out_path)
     HINTERNET hConn = WinHttpConnect(hSession, host, port, 0);
     if (!hConn) { log_err(L"prefetch: WinHttpConnect %s:%u failed: %lu", host, port, GetLastError()); goto cleanup_sess; }
 
-    DWORD reqFlags = (port == 443) ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL,
                                         WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        reqFlags);
+                                        WINHTTP_FLAG_SECURE);
     if (!hReq) { log_err(L"prefetch: WinHttpOpenRequest failed: %lu", GetLastError()); goto cleanup_conn; }
 
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -785,10 +780,8 @@ int do_prefetch_build_deps(const wchar_t *codename,
                            const wchar_t *iso_root)
 {
     const wchar_t *mirror = mirror_arg ? mirror_arg
-                                       : L"http://archive.ubuntu.com/ubuntu";
-
-    log_msg(L"prefetch: codename=%s kver=%s mirror=%s out=%s",
-            codename, kernel_ver, mirror, out_dir);
+                                       : L"https://archive.ubuntu.com/ubuntu";
+    wchar_t snapshot_mirror[128];
 
     /* Direct write to out_dir — no host cache, per-VM staging. */
     u_rmdir_recursive(out_dir);
@@ -805,6 +798,19 @@ int do_prefetch_build_deps(const wchar_t *codename,
     swprintf_s(path, MAX_PATH, L"%s\\casper\\minimal.squashfs", iso_root);
     sqfs_ctx_t *sq = sqfs_open(path);
     if (!sq) goto cleanup;
+    if (!mirror_arg) {
+        __time64_t built = sqfs_sb(sq)->mod_time;
+        struct tm utc;
+        wchar_t stamp[32];
+        if (built && !_gmtime64_s(&utc, &built) &&
+            wcsftime(stamp, ARRAYSIZE(stamp), L"%Y%m%dT%H%M%SZ", &utc)) {
+            swprintf_s(snapshot_mirror, ARRAYSIZE(snapshot_mirror),
+                       L"https://snapshot.ubuntu.com/ubuntu/%s", stamp);
+            mirror = snapshot_mirror;
+        }
+    }
+    log_msg(L"prefetch: codename=%s kver=%s mirror=%s out=%s",
+            codename, kernel_ver, mirror, out_dir);
     installed_packages_t ctx = { sq, &installed };
     sqfs_walk(sq, read_installed_packages, &ctx);
     sqfs_close(sq);
