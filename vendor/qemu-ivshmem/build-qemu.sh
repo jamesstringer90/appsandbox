@@ -17,8 +17,7 @@ FORK="$(plutil -extract repository raw -o - "$HERE/source-version.json")"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
 JOBS="${ASB_QEMU_BUILD_JOBS:-2}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "ASB_QEMU_BUILD_JOBS must be a positive integer" >&2; exit 1; }
-BREW_PREFIX="${ASB_QEMU_BREW_PREFIX:-/opt/homebrew}"
-export PATH="$BREW_PREFIX/bin:/usr/local/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 # Build-time tools only (NOT linked into the shipped binary). glib is the one real
 # runtime dep; pixman/slirp/etc. are configured out below.
@@ -47,7 +46,7 @@ fi
 # (the VDD is our display over ivshmem), no VNC/SPICE, no TLS/crypto, no host-USB
 # passthrough, no qcow2/compression, no slirp (we use vmnet). This drops every
 # Homebrew dylib except glib -- see docs. pixman is disabled (no graphics device).
-export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/opt/glib/lib/pkgconfig"
+export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/glib/lib/pkgconfig"
 export MACOSX_DEPLOYMENT_TARGET=26.0
 NETWORK_ARGS=()
 NETWORK_TARGETS=()

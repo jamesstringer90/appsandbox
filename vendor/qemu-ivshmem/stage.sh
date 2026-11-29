@@ -12,7 +12,6 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 QEMU_BIN="$HERE/qemu-build/qemu/bin/qemu-system-aarch64-ivshmem"   # build-qemu.sh output (in-repo)
 FW_DIR="$HERE/firmware"                                   # vendored gzipped EDK2 firmware (in-repo)
 DIST="$HERE/dist"
-BREW_PREFIX="${ASB_QEMU_BREW_PREFIX:-/opt/homebrew}"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
 BRANCH="$(plutil -extract branch raw -o - "$HERE/source-version.json")"
 UPSTREAM="$(plutil -extract upstreamTag raw -o - "$HERE/source-version.json")"
@@ -22,7 +21,7 @@ BUILT_REVISION="$(cat "$HERE/qemu-build/qemu/SOURCE_REVISION" 2>/dev/null || tru
 # Refuse to silently bundle different dependencies than the corresponding source/notice pins.
 for dependency in glib gettext pcre2; do
   expected="$(plutil -extract "dependencies.$dependency" raw -o - "$HERE/source-version.json")"
-  actual="$(python3 -c 'import os,sys; print(os.path.basename(os.path.realpath(sys.argv[1])))' "$BREW_PREFIX/opt/$dependency")"
+  actual="$(python3 -c 'import os,sys; print(os.path.basename(os.path.realpath(sys.argv[1])))' "/opt/homebrew/opt/$dependency")"
   [ "$actual" = "$expected" ] || { echo "ERROR: $dependency version $actual differs from pinned $expected" >&2; exit 1; }
 done
 
@@ -41,7 +40,7 @@ collect() {
   local obj="$1" dep base real
   while read -r dep; do
     case "$dep" in
-      "$BREW_PREFIX"/*|/usr/local/*)
+      /opt/homebrew/*|/usr/local/*)
         base="$(basename "$dep")"
         if [ ! -f "$DIST/lib/$base" ]; then
           real="$(realpath_py "$dep")"
@@ -55,22 +54,17 @@ collect "$DIST/bin/qemu-system-aarch64"
 
 # Rewrite the binary's deps -> @loader_path/../lib/<base>
 while read -r dep; do
-  case "$dep" in "$BREW_PREFIX"/*|/usr/local/*)
+  case "$dep" in /opt/homebrew/*|/usr/local/*)
     install_name_tool -change "$dep" "@loader_path/../lib/$(basename "$dep")" "$DIST/bin/qemu-system-aarch64" ;;
   esac
 done < <(otool -L "$DIST/bin/qemu-system-aarch64" | tail -n +2 | awk '{print $1}')
-while IFS= read -r rpath; do
-  case "$rpath" in "$BREW_PREFIX"/*)
-    install_name_tool -delete_rpath "$rpath" "$DIST/bin/qemu-system-aarch64" ;;
-  esac
-done < <(otool -l "$DIST/bin/qemu-system-aarch64" | awk '$1 == "cmd" && $2 == "LC_RPATH" { getline; getline; sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print }')
 
 # Each dylib: id -> @loader_path/<base>; deps -> @loader_path/<base>
 for lib in "$DIST"/lib/*.dylib; do
   base="$(basename "$lib")"
   install_name_tool -id "@loader_path/$base" "$lib"
   while read -r dep; do
-    case "$dep" in "$BREW_PREFIX"/*|/usr/local/*)
+    case "$dep" in /opt/homebrew/*|/usr/local/*)
       install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$lib" ;;
     esac
   done < <(otool -L "$lib" | tail -n +2 | awk '{print $1}')
