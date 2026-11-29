@@ -150,9 +150,9 @@
 
     NSString *qemu = [self qemuBinary];
     if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
-    NSString *worker = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"appsandbox-vhost-net"];
+    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"vmnet-io"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:worker]) {
-        done([self err:@"Bundled appsandbox-vhost-net worker not found or not executable"]); return;
+        done([self err:@"Bundled vmnet-io worker not found or not executable"]); return;
     }
     if (self.storageController != QemuStorageNvme && self.storageController != QemuStorageVirtioScsi) {
         done([self err:@"Unsupported Windows storage controller"]); return;
