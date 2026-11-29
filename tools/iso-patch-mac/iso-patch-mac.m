@@ -1437,7 +1437,6 @@ static int cmd_build_windows(int argc, char **argv) {
         n += bw_manifest_add(mf, [vioscsiDir stringByAppendingPathComponent:@"virtio-win_license.txt"],
                              "\\Windows\\AppSandbox\\drivers\\vioscsi_license.txt");
     }
-    if (!isTemplate) {
     n += bw_manifest_add(mf, setupCmd,      "\\Windows\\AppSandbox\\setup.cmd");
     n += bw_manifest_add(mf, setupComplete, "\\Windows\\Setup\\Scripts\\SetupComplete.cmd");
     /* agent + channel helper EXEs (existence-gated -- mirrors generate_vhdx_manifest's bin set;
@@ -1471,7 +1470,6 @@ static int cmd_build_windows(int argc, char **argv) {
     /* OpenSSH MSI (downloaded at create) -- SetupComplete.cmd installs it for SSH-over-ivshmem ch7 */
     if (sshMsiName)
         n += bw_manifest_add(mf, sshMsi, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\%@", sshMsiName].UTF8String);
-    }
     fclose(mf);
     emit_log([NSString stringWithFormat:@"manifest: %d file(s) to stage", n]);
 
