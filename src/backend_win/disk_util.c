@@ -1141,7 +1141,11 @@ static int stage_win_payload(FILE *mf, const wchar_t *staging,
         }
 
         if (dir) swprintf_s(src, MAX_PATH, L"%s\\%hs", dir, file->name);
-        if (!dir || GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) continue;
+        if (!dir || GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) {
+            if (!mf && agent)
+                ui_log(L"Warning: %hs not found at %s", file->name, src);
+            continue;
+        }
 
         swprintf_s(relative, MAX_PATH, L"%s%hs", agent ? L"" : L"drivers\\", file->name);
         count += stage_payload_file(mf, staging, src, relative);

@@ -17,6 +17,7 @@ const AsbWinPayloadFile asb_win_payload_files[] = {
     { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.inf" },
     { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.cat" },
     { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.cer" },
+    { ASB_WIN_PAYLOAD_VDD, "devcon.exe" },
     { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.sys" },
     { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.inf" },
     { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.cat" },
@@ -30,7 +31,6 @@ const AsbWinPayloadFile asb_win_payload_files[] = {
     { ASB_WIN_PAYLOAD_NETKVM, "netkvm.cat" },
     { ASB_WIN_PAYLOAD_NETKVM, "netkvmp.exe" },
     { ASB_WIN_PAYLOAD_NETKVM, "virtio-win_license.txt" },
-    { ASB_WIN_PAYLOAD_DEVCON, "devcon.exe" },
 };
 
 const size_t asb_win_payload_count = sizeof(asb_win_payload_files) / sizeof(asb_win_payload_files[0]);
