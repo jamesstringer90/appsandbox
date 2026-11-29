@@ -254,7 +254,7 @@
             @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
                         [diskPath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
             @"-netdev", @"vhost-user,id=net0,chardev=netctrl,queues=1,vhostforce=on",
-            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@,ioeventfd=off", self.macAddress],
+            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@,ioeventfd=off,ctrl_guest_offloads=off", self.macAddress],
             @"-chardev", @"socket,id=netctrl,fd=0,server=off",
             @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb],
             @"-display", @"none",

@@ -2,7 +2,7 @@
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
   "branch": "asb-ivshmem-11.1.3",
   "upstreamTag": "v11.1.3",
-  "revision": "f9a33d8820d1e069a33429d56cb5b511fb3362b2",
+  "revision": "957b14e47f3e30484fb2fbfcfc93a0bbc4fc4adb",
   "dependencies": {
     "glib": "2.90.1",
     "gettext": "1.0",
