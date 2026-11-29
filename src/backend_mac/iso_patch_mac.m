@@ -341,7 +341,7 @@ static BOOL s_workersStopping;
     NSError *networkError = nil;
     AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
     AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network
-        name:name datagram:YES error:&networkError] : nil;
+        name:name error:&networkError] : nil;
     if (!port) { completion(networkError); return; }
     [port startWithCompletion:^(NSError *error) {
         if (error) { [port stop]; completion(error); return; }

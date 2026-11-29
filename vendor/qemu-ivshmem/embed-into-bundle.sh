@@ -7,7 +7,7 @@
 set -e
 SRC="$SRCROOT/vendor/qemu-ivshmem/dist"
 DST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/qemu"
-if [ ! -d "$SRC" ]; then echo "warning: $SRC not found; QEMU not embedded"; exit 0; fi
+[ -x "$SRC/bin/appsandbox-vhost-net" ] || { echo "ERROR: vendored appsandbox-vhost-net not found or not executable" >&2; exit 1; }
 
 rm -rf "$DST"
 mkdir -p "$DST/bin" "$DST/lib" "$DST/share/qemu"
@@ -30,6 +30,8 @@ for f in "$SRC"/lib/*.dylib;    do [ -e "$f" ] || continue; cp "$f" "$DST/lib/";
 SIGN=(codesign --force --sign -)
 for d in "$DST"/lib/*.dylib; do [ -e "$d" ] && "${SIGN[@]}" "$d"; done
 "${SIGN[@]}" --entitlements "$SRCROOT/vendor/qemu-ivshmem/qemu.entitlements" "$DST/bin/qemu-system-aarch64"
+cp "$SRC/bin/appsandbox-vhost-net" "$DST/bin/appsandbox-vhost-net"
+"${SIGN[@]}" "$DST/bin/appsandbox-vhost-net"
 
 cp "$SRC"/share/qemu/*.gz "$DST/share/qemu/" 2>/dev/null || true
 

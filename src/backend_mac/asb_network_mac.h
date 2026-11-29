@@ -15,7 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithNetwork:(AsbNatNetwork *)network
                                    name:(NSString *)name error:(NSError **)error;
 - (nullable instancetype)initWithNetwork:(AsbNatNetwork *)network
-                                   name:(NSString *)name datagram:(BOOL)datagram error:(NSError **)error;
+                                   name:(NSString *)name workerURL:(NSURL *)workerURL
+                               ownerUID:(uid_t)uid ownerGID:(gid_t)gid error:(NSError **)error;
 @property (atomic, copy, nullable) void (^onFailure)(NSError *error);
 - (void)startWithCompletion:(void (^)(NSError *_Nullable error))completion;
 - (BOOL)launchTask:(NSTask *)task error:(NSError **)error;
