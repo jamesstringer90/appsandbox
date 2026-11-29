@@ -1074,106 +1074,256 @@ static BOOL generate_unattend_instance(const wchar_t *output_path,
     return rc == 0;
 }
 
-/* Find the exe directory (directory containing AppSandbox.exe) */
-static void get_exe_dir(wchar_t *out, size_t out_len)
-{
-    wchar_t *slash;
-    GetModuleFileNameW(NULL, out, (DWORD)out_len);
-    slash = wcsrchr(out, L'\\');
-    if (slash) *slash = L'\0';
-}
-
-static int stage_payload_file(FILE *mf, const wchar_t *staging,
-                              const wchar_t *source, const wchar_t *relative)
-{
-    if (mf) {
-        fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", source, relative);
-        return 1;
-    }
-    wchar_t destination[MAX_PATH];
-    swprintf_s(destination, MAX_PATH, L"%s\\%s", staging, relative);
-    if (!CopyFileW(source, destination, FALSE)) {
-        ui_log(L"Warning: failed to copy Windows guest resource %s (error %lu)", source, GetLastError());
-        return 0;
-    }
-    return 1;
-}
-
-static int stage_win_payload(FILE *mf, const wchar_t *staging,
-                             const wchar_t *res_dir, BOOL ssh_enabled)
-{
-    wchar_t exe_dir[MAX_PATH], src[MAX_PATH], relative[MAX_PATH];
-    wchar_t driver_dirs[ASB_WIN_PAYLOAD_GROUP_COUNT][MAX_PATH] = {0};
-    BOOL resolved[ASB_WIN_PAYLOAD_GROUP_COUNT] = {0};
-    int count = 0;
-    get_exe_dir(exe_dir, MAX_PATH);
-
-    if (!mf) {
-        wchar_t drivers[MAX_PATH];
-        swprintf_s(drivers, MAX_PATH, L"%s\\drivers", staging);
-        CreateDirectoryW(drivers, NULL);
-    }
-
-    for (size_t i = 0; i < asb_win_payload_count; i++) {
-        const AsbWinPayloadFile *file = &asb_win_payload_files[i];
-        BOOL agent = file->group == ASB_WIN_PAYLOAD_AGENT;
-        const wchar_t *dir = NULL;
-        if (agent) {
-            if (res_dir) {
-                swprintf_s(src, MAX_PATH, L"%s\\%hs", res_dir, file->name);
-                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) dir = res_dir;
-            }
-            if (!dir) dir = exe_dir;
-        } else {
-            wchar_t *group_dir = driver_dirs[file->group];
-            if (!resolved[file->group]) {
-                resolved[file->group] = TRUE;
-                const wchar_t *roots[] = {res_dir, exe_dir, exe_dir};
-                for (int j = 0; j < 3; j++) {
-                    if (!roots[j]) continue;
-                    swprintf_s(group_dir, MAX_PATH, L"%s%s", roots[j], j < 2 ? L"\\drivers" : L"");
-                    swprintf_s(src, MAX_PATH, L"%s\\%hs", group_dir, file->name);
-                    if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) break;
-                    group_dir[0] = L'\0';
-                }
-            }
-            if (group_dir[0]) dir = group_dir;
-        }
-
-        if (dir) swprintf_s(src, MAX_PATH, L"%s\\%hs", dir, file->name);
-        if (!dir || GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) {
-            if (!mf && agent)
-                ui_log(L"Warning: %hs not found at %s", file->name, src);
-            continue;
-        }
-
-        swprintf_s(relative, MAX_PATH, L"%s%hs", agent ? L"" : L"drivers\\", file->name);
-        count += stage_payload_file(mf, staging, src, relative);
-    }
-
-    if (ssh_enabled) {
-        wchar_t msi_path[MAX_PATH];
-        if (ensure_ssh_msi_cached(msi_path, MAX_PATH)) {
-            count += stage_payload_file(mf, staging, msi_path, SSH_MSI_NAME);
-        }
-    }
-    return count;
-}
-
+/* Helper: copy agent exe to staging and write setup.cmd */
 static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir,
                                   BOOL ssh_enabled, BOOL nat_network)
 {
-    wchar_t file_path[MAX_PATH];
-    FILE *cmd, *sc;
-    stage_win_payload(NULL, staging, res_dir, ssh_enabled);
+    wchar_t src_path[MAX_PATH], file_path[MAX_PATH];
+    BOOL found_agent = FALSE;
+
+    /* appsandbox-agent.exe */
+    if (res_dir) {
+        swprintf_s(src_path, MAX_PATH, L"%s\\appsandbox-agent.exe", res_dir);
+        if (GetFileAttributesW(src_path) != INVALID_FILE_ATTRIBUTES)
+            found_agent = TRUE;
+    }
+    if (!found_agent) {
+        wchar_t exe_dir[MAX_PATH];
+        wchar_t *slash;
+        GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+        slash = wcsrchr(exe_dir, L'\\');
+        if (slash) *slash = L'\0';
+        swprintf_s(src_path, MAX_PATH, L"%s\\appsandbox-agent.exe", exe_dir);
+        if (GetFileAttributesW(src_path) != INVALID_FILE_ATTRIBUTES)
+            found_agent = TRUE;
+    }
+    if (found_agent) {
+        wchar_t input_src[MAX_PATH], input_dst[MAX_PATH];
+        swprintf_s(file_path, MAX_PATH, L"%s\\appsandbox-agent.exe", staging);
+        if (!CopyFileW(src_path, file_path, FALSE))
+            ui_log(L"Warning: failed to copy appsandbox-agent.exe (error %lu)", GetLastError());
+
+        /* appsandbox-input.exe — same directory as agent */
+        wcscpy_s(input_src, MAX_PATH, src_path);
+        {
+            wchar_t *s = wcsrchr(input_src, L'\\');
+            if (s) *(s + 1) = L'\0';
+        }
+        wcscat_s(input_src, MAX_PATH, L"appsandbox-input.exe");
+        swprintf_s(input_dst, MAX_PATH, L"%s\\appsandbox-input.exe", staging);
+        if (GetFileAttributesW(input_src) != INVALID_FILE_ATTRIBUTES) {
+            if (!CopyFileW(input_src, input_dst, FALSE))
+                ui_log(L"Warning: failed to copy appsandbox-input.exe (error %lu)", GetLastError());
+            else
+                ui_log(L"Staged appsandbox-input.exe for ISO.");
+        } else {
+            ui_log(L"Warning: appsandbox-input.exe not found at %s", input_src);
+        }
+
+        /* appsandbox-displays.exe — same directory as agent */
+        {
+            wchar_t displays_src[MAX_PATH], displays_dst[MAX_PATH];
+            wcscpy_s(displays_src, MAX_PATH, input_src);
+            {
+                wchar_t *s = wcsrchr(displays_src, L'\\');
+                if (s) *(s + 1) = L'\0';
+            }
+            wcscat_s(displays_src, MAX_PATH, L"appsandbox-displays.exe");
+            swprintf_s(displays_dst, MAX_PATH, L"%s\\appsandbox-displays.exe", staging);
+            if (GetFileAttributesW(displays_src) != INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileW(displays_src, displays_dst, FALSE))
+                    ui_log(L"Warning: failed to copy appsandbox-displays.exe (error %lu)", GetLastError());
+                else
+                    ui_log(L"Staged appsandbox-displays.exe for ISO.");
+            } else {
+                ui_log(L"Warning: appsandbox-displays.exe not found at %s", displays_src);
+            }
+        }
+
+        /* appsandbox-clipboard.exe — same directory as agent */
+        {
+            wchar_t clip_src[MAX_PATH], clip_dst[MAX_PATH];
+            wcscpy_s(clip_src, MAX_PATH, input_src);
+            {
+                wchar_t *s = wcsrchr(clip_src, L'\\');
+                if (s) *(s + 1) = L'\0';
+            }
+            wcscat_s(clip_src, MAX_PATH, L"appsandbox-clipboard.exe");
+            swprintf_s(clip_dst, MAX_PATH, L"%s\\appsandbox-clipboard.exe", staging);
+            if (GetFileAttributesW(clip_src) != INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileW(clip_src, clip_dst, FALSE))
+                    ui_log(L"Warning: failed to copy appsandbox-clipboard.exe (error %lu)", GetLastError());
+                else
+                    ui_log(L"Staged appsandbox-clipboard.exe for ISO.");
+            } else {
+                ui_log(L"Warning: appsandbox-clipboard.exe not found at %s", clip_src);
+            }
+        }
+
+        /* appsandbox-clipboard-reader.exe — same directory as agent */
+        {
+            wchar_t reader_src[MAX_PATH], reader_dst[MAX_PATH];
+            wcscpy_s(reader_src, MAX_PATH, input_src);
+            {
+                wchar_t *s = wcsrchr(reader_src, L'\\');
+                if (s) *(s + 1) = L'\0';
+            }
+            wcscat_s(reader_src, MAX_PATH, L"appsandbox-clipboard-reader.exe");
+            swprintf_s(reader_dst, MAX_PATH, L"%s\\appsandbox-clipboard-reader.exe", staging);
+            if (GetFileAttributesW(reader_src) != INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileW(reader_src, reader_dst, FALSE))
+                    ui_log(L"Warning: failed to copy appsandbox-clipboard-reader.exe (error %lu)", GetLastError());
+                else
+                    ui_log(L"Staged appsandbox-clipboard-reader.exe for ISO.");
+            } else {
+                ui_log(L"Warning: appsandbox-clipboard-reader.exe not found at %s", reader_src);
+            }
+        }
+
+        /* appsandbox-audio.exe — same directory as agent */
+        {
+            wchar_t audio_src[MAX_PATH], audio_dst[MAX_PATH];
+            wcscpy_s(audio_src, MAX_PATH, input_src);
+            {
+                wchar_t *s = wcsrchr(audio_src, L'\\');
+                if (s) *(s + 1) = L'\0';
+            }
+            wcscat_s(audio_src, MAX_PATH, L"appsandbox-audio.exe");
+            swprintf_s(audio_dst, MAX_PATH, L"%s\\appsandbox-audio.exe", staging);
+            if (GetFileAttributesW(audio_src) != INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileW(audio_src, audio_dst, FALSE))
+                    ui_log(L"Warning: failed to copy appsandbox-audio.exe (error %lu)", GetLastError());
+                else
+                    ui_log(L"Staged appsandbox-audio.exe for ISO.");
+            } else {
+                ui_log(L"Warning: appsandbox-audio.exe not found at %s", audio_src);
+            }
+        }
+    } else {
+        ui_log(L"Warning: appsandbox-agent.exe not found");
+    }
+
+    /* VDD driver files — copy to drivers\ subdirectory if available */
+    {
+        wchar_t drivers_staging[MAX_PATH];
+        wchar_t vdd_dir[MAX_PATH];
+        BOOL found_vdd = FALSE;
+        const wchar_t *vdd_files[] = {
+            L"AppSandboxVDD.dll", L"AppSandboxVDD.inf",
+            L"AppSandboxVDD.cat", L"AppSandboxVDD.cer"
+        };
+        int vf;
+        wchar_t vdd_src[MAX_PATH];
+
+        swprintf_s(drivers_staging, MAX_PATH, L"%s\\drivers", staging);
+
+        if (res_dir) {
+            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
+                found_vdd = TRUE;
+        }
+        if (!found_vdd) {
+            wchar_t exe_dir2[MAX_PATH];
+            wchar_t *slash2;
+            GetModuleFileNameW(NULL, exe_dir2, MAX_PATH);
+            slash2 = wcsrchr(exe_dir2, L'\\');
+            if (slash2) *slash2 = L'\0';
+            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", exe_dir2);
+            swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
+                found_vdd = TRUE;
+            if (!found_vdd) {
+                wcscpy_s(vdd_dir, MAX_PATH, exe_dir2);
+                swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+                if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
+                    found_vdd = TRUE;
+            }
+        }
+        if (found_vdd) {
+            CreateDirectoryW(drivers_staging, NULL);
+            for (vf = 0; vf < 4; vf++) {
+                swprintf_s(vdd_src, MAX_PATH, L"%s\\%s", vdd_dir, vdd_files[vf]);
+                swprintf_s(file_path, MAX_PATH, L"%s\\%s", drivers_staging, vdd_files[vf]);
+                if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
+                    CopyFileW(vdd_src, file_path, FALSE);
+            }
+            /* devcon.exe — alongside VDD driver files */
+            swprintf_s(vdd_src, MAX_PATH, L"%s\\devcon.exe", vdd_dir);
+            swprintf_s(file_path, MAX_PATH, L"%s\\devcon.exe", drivers_staging);
+            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
+                CopyFileW(vdd_src, file_path, FALSE);
+        }
+    }
+
+    /* VAD driver files — copy to drivers\ subdirectory if available */
+    {
+        wchar_t drivers_staging[MAX_PATH];
+        wchar_t vad_dir[MAX_PATH];
+        BOOL found_vad = FALSE;
+        const wchar_t *vad_files[] = {
+            L"AppSandboxVAD.sys", L"AppSandboxVAD.inf",
+            L"AppSandboxVAD.cat", L"AppSandboxVAD.cer"
+        };
+        int vf;
+        wchar_t vad_src[MAX_PATH];
+
+        swprintf_s(drivers_staging, MAX_PATH, L"%s\\drivers", staging);
+
+        if (res_dir) {
+            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+            if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
+                found_vad = TRUE;
+        }
+        if (!found_vad) {
+            wchar_t exe_dir2[MAX_PATH];
+            wchar_t *slash2;
+            GetModuleFileNameW(NULL, exe_dir2, MAX_PATH);
+            slash2 = wcsrchr(exe_dir2, L'\\');
+            if (slash2) *slash2 = L'\0';
+            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", exe_dir2);
+            swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+            if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
+                found_vad = TRUE;
+            if (!found_vad) {
+                wcscpy_s(vad_dir, MAX_PATH, exe_dir2);
+                swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+                if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
+                    found_vad = TRUE;
+            }
+        }
+        if (found_vad) {
+            CreateDirectoryW(drivers_staging, NULL);
+            for (vf = 0; vf < 4; vf++) {
+                swprintf_s(vad_src, MAX_PATH, L"%s\\%s", vad_dir, vad_files[vf]);
+                swprintf_s(file_path, MAX_PATH, L"%s\\%s", drivers_staging, vad_files[vf]);
+                if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
+                    CopyFileW(vad_src, file_path, FALSE);
+            }
+        }
+    }
+
+    /* SSH MSI — copy to staging root if ssh_enabled */
+    if (ssh_enabled) {
+        wchar_t msi_path[MAX_PATH];
+        if (ensure_ssh_msi_cached(msi_path, MAX_PATH)) {
+            swprintf_s(file_path, MAX_PATH, L"%s\\%s", staging, SSH_MSI_NAME);
+            if (!CopyFileW(msi_path, file_path, FALSE))
+                ui_log(L"Warning: failed to copy SSH MSI (error %lu)", GetLastError());
+            else
+                ui_log(L"Staged %s for ISO.", SSH_MSI_NAME);
+        }
+    }
 
     swprintf_s(file_path, MAX_PATH, L"%s\\setup.cmd", staging);
+    FILE *cmd;
     if (_wfopen_s(&cmd, file_path, L"wb") == 0 && cmd) {
         asb_provision_setup_cmd(cmd, nat_network, 1);
         fclose(cmd);
     }
-
     swprintf_s(file_path, MAX_PATH, L"%s\\SetupComplete.cmd", staging);
+    FILE *sc;
     if (_wfopen_s(&sc, file_path, L"wb") == 0 && sc) {
         asb_provision_setupcomplete(sc, ssh_enabled ? SSH_MSI_NAME_A : NULL, 1);
         fclose(sc);
@@ -1350,6 +1500,15 @@ BOOL generate_vhdx_setupcomplete(const wchar_t *output_path, BOOL ssh_enabled)
     return rc == 0;
 }
 
+/* Find the exe directory (directory containing AppSandbox.exe) */
+static void get_exe_dir(wchar_t *out, size_t out_len)
+{
+    wchar_t *slash;
+    GetModuleFileNameW(NULL, out, (DWORD)out_len);
+    slash = wcsrchr(out, L'\\');
+    if (slash) *slash = L'\0';
+}
+
 /* Recursively enumerate files in a directory matching semicolon-separated glob filters.
    Writes matching files as manifest entries to the file handle.
    host_prefix: the host-side base path (e.g. C:\Windows\System32\DriverStore\...).
@@ -1412,10 +1571,12 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
     const GpuDriverShareList *gpu_shares = (const GpuDriverShareList *)gpu_shares_ptr;
     FILE *mf;
     int count = 0;
-    wchar_t src[MAX_PATH];
+    wchar_t src[MAX_PATH], exe_dir[MAX_PATH];
 
     if (_wfopen_s(&mf, manifest_path, L"w,ccs=UTF-8") != 0 || !mf)
         return -1;
+
+    get_exe_dir(exe_dir, MAX_PATH);
 
     /* 1. Staging files: unattend.xml, setup.cmd, SetupComplete.cmd */
     swprintf_s(src, MAX_PATH, L"%s\\unattend.xml", staging_dir);
@@ -1436,7 +1597,204 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
         count++;
     }
 
-    count += stage_win_payload(mf, NULL, res_dir, ssh_enabled);
+    /* 2. Agent + input helper executables */
+    {
+        const wchar_t *bins[] = { L"appsandbox-agent.exe", L"appsandbox-input.exe", L"appsandbox-displays.exe", L"appsandbox-clipboard.exe", L"appsandbox-clipboard-reader.exe", L"appsandbox-audio.exe" };
+        int bi;
+        for (bi = 0; bi < (int)(sizeof(bins) / sizeof(bins[0])); bi++) {
+            BOOL found = FALSE;
+            if (res_dir) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", res_dir, bins[bi]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                    found = TRUE;
+            }
+            if (!found) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", exe_dir, bins[bi]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                    found = TRUE;
+            }
+            if (found) {
+                fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", src, bins[bi]);
+                count++;
+            }
+        }
+    }
+
+    /* 3. VDD driver files */
+    {
+        const wchar_t *vdd_files[] = {
+            L"AppSandboxVDD.dll", L"AppSandboxVDD.inf",
+            L"AppSandboxVDD.cat", L"AppSandboxVDD.cer", L"devcon.exe"
+        };
+        wchar_t vdd_dir[MAX_PATH];
+        BOOL found_vdd = FALSE;
+        int vf;
+
+        /* Search for VDD files in res_dir\drivers, exe_dir\drivers, or exe_dir */
+        if (res_dir) {
+            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vdd = TRUE;
+        }
+        if (!found_vdd) {
+            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vdd = TRUE;
+        }
+        if (!found_vdd) {
+            wcscpy_s(vdd_dir, MAX_PATH, exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vdd = TRUE;
+        }
+
+        if (found_vdd) {
+            for (vf = 0; vf < 5; vf++) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", vdd_dir, vdd_files[vf]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
+                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, vdd_files[vf]);
+                    count++;
+                }
+            }
+        }
+    }
+
+    /* 3a. VAD driver files */
+    {
+        const wchar_t *vad_files[] = {
+            L"AppSandboxVAD.sys", L"AppSandboxVAD.inf",
+            L"AppSandboxVAD.cat", L"AppSandboxVAD.cer"
+        };
+        wchar_t vad_dir[MAX_PATH];
+        BOOL found_vad = FALSE;
+        int vf;
+
+        if (res_dir) {
+            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vad = TRUE;
+        }
+        if (!found_vad) {
+            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vad = TRUE;
+        }
+        if (!found_vad) {
+            wcscpy_s(vad_dir, MAX_PATH, exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_vad = TRUE;
+        }
+
+        if (found_vad) {
+            for (vf = 0; vf < 4; vf++) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", vad_dir, vad_files[vf]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
+                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, vad_files[vf]);
+                    count++;
+                }
+            }
+        }
+    }
+
+    /* 3a-i. AppSandboxSHM (ivshmem shared-memory transport) driver files.
+       Harmless on a Windows host (no ivshmem PCI device, so SetupComplete's devcon
+       update is a no-op) but staged for parity with the macOS builder and so a
+       release-signed Windows build carries the same payload. Existence-gated: if the
+       driver isn't built into res_dir\drivers/exe_dir\drivers, nothing is staged. */
+    {
+        const wchar_t *shm_files[] = {
+            L"AppSandboxSHM.sys", L"AppSandboxSHM.inf",
+            L"AppSandboxSHM.cat", L"AppSandboxSHM.cer"
+        };
+        wchar_t shm_dir[MAX_PATH];
+        BOOL found_shm = FALSE;
+        int vf;
+
+        if (res_dir) {
+            swprintf_s(shm_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_shm = TRUE;
+        }
+        if (!found_shm) {
+            swprintf_s(shm_dir, MAX_PATH, L"%s\\drivers", exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_shm = TRUE;
+        }
+        if (!found_shm) {
+            wcscpy_s(shm_dir, MAX_PATH, exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_shm = TRUE;
+        }
+
+        if (found_shm) {
+            for (vf = 0; vf < 4; vf++) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", shm_dir, shm_files[vf]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
+                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, shm_files[vf]);
+                    count++;
+                }
+            }
+        }
+    }
+
+    /* 3a-ii. NetKVM (virtio-net NIC) driver files + netkvmp.exe + license. WHQL-signed
+       (no cert). No-op on a Windows host (Hyper-V synthetic NIC; no virtio-net device).
+       netkvmp.exe must sit beside the INF (the INF CopyFiles-es it). Existence-gated. */
+    {
+        const wchar_t *net_files[] = {
+            L"netkvm.inf", L"netkvm.sys", L"netkvm.cat",
+            L"netkvmp.exe", L"virtio-win_license.txt"
+        };
+        wchar_t net_dir[MAX_PATH];
+        BOOL found_net = FALSE;
+        int vf;
+
+        if (res_dir) {
+            swprintf_s(net_dir, MAX_PATH, L"%s\\drivers", res_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_net = TRUE;
+        }
+        if (!found_net) {
+            swprintf_s(net_dir, MAX_PATH, L"%s\\drivers", exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_net = TRUE;
+        }
+        if (!found_net) {
+            wcscpy_s(net_dir, MAX_PATH, exe_dir);
+            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
+            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
+                found_net = TRUE;
+        }
+
+        if (found_net) {
+            for (vf = 0; vf < 5; vf++) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", net_dir, net_files[vf]);
+                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
+                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, net_files[vf]);
+                    count++;
+                }
+            }
+        }
+    }
+
+    /* 3b. SSH MSI */
+    if (ssh_enabled) {
+        wchar_t msi_path[MAX_PATH];
+        if (ensure_ssh_msi_cached(msi_path, MAX_PATH)) {
+            fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", msi_path, SSH_MSI_NAME);
+            count++;
+        }
+    }
 
     /* 4. GPU driver files (one line per file, enumerated from host DriverStore paths).
        guest_path from GpuDriverShare is absolute (e.g. "C:\Windows\System32\HostDriverStore\...").

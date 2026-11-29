@@ -1283,6 +1283,7 @@ static int cmd_build_windows(int argc, char **argv) {
     (void)run_tool(@"/usr/bin/unzip", @[@"-o", @"-q", signedZip, @"-d", signedDir], NULL, NULL);
     NSString *binDir = [signedDir stringByAppendingPathComponent:@"resources"];
     NSString *drvDir = [signedDir stringByAppendingPathComponent:@"drivers"];
+    NSString *devconPath = [drvDir stringByAppendingPathComponent:@"devcon.exe"];
     if (![fm fileExistsAtPath:[binDir stringByAppendingPathComponent:@"appsandbox-agent.exe"]]) {
         [fm removeItemAtPath:tmp error:nil];
         emit_error(@"build-windows: signed payload zip did not yield resources/appsandbox-agent.exe");
@@ -1438,15 +1439,35 @@ static int cmd_build_windows(int argc, char **argv) {
     }
     n += bw_manifest_add(mf, setupCmd,      "\\Windows\\AppSandbox\\setup.cmd");
     n += bw_manifest_add(mf, setupComplete, "\\Windows\\Setup\\Scripts\\SetupComplete.cmd");
-    for (size_t i = 0; i < asb_win_payload_count; i++) {
-        const AsbWinPayloadFile *file = &asb_win_payload_files[i];
-        BOOL agent = file->group == ASB_WIN_PAYLOAD_AGENT;
-        NSString *dir = agent ? binDir : file->group == ASB_WIN_PAYLOAD_NETKVM ? netkvmDir : drvDir;
-        NSString *src = [dir stringByAppendingPathComponent:@(file->name)];
-        NSString *dest = [NSString stringWithFormat:@"\\Windows\\AppSandbox\\%@%s",
-                          agent ? @"" : @"drivers\\", file->name];
-        n += bw_manifest_add(mf, src, dest.UTF8String);
+    /* agent + channel helper EXEs (existence-gated -- mirrors generate_vhdx_manifest's bin set;
+     * appsandbox-displays.exe is staged when present in the payload). */
+    const char *bins[] = { "appsandbox-agent.exe", "appsandbox-input.exe", "appsandbox-displays.exe",
+                           "appsandbox-clipboard.exe", "appsandbox-clipboard-reader.exe",
+                           "appsandbox-audio.exe" };
+    for (size_t i = 0; i < sizeof(bins)/sizeof(bins[0]); i++) {
+        NSString *src = [binDir stringByAppendingPathComponent:@(bins[i])];
+        n += bw_manifest_add(mf, src, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\%s", bins[i]].UTF8String);
     }
+    /* Our signed drivers (VDD + VAD + ivshmem SHM) + their certs, from the signed payload. Existence-gated. */
+    const char *drv[] = { "AppSandboxVDD.inf", "AppSandboxVDD.dll", "AppSandboxVDD.cat", "AppSandboxVDD.cer",
+                          "AppSandboxVAD.inf", "AppSandboxVAD.sys", "AppSandboxVAD.cat", "AppSandboxVAD.cer",
+                          "AppSandboxSHM.inf", "AppSandboxSHM.sys", "AppSandboxSHM.cat", "AppSandboxSHM.cer" };
+    for (size_t i = 0; i < sizeof(drv)/sizeof(drv[0]); i++) {
+        NSString *src = [drvDir stringByAppendingPathComponent:@(drv[i])];
+        n += bw_manifest_add(mf, src, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\drivers\\%s", drv[i]].UTF8String);
+    }
+    /* NetKVM (virtio-net) -- vendored from virtio-win (BSD-3-Clause; license staged alongside), from its
+     * own zip (netkvmDir). Mac payload only; never in the Windows-host manifest. */
+    if (netkvmDir) {
+        const char *nk[] = { "netkvm.inf", "netkvm.sys", "netkvm.cat", "netkvmp.exe", "virtio-win_license.txt" };
+        for (size_t i = 0; i < sizeof(nk)/sizeof(nk[0]); i++) {
+            NSString *src = [netkvmDir stringByAppendingPathComponent:@(nk[i])];
+            n += bw_manifest_add(mf, src, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\drivers\\%s", nk[i]].UTF8String);
+        }
+    }
+    /* devcon.exe (ARM64) -- installs the root-enumerated VDD/VAD devnodes */
+    if (devconPath) n += bw_manifest_add(mf, devconPath, "\\Windows\\AppSandbox\\drivers\\devcon.exe");
+    /* OpenSSH MSI (downloaded at create) -- SetupComplete.cmd installs it for SSH-over-ivshmem ch7 */
     if (sshMsiName)
         n += bw_manifest_add(mf, sshMsi, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\%@", sshMsiName].UTF8String);
     fclose(mf);

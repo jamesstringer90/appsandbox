@@ -27,23 +27,6 @@ int asb_provision_unattend_instance(FILE *f, const char *vm_name, const char *us
                                     const char *pass, const char *arch, int test_mode,
                                     int is_arm64, const char *lang, const char *input_locale);
 
-typedef enum {
-    ASB_WIN_PAYLOAD_AGENT,
-    ASB_WIN_PAYLOAD_VDD,
-    ASB_WIN_PAYLOAD_VAD,
-    ASB_WIN_PAYLOAD_SHM,
-    ASB_WIN_PAYLOAD_NETKVM,
-    ASB_WIN_PAYLOAD_GROUP_COUNT
-} AsbWinPayloadGroup;
-
-typedef struct {
-    AsbWinPayloadGroup group;
-    const char *name;
-} AsbWinPayloadFile;
-
-extern const AsbWinPayloadFile asb_win_payload_files[];
-extern const size_t asb_win_payload_count;
-
 int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media);
 
 int asb_provision_login_setup(FILE *f);
