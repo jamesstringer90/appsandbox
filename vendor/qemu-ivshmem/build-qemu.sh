@@ -65,7 +65,7 @@ if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "
   --disable-pa --disable-sndio --disable-coreaudio --disable-docs --disable-tools
 printf '%s\n' "$RECIPE" > .asb-build-recipe
 fi
-ninja -j "$JOBS" qemu-system-aarch64 appsandbox-vhost-net
+ninja -j "$JOBS" qemu-system-aarch64
 mkdir -p "$OUT/bin"
 # Replace the executable with a fresh inode; overwriting a previously executed
 # Mach-O in place can leave macOS using cached validation for the old contents.
@@ -73,10 +73,6 @@ BUILT_BINARY="$(mktemp "$OUT/bin/qemu-build.XXXXXX")"
 cp qemu-system-aarch64 "$BUILT_BINARY"
 chmod 755 "$BUILT_BINARY"
 mv -f "$BUILT_BINARY" "$OUT/bin/qemu-system-aarch64-ivshmem"
-WORKER_BINARY="$(mktemp "$OUT/bin/network-worker.XXXXXX")"
-cp appsandbox-vhost-net "$WORKER_BINARY"
-chmod 755 "$WORKER_BINARY"
-mv -f "$WORKER_BINARY" "$OUT/bin/appsandbox-vhost-net"
 printf '%s\n' "$REVISION" > "$OUT/SOURCE_REVISION"
 echo "==> built: $OUT/bin/qemu-system-aarch64-ivshmem"
 "$OUT/bin/qemu-system-aarch64-ivshmem" -device ivshmem-plain,help > "$OUT/ivshmem-properties.txt"

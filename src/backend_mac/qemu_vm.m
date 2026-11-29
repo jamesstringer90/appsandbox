@@ -150,7 +150,7 @@
 
     NSString *qemu = [self qemuBinary];
     if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
-    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"appsandbox-vhost-net"];
+    NSString *worker = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"appsandbox-vhost-net"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:worker]) {
         done([self err:@"Bundled appsandbox-vhost-net worker not found or not executable"]); return;
     }
