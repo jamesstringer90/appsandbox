@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
-  "branch": "feature/direct-vmnet-vhost",
+  "branch": "asb-ivshmem-11.1.3",
   "upstreamTag": "v11.1.3",
-  "revision": "1ea6672bbddcf112842b852261bd826d78602526",
+  "revision": "517929c08937cdfa8ea6834027b0b9ce6c68921f",
   "dependencies": {
     "glib": "2.90.1",
     "gettext": "1.0",
