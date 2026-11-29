@@ -51,7 +51,7 @@ export MACOSX_DEPLOYMENT_TARGET=26.0
 NETWORK_ARGS=()
 NETWORK_TARGETS=()
 if [ -f contrib/vhost-user-net/vhost-user-vmnet.m ]; then
-  NETWORK_ARGS=(--enable-vhost-user --enable-vhost-net --with-devices-aarch64=appsandbox)
+  NETWORK_ARGS=(--enable-vhost-user --enable-vhost-net --disable-vhost-crypto --with-devices-aarch64=appsandbox)
   NETWORK_TARGETS=(appsandbox-vhost-net)
 fi
 mkdir -p build; cd build
