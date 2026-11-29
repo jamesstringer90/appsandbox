@@ -6,6 +6,35 @@
 #include "win_provision.h"
 #include <string.h>
 
+const AsbWinPayloadFile asb_win_payload_files[] = {
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-agent.exe" },
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-input.exe" },
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-displays.exe" },
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-clipboard.exe" },
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-clipboard-reader.exe" },
+    { ASB_WIN_PAYLOAD_AGENT, "appsandbox-audio.exe" },
+    { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.dll" },
+    { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.inf" },
+    { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.cat" },
+    { ASB_WIN_PAYLOAD_VDD, "AppSandboxVDD.cer" },
+    { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.sys" },
+    { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.inf" },
+    { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.cat" },
+    { ASB_WIN_PAYLOAD_VAD, "AppSandboxVAD.cer" },
+    { ASB_WIN_PAYLOAD_SHM, "AppSandboxSHM.sys" },
+    { ASB_WIN_PAYLOAD_SHM, "AppSandboxSHM.inf" },
+    { ASB_WIN_PAYLOAD_SHM, "AppSandboxSHM.cat" },
+    { ASB_WIN_PAYLOAD_SHM, "AppSandboxSHM.cer" },
+    { ASB_WIN_PAYLOAD_NETKVM, "netkvm.inf" },
+    { ASB_WIN_PAYLOAD_NETKVM, "netkvm.sys" },
+    { ASB_WIN_PAYLOAD_NETKVM, "netkvm.cat" },
+    { ASB_WIN_PAYLOAD_NETKVM, "netkvmp.exe" },
+    { ASB_WIN_PAYLOAD_NETKVM, "virtio-win_license.txt" },
+    { ASB_WIN_PAYLOAD_DEVCON, "devcon.exe" },
+};
+
+const size_t asb_win_payload_count = sizeof(asb_win_payload_files) / sizeof(asb_win_payload_files[0]);
+
 /* ---- base64 of UTF-16LE(pass + "Password") -- matches the unattend <Password PlainText=false>
  * encoding (what CryptBinaryToStringA(BASE64|NOCRLF) produces on Windows). ---- */
 static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -362,14 +391,14 @@ int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media) {
     fputs("echo === setup.cmd started === >> \"%LOG%\"\r\n", f);
     if (asb_provision_login_setup(f) != 0) return -1;
     if (from_media) {
+        fputs("if exist \"%~dp0appsandbox-agent.exe\" (\r\n", f);
+        for (size_t i = 0; i < asb_win_payload_count; i++) {
+            const AsbWinPayloadFile *file = &asb_win_payload_files[i];
+            if (file->group != ASB_WIN_PAYLOAD_AGENT) continue;
+            fprintf(f, "    if exist \"%%~dp0%s\" copy /Y \"%%~dp0%s\" \"%%SystemRoot%%\\AppSandbox\\\" >> \"%%LOG%%\" 2>&1\r\n",
+                    file->name, file->name);
+        }
         fputs(
-            "if exist \"%~dp0appsandbox-agent.exe\" (\r\n"
-            "    copy /Y \"%~dp0appsandbox-agent.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-input.exe\" copy /Y \"%~dp0appsandbox-input.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-displays.exe\" copy /Y \"%~dp0appsandbox-displays.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-clipboard.exe\" copy /Y \"%~dp0appsandbox-clipboard.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-clipboard-reader.exe\" copy /Y \"%~dp0appsandbox-clipboard-reader.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-audio.exe\" copy /Y \"%~dp0appsandbox-audio.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
             "    \"%SystemRoot%\\AppSandbox\\appsandbox-agent.exe\" --install >> \"%LOG%\" 2>&1\r\n"
             ")\r\n", f);
     } else {
@@ -398,7 +427,9 @@ int asb_provision_setupcomplete(FILE *f, const char *ssh_msi_name, int from_medi
             "set ISODRV=\r\n"
             "for %%d in (D E F G H I J) do @if exist %%d:\\drivers\\AppSandboxVDD.inf set ISODRV=%%d:\r\n"
             "if \"%ISODRV%\"==\"\" goto :done\r\n"
-            "set DRVDIR=%ISODRV%\\drivers\r\n", f);
+            "set DRVDIR=%ISODRV%\\drivers\r\n"
+            "mkdir \"%SystemRoot%\\AppSandbox\\drivers\" 2>nul\r\n"
+            "copy /Y \"%DRVDIR%\\*\" \"%SystemRoot%\\AppSandbox\\drivers\\\" >> \"%LOG%\" 2>&1\r\n", f);
     } else {
         fputs("set DRVDIR=%SystemRoot%\\AppSandbox\\drivers\r\n", f);
     }
