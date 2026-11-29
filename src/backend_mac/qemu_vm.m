@@ -88,13 +88,7 @@
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *bundled = [[[NSBundle mainBundle].resourcePath
                           stringByAppendingPathComponent:@"qemu"] stringByAppendingPathComponent:@"bin/qemu-system-aarch64"];
-    if ([fm fileExistsAtPath:bundled]) return bundled;
-    NSString *dist = [self devDistRoot];
-    if (dist) {
-        NSString *p = [dist stringByAppendingPathComponent:@"bin/qemu-system-aarch64"];
-        if ([fm fileExistsAtPath:p]) return p;
-    }
-    return nil;
+    return [fm isExecutableFileAtPath:bundled] ? bundled : nil;
 }
 
 /* Decompress a gzip file to dest via the base-system /usr/bin/gunzip — present on every macOS
@@ -155,7 +149,11 @@
     };
 
     NSString *qemu = [self qemuBinary];
-    if (!qemu) { done([self err:@"vendored qemu-system-aarch64 not found"]); return; }
+    if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
+    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"appsandbox-vhost-net"];
+    if (![[NSFileManager defaultManager] isExecutableFileAtPath:worker]) {
+        done([self err:@"Bundled appsandbox-vhost-net worker not found or not executable"]); return;
+    }
     if (self.storageController != QemuStorageNvme && self.storageController != QemuStorageVirtioScsi) {
         done([self err:@"Unsupported Windows storage controller"]); return;
     }
@@ -216,12 +214,8 @@
     AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
     uid_t owner = [VmDir ownerUID];
     gid_t group = [VmDir ownerGID];
-    NSString *bundledQemu = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"qemu/bin/qemu-system-aarch64"];
-    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"appsandbox-vhost-net"];
-    NSURL *workerURL = [qemu isEqualToString:bundledQemu] && [[NSFileManager defaultManager] isExecutableFileAtPath:worker]
-        ? [NSURL fileURLWithPath:worker] : nil;
     AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network name:self.name
-        workerURL:workerURL ownerUID:owner ownerGID:group error:&networkError] : nil;
+        workerURL:[NSURL fileURLWithPath:worker] ownerUID:owner ownerGID:group error:&networkError] : nil;
     if (!port) {
         [self setStateOnMain:QemuVmStateStopped];
         done(networkError);
@@ -237,12 +231,10 @@
             done(attachError ?: [self err:@"VM start cancelled"]);
             return;
         }
-        BOOL direct = port.usesVhostUser;
         NSMutableArray<NSString *> *launchArgs = [@[
             @"-name", self.name,
             @"-accel", @"hvf", @"-cpu", @"host",
-            @"-M", direct ? @"virt,gic-version=3,highmem=on,memory-backend=networkram"
-                : @"virt,gic-version=3,highmem=on",
+            @"-M", @"virt,gic-version=3,highmem=on,memory-backend=networkram",
             @"-smp", [NSString stringWithFormat:@"%d", self.cpuCores],
             @"-m", [NSString stringWithFormat:@"%d", self.ramMb],
             @"-L", shareDir,
@@ -261,10 +253,10 @@
                 : @"nvme,drive=hdd,serial=asb-nvme,bootindex=0",
             @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
                         [diskPath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
-            @"-netdev", direct ? @"vhost-user,id=net0,chardev=netctrl,queues=1,vhostforce=on"
-                : @"stream,id=net0,server=off,addr.type=fd,addr.str=0",
-            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@%@",
-                self.macAddress, direct ? @",ioeventfd=off" : @""],
+            @"-netdev", @"vhost-user,id=net0,chardev=netctrl,queues=1,vhostforce=on",
+            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@,ioeventfd=off", self.macAddress],
+            @"-chardev", @"socket,id=netctrl,fd=0,server=off",
+            @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb],
             @"-display", @"none",
             @"-rtc", @"base=localtime",
             @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
@@ -281,13 +273,9 @@
                 @"-drive", [NSString stringWithFormat:@"if=none,id=setup,media=cdrom,readonly=on,format=raw,file=%@",
                            [resources stringByReplacingOccurrencesOfString:@"," withString:@",,"]]]];
         }
-        NSString *runWith = owner ? [NSString stringWithFormat:@"user=%u:%u,exit-with-parent=on",
-            (unsigned)owner, (unsigned)group] : @"exit-with-parent=on";
+        NSString *runWith = [NSString stringWithFormat:@"user=%u:%u,exit-with-parent=on",
+            (unsigned)owner, (unsigned)group];
         [launchArgs addObjectsFromArray:@[@"-run-with", runWith]];
-        if (direct) {
-            [launchArgs addObjectsFromArray:@[@"-chardev", @"socket,id=netctrl,fd=0,server=off",
-                @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb]]];
-        }
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:qemu];
         task.arguments = launchArgs;
