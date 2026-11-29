@@ -139,6 +139,10 @@ if [[ -d "$QDIR" ]]; then
     codesign --force --options runtime --timestamp \
         --entitlements "$ROOT/vendor/qemu-ivshmem/qemu.entitlements" \
         --sign "$SIGNID" "$QDIR/bin/qemu-system-aarch64"
+    WORKER="$QDIR/bin/appsandbox-vhost-net"
+    if [[ -x "$WORKER" ]]; then
+        codesign --force --options runtime --timestamp --sign "$SIGNID" "$WORKER"
+    fi
     # re-seal the app bundle so CodeResources covers the re-signed qemu (preserve the app's own
     # entitlements/identifier/flags; nested frameworks keep their existing Developer ID signatures).
     codesign --force --options runtime --timestamp \

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
 
 static NSError *NetworkError(NSString *operation, NSInteger status) {
     return [NSError errorWithDomain:@"AppSandbox.Network" code:status
@@ -67,6 +68,14 @@ static char kPortQueue;
     dispatch_queue_t _queue;
     interface_ref _interface;
     BOOL _starting, _closed, _writeResumed, _datagram;
+    NSURL *_workerURL;
+    uid_t _workerUID;
+    gid_t _workerGID;
+    NSTask *_workerTask;
+    dispatch_source_t _workerReadySource;
+    uint32_t _workerStatus;
+    size_t _workerStatusBytes;
+    BOOL _usesVhostUser;
     int _fd;
     size_t _maxPacket;
     int _readBatch;
@@ -77,6 +86,8 @@ static char kPortQueue;
     void (^_completion)(NSError *);
 }
 - (void)stopOnQueue;
+- (void)startLegacy;
+- (void)startWorker;
 @end
 
 static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueue]; }
@@ -84,6 +95,17 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
 @implementation AsbNatPort
 - (instancetype)initWithNetwork:(AsbNatNetwork *)network name:(NSString *)name error:(NSError **)error {
     return [self initWithNetwork:network name:name datagram:NO error:error];
+}
+
+- (instancetype)initWithNetwork:(AsbNatNetwork *)network name:(NSString *)name
+                      workerURL:(NSURL *)workerURL ownerUID:(uid_t)uid ownerGID:(gid_t)gid
+                          error:(NSError **)error {
+    if ((self = [self initWithNetwork:network name:name datagram:NO error:error])) {
+        _workerURL = workerURL;
+        _workerUID = uid;
+        _workerGID = gid;
+    }
+    return self;
 }
 
 - (instancetype)initWithNetwork:(AsbNatNetwork *)network name:(NSString *)name
@@ -95,21 +117,27 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
     _name = [name copy];
     _queue = dispatch_queue_create("app.appsandbox.nat-port", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(_queue, &kPortQueue, (__bridge void *)self, NULL);
+    if (![self createSocketWithError:error]) return nil;
+    _input = [NSMutableData data];
+    _output = [NSMutableData data];
+    return self;
+}
+
+- (BOOL)createSocketWithError:(NSError **)error {
     int sockets[2];
-    if (socketpair(AF_UNIX, datagram ? SOCK_DGRAM : SOCK_STREAM, 0, sockets) != 0) {
+    if (socketpair(AF_UNIX, _datagram ? SOCK_DGRAM : SOCK_STREAM, 0, sockets) != 0) {
         if (error) *error = NetworkError(@"Create guest network socket", errno);
-        return nil;
+        return NO;
     }
     _fd = sockets[0];
     _childHandle = [[NSFileHandle alloc] initWithFileDescriptor:sockets[1] closeOnDealloc:YES];
-    if (datagram) {
+    if (_datagram) {
         int sendSize = 64 * 1024, receiveSize = 256 * 1024;
         for (int i = 0; i < 2; i++) {
             if (setsockopt(sockets[i], SOL_SOCKET, SO_SNDBUF, &sendSize, sizeof(sendSize)) != 0 ||
                 setsockopt(sockets[i], SOL_SOCKET, SO_RCVBUF, &receiveSize, sizeof(receiveSize)) != 0) {
                 if (error) *error = NetworkError(@"Configure installer network buffers", errno);
-                [self stop];
-                return nil;
+                return NO;
             }
         }
     }
@@ -119,12 +147,9 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
         fcntl(sockets[1], F_SETFD, FD_CLOEXEC) < 0 ||
         setsockopt(_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
         if (error) *error = NetworkError(@"Configure guest network socket", errno);
-        [self stop];
-        return nil;
+        return NO;
     }
-    _input = [NSMutableData data];
-    _output = [NSMutableData data];
-    return self;
+    return YES;
 }
 
 - (void)finish:(NSError *)error {
@@ -135,7 +160,7 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
 
 - (void)startWithCompletion:(void (^)(NSError *))completion {
     dispatch_async(_queue, ^{
-        if (self->_closed || self->_starting || self->_interface) {
+        if (self->_closed || self->_starting || self->_interface || self->_workerTask) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NetworkError(@"Guest network port is unavailable", ECANCELED));
             });
@@ -143,55 +168,178 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
         }
         self->_completion = [completion copy];
         self->_starting = YES;
-        xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
-        xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
-        xpc_dictionary_set_bool(desc, vmnet_enable_isolation_key, false);
-        self->_interface = vmnet_interface_start_with_network(self->_owner.network, desc, self->_queue,
-            ^(vmnet_return_t status, xpc_object_t parameters) {
-                self->_starting = NO;
-                if (self->_closed) { [self releaseInterface]; return; }
-                if (status != VMNET_SUCCESS) {
-                    [self finish:NetworkError(@"Attach guest to shared NAT", status)];
-                    [self stopOnQueue];
-                    return;
-                }
-                self->_maxPacket = xpc_dictionary_get_uint64(parameters, vmnet_max_packet_size_key);
-                uint64_t readLimit = xpc_dictionary_get_uint64(parameters, vmnet_read_max_packets_key);
-                self->_readBatch = (int)MIN((uint64_t)kBatch, readLimit ? readLimit : 1);
-                if (self->_maxPacket < 14 || self->_maxPacket > kFrameLimit) {
-                    [self finish:NetworkError(@"Invalid NAT frame size", EINVAL)];
-                    [self stopOnQueue];
-                    return;
-                }
-                self->_packets = [NSMutableData dataWithLength:self->_maxPacket * kBatch];
-                [self installSources];
-                __weak AsbNatPort *weakPort = self;
-                vmnet_return_t result = vmnet_interface_set_event_callback(self->_interface,
-                    VMNET_INTERFACE_PACKETS_AVAILABLE, self->_queue,
-                    ^(interface_event_t events, xpc_object_t event) {
-                        (void)events; (void)event;
-                        [weakPort readNetwork];
-                    });
-                if (result != VMNET_SUCCESS) {
-                    [self finish:NetworkError(@"Watch guest NAT interface", result)];
-                    [self stopOnQueue];
-                    return;
-                }
-                [self finish:nil];
-            });
-        if (!self->_interface) {
-            self->_starting = NO;
-            [self finish:NetworkError(@"Start guest NAT interface", VMNET_FAILURE)];
-            [self stopOnQueue];
-        }
-        __weak AsbNatPort *weakPort = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), self->_queue, ^{
-            AsbNatPort *port = weakPort;
-            if (port && port->_completion) {
-                [port finish:NetworkError(@"Timed out attaching guest to NAT", ETIMEDOUT)];
-                [port stopOnQueue];
-            }
+        if (self->_workerURL && self->_workerUID) [self startWorker];
+        else [self startLegacy];
+    });
+}
+
+- (BOOL)usesVhostUser {
+    __block BOOL ready;
+    dispatch_sync(_queue, ^{ ready = self->_usesVhostUser; });
+    return ready;
+}
+
+- (void)cancelWorkerReadySource {
+    if (_workerReadySource) {
+        dispatch_source_cancel(_workerReadySource);
+        _workerReadySource = nil;
+    }
+}
+
+- (void)stopWorker {
+    [self cancelWorkerReadySource];
+    NSTask *task = _workerTask;
+    _workerTask = nil;
+    if (task.isRunning) [task terminate];
+}
+
+- (void)fallBackFromWorker:(NSInteger)status {
+    if (_closed || !_completion) return;
+    NetworkLog([NSString stringWithFormat:@"[%@] Direct vmnet unavailable (%ld); using stream networking", _name, (long)status]);
+    [self stopWorker];
+    if (_fd >= 0) { close(_fd); _fd = -1; }
+    [_childHandle closeFile]; _childHandle = nil;
+    NSError *error = nil;
+    if (![self createSocketWithError:&error]) {
+        [self finish:error];
+        [self stopOnQueue];
+        return;
+    }
+    [self startLegacy];
+}
+
+- (void)readWorkerStatus:(int)fd {
+    if (!_starting || _closed || !_workerReadySource) return;
+    ssize_t n = recv(fd, (char *)&_workerStatus + _workerStatusBytes, sizeof(_workerStatus) - _workerStatusBytes, MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+    if (n <= 0) { [self fallBackFromWorker:n < 0 ? errno : ECONNRESET]; return; }
+    _workerStatusBytes += n;
+    if (_workerStatusBytes != sizeof(_workerStatus)) return;
+    uint32_t status = ntohl(_workerStatus);
+    if (status) { [self fallBackFromWorker:status]; return; }
+    [self cancelWorkerReadySource];
+    _starting = NO;
+    _usesVhostUser = YES;
+    NetworkLog([NSString stringWithFormat:@"[%@] Direct vmnet network worker attached (pid %d)", _name, _workerTask.processIdentifier]);
+    [self finish:nil];
+}
+
+- (void)startWorker {
+    vmnet_return_t status = VMNET_FAILURE;
+    xpc_object_t serialized = vmnet_network_copy_serialization(_owner.network, &status);
+    if (!serialized) { [self fallBackFromWorker:status]; return; }
+    if (xpc_get_type(serialized) != XPC_TYPE_DICTIONARY || !xpc_dictionary_get_count(serialized)) {
+        [self fallBackFromWorker:ENOTSUP]; return;
+    }
+    NSMutableDictionary<NSString *, NSData *> *dictionary = [NSMutableDictionary dictionary];
+    __block size_t total = 0;
+    BOOL supported = xpc_dictionary_apply(serialized, ^bool(const char *key, xpc_object_t value) {
+        if (xpc_get_type(value) != XPC_TYPE_DATA) return false;
+        size_t length = xpc_data_get_length(value);
+        NSString *name = @(key);
+        if (!name || length > kFrameLimit - total) return false;
+        total += length;
+        dictionary[name] = [NSData dataWithBytes:xpc_data_get_bytes_ptr(value) length:length];
+        return true;
+    });
+    NSData *data = supported ? [NSPropertyListSerialization dataWithPropertyList:dictionary format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL] : nil;
+    if (!data.length || data.length > kFrameLimit) { [self fallBackFromWorker:ENOTSUP]; return; }
+    int fd = _childHandle.fileDescriptor;
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) { [self fallBackFromWorker:errno]; return; }
+    uint32_t length = htonl((uint32_t)data.length);
+    struct iovec vectors[2] = {{&length, sizeof(length)}, {(void *)data.bytes, data.length}};
+    struct msghdr message = {.msg_iov = vectors, .msg_iovlen = 2};
+    ssize_t written = sendmsg(fd, &message, MSG_DONTWAIT);
+    if (written != (ssize_t)(sizeof(length) + data.length)) {
+        [self fallBackFromWorker:written < 0 ? errno : EIO]; return;
+    }
+    int readyFd = dup(fd);
+    if (readyFd < 0) { [self fallBackFromWorker:errno]; return; }
+    if (fcntl(readyFd, F_SETFD, FD_CLOEXEC) < 0) { int err = errno; close(readyFd); [self fallBackFromWorker:err]; return; }
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = _workerURL;
+    task.arguments = @[[NSString stringWithFormat:@"%u", (unsigned)_workerUID], [NSString stringWithFormat:@"%u", (unsigned)_workerGID]];
+    task.environment = @{ @"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LANG": @"en_US.UTF-8" };
+    NSFileHandle *workerHandle = [[NSFileHandle alloc] initWithFileDescriptor:_fd closeOnDealloc:YES];
+    task.standardInput = workerHandle;
+    _workerTask = task;
+    __weak AsbNatPort *weakPort = self;
+    task.terminationHandler = ^(NSTask *t) {
+        AsbNatPort *port = weakPort;
+        if (!port) return;
+        dispatch_async(port->_queue, ^{
+            if (port->_closed || port->_workerTask != t) return;
+            if (port->_starting) [port fallBackFromWorker:ECONNRESET];
+            else [port fail:NetworkError(@"Direct vmnet worker exited", t.terminationStatus)];
         });
+    };
+    NSError *launchError = nil;
+    BOOL launched = [task launchAndReturnError:&launchError];
+    [workerHandle closeFile]; _fd = -1;
+    if (!launched) { close(readyFd); [self fallBackFromWorker:launchError.code]; return; }
+    _workerReadySource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, readyFd, 0, _queue);
+    if (!_workerReadySource) { close(readyFd); [self fallBackFromWorker:ENOMEM]; return; }
+    dispatch_source_set_event_handler(_workerReadySource, ^{ [weakPort readWorkerStatus:readyFd]; });
+    dispatch_source_set_cancel_handler(_workerReadySource, ^{ close(readyFd); });
+    dispatch_resume(_workerReadySource);
+    __weak NSTask *weakTask = task;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), _queue, ^{
+        AsbNatPort *port = weakPort;
+        if (port && !port->_closed && port->_starting && weakTask && port->_workerTask == weakTask)
+            [port fallBackFromWorker:ETIMEDOUT];
+    });
+}
+
+- (void)startLegacy {
+    xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
+    xpc_dictionary_set_bool(desc, vmnet_enable_isolation_key, false);
+    self->_interface = vmnet_interface_start_with_network(self->_owner.network, desc, self->_queue,
+        ^(vmnet_return_t status, xpc_object_t parameters) {
+            self->_starting = NO;
+            if (self->_closed) { [self releaseInterface]; return; }
+            if (status != VMNET_SUCCESS) {
+                [self finish:NetworkError(@"Attach guest to shared NAT", status)];
+                [self stopOnQueue];
+                return;
+            }
+            self->_maxPacket = xpc_dictionary_get_uint64(parameters, vmnet_max_packet_size_key);
+            uint64_t readLimit = xpc_dictionary_get_uint64(parameters, vmnet_read_max_packets_key);
+            self->_readBatch = (int)MIN((uint64_t)kBatch, readLimit ? readLimit : 1);
+            if (self->_maxPacket < 14 || self->_maxPacket > kFrameLimit) {
+                [self finish:NetworkError(@"Invalid NAT frame size", EINVAL)];
+                [self stopOnQueue];
+                return;
+            }
+            self->_packets = [NSMutableData dataWithLength:self->_maxPacket * kBatch];
+            [self installSources];
+            __weak AsbNatPort *weakPort = self;
+            vmnet_return_t result = vmnet_interface_set_event_callback(self->_interface,
+                VMNET_INTERFACE_PACKETS_AVAILABLE, self->_queue,
+                ^(interface_event_t events, xpc_object_t event) {
+                    (void)events; (void)event;
+                    [weakPort readNetwork];
+                });
+            if (result != VMNET_SUCCESS) {
+                [self finish:NetworkError(@"Watch guest NAT interface", result)];
+                [self stopOnQueue];
+                return;
+            }
+            [self finish:nil];
+        });
+    if (!self->_interface) {
+        self->_starting = NO;
+        [self finish:NetworkError(@"Start guest NAT interface", VMNET_FAILURE)];
+        [self stopOnQueue];
+    }
+    __weak AsbNatPort *weakPort = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), self->_queue, ^{
+        AsbNatPort *port = weakPort;
+        if (port && port->_completion) {
+            [port finish:NetworkError(@"Timed out attaching guest to NAT", ETIMEDOUT)];
+            [port stopOnQueue];
+        }
     });
 }
 
@@ -326,7 +474,7 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
     __block BOOL launched = NO;
     __block NSError *launchError;
     dispatch_sync(_queue, ^{
-        if (self->_closed || self->_starting || !self->_interface || !self->_childHandle) {
+        if (self->_closed || self->_starting || (!self->_interface && !self->_usesVhostUser) || !self->_childHandle) {
             launchError = NetworkError(@"Guest NAT interface is no longer ready", ENOTCONN);
             return;
         }
@@ -367,6 +515,7 @@ static void StopPort(void *context) { [(__bridge AsbNatPort *)context stopOnQueu
     _closed = YES;
     [self finish:NetworkError(@"Guest network startup cancelled", ECANCELED)];
     [_childHandle closeFile]; _childHandle = nil;
+    [self stopWorker];
     if (_readSource) {
         if (!_writeResumed) dispatch_resume(_writeSource);
         dispatch_source_cancel(_writeSource);

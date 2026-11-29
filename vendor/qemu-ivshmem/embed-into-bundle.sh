@@ -30,6 +30,10 @@ for f in "$SRC"/lib/*.dylib;    do [ -e "$f" ] || continue; cp "$f" "$DST/lib/";
 SIGN=(codesign --force --sign -)
 for d in "$DST"/lib/*.dylib; do [ -e "$d" ] && "${SIGN[@]}" "$d"; done
 "${SIGN[@]}" --entitlements "$SRCROOT/vendor/qemu-ivshmem/qemu.entitlements" "$DST/bin/qemu-system-aarch64"
+if [ -x "$SRC/bin/appsandbox-vhost-net" ]; then
+  cp "$SRC/bin/appsandbox-vhost-net" "$DST/bin/appsandbox-vhost-net"
+  "${SIGN[@]}" "$DST/bin/appsandbox-vhost-net"
+fi
 
 cp "$SRC"/share/qemu/*.gz "$DST/share/qemu/" 2>/dev/null || true
 

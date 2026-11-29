@@ -17,7 +17,8 @@ FORK="$(plutil -extract repository raw -o - "$HERE/source-version.json")"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
 JOBS="${ASB_QEMU_BUILD_JOBS:-2}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "ASB_QEMU_BUILD_JOBS must be a positive integer" >&2; exit 1; }
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+BREW_PREFIX="${ASB_QEMU_BREW_PREFIX:-/opt/homebrew}"
+export PATH="$BREW_PREFIX/bin:/usr/local/bin:$PATH"
 
 # Build-time tools only (NOT linked into the shipped binary). glib is the one real
 # runtime dep; pixman/slirp/etc. are configured out below.
@@ -46,8 +47,14 @@ fi
 # (the VDD is our display over ivshmem), no VNC/SPICE, no TLS/crypto, no host-USB
 # passthrough, no qcow2/compression, no slirp (we use vmnet). This drops every
 # Homebrew dylib except glib -- see docs. pixman is disabled (no graphics device).
-export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/glib/lib/pkgconfig"
+export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/opt/glib/lib/pkgconfig"
 export MACOSX_DEPLOYMENT_TARGET=26.0
+NETWORK_ARGS=()
+NETWORK_TARGETS=()
+if [ -f contrib/vhost-user-net/vhost-user-vmnet.m ]; then
+  NETWORK_ARGS=(--enable-vhost-user --enable-vhost-net --with-devices-aarch64=appsandbox)
+  NETWORK_TARGETS=(appsandbox-vhost-net)
+fi
 mkdir -p build; cd build
 RECIPE="$(shasum -a 256 "$HERE/build-qemu.sh" | cut -d ' ' -f 1)"
 if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "$RECIPE" ]; then
@@ -55,7 +62,7 @@ if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "
   --target-list=aarch64-softmmu \
   --extra-cflags="-ffile-prefix-map=$SRC/asb-qemu=qemu" \
   --extra-objcflags="-ffile-prefix-map=$SRC/asb-qemu=qemu" \
-  --enable-hvf --enable-vmnet \
+  --enable-hvf --enable-vmnet ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"} \
   --disable-pixman --disable-slirp --disable-vnc --disable-gtk --disable-sdl \
   --disable-cocoa --disable-curses --disable-spice --disable-opengl --disable-virglrenderer \
   --disable-gnutls --disable-nettle --disable-gcrypt --disable-capstone \
@@ -65,7 +72,7 @@ if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "
   --disable-pa --disable-sndio --disable-coreaudio --disable-docs --disable-tools
 printf '%s\n' "$RECIPE" > .asb-build-recipe
 fi
-ninja -j "$JOBS" qemu-system-aarch64
+ninja -j "$JOBS" qemu-system-aarch64 ${NETWORK_TARGETS[@]+"${NETWORK_TARGETS[@]}"}
 mkdir -p "$OUT/bin"
 # Replace the executable with a fresh inode; overwriting a previously executed
 # Mach-O in place can leave macOS using cached validation for the old contents.
@@ -73,6 +80,14 @@ BUILT_BINARY="$(mktemp "$OUT/bin/qemu-build.XXXXXX")"
 cp qemu-system-aarch64 "$BUILT_BINARY"
 chmod 755 "$BUILT_BINARY"
 mv -f "$BUILT_BINARY" "$OUT/bin/qemu-system-aarch64-ivshmem"
+if [ -f ../contrib/vhost-user-net/vhost-user-vmnet.m ]; then
+  WORKER_BINARY="$(mktemp "$OUT/bin/network-worker.XXXXXX")"
+  cp appsandbox-vhost-net "$WORKER_BINARY"
+  chmod 755 "$WORKER_BINARY"
+  mv -f "$WORKER_BINARY" "$OUT/bin/appsandbox-vhost-net"
+else
+  rm -f "$OUT/bin/appsandbox-vhost-net"
+fi
 printf '%s\n' "$REVISION" > "$OUT/SOURCE_REVISION"
 echo "==> built: $OUT/bin/qemu-system-aarch64-ivshmem"
 "$OUT/bin/qemu-system-aarch64-ivshmem" -device ivshmem-plain,help > "$OUT/ivshmem-properties.txt"

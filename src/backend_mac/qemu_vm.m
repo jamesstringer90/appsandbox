@@ -205,35 +205,6 @@
     self.monitorPort = [self allocLoopbackPort];
     if (self.monitorPort <= 0) { done([self err:@"could not allocate a monitor port"]); return; }
 
-    NSArray<NSString *> *args = @[
-        @"-name", self.name,
-        @"-accel", @"hvf", @"-cpu", @"host",
-        @"-M", @"virt,gic-version=3,highmem=on",
-        @"-smp", [NSString stringWithFormat:@"%d", self.cpuCores],
-        @"-m", [NSString stringWithFormat:@"%d", self.ramMb],
-        @"-L", shareDir,
-        @"-drive", [NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file=%@", edk2Code],
-        @"-drive", [NSString stringWithFormat:@"if=pflash,format=raw,file=%@", varsPath],
-        @"-object", [NSString stringWithFormat:@"memory-backend-file,id=ivshm,size=%llu,mem-path=%@,share=on",
-                     ASB_SHM_BAR_SIZE, ivsPath],
-        @"-device", @"ivshmem-plain,memdev=ivshm",
-        /* No ramfb: with -display none nothing renders QEMU's framebuffer anyway, and a second guest
-         * display adapter competes with the VDD for the desktop/primary path (we have no
-         * SetDisplayConfig topology code). Dropping it leaves the VDD as the sole adapter, mirroring
-         * the Hyper-V case where the desktop lands on the VDD with no topology setup. */
-        @"-device", @"qemu-xhci,id=usb", @"-device", @"usb-kbd", @"-device", @"usb-tablet",
-        @"-device", self.storageController == QemuStorageVirtioScsi
-            ? @"virtio-scsi-pci,id=scsi0,iothread=diskio"
-            : @"nvme,drive=hdd,serial=asb-nvme,bootindex=0",
-        @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
-                    [diskPath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
-        @"-netdev", @"stream,id=net0,server=off,addr.type=fd,addr.str=0",
-        @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@", self.macAddress],
-        @"-display", @"none",
-        @"-rtc", @"base=localtime",
-        @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
-    ];
-
     [self setStateOnMain:QemuVmStateStarting];
 
     if (geteuid() != 0) {
@@ -243,30 +214,20 @@
     }
     NSError *networkError = nil;
     AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
-    AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network name:self.name error:&networkError] : nil;
+    uid_t owner = [VmDir ownerUID];
+    gid_t group = [VmDir ownerGID];
+    NSString *bundledQemu = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"qemu/bin/qemu-system-aarch64"];
+    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"appsandbox-vhost-net"];
+    NSURL *workerURL = [qemu isEqualToString:bundledQemu] && [[NSFileManager defaultManager] isExecutableFileAtPath:worker]
+        ? [NSURL fileURLWithPath:worker] : nil;
+    AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network name:self.name
+        workerURL:workerURL ownerUID:owner ownerGID:group error:&networkError] : nil;
     if (!port) {
         [self setStateOnMain:QemuVmStateStopped];
         done(networkError);
         return;
     }
     self.networkPort = port;
-    NSMutableArray<NSString *> *launchArgs = [args mutableCopy];
-    if (self.storageController == QemuStorageVirtioScsi) {
-        [launchArgs addObjectsFromArray:@[
-            @"-object", @"iothread,id=diskio",
-            @"-device", @"scsi-hd,bus=scsi0.0,drive=hdd,serial=asb-scsi,bootindex=0",
-        ]];
-    }
-    NSString *resources = [self.vmDir URLByAppendingPathComponent:@"resources.iso"].path;
-    if ([[NSFileManager defaultManager] fileExistsAtPath:resources]) {
-        [launchArgs addObjectsFromArray:@[@"-device", @"usb-storage,drive=setup",
-            @"-drive", [NSString stringWithFormat:@"if=none,id=setup,media=cdrom,readonly=on,format=raw,file=%@",
-                       [resources stringByReplacingOccurrencesOfString:@"," withString:@",,"]]]];
-    }
-    uid_t owner = [VmDir ownerUID];
-    NSString *runWith = owner ? [NSString stringWithFormat:@"user=%u:%u,exit-with-parent=on",
-        (unsigned)owner, (unsigned)[VmDir ownerGID]] : @"exit-with-parent=on";
-    [launchArgs addObjectsFromArray:@[@"-run-with", runWith]];
     [port startWithCompletion:^(NSError *attachError) {
         if (self.networkPort != port) { [port stop]; return; }
         if (self.state != QemuVmStateStarting || attachError) {
@@ -275,6 +236,57 @@
             [self setStateOnMain:QemuVmStateStopped];
             done(attachError ?: [self err:@"VM start cancelled"]);
             return;
+        }
+        BOOL direct = port.usesVhostUser;
+        NSMutableArray<NSString *> *launchArgs = [@[
+            @"-name", self.name,
+            @"-accel", @"hvf", @"-cpu", @"host",
+            @"-M", direct ? @"virt,gic-version=3,highmem=on,memory-backend=networkram"
+                : @"virt,gic-version=3,highmem=on",
+            @"-smp", [NSString stringWithFormat:@"%d", self.cpuCores],
+            @"-m", [NSString stringWithFormat:@"%d", self.ramMb],
+            @"-L", shareDir,
+            @"-drive", [NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file=%@", edk2Code],
+            @"-drive", [NSString stringWithFormat:@"if=pflash,format=raw,file=%@", varsPath],
+            @"-object", [NSString stringWithFormat:@"memory-backend-file,id=ivshm,size=%llu,mem-path=%@,share=on",
+                         ASB_SHM_BAR_SIZE, ivsPath],
+            @"-device", @"ivshmem-plain,memdev=ivshm",
+            /* No ramfb: with -display none nothing renders QEMU's framebuffer anyway, and a second guest
+             * display adapter competes with the VDD for the desktop/primary path (we have no
+             * SetDisplayConfig topology code). Dropping it leaves the VDD as the sole adapter, mirroring
+             * the Hyper-V case where the desktop lands on the VDD with no topology setup. */
+            @"-device", @"qemu-xhci,id=usb", @"-device", @"usb-kbd", @"-device", @"usb-tablet",
+            @"-device", self.storageController == QemuStorageVirtioScsi
+                ? @"virtio-scsi-pci,id=scsi0,iothread=diskio"
+                : @"nvme,drive=hdd,serial=asb-nvme,bootindex=0",
+            @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
+                        [diskPath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
+            @"-netdev", direct ? @"vhost-user,id=net0,chardev=netctrl,queues=1,vhostforce=on"
+                : @"stream,id=net0,server=off,addr.type=fd,addr.str=0",
+            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@%@",
+                self.macAddress, direct ? @",ioeventfd=off" : @""],
+            @"-display", @"none",
+            @"-rtc", @"base=localtime",
+            @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
+        ] mutableCopy];
+        if (self.storageController == QemuStorageVirtioScsi) {
+            [launchArgs addObjectsFromArray:@[
+                @"-object", @"iothread,id=diskio",
+                @"-device", @"scsi-hd,bus=scsi0.0,drive=hdd,serial=asb-scsi,bootindex=0",
+            ]];
+        }
+        NSString *resources = [self.vmDir URLByAppendingPathComponent:@"resources.iso"].path;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:resources]) {
+            [launchArgs addObjectsFromArray:@[@"-device", @"usb-storage,drive=setup",
+                @"-drive", [NSString stringWithFormat:@"if=none,id=setup,media=cdrom,readonly=on,format=raw,file=%@",
+                           [resources stringByReplacingOccurrencesOfString:@"," withString:@",,"]]]];
+        }
+        NSString *runWith = owner ? [NSString stringWithFormat:@"user=%u:%u,exit-with-parent=on",
+            (unsigned)owner, (unsigned)group] : @"exit-with-parent=on";
+        [launchArgs addObjectsFromArray:@[@"-run-with", runWith]];
+        if (direct) {
+            [launchArgs addObjectsFromArray:@[@"-chardev", @"socket,id=netctrl,fd=0,server=off",
+                @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb]]];
         }
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:qemu];
@@ -296,6 +308,13 @@
                 [s setStateOnMain:QemuVmStateStopped];
             });
         };
+        __weak AsbNatPort *weakPort = port;
+        port.onFailure = ^(NSError *error) {
+            QemuVm *s = weakSelf;
+            if (!s || s.networkPort != weakPort || !s.task.isRunning) return;
+            [s logFmt:@"[%@] Shared NAT failed: %@", s.name, error.localizedDescription];
+            [s stop];
+        };
         NSError *launchErr = nil;
         self.task = task;
         if (![port launchTask:task error:&launchErr]) {
@@ -306,13 +325,6 @@
             done(launchErr ?: [self err:@"qemu launch failed"]);
             return;
         }
-        __weak AsbNatPort *weakPort = port;
-        port.onFailure = ^(NSError *error) {
-            QemuVm *s = weakSelf;
-            if (!s || s.networkPort != weakPort || !s.task.isRunning) return;
-            [s logFmt:@"[%@] Shared NAT failed: %@", s.name, error.localizedDescription];
-            [s stop];
-        };
         [self logFmt:@"[%@] QEMU launched by core (pid %d, guest execution uid %u)",
                       self.name, task.processIdentifier, (unsigned)owner];
 
