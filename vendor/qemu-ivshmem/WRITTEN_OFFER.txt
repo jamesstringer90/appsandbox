@@ -3,7 +3,7 @@ WRITTEN OFFER FOR CORRESPONDING SOURCE CODE
 
 AppSandbox includes the following components in binary form:
 
-  * QEMU                          — GPL-2.0
+  * QEMU and vmnet-io              — GPL-2.0 / GPL-2.0-or-later
   * GLib (libglib/gobject/gio/gmodule) — LGPL-2.1
   * gettext (libintl)             — LGPL-2.1
 

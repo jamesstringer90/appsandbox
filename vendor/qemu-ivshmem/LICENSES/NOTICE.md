@@ -10,7 +10,9 @@ macOS/HVF). **Corresponding source:** our fork
 `https://github.com/jamesstringer90/asb-qemu`, branch `asb-ivshmem-11.1.3`
 (upstream tag `v11.1.3` + four ivshmem changes). The exact source revision is recorded
 in the bundled `VERSIONS.txt`. QEMU runs as a separate process on Mac hosts,
-so it is aggregated with — not linked into — the AppSandbox application.
+so it is aggregated with — not linked into — the AppSandbox application. The
+`vmnet-io` networking helper is built from the same fork and revision, incorporates
+`libvhost-user` (GPL-2.0-or-later), and runs as a separate process.
 
 ## GLib — libglib / libgobject / libgio / libgmodule — LGPL-2.1  (`LGPL-2.1.txt`)
 QEMU's core dependency. We ship Homebrew's precompiled GLib **2.90.1** binaries,

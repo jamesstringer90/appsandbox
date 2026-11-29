@@ -77,7 +77,9 @@ corresponding source files.
   11.1.3** (ivshmem-plain on HVF) together with its GLib / gettext / PCRE2
   runtime and the EDK2 UEFI firmware, embedded under
   `AppSandbox.app/Contents/Resources/qemu/`. QEMU runs as a separate process
-  (aggregated with, not linked into, the app); the LGPL dylibs are dynamically
+  (aggregated with, not linked into, the app). Its bundled `vmnet-io` networking
+  helper incorporates `libvhost-user` (GPL-2.0-or-later), runs as a separate process,
+  and is built from the same QEMU revision. The LGPL dylibs are dynamically
   linked (LGPL §6 relink clause satisfied). Per-component notices, the GPL/LGPL
   written offer, and corresponding-source pointers are in
   [`vendor/qemu-ivshmem/LICENSES/NOTICE.md`](vendor/qemu-ivshmem/LICENSES/NOTICE.md)
