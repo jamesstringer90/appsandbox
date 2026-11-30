@@ -154,6 +154,7 @@ Choose operations and guest types using these capabilities.
 | Streaming SSH and SSH-key deployment | Supported | Supported |
 | Open/close VM viewer | Supported | Supported |
 | GPU selection by `gpuId` | Supported | Unsupported |
+| Memory backing (`memoryBacking`) | Supported | Unsupported (`501`) |
 | Network modes | `0` None, `1` NAT, `2` External, `3` Internal | `1` NAT |
 
 The OS identifiers are `windows11`, `ubuntu2604lts`, and `macos27`, selecting

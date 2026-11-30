@@ -1272,7 +1272,7 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     if (cpu_cores != 0 && cpu_cores < 1) return "CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return "gpuMode must be 0 (None) or 1 (Default GPU).";
     if (net_mode < 0 || net_mode > 3)    return "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal).";
-    if (memory_backing < MEM_BACKING_VIRTUAL || memory_backing > MEM_BACKING_PHYSICAL)
+    if (memory_backing < ASB_MEM_BACKING_VIRTUAL || memory_backing > ASB_MEM_BACKING_PHYSICAL)
         return "memoryBacking must be 0 (Virtual) or 1 (Physical).";
 
     return NULL;
@@ -1652,7 +1652,7 @@ static int handle_request(PHTTP_REQUEST req)
                 has_memory_backing = api_json_has_key(body, L"memoryBacking");
                 if (has_memory_backing &&
                     (!api_json_get_int(body, L"memoryBacking", &memory_backing) ||
-                     memory_backing < MEM_BACKING_VIRTUAL || memory_backing > MEM_BACKING_PHYSICAL)) {
+                     memory_backing < ASB_MEM_BACKING_VIRTUAL || memory_backing > ASB_MEM_BACKING_PHYSICAL)) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","memoryBacking must be 0 (Virtual) or 1 (Physical).");return 0;
                 }
                 has_adapter = api_json_has_key(body, L"netAdapter");

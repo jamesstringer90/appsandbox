@@ -1344,7 +1344,11 @@ static void handle_webview2_message(const wchar_t *json)
                 else if (wcscmp(field, L"ramMb") == 0) hr = asb_vm_set_ram(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"cpuCores") == 0) hr = asb_vm_set_cpu(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"memoryBacking") == 0) {
-                    hr = asb_vm_set_memory_backing(vm, _wtoi(value));
+                    wchar_t *end = NULL;
+                    long backing = wcstol(value, &end, 10);
+                    if (end != value && *end == L'\0' &&
+                        (backing == ASB_MEM_BACKING_VIRTUAL || backing == ASB_MEM_BACKING_PHYSICAL))
+                        hr = asb_vm_set_memory_backing(vm, (int)backing);
                     if (hr == E_ACCESSDENIED)
                         error = L"Memory backing can only be changed while the VM is stopped and fully installed.";
                     else if (hr == E_INVALIDARG)
