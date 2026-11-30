@@ -285,6 +285,13 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     asb_vm_disk_directory((AsbVm)v, disk_directory, MAX_PATH);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskDirectory\":");
     pos = append_wstr(out, cap, pos, disk_directory);
+    pos += sprintf_s(out + pos, cap - pos, ",\"dataDisks\":[");
+    for (int slot = 0; slot < ASB_DATA_DISK_COUNT; ++slot) {
+        pos += sprintf_s(out + pos, cap - pos, "%s{\"path\":", slot ? "," : "");
+        pos = append_wstr(out, cap, pos, v->data_disks.path[slot]);
+        pos += sprintf_s(out + pos, cap - pos, "}");
+    }
+    pos += sprintf_s(out + pos, cap - pos, "]");
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
@@ -1654,6 +1661,23 @@ static int handle_request(PHTTP_REQUEST req)
                 if (has_adapter && (network_mode != NET_EXTERNAL ||
                     !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter)))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","netAdapter requires External networking and a string of at most 255 UTF-16 code units.");return 0;
+                }
+                if (api_json_has_key(body, L"dataDiskSlot") || api_json_has_key(body, L"dataDiskPath") ||
+                    api_json_has_key(body, L"dataDiskCreateGb")) {
+                    int slot, gb = 0;
+                    wchar_t data_path[MAX_PATH] = L"";
+                    BOOL create = api_json_has_key(body, L"dataDiskCreateGb");
+                    if (!api_json_get_int(body, L"dataDiskSlot", &slot) ||
+                        (create == api_json_has_key(body, L"dataDiskPath")) ||
+                        (create && (!api_json_get_int(body, L"dataDiskCreateGb", &gb) || gb < 1)) ||
+                        (!create && !api_json_get_string(body, L"dataDiskPath", data_path, MAX_PATH))) {
+                        send_err(req->RequestId,400,"Bad Request","invalid_arg","Supply a slot and either a path (empty to detach) or a positive capacity.");return 0;
+                    }
+                    hr = asb_vm_set_data_disk(vm, slot, data_path, gb);
+                    if (FAILED(hr)) {
+                        send_hr(req->RequestId, "editVm", nu, vm_id, hr);
+                        return 0;
+                    }
                 }
                 if (hdd_gb) {
                     hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);

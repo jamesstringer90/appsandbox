@@ -1287,6 +1287,19 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
+    if (!hostBridge.isMac) {
+        var slots = document.getElementById('data-slot');
+        slots.replaceChildren();
+        vm.dataDisks.forEach(function(disk, i) {
+            var option = new Option((i + 1) + ' — ' + (disk.path || 'Empty'), i);
+            option.dataset.path = disk.path;
+            slots.add(option);
+        });
+        document.getElementById('data-action').value = '';
+        document.getElementById('data-path').value = '';
+        document.getElementById('data-size').value = '';
+        updateDataDiskControls();
+    }
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
@@ -1294,6 +1307,17 @@ function openEditVmModal(idx) {
     updateEditVmModal();
     document.getElementById('edit-vm-overlay').classList.add('active');
     document.getElementById('edit-ram-size').focus();
+}
+
+function updateDataDiskControls() {
+    var slot = document.getElementById('data-slot');
+    var action = document.getElementById('data-action');
+    var attached = !!slot.selectedOptions[0]?.dataset.path;
+    for (var option of action.options)
+        option.disabled = option.value === 'detach' ? !attached : !!option.value && attached;
+    if (action.selectedOptions[0].disabled) action.value = '';
+    document.getElementById('data-path').hidden = action.value !== 'attach';
+    document.getElementById('data-size').hidden = action.value !== 'create';
 }
 
 function closeEditVmModal() {
@@ -1413,6 +1437,19 @@ async function saveEditVm() {
     var vm = vms[vmIndexById(draft.id)];
     var values = editVmValues();
     var edits = [];
+    var action = document.getElementById('data-action').value;
+    if (!hostBridge.isMac && action) {
+        var slot = Number(document.getElementById('data-slot').value);
+        var path = document.getElementById('data-path').value.trim();
+        var size = document.getElementById('data-size').valueAsNumber;
+        if ((action === 'attach' && !path) ||
+            (action === 'create' && (!Number.isInteger(size) || size < 1 || size > 65536))) {
+            showModal('Data disk', 'Enter a VHDX path or a disk size from 1 to 65536 GB.', 'OK');
+            return;
+        }
+        edits.push({ field: 'dataDisk', slot: slot, value: action === 'attach' ? path : '',
+                     createGb: action === 'create' ? size : 0 });
+    }
     var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
     if (values.ramMb !== draft.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
     if (!hostBridge.isMac && (values.networkMode !== draft.initial.networkMode ||

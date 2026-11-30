@@ -331,6 +331,14 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_string(jb, L"osName", asb_api_guest_os_name(v->os_type));
     asb_vm_disk_directory(asb_vm_get(i), disk_directory, MAX_PATH);
     jb_string(jb, L"diskDirectory", disk_directory);
+    jb_array_begin(jb, L"dataDisks");
+    for (int slot = 0; slot < ASB_DATA_DISK_COUNT; ++slot) {
+        if (slot) jb_append(jb, L",");
+        jb_object_begin(jb);
+        jb_string(jb, L"path", v->data_disks.path[slot]);
+        jb_object_end(jb);
+    }
+    jb_array_end(jb);
     jb_bool(jb, L"running", v->running);
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
@@ -1313,7 +1321,7 @@ static void handle_webview2_message(const wchar_t *json)
         }
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
-        wchar_t field[64], value[256];
+        wchar_t field[64], value[MAX_PATH];
         const wchar_t *error = L"VM configuration could not be updated.";
         if (!json_has_key(json, L"templateId") &&
             json_vm_index(json, &idx) && idx >= 0 && idx < asb_vm_count() &&
@@ -1337,6 +1345,13 @@ static void handle_webview2_message(const wchar_t *json)
                         error = L"Enter a whole number no smaller than the current disk size.";
                     else if (hr == E_ACCESSDENIED)
                         error = L"Stop the VM before changing its disk size.";
+                }
+                else if (wcscmp(field, L"dataDisk") == 0) {
+                    int slot, gb = 0;
+                    if (api_json_get_int(json, L"slot", &slot) &&
+                        (!json_has_key(json, L"createGb") || api_json_get_int(json, L"createGb", &gb)))
+                        hr = asb_vm_set_data_disk(vm, slot, value, gb);
+                    if (FAILED(hr)) error = L"Could not update data disk. Check the slot, path, capacity and whether the disk is already assigned.";
                 }
                 else if (wcscmp(field, L"name") == 0) hr = asb_vm_set_name(vm, value);
                 else if (wcscmp(field, L"ramMb") == 0) hr = asb_vm_set_ram(vm, (DWORD)_wtoi(value));

@@ -27,6 +27,11 @@ typedef void *HCS_OPERATION;
 #define NET_EXTERNAL 2
 #define NET_INTERNAL 3
 
+#define ASB_DATA_DISK_COUNT 4
+typedef struct {
+    wchar_t path[ASB_DATA_DISK_COUNT][MAX_PATH];
+} DataDisks;
+
 /* Configuration for creating a new VM */
 typedef struct {
     wchar_t name[256];
@@ -48,6 +53,7 @@ typedef struct {
     BOOL    test_mode;               /* TRUE = disable Secure Boot (for test-signed drivers) */
     BOOL    ssh_enabled;             /* TRUE = install OpenSSH Server in guest */
     BOOL    ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
+    DataDisks data_disks;
 } VmConfig;
 
 /* Runtime state of a VM */
@@ -114,6 +120,7 @@ typedef struct {
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;
+    DataDisks data_disks;
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.

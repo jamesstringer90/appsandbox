@@ -14,6 +14,20 @@ for vm in c.list():
     print(vm["id"], vm["name"], vm["state"])
 ```
 
+## Additional VHDXs on Windows
+
+After installation, shut down the VM and open **Edit → Data disk**. Pick an empty slot to attach an existing local VHDX or create a blank, dynamically expanding disk. Save and start the VM. Use Disk Management in Windows or `lsblk` in Ubuntu to identify the new disk. New disks need a partition and filesystem before they can store files.
+
+The same operations are available through `vm_edit`. For example:
+
+```python
+c.edit(vm_id=vm_id, dataDiskSlot=0, dataDiskCreateGb=8)
+c.edit(vm_id=vm_id, dataDiskSlot=1, dataDiskPath=r"D:\Data\work.vhdx")
+c.edit(vm_id=vm_id, dataDiskSlot=1, dataDiskPath="")  # detach
+```
+
+Slots 0–3 correspond to SCSI locations 3–6. VM status reports each slot in `dataDisks`. Detaching preserves the file. Newly created files live in the VM folder and are removed with that folder on VM deletion. External disks stay at their original paths. Data disks retain their current contents when switching boot-disk snapshots or branches.
+
 ## Start AppSandbox
 
 **The regular AppSandbox GUI automatically starts both the API and MCP server.**

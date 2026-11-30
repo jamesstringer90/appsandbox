@@ -217,6 +217,20 @@
                     <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn"> GB
                 </div>
 
+                <label for="data-slot" class="win-only">Data disk</label>
+                <div class="win-only">
+                    <select id="data-slot" onchange="updateDataDiskControls()"></select>
+                    <select id="data-action" aria-label="Disk action" onchange="updateDataDiskControls()">
+                        <option value="">Keep current setting</option>
+                        <option value="attach">Attach existing VHDX</option>
+                        <option value="create">Create blank VHDX</option>
+                        <option value="detach">Detach disk</option>
+                    </select>
+                    <input id="data-path" aria-label="Existing VHDX path" placeholder="Full path to .vhdx" maxlength="259" hidden>
+                    <input id="data-size" aria-label="Blank disk size in GB" placeholder="GB" type="number" min="1" max="65536" hidden>
+                    <small>Snapshots cover the boot disk only. Deleting the VM removes disks in its folder.</small>
+                </div>
+
                 <label for="edit-gpu-mode" class="win-only">GPU:</label>
                 <div class="form-row win-only">
                     <select id="edit-gpu-mode">
