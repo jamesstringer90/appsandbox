@@ -115,6 +115,11 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
     return NULL;
 }
 
+static BOOL memory_backing_valid(int memory_backing)
+{
+    return memory_backing == MEM_BACKING_VIRTUAL || memory_backing == MEM_BACKING_PHYSICAL;
+}
+
 /* Prepare the GL mapping-layer Plan9 share for a Windows GPU guest: ensure the
  * D3D mapping layers (OpenCL/Vulkan/dxil) are fetched/cached on the host, stage
  * Mesa's standalone OpenGL trio (opengl32/gallium_wgl/z-1) alongside them, then
@@ -776,6 +781,8 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"ImagePath=%s\n", VM_AT(i).image_path);
         fwprintf(f, L"VhdxPath=%s\n", VM_AT(i).vhdx_path);
         fwprintf(f, L"RamMB=%lu\n", VM_AT(i).ram_mb);
+        if (VM_AT(i).memory_backing != MEM_BACKING_VIRTUAL)
+            fwprintf(f, L"MemoryBacking=%d\n", VM_AT(i).memory_backing);
         fwprintf(f, L"CpuCores=%lu\n", VM_AT(i).cpu_cores);
         fwprintf(f, L"GpuMode=%d\n", VM_AT(i).gpu_mode);
         fwprintf(f, L"GpuName=%s\n", VM_AT(i).gpu_name);
@@ -958,6 +965,8 @@ static void load_vm_list(void)
             wcscpy_s(vm->vhdx_path, MAX_PATH, line + 9);
         else if (wcsncmp(line, L"RamMB=", 6) == 0)
             vm->ram_mb = (DWORD)_wtoi(line + 6);
+        else if (wcsncmp(line, L"MemoryBacking=", 14) == 0)
+            vm->memory_backing = _wtoi(line + 14) == MEM_BACKING_PHYSICAL ? MEM_BACKING_PHYSICAL : MEM_BACKING_VIRTUAL;
         else if (wcsncmp(line, L"HddGB=", 6) == 0)
             vm->hdd_gb = (DWORD)_wtoi(line + 6);
         else if (wcsncmp(line, L"CpuCores=", 9) == 0)
@@ -3505,6 +3514,8 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
                                                     config->name, config->is_template);
         if (!error) error = asb_validate_password(effective_os, config->password);
         if (!error) error = asb_validate_gpu_selection(config->gpu_mode, config->gpu_id);
+        if (!error && !memory_backing_valid(config->memory_backing))
+            error = L"Memory backing must be Virtual or Physical.";
         if (error) {
             asb_log(L"Error: %s", error);
             asb_alert(error);
@@ -3525,6 +3536,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     }
     wcscpy_s(cfg.admin_pass, ARRAYSIZE(cfg.admin_pass), config->password);
     cfg.ram_mb = config->ram_mb;
+    cfg.memory_backing = config->memory_backing;
     cfg.hdd_gb = config->hdd_gb;
     cfg.cpu_cores = config->cpu_cores;
     cfg.gpu_mode = config->gpu_mode;
@@ -3713,6 +3725,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             wcscpy_s(inst->vhdx_path, MAX_PATH, cfg.vhdx_path);
             wcscpy_s(inst->image_path, MAX_PATH, cfg.image_path);
             inst->ram_mb = cfg.ram_mb;
+            inst->memory_backing = cfg.memory_backing;
             inst->hdd_gb = cfg.hdd_gb;
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
@@ -3827,6 +3840,7 @@ build_failed:
                vms.cfg round-trips cleanly (UI sends it as the version tag). */
             wcscpy_s(inst->image_path, MAX_PATH, cfg.image_path);
             inst->ram_mb = cfg.ram_mb;
+            inst->memory_backing = cfg.memory_backing;
             inst->hdd_gb = cfg.hdd_gb;
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
@@ -4066,6 +4080,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.image_path, MAX_PATH, inst->image_path);
         wcscpy_s(args->config.vhdx_path, MAX_PATH, inst->vhdx_path);
         args->config.ram_mb = inst->ram_mb;
+        args->config.memory_backing = inst->memory_backing;
         args->config.hdd_gb = inst->hdd_gb;
         args->config.cpu_cores = inst->cpu_cores;
         args->config.gpu_mode = inst->gpu_mode;
@@ -4486,6 +4501,23 @@ ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb)
     inst->hdd_gb = hdd_gb;
     asb_events_changed();
     notify_state(vm, FALSE, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_memory_backing(AsbVm vm, int memory_backing)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst)) return E_ACCESSDENIED;
+    if (!memory_backing_valid(memory_backing)) return E_INVALIDARG;
+    int previous = inst->memory_backing;
+    inst->memory_backing = memory_backing;
+    if (!save_vm_list()) {
+        inst->memory_backing = previous;
+        return E_FAIL;
+    }
+    notify_state(vm, inst->running, g_state_ud);
     return S_OK;
 }
 

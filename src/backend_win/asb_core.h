@@ -45,6 +45,11 @@ typedef struct AsbDisplay AsbDisplay;
 #define ASB_NET_EXTERNAL 2
 #define ASB_NET_INTERNAL 3
 
+/* ---- Memory backing ---- */
+
+#define ASB_MEM_BACKING_VIRTUAL  0   /* host may overcommit and page the VM's RAM (default) */
+#define ASB_MEM_BACKING_PHYSICAL 1   /* full RAM reserved at start; VM won't start if not free */
+
 /* ---- VM configuration (for creating a new VM) ---- */
 
 typedef struct {
@@ -67,6 +72,7 @@ typedef struct {
     BOOL   is_template;            /* TRUE = create as template VM */
     const wchar_t *disk_directory; /* parent for a new VM folder; NULL/empty = default */
     const wchar_t *gpu_id;
+    int    memory_backing;         /* ASB_MEM_BACKING_VIRTUAL (default) or ASB_MEM_BACKING_PHYSICAL */
 } AsbVmConfig;
 
 /* ---- Snapshot/branch info (returned by query functions) ---- */
@@ -203,6 +209,7 @@ ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name);
 ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb);
 ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
 ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
+ASB_API HRESULT asb_vm_set_memory_backing(AsbVm vm, int memory_backing);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);

@@ -141,8 +141,8 @@ and MCP URLs are printed in the application log and written to `host.json`.
 ### Platform support
 
 `version()["capabilities"]` advertises `snapshots`, `templates`, `screenshots`,
-`input`, `sshSessions`, `gpuSelection`, `guestOs`, `templateGuestOs`, and
-`networkModes`. `guestOsNames` maps the guest identifiers to display labels.
+`input`, `sshSessions`, `gpuSelection`, `memoryBacking`, `guestOs`,
+`templateGuestOs`, and `networkModes`. `guestOsNames` maps the guest identifiers to display labels.
 Choose operations and guest types using these capabilities.
 
 | Feature | Windows host | macOS host |
@@ -154,6 +154,7 @@ Choose operations and guest types using these capabilities.
 | Streaming SSH and SSH-key deployment | Supported | Supported |
 | Open/close VM viewer | Supported | Supported |
 | GPU selection by `gpuId` | Supported | Unsupported |
+| Memory backing (`memoryBacking`) | Supported | Unsupported (`501`) |
 | Network modes | `0` None, `1` NAT, `2` External, `3` Internal | `1` NAT |
 
 The OS identifiers are `windows11`, `ubuntu2604lts`, and `macos27`, selecting
@@ -196,6 +197,8 @@ id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
 hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName
 ```
+
+Windows hosts also report `memoryBacking` (`0` Virtual, `1` Physical).
 
 Both hosts derive `state` using the same order:
 
@@ -260,6 +263,7 @@ Paths refer to files and directories on the host running AppSandbox.
 | `ramMb` | At least 4096 MB and an even integer. Omitted or zero uses half the host's RAM, with a 4096 MB floor and a 12288 MB cap. The cap applies only to the automatic default; explicit allocations can be larger. |
 | `hddGb` | Ubuntu 26.04 LTS: at least 40 GB, default 40 GB. Windows/macOS: at least 64 GB, default 64 GB. Omitted or zero selects the default. Template clones default to the larger of the guest minimum and the template's disk capacity, and cannot be smaller than their template. |
 | `cpuCores` | At least 1. Omitted or zero uses 4. |
+| `memoryBacking` | Windows hosts only (`capabilities.memoryBacking`); macOS hosts reject it with `501`. `0` Virtual (default): the host may overcommit and page the VM's memory. `1` Physical: the full RAM is reserved on the host when the VM starts, avoiding paging and latency spikes, but the VM will not start if that RAM is not free. |
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
 | `gpuId` | Select a GPU from `host()["gpus"]` on Windows hosts. |
 | `networkMode` | Defaults to `1` NAT. Supported values are listed in `capabilities.networkModes`. |
@@ -301,7 +305,8 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 `vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id`,
 `name`, and `location`; macOS returns an empty GPU-selection list.
 
-`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, and `networkMode`.
+`edit()` accepts `ramMb`, `memoryBacking` (Windows hosts only), `cpuCores`,
+`gpuMode`, `gpuId`, and `networkMode`.
 The VM must be stopped and its configuration unlocked. Names are fixed at
 creation. Query failures raise exceptions; action failures are returned in
 the `(status, body)` result.

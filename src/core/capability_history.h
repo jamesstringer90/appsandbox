@@ -49,6 +49,7 @@
     ENTRY("api.networkModes", "Windows host (0, 1, 2, 3)", "v0.1.12", "e188f32") \
     ENTRY("api.networkModes", "macOS host (1)", "v0.1.12", "e188f32") \
     ENTRY("api.diskResize", "Windows and macOS hosts", "unreleased", "") \
+    ENTRY("api.memoryBacking", "Windows host", "unreleased", "") \
     ENTRY("mcp.tools", "Windows and macOS hosts", "v0.1.12", "e188f32")
 
 #endif

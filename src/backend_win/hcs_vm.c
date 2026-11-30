@@ -985,6 +985,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
+    wchar_t memory_section[128];
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
@@ -1191,6 +1192,16 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     if (hcs_nested_virt_supported())
         wcscpy_s(nested_section, 128, L",\"ExposeVirtualizationExtensions\":true");
 
+    /* Memory backing: Virtual lets the host overcommit and commit pages on
+       demand; Physical reserves the full RAM when the VM starts. */
+    if (config->memory_backing == MEM_BACKING_PHYSICAL)
+        wcscpy_s(memory_section, 128, L"\"AllowOvercommit\":false");
+    else
+        wcscpy_s(memory_section, 128,
+            L"\"AllowOvercommit\":true,"
+            L"\"EnableDeferredCommit\":true,"
+            L"\"EnableColdDiscardHint\":true");
+
     written = swprintf_s(json_out, json_out_chars,
         L"{"
         L"\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
@@ -1206,9 +1217,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
             L"\"ComputeTopology\":{"
                 L"\"Memory\":{"
                     L"\"SizeInMB\":%lu,"
-                    L"\"AllowOvercommit\":true,"
-                    L"\"EnableDeferredCommit\":true,"
-                    L"\"EnableColdDiscardHint\":true"
+                    L"%s"
                 L"},"
                 L"\"Processor\":{"
                     L"\"Count\":%lu"
@@ -1241,6 +1250,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         config->name,
         secureboot_section,
         config->ram_mb,
+        memory_section,
         config->cpu_cores,
         nested_section,
         vhdx_esc,
@@ -1328,6 +1338,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
         wcscpy_s(instance->vhdx_path, MAX_PATH, config->vhdx_path);
         wcscpy_s(instance->image_path, MAX_PATH, config->image_path);
         instance->ram_mb = config->ram_mb;
+        instance->memory_backing = config->memory_backing;
         instance->hdd_gb = config->hdd_gb;
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
@@ -1419,6 +1430,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
         wcscpy_s(instance->vhdx_path, MAX_PATH, config->vhdx_path);
         wcscpy_s(instance->image_path, MAX_PATH, config->image_path);
         instance->ram_mb = config->ram_mb;
+        instance->memory_backing = config->memory_backing;
         instance->hdd_gb = config->hdd_gb;
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
