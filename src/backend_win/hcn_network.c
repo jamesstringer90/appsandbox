@@ -149,7 +149,7 @@ static HRESULT hcn_read_external_switch(void *network, wchar_t *name, size_t cap
     HRESULT hr = pfnQueryNet(network, network_query, &properties, NULL);
     if (SUCCEEDED(hr) &&
         (!properties || !api_json_get_string(properties, L"Type", type, ARRAYSIZE(type)) ||
-         wcscmp(type, L"Transparent") ||
+         (wcscmp(type, L"Transparent") && wcscmp(type, L"Internal") && wcscmp(type, L"Private")) ||
          (name && (!api_json_get_string(properties, L"Name", name, capacity) || !name[0]))))
         hr = E_INVALIDARG;
     CoTaskMemFree(properties);

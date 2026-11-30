@@ -35,7 +35,7 @@ function toggleSection(id) {
     });
 })();
 
-const netNames = ['None', 'NAT', 'External', 'Internal'];
+const netNames = ['None', 'NAT', 'Adapter or switch', 'Internal'];
 
 /* ---- Message bridge ----
  *
@@ -1104,7 +1104,7 @@ function buildRowCells(vm, i, statusTd) {
                 : 'GPU passed through to the VM via GPU-PV, or None'),
         makeCell(netNames[vm.networkMode] || 'None',
             hostBridge.isMac ? 'NAT (shared networking)'
-                : 'Networking mode: NAT (shared), External (bridged), Internal (host-only), or None'),
+                : 'Networking mode: NAT (shared), Adapter or switch (physical adapter or existing Hyper-V switch), Internal (host-only), or None'),
     ];
     if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i));
     cells.push(

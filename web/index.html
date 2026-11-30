@@ -136,10 +136,10 @@
                 <select id="net-mode" onchange="onNetModeChange()">
                     <option value="0">None</option>
                     <option value="1" selected>NAT</option>
-                    <option value="2">External</option>
+                    <option value="2">Adapter or switch</option>
                     <option value="3">Internal</option>
                 </select>
-                <label id="net-adapter-label" for="net-adapter" style="text-align:left">Adapter:</label>
+                <label id="net-adapter-label" for="net-adapter" style="text-align:left">Adapter or switch:</label>
                 <select id="net-adapter"></select>
             </div>
 
@@ -230,7 +230,7 @@
                     <select id="edit-net-mode" onchange="onNetModeChange('edit-')">
                         <option value="0">None</option>
                         <option value="1">NAT</option>
-                        <option value="2">External</option>
+                        <option value="2">Adapter or switch</option>
                         <option value="3">Internal</option>
                     </select>
                     <select id="edit-net-adapter" aria-label="Adapter or switch"></select>
