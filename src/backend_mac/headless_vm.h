@@ -5,11 +5,7 @@
 #include <stddef.h>
 #include "../core/input_router.h"
 
-enum {
-    ASB_OK=0,ASB_DENIED=5,ASB_MEMORY=8,ASB_DATA=13,ASB_NOT_READY=21,
-    ASB_WRITE=29,ASB_NOT_SUPPORTED=50,ASB_INVALID=87,ASB_PIPE=109,
-    ASB_BUSY=170,ASB_NOT_FOUND=1168,ASB_CANCELLED=1223,ASB_TIMEOUT=1460
-};
+
 
 typedef struct {
     uint64_t id,run_id,ssh_session,transfer_id;

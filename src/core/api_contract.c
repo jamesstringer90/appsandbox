@@ -1,6 +1,7 @@
 #include "api_contract.h"
 #include "api_operations.h"
 #include "asb_events.h"
+#include "asb_vm_id.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -365,6 +366,12 @@ int asb_api_validate_start_options(int snapshot,int branch,int named_branch)
     return 1;
 }
 
+static uint64_t route_session_id(const wchar_t *digits)
+{
+    wchar_t id[ASB_VM_ID_TEXT_SIZE]=L"vm-";
+    wmemcpy(id+3,digits,16);return asb_vm_id_parse_w(id);
+}
+
 const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uint64_t *session_id)
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
@@ -378,26 +385,12 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
     if (!wcscmp(path,L"files/transfers")) return post?L"file_transfer_start":get?L"file_transfer_list":NULL;
     if (post && !wcscmp(path,L"files/transfers/batch")) return L"file_transfer_batch";
     if (!wcsncmp(path,L"files/transfers/ft-",19) && wcslen(path)==35) {
-        uint64_t id=0;
-        for (unsigned i=19;i<35;++i) {
-            unsigned c=(unsigned)path[i];
-            if (c>='0' && c<='9') c-='0';
-            else if (c>='a' && c<='f') c-='a'-10;
-            else return NULL;
-            id=(id<<4)|c;
-        }
+        uint64_t id=route_session_id(path+19);
         if (!id || (!get && !del)) return NULL;
         *session_id=id;return get?L"file_transfer_status":L"file_transfer_cancel";
     }
     if (!wcsncmp(path,L"ssh/sessions/ssh-",17) && wcslen(path)>=33) {
-        uint64_t id=0;
-        for (int i=17;i<33;++i) {
-            unsigned c=(unsigned)path[i];
-            if (c>='0' && c<='9') c-='0';
-            else if (c>='a' && c<='f') c-='a'-10;
-            else return NULL;
-            id=(id<<4)|c;
-        }
+        uint64_t id=route_session_id(path+17);
         if (!id) return NULL;
         const wchar_t *operation=!path[33]?(get?L"ssh_read":post?L"ssh_write":del?L"ssh_close":NULL):
             post && !wcscmp(path+33,L"/read")?L"ssh_read":NULL;

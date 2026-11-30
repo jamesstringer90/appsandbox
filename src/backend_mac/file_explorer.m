@@ -2,43 +2,6 @@
 #import <WebKit/WebKit.h>
 #import "asb_core_mac.h"
 
-static const char *string_field(NSDictionary *body,NSString *key)
-{
-    id value=body[key];return [value isKindOfClass:NSString.class]?[value UTF8String]:NULL;
-}
-
-uint32_t asb_mac_file_execute(const AsbFilesTarget *target,NSString *operation,NSDictionary *body,uint64_t identity,id *result)
-{
-    if (![operation isKindOfClass:NSString.class] || ![body isKindOfClass:NSDictionary.class]) return ASB_FILES_INVALID;
-    id offset=body[@"offset"],limit=body[@"limit"],hidden=body[@"hideHidden"],cleared=body[@"hideCleared"];
-    if ((offset && (![offset isKindOfClass:NSNumber.class] || [offset longLongValue]<0 || [offset longLongValue]>10000000)) ||
-        (limit && (![limit isKindOfClass:NSNumber.class] || [limit longLongValue]<1 || [limit longLongValue]>512)) ||
-        (hidden && ![hidden isKindOfClass:NSNumber.class]) || (cleared && ![cleared isKindOfClass:NSNumber.class])) return ASB_FILES_INVALID;
-    AsbFileItem *items=NULL;unsigned count=0;
-    if ([operation isEqualToString:@"file_transfer_batch"]) {
-        id entries=body[@"items"];
-        if (![entries isKindOfClass:NSArray.class] || ![entries count] || [entries count]>ASB_FILE_BATCH_MAX) return ASB_FILES_INVALID;
-        count=(unsigned)[entries count];items=calloc(count,sizeof(*items));if (!items) return ASB_FILES_MEMORY;
-        for (unsigned i=0;i<count;++i) {
-            id entry=entries[i];if (![entry isKindOfClass:NSDictionary.class]) { free(items);return ASB_FILES_INVALID; }
-            items[i]=(AsbFileItem){string_field(entry,@"name"),string_field(entry,@"mode")};
-            if (!items[i].name || !items[i].mode) { free(items);return ASB_FILES_INVALID; }
-        }
-    }
-    AsbFileRequest request={operation.UTF8String,string_field(body,@"side"),string_field(body,@"path"),
-        string_field(body,@"direction"),string_field(body,@"mode"),string_field(body,@"hostPath"),string_field(body,@"guestPath"),
-        identity?identity:asb_file_id_parse(string_field(body,@"transferId")),[offset unsignedIntValue],[limit unsignedIntValue],[hidden boolValue],items,count,
-        string_field(body,@"search"),string_field(body,@"exactName"),string_field(body,@"sort"),string_field(body,@"minSize"),string_field(body,@"maxSize"),
-        string_field(body,@"minModified"),string_field(body,@"maxModified"),[cleared boolValue]};
-    char *json=NULL;uint32_t error=asb_file_execute(target,&request,&json);free(items);
-    if (!error) {
-        NSData *data=[NSData dataWithBytes:json length:strlen(json)];
-        *result=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (!*result) error=ASB_FILES_DATA;
-    }
-    asb_file_free(json);return error;
-}
-
 @interface AsbFileExplorer : NSObject <WKScriptMessageHandler,WKNavigationDelegate,NSWindowDelegate>
 @property(nonatomic,weak) NSWindow *owner;
 @property(nonatomic,strong) NSWindow *window;
@@ -61,7 +24,8 @@ uint32_t asb_mac_file_execute(const AsbFilesTarget *target,NSString *operation,N
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
     if (self.closed || !message.frameInfo.isMainFrame || ![message.frameInfo.request.URL isEqual:self.page] || ![message.body isKindOfClass:NSString.class]) return;
-    NSDictionary *body=[NSJSONSerialization JSONObjectWithData:[(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSString *requestBody=message.body;
+    NSDictionary *body=[NSJSONSerialization JSONObjectWithData:[requestBody dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     if (![body isKindOfClass:NSDictionary.class]) return;
     NSString *operation=body[@"action"];
     if (![operation isKindOfClass:NSString.class]) return;
@@ -78,7 +42,7 @@ uint32_t asb_mac_file_execute(const AsbFilesTarget *target,NSString *operation,N
     __weak AsbFileExplorer *weakSelf=self;
     [NSThread detachNewThreadWithBlock:^{
         @autoreleasepool {
-            id response=nil;uint32_t error=asb_mac_file_execute(&target,operation,body,0,&response);
+            id response=nil;uint32_t error=asb_mac_file_execute(&target,operation.UTF8String,requestBody.UTF8String,0,&response);
             asb_mac_channel_release(target.channel);
             dispatch_async(dispatch_get_main_queue(),^{
                 [weakSelf post:@{@"type":@"result",@"requestId":requestId,@"error":@(asb_file_error(error)),@"result":response ?: @{} }];

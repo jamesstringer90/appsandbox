@@ -265,3 +265,50 @@ void api_json_quote(ApiJsonBuffer *b,const char *value)
     }
     api_json_text(b,"\"");
 }
+
+wchar_t *api_json_wide(const char *value)
+{
+    size_t length=strlen(value),position=0;
+    wchar_t *result=calloc(length+1,sizeof(*result));
+    if (!result) return NULL;
+    for (size_t i=0;i<length;) {
+        unsigned c=(unsigned char)value[i++],minimum=0,count=0;
+        if (c<0x80) {}
+        else if ((c&0xe0)==0xc0) { c&=31;count=1;minimum=0x80; }
+        else if ((c&0xf0)==0xe0) { c&=15;count=2;minimum=0x800; }
+        else if ((c&0xf8)==0xf0) { c&=7;count=3;minimum=0x10000; }
+        else goto failed;
+        if (i+count>length) goto failed;
+        while (count--) {
+            unsigned next=(unsigned char)value[i++];
+            if ((next&0xc0)!=0x80) goto failed;
+            c=(c<<6)|(next&63);
+        }
+        if (c<minimum || c>0x10ffff || (c>=0xd800 && c<=0xdfff)) goto failed;
+#if WCHAR_MAX <= 0xffff
+        if (c>=0x10000) { c-=0x10000;result[position++]=(wchar_t)(0xd800+(c>>10));c=0xdc00+(c&1023); }
+#endif
+        result[position++]=(wchar_t)c;
+    }
+    return result;
+failed:
+    free(result);return NULL;
+}
+char *api_json_narrow(const wchar_t *value,size_t length)
+{
+    ApiJsonBuffer b={0};
+    for (size_t i=0;i<length;++i) {
+        unsigned c=(unsigned)value[i];char bytes[4];size_t count;
+        if (c>=0xd800 && c<=0xdbff) {
+            if (++i>=length || value[i]<0xdc00 || value[i]>0xdfff) { b.failed=1;break; }
+            c=0x10000+((c-0xd800)<<10)+(unsigned)value[i]-0xdc00;
+        } else if (c>=0xdc00 && c<=0xdfff) { b.failed=1;break; }
+        if (c<0x80) { bytes[0]=(char)c;count=1; }
+        else if (c<0x800) { bytes[0]=(char)(0xc0|(c>>6));bytes[1]=(char)(0x80|(c&63));count=2; }
+        else if (c<0x10000) { bytes[0]=(char)(0xe0|(c>>12));bytes[1]=(char)(0x80|((c>>6)&63));bytes[2]=(char)(0x80|(c&63));count=3; }
+        else if (c<=0x10ffff) { bytes[0]=(char)(0xf0|(c>>18));bytes[1]=(char)(0x80|((c>>12)&63));bytes[2]=(char)(0x80|((c>>6)&63));bytes[3]=(char)(0x80|(c&63));count=4; }
+        else { b.failed=1;break; }
+        api_json_append(&b,bytes,count);
+    }
+    return api_json_finish(&b);
+}

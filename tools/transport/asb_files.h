@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "asb_automation.h"
 
 #define ASB_CH_FILES 9
 #define ASB_FILES_PATH_MAX 4096
@@ -14,11 +15,11 @@
 #define ASB_FILES_MODIFIED_UNKNOWN INT64_MIN
 
 enum {
-    ASB_FILES_OK=0, ASB_FILES_DENIED=5, ASB_FILES_MEMORY=8,
-    ASB_FILES_DATA=13, ASB_FILES_NOT_READY=21, ASB_FILES_WRITE=29,
-    ASB_FILES_UNSUPPORTED=50, ASB_FILES_INVALID=87, ASB_FILES_PIPE=109,
-    ASB_FILES_BUSY=170, ASB_FILES_EXISTS=183, ASB_FILES_NOT_FOUND=1168,
-    ASB_FILES_CANCELLED=1223, ASB_FILES_TIMEOUT=1460
+    ASB_FILES_OK=ASB_OK, ASB_FILES_DENIED=ASB_DENIED, ASB_FILES_MEMORY=ASB_MEMORY,
+    ASB_FILES_DATA=ASB_DATA, ASB_FILES_NOT_READY=ASB_NOT_READY, ASB_FILES_WRITE=ASB_WRITE,
+    ASB_FILES_UNSUPPORTED=ASB_NOT_SUPPORTED, ASB_FILES_INVALID=ASB_INVALID, ASB_FILES_PIPE=ASB_PIPE,
+    ASB_FILES_BUSY=ASB_BUSY, ASB_FILES_EXISTS=ASB_EXISTS, ASB_FILES_NOT_FOUND=ASB_NOT_FOUND,
+    ASB_FILES_CANCELLED=ASB_CANCELLED, ASB_FILES_TIMEOUT=ASB_TIMEOUT
 };
 
 typedef struct {
@@ -37,6 +38,8 @@ typedef struct {
 
 typedef int (*AsbFilesEntry)(void *,const char *,const AsbFilesInfo *);
 
+int asb_files_join_path(char *,const char *,const char *,int,char);
+int asb_files_valid_child(const char *,int);
 uint32_t asb_files_resolve(const char *,const char *,char *);
 uint32_t asb_files_list(const char *,AsbFilesEntry,void *);
 uint32_t asb_files_remote_list(AsbFilesStream *,const char *,char *,AsbFilesEntry,void *,int,int *);

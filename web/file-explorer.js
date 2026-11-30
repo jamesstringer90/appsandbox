@@ -1,7 +1,5 @@
 'use strict';
 
-const webView = window.chrome && window.chrome.webview;
-const wkView = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.host;
 let nextRequest = 0;
 const pending = new Map();
 let activeTransfer = false, startingTransfer = false, statusPending = false, initialized = false, refreshFiles = false;
@@ -13,17 +11,11 @@ const filterMenu = document.getElementById('file-filter-menu');
 const filterSort = document.getElementById('file-sort'), filterMin = document.getElementById('file-min'), filterMax = document.getElementById('file-max');
 let filterPane = null, filterKind = null;
 
-function send(action, data) {
-    const message = Object.assign({ action }, data || {});
-    if (webView) webView.postMessage(message);
-    else if (wkView) wkView.postMessage(JSON.stringify(message));
-}
-
 function request(action, data) {
     const requestId = ++nextRequest;
     return new Promise((resolve, reject) => {
         pending.set(requestId, { resolve, reject });
-        send(action, Object.assign({ requestId }, data || {}));
+        hostBridge.send(action, Object.assign({ requestId }, data || {}));
     });
 }
 
@@ -382,14 +374,11 @@ function startTransfer(pane) {
     if (!selected.length) return;
     if (selected.length > 512) { pane.error.textContent = 'Select up to 512 files and folders at a time.'; return; }
     const direction = pane === host ? 'toGuest' : 'fromGuest';
-    if (selected.length === 1) {
-        const entry = selected[0];
-        begin({ direction, mode: entry.type, hostPath: join(host.path, entry.name), guestPath: join(guest.path, entry.name) });
-    } else begin({ direction, hostPath: host.path, guestPath: guest.path,
+    begin({ direction, hostPath: host.path, guestPath: guest.path,
         items: selected.map(entry => ({ name: entry.name, mode: entry.type })) }, 'file_transfer_batch');
 }
 
-document.getElementById('close').onclick = () => send('close');
+document.getElementById('close').onclick = () => hostBridge.send('close');
 showHidden.onclick = () => {
     showHiddenFiles = !showHiddenFiles;
     showHidden.textContent = showHiddenFiles ? 'Hide hidden and dot files' : 'Show hidden and dot files';
@@ -406,5 +395,5 @@ window.onHostMessage = async message => {
         if (message.error) item.reject(new Error(message.error)); else item.resolve(message.result);
     }
 };
-if (webView) webView.addEventListener('message', event => window.onHostMessage(event.data));
-controls(); send('uiReady');
+if (hostBridge.isWebView2) window.chrome.webview.addEventListener('message', event => window.onHostMessage(event.data));
+controls(); hostBridge.send('uiReady');

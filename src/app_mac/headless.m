@@ -15,7 +15,7 @@
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"
-#import "../backend_mac/file_explorer.h"
+#include "../core/file_transfer.h"
 #include "input_keys.h"
 #include <ImageIO/ImageIO.h>
 #include <stdatomic.h>
@@ -820,7 +820,7 @@ static int copy_label(NSDictionary *body,NSString *key,char *out,size_t capacity
 static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
 {
     const AsbMacHeadlessTarget *target=&call->target;const char *operation=call->operation;
-    if (!strncmp(operation,"file_",5)) return asb_mac_file_execute(target,@(operation),body,target->transfer_id,result);
+    if (!strncmp(operation,"file_",5)) return asb_mac_file_execute(target,operation,call->body,target->transfer_id,result);
     char vm[ASB_VM_ID_TEXT_SIZE],ssh[24];asb_vm_id_format(target->id,vm);
     if (!strncmp(operation,"ssh_",4)) {
         uint64_t session=target->ssh_session;uint32_t error=0;

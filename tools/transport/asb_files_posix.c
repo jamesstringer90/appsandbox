@@ -1,5 +1,6 @@
 #include "asb_files_posix.h"
 #include "asb_files.h"
+#include "asb_socket_io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -60,15 +61,9 @@ static int transfer(void *context,void *buffer,size_t length,int sending)
 {
     int fd=*(int *)context;unsigned char *p=buffer;
     while (length) {
-        struct pollfd pending[]={{fd,sending?POLLOUT:POLLIN,0},{STDIN_FILENO,POLLIN,0}};
-        int ready=poll(pending,2,120000);
-        if (ready<0 && errno==EINTR) continue;
-        if (pending[1].revents) return ASB_FILES_CANCELLED;
-        if (!ready) return ASB_FILES_TIMEOUT;
-        if (ready<0) return ASB_FILES_PIPE;
-        ssize_t n=sending?send(fd,p,length,MSG_DONTWAIT):recv(fd,p,length,MSG_DONTWAIT);
-        if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
-        if (n<=0) return ASB_FILES_PIPE;
+        ssize_t n=asb_socket_io(fd,STDIN_FILENO,p,length,sending,120000,NULL,NULL);
+        if (n<0) return errno==ECANCELED?ASB_FILES_CANCELLED:errno==ETIMEDOUT?ASB_FILES_TIMEOUT:ASB_FILES_PIPE;
+        if (!n) return ASB_FILES_PIPE;
         p+=n;length-=(size_t)n;
     }
     return 0;

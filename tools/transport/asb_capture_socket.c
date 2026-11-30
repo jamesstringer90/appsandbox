@@ -7,10 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "asb_capture_socket.h"
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
+#include "asb_socket_io.h"
 
 struct AsbCaptureSocket {
     int listener,client,stopped,wake[2];
@@ -19,13 +16,6 @@ struct AsbCaptureSocket {
     AsbCaptureService service;
 };
 
-static uint64_t milliseconds(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC,&now);
-    return (uint64_t)now.tv_sec*1000+now.tv_nsec/1000000;
-}
-
 static int stopped(AsbCaptureSocket *s)
 {
     return __atomic_load_n(&s->stopped,__ATOMIC_ACQUIRE);
@@ -33,18 +23,8 @@ static int stopped(AsbCaptureSocket *s)
 
 static int transfer(AsbCaptureSocket *s,int fd,void *buffer,size_t size,int sending)
 {
-    uint64_t deadline=milliseconds()+2000;
-    while (!stopped(s) && milliseconds()<deadline) {
-        struct pollfd pending={.fd=fd,.events=sending?POLLOUT:POLLIN};
-        int result=poll(&pending,1,100);
-        if (result<0 && errno!=EINTR) return -1;
-        if (result<=0) continue;
-        ssize_t count=sending?send(fd,buffer,size,MSG_NOSIGNAL|MSG_DONTWAIT)
-                             :recv(fd,buffer,size,MSG_DONTWAIT);
-        if (count>=0) return (int)count;
-        if (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) return -1;
-    }
-    return -1;
+    if (stopped(s)) return -1;
+    return (int)asb_socket_io(fd,s->wake[0],buffer,size,sending,2000,NULL,NULL);
 }
 
 static int receive_bytes(void *context,void *connection,void *buffer,size_t size)

@@ -50,26 +50,6 @@ const netNames = ['None', 'NAT', 'External', 'Internal'];
  * same listener.
  */
 
-var hostBridge = (function() {
-    var isWebView2 = !!(window.chrome && window.chrome.webview);
-    var isWKWebView = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.host);
-
-    function send(action, data) {
-        var msg = Object.assign({ action: action }, data || {});
-        if (isWebView2) {
-            window.chrome.webview.postMessage(msg);
-        } else if (isWKWebView) {
-            /* WKWebView only accepts JSON-serializable values; strings round-trip
-             * most reliably so we hand the native side the raw JSON text. */
-            window.webkit.messageHandlers.host.postMessage(JSON.stringify(msg));
-        } else {
-            console.warn('[hostBridge] no native host available; dropping', msg);
-        }
-    }
-
-    return { send: send, isWebView2: isWebView2, isWKWebView: isWKWebView, isMac: isWKWebView };
-})();
-
 function sendCmd(action, data) {
     if (data && data.vmId && vmIndexById(data.vmId) < 0) return;
     if (data && data.vmId) {

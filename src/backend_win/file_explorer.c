@@ -108,19 +108,11 @@ static HRESULT STDMETHODCALLTYPE controller_invoke(ICoreWebView2CreateCoreWebVie
     if (!s->window) { if (controller) controller->lpVtbl->Close(controller);return S_OK; }
     if (FAILED(hr) || !controller) { MessageBoxW(s->window,L"Could not open the file explorer.",L"App Sandbox",MB_OK|MB_ICONERROR);DestroyWindow(s->window);return S_OK; }
     s->controller=controller;controller->lpVtbl->AddRef(controller);
-    hr=controller->lpVtbl->get_CoreWebView2(controller,&s->web);
+    hr=webview2_configure_controller(controller,FALSE,&s->web);
     if (SUCCEEDED(hr) && s->web) {
-        ICoreWebView2Settings *settings=NULL;
-        if (SUCCEEDED(s->web->lpVtbl->get_Settings(s->web,&settings)) && settings) {
-            settings->lpVtbl->put_AreDevToolsEnabled(settings,FALSE);settings->lpVtbl->put_IsStatusBarEnabled(settings,FALSE);
-            settings->lpVtbl->put_AreDefaultContextMenusEnabled(settings,FALSE);settings->lpVtbl->Release(settings);
-        }
-        WebView2Callback *messages=webview2_callback_new(&message_vtable,&IID_ICoreWebView2WebMessageReceivedEventHandler,s,retain,release);
-        if (messages) {
-            hr=s->web->lpVtbl->add_WebMessageReceived(s->web,(ICoreWebView2WebMessageReceivedEventHandler *)messages,&s->message_token);
-            webview2_callback_release(messages);s->registered=SUCCEEDED(hr);
-        } else hr=E_OUTOFMEMORY;
-        RECT bounds;GetClientRect(s->window,&bounds);controller->lpVtbl->put_Bounds(controller,bounds);
+        hr=webview2_register_message(s->web,&message_vtable,s,retain,release,&s->message_token);
+        s->registered=SUCCEEDED(hr);
+        webview2_resize_controller(controller,s->window);
         if (SUCCEEDED(hr)) hr=s->web->lpVtbl->Navigate(s->web,s->url);
     } else hr=E_FAIL;
     if (FAILED(hr)) { MessageBoxW(s->window,L"Could not initialize the file explorer.",L"App Sandbox",MB_OK|MB_ICONERROR);DestroyWindow(s->window); }
@@ -137,7 +129,7 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp
     if (!s) return DefWindowProcW(window,message,wp,lp);
     switch (message) {
     case WM_SIZE:
-        if (s->controller) { RECT bounds;GetClientRect(window,&bounds);s->controller->lpVtbl->put_Bounds(s->controller,bounds); }return 0;
+        webview2_resize_controller(s->controller,window);return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *size=(MINMAXINFO *)lp;UINT dpi=GetDpiForWindow(window);size->ptMinTrackSize.x=MulDiv(580,dpi,96);size->ptMinTrackSize.y=MulDiv(380,dpi,96);
         RECT parent;

@@ -18,6 +18,8 @@
 #endif
 #endif
 
+#include "asb_fs.h"
+
 #define FILES_MAGIC 0x46425341u
 #define FILES_VERSION 1u
 #define FILES_CHUNK (1024u*1024u)
@@ -53,17 +55,51 @@ static uint32_t io_error(void)
 #endif
 }
 
-static int join_path(char *out,const char *base,const char *name)
+int asb_files_join_path(char *out,const char *base,const char *name,int windows,char separator)
 {
-    size_t n=strlen(base),m=strlen(name);
-    int sep=n && base[n-1]!='/';
-#ifdef _WIN32
-    sep=sep && base[n-1]!='\\';
-#endif
+    size_t n=strlen(base),m=strlen(name);int sep=n && base[n-1]!='/' && (!windows || base[n-1]!='\\');
     if (n+m+sep>=ASB_FILES_PATH_MAX) return 0;
     memcpy(out,base,n);
-    if (sep) out[n++]='/';
+    if (sep) out[n++]=separator;
     memcpy(out+n,name,m+1);return 1;
+}
+
+static int join_path(char *out,const char *base,const char *name)
+{
+#ifdef _WIN32
+    return asb_files_join_path(out,base,name,1,'/');
+#else
+    return asb_files_join_path(out,base,name,0,'/');
+#endif
+}
+
+static int ascii_equal(const char *value,const char *upper,size_t length)
+{
+    for (size_t i=0;i<length;++i) {
+        unsigned char c=(unsigned char)value[i];
+        if (c>='a' && c<='z') c-='a'-'A';
+        if (c!=(unsigned char)upper[i]) return 0;
+    }
+    return 1;
+}
+
+static int valid_component(const char *name,size_t n,int windows)
+{
+    if (!n || (n==1 && name[0]=='.') || (n==2 && name[0]=='.' && name[1]=='.')) return 0;
+    for (size_t i=0;i<n;++i)
+        if (name[i]=='/' || (windows && (strchr("\\:<>\"|?*",name[i]) || (unsigned char)name[i]<32))) return 0;
+    if (windows) {
+        if (name[n-1]=='.' || name[n-1]==' ') return 0;
+        size_t base=0;while (base<n && name[base]!='.') ++base;
+        if ((base==3 && (ascii_equal(name,"CON",3) || ascii_equal(name,"PRN",3) || ascii_equal(name,"AUX",3) || ascii_equal(name,"NUL",3))) ||
+            (base==4 && (ascii_equal(name,"COM",3) || ascii_equal(name,"LPT",3)) && name[3]>='1' && name[3]<='9')) return 0;
+    }
+    return 1;
+}
+
+int asb_files_valid_child(const char *name,int windows)
+{
+    return name && valid_component(name,strlen(name),windows);
 }
 
 static int relative_path(const char *path)
@@ -72,20 +108,11 @@ static int relative_path(const char *path)
     unsigned depth=0;
     for (const char *p=path;*p;) {
         if (++depth>128) return 0;
-        const char *q=p;
-        while (*q && *q!='/') {
+        const char *q=p;while (*q && *q!='/') ++q;
 #ifdef _WIN32
-            if (strchr("\\:<>\"|?*",*q) || (unsigned char)*q<32) return 0;
-#endif
-            ++q;
-        }
-        size_t n=(size_t)(q-p);
-        if (!n || (n==1 && *p=='.') || (n==2 && p[0]=='.' && p[1]=='.')) return 0;
-#ifdef _WIN32
-        if (q[-1]=='.' || q[-1]==' ') return 0;
-        size_t base=0;while (base<n && p[base]!='.') ++base;
-        if ((base==3 && (!_strnicmp(p,"CON",3) || !_strnicmp(p,"PRN",3) || !_strnicmp(p,"AUX",3) || !_strnicmp(p,"NUL",3))) ||
-            (base==4 && (!_strnicmp(p,"COM",3) || !_strnicmp(p,"LPT",3)) && p[3]>='1' && p[3]<='9')) return 0;
+        if (!valid_component(p,(size_t)(q-p),1)) return 0;
+#else
+        if (!valid_component(p,(size_t)(q-p),0)) return 0;
 #endif
         if (!*q) return 1;
         p=q+1;if (!*p) return 0;
@@ -195,11 +222,13 @@ static uint32_t publish(const char *source,const char *destination)
     if (a && b) error=MoveFileExW(a,b,MOVEFILE_WRITE_THROUGH)?0:io_error();
     free(a);free(b);return error;
 }
-static void remove_entry(const char *path,uint32_t type)
+static int remove_stage(const char *path)
 {
-    wchar_t *wide=wide_path(path);if (!wide) return;
-    if (type==ASB_FILES_DIRECTORY) RemoveDirectoryW(wide);else DeleteFileW(wide);
-    free(wide);
+    wchar_t *wide=wide_path(path);if (!wide) return 0;
+    HANDLE root=CreateFileW(wide,DELETE|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    free(wide);if (root==INVALID_HANDLE_VALUE) return 0;
+    int removed=asb_fs_remove_tree(root);CloseHandle(root);return removed;
 }
 static uint32_t stage_directory(const char *parent,char *out)
 {
@@ -276,9 +305,12 @@ static uint32_t publish(const char *source,const char *destination)
     return ASB_FILES_UNSUPPORTED;
 #endif
 }
-static void remove_entry(const char *path,uint32_t type)
+static int remove_stage(const char *path)
 {
-    if (type==ASB_FILES_DIRECTORY) rmdir(path);else unlink(path);
+    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return 0;
+    int removed=asb_fs_remove_contents(fd);close(fd);
+    return removed && rmdir(path)==0;
 }
 static uint32_t stage_directory(const char *parent,char *out)
 {
@@ -406,19 +438,6 @@ static uint32_t send_transfer(AsbFilesStream *s,const char *path,uint32_t mode)
     e=message_write(s,FILES_END,0,NULL,0,0);return e?e:status_read(s);
 }
 
-static void remove_tree(const char *,uint32_t);
-static int remove_child(void *context,const char *name,const AsbFilesInfo *info)
-{
-    char *path=malloc(ASB_FILES_PATH_MAX);if (!path) return ASB_FILES_MEMORY;
-    if (join_path(path,context,name)) remove_tree(path,info->type);
-    free(path);return 0;
-}
-static void remove_tree(const char *path,uint32_t type)
-{
-    if (type==ASB_FILES_DIRECTORY) asb_files_list(path,remove_child,(void *)path);
-    remove_entry(path,type);
-}
-
 static uint32_t receive_file(AsbFilesStream *s,const char *path,uint64_t size)
 {
     FILE *file=open_file(path,1,NULL);uint32_t e=file?0:io_error();
@@ -458,7 +477,7 @@ static uint32_t receive_transfer(AsbFilesStream *s,const char *destination,uint3
     if (!e) return receiver_error(s,ASB_FILES_EXISTS);
     if (e!=ASB_FILES_NOT_FOUND) return receiver_error(s,e);
     e=stage_directory(parent,stage);if (e) return receiver_error(s,e);
-    if (!join_path(root,stage,"data")) { remove_tree(stage,ASB_FILES_DIRECTORY);return receiver_error(s,ASB_FILES_INVALID); }
+    if (!join_path(root,stage,"data")) { remove_stage(stage);return receiver_error(s,ASB_FILES_INVALID); }
     int started=0,complete=0;
     for (;;) {
         Message message;char relative[ASB_FILES_PATH_MAX],path[ASB_FILES_PATH_MAX];
@@ -481,7 +500,7 @@ static uint32_t receive_transfer(AsbFilesStream *s,const char *destination,uint3
         } else e=receive_file(s,path,message.size);
         if (e) break;
     }
-    remove_tree(stage,ASB_FILES_DIRECTORY);
+    remove_stage(stage);
     return complete?0:e;
 }
 

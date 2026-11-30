@@ -636,6 +636,17 @@ AsbVmMac *asb_mac_vm_find_by_id(AsbVmId vm_id) {
     return idx >= 0 ? &g_vms[idx] : NULL;
 }
 
+uint32_t asb_mac_file_execute(const AsbFilesTarget *target,const char *operation,const char *body,uint64_t identity,id *result)
+{
+    char *json=NULL;uint32_t error=asb_file_execute_utf8(target,operation,body,identity,&json);
+    if (!error) {
+        NSData *data=[NSData dataWithBytes:json length:strlen(json)];
+        *result=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (!*result) error=ASB_FILES_DATA;
+    }
+    asb_file_free(json);return error;
+}
+
 int asb_mac_target(uint64_t identity,AsbMacHeadlessTarget *target)
 {
     if (![NSThread isMainThread] || !target) return 0;

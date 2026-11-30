@@ -21,3 +21,6 @@ void api_json_append(ApiJsonBuffer *,const char *,size_t);
 void api_json_text(ApiJsonBuffer *,const char *);
 void api_json_quote(ApiJsonBuffer *,const char *);
 char *api_json_finish(ApiJsonBuffer *);
+
+wchar_t *api_json_wide(const char *);
+char *api_json_narrow(const wchar_t *,size_t);

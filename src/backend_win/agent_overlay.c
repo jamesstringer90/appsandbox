@@ -274,7 +274,6 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(ICoreWebView2CreateCoreWebView2Comp
     ICoreWebView2Controller4 *drops=NULL;
     ICoreWebView2Settings *settings=NULL;
     ICoreWebView2Settings3 *accelerators=NULL;
-    WebView2Callback *messages;
     COREWEBVIEW2_COLOR color={0};
     wchar_t *page;
     HRESULT hr;
@@ -316,10 +315,7 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(ICoreWebView2CreateCoreWebView2Comp
         drops->lpVtbl->put_AllowExternalDrop(drops,FALSE);
         drops->lpVtbl->Release(drops);
     }
-    messages=webview2_callback_new(&message_vtable,&IID_ICoreWebView2WebMessageReceivedEventHandler,s,state_addref,state_release);
-    if (!messages) { close_overlay(s);return E_OUTOFMEMORY; }
-    hr=s->webview->lpVtbl->add_WebMessageReceived(s->webview,(ICoreWebView2WebMessageReceivedEventHandler*)messages,&s->message_token);
-    webview2_callback_release(messages);
+    hr=webview2_register_message(s->webview,&message_vtable,s,state_addref,state_release,&s->message_token);
     s->has_message_token=SUCCEEDED(hr);
     if (SUCCEEDED(hr)) hr=composition->lpVtbl->put_RootVisualTarget(composition,s->visual);
     if (SUCCEEDED(hr)) hr=s->device->lpVtbl->Commit(s->device);

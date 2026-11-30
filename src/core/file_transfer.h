@@ -37,5 +37,11 @@ void asb_file_activate(uint64_t,const uint64_t *);
 #else
 void asb_file_activate(uint64_t,const GUID *);
 ASB_API void asb_file_init(void);
+#endif
 ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *,const wchar_t *,const wchar_t *,uint64_t,char **);
+#ifndef _WIN32
+uint32_t asb_file_execute_utf8(const AsbFilesTarget *,const char *,const char *,uint64_t,char **);
+#ifdef __OBJC__
+uint32_t asb_mac_file_execute(const AsbFilesTarget *,const char *,const char *,uint64_t,id *);
+#endif
 #endif

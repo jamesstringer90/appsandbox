@@ -28,7 +28,7 @@ WebView2Callback *webview2_callback_new(const void *vtable,const IID *iid,void *
     cb->refs=1;
     cb->state=state;
     cb->release=release;
-    retain(state);
+    if (retain) retain(state);
     return cb;
 }
 
@@ -53,12 +53,42 @@ ULONG webview2_callback_release(WebView2Callback *cb)
 {
     LONG refs=InterlockedDecrement(&cb->refs);
     if (!refs) {
-        cb->release(cb->state);
+        if (cb->release) cb->release(cb->state);
         free(cb);
     }
     return refs;
 }
 
+
+HRESULT webview2_configure_controller(ICoreWebView2Controller *controller,BOOL context_menus,ICoreWebView2 **out)
+{
+    HRESULT hr=controller->lpVtbl->get_CoreWebView2(controller,out);
+    if (FAILED(hr) || !*out) return FAILED(hr)?hr:E_FAIL;
+    ICoreWebView2Settings *settings=NULL;
+    if (SUCCEEDED((*out)->lpVtbl->get_Settings(*out,&settings)) && settings) {
+        settings->lpVtbl->put_AreDevToolsEnabled(settings,FALSE);
+        settings->lpVtbl->put_IsStatusBarEnabled(settings,FALSE);
+        settings->lpVtbl->put_AreDefaultContextMenusEnabled(settings,context_menus);
+        settings->lpVtbl->Release(settings);
+    }
+    return S_OK;
+}
+
+HRESULT webview2_register_message(ICoreWebView2 *web,const void *vtable,void *state,
+    void (*retain)(void *),void (*release)(void *),EventRegistrationToken *token)
+{
+    WebView2Callback *cb=webview2_callback_new(vtable,&IID_ICoreWebView2WebMessageReceivedEventHandler,state,retain,release);
+    if (!cb) return E_OUTOFMEMORY;
+    HRESULT hr=web->lpVtbl->add_WebMessageReceived(web,(ICoreWebView2WebMessageReceivedEventHandler *)cb,token);
+    webview2_callback_release(cb);return hr;
+}
+
+void webview2_resize_controller(ICoreWebView2Controller *controller,HWND parent)
+{
+    if (!controller || !parent) return;
+    RECT bounds;GetClientRect(parent,&bounds);
+    controller->lpVtbl->put_Bounds(controller,bounds);
+}
 
 /* ---- Dynamic loading of WebView2Loader.dll ---- */
 
@@ -99,29 +129,7 @@ void webview2_set_message_callback(WebView2MessageCallback cb) {
 
 /* ---- COM callback: Environment Created ---- */
 
-typedef struct {
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl *lpVtbl;
-    LONG ref;
-} EnvHandler;
-
-static HRESULT STDMETHODCALLTYPE EnvH_QI(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This, REFIID riid, void **ppv) {
-    if (IsEqualIID(riid, &IID_IUnknown) ||
-        IsEqualIID(riid, &IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)) {
-        *ppv = This;
-        This->lpVtbl->AddRef(This);
-        return S_OK;
-    }
-    *ppv = NULL;
-    return E_NOINTERFACE;
-}
-static ULONG STDMETHODCALLTYPE EnvH_AddRef(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This) {
-    return InterlockedIncrement(&((EnvHandler *)This)->ref);
-}
-static ULONG STDMETHODCALLTYPE EnvH_Release(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This) {
-    LONG r = InterlockedDecrement(&((EnvHandler *)This)->ref);
-    if (r == 0) free(This);
-    return r;
-}
+WEBVIEW2_CALLBACK_METHODS(EnvH,ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
 
 /* Forward: controller handler creation */
 static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
@@ -129,68 +137,24 @@ static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
     HRESULT errorCode, ICoreWebView2Environment *env);
 
 static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl g_envVtbl = {
-    EnvH_QI, EnvH_AddRef, EnvH_Release, EnvH_Invoke
+    EnvH_qi, EnvH_addref, EnvH_release, EnvH_Invoke
 };
 
 /* ---- COM callback: Controller Created ---- */
 
-typedef struct {
-    ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl *lpVtbl;
-    LONG ref;
-} CtrlHandler;
-
-static HRESULT STDMETHODCALLTYPE CtrlH_QI(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, REFIID riid, void **ppv) {
-    if (IsEqualIID(riid, &IID_IUnknown) ||
-        IsEqualIID(riid, &IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)) {
-        *ppv = This;
-        This->lpVtbl->AddRef(This);
-        return S_OK;
-    }
-    *ppv = NULL;
-    return E_NOINTERFACE;
-}
-static ULONG STDMETHODCALLTYPE CtrlH_AddRef(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This) {
-    return InterlockedIncrement(&((CtrlHandler *)This)->ref);
-}
-static ULONG STDMETHODCALLTYPE CtrlH_Release(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This) {
-    LONG r = InterlockedDecrement(&((CtrlHandler *)This)->ref);
-    if (r == 0) free(This);
-    return r;
-}
+WEBVIEW2_CALLBACK_METHODS(CtrlH,ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)
 
 static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This,
     HRESULT errorCode, ICoreWebView2Controller *controller);
 
 static ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl g_ctrlVtbl = {
-    CtrlH_QI, CtrlH_AddRef, CtrlH_Release, CtrlH_Invoke
+    CtrlH_qi, CtrlH_addref, CtrlH_release, CtrlH_Invoke
 };
 
 /* ---- COM callback: WebMessage Received ---- */
 
-typedef struct {
-    ICoreWebView2WebMessageReceivedEventHandlerVtbl *lpVtbl;
-    LONG ref;
-} MsgHandler;
-
-static HRESULT STDMETHODCALLTYPE MsgH_QI(ICoreWebView2WebMessageReceivedEventHandler *This, REFIID riid, void **ppv) {
-    if (IsEqualIID(riid, &IID_IUnknown) ||
-        IsEqualIID(riid, &IID_ICoreWebView2WebMessageReceivedEventHandler)) {
-        *ppv = This;
-        This->lpVtbl->AddRef(This);
-        return S_OK;
-    }
-    *ppv = NULL;
-    return E_NOINTERFACE;
-}
-static ULONG STDMETHODCALLTYPE MsgH_AddRef(ICoreWebView2WebMessageReceivedEventHandler *This) {
-    return InterlockedIncrement(&((MsgHandler *)This)->ref);
-}
-static ULONG STDMETHODCALLTYPE MsgH_Release(ICoreWebView2WebMessageReceivedEventHandler *This) {
-    LONG r = InterlockedDecrement(&((MsgHandler *)This)->ref);
-    if (r == 0) free(This);
-    return r;
-}
+WEBVIEW2_CALLBACK_METHODS(MsgH,ICoreWebView2WebMessageReceivedEventHandler)
 
 static HRESULT STDMETHODCALLTYPE MsgH_Invoke(
     ICoreWebView2WebMessageReceivedEventHandler *This,
@@ -208,7 +172,7 @@ static HRESULT STDMETHODCALLTYPE MsgH_Invoke(
 }
 
 static ICoreWebView2WebMessageReceivedEventHandlerVtbl g_msgVtbl = {
-    MsgH_QI, MsgH_AddRef, MsgH_Release, MsgH_Invoke
+    MsgH_qi, MsgH_addref, MsgH_release, MsgH_Invoke
 };
 
 /* ---- Callback implementations ---- */
@@ -217,7 +181,7 @@ static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This,
     HRESULT errorCode, ICoreWebView2Environment *env)
 {
-    CtrlHandler *ch;
+    WebView2Callback *ch;
     (void)This;
 
     if (FAILED(errorCode) || !env) {
@@ -225,13 +189,10 @@ static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
         return S_OK;
     }
 
-    ch = (CtrlHandler *)calloc(1, sizeof(CtrlHandler));
+    ch=webview2_callback_new(&g_ctrlVtbl,&IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,NULL,NULL,NULL);
     if (!ch) return E_OUTOFMEMORY;
-    ch->lpVtbl = &g_ctrlVtbl;
-    ch->ref = 1;
-
-    env->lpVtbl->CreateCoreWebView2Controller(env, g_parent_hwnd,
-        (ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
+    env->lpVtbl->CreateCoreWebView2Controller(env,g_parent_hwnd,(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
+    webview2_callback_release(ch);
     return S_OK;
 }
 
@@ -240,8 +201,6 @@ static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     HRESULT errorCode, ICoreWebView2Controller *controller)
 {
     ICoreWebView2 *webview = NULL;
-    ICoreWebView2Settings *settings = NULL;
-    MsgHandler *mh;
     EventRegistrationToken token;
     wchar_t html_path[MAX_PATH];
     wchar_t url[MAX_PATH + 16];
@@ -257,30 +216,12 @@ static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     g_controller = controller;
     controller->lpVtbl->AddRef(controller);
 
-    controller->lpVtbl->get_CoreWebView2(controller, &webview);
-    if (!webview) {
+    if (FAILED(webview2_configure_controller(controller,TRUE,&webview))) {
         ui_log(L"WebView2: Failed to get CoreWebView2");
         return S_OK;
     }
-
-    g_webview = webview;
-
-    /* Configure settings */
-    if (SUCCEEDED(webview->lpVtbl->get_Settings(webview, &settings)) && settings) {
-        settings->lpVtbl->put_AreDevToolsEnabled(settings, FALSE);
-        settings->lpVtbl->put_IsStatusBarEnabled(settings, FALSE);
-        settings->lpVtbl->put_AreDefaultContextMenusEnabled(settings, TRUE);
-        settings->lpVtbl->Release(settings);
-    }
-
-    /* Register message handler */
-    mh = (MsgHandler *)calloc(1, sizeof(MsgHandler));
-    if (mh) {
-        mh->lpVtbl = &g_msgVtbl;
-        mh->ref = 1;
-        webview->lpVtbl->add_WebMessageReceived(webview,
-            (ICoreWebView2WebMessageReceivedEventHandler *)mh, &token);
-    }
+    g_webview=webview;
+    webview2_register_message(webview,&g_msgVtbl,NULL,NULL,NULL,&token);
 
     /* Resize to fill parent */
     webview2_resize(g_parent_hwnd);
@@ -366,7 +307,7 @@ static BOOL load_webview2_loader(void)
 
 BOOL webview2_init(HWND parent, HINSTANCE hInstance)
 {
-    EnvHandler *eh;
+    WebView2Callback *eh;
     wchar_t udf[MAX_PATH];
     wchar_t base[MAX_PATH];
     HRESULT hr;
@@ -398,16 +339,12 @@ BOOL webview2_init(HWND parent, HINSTANCE hInstance)
     swprintf_s(udf, MAX_PATH, L"%s\\AppSandbox\\WebView2Data", base);
 
     /* Create environment */
-    eh = (EnvHandler *)calloc(1, sizeof(EnvHandler));
+    eh=webview2_callback_new(&g_envVtbl,&IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,NULL,NULL,NULL);
     if (!eh) return FALSE;
-    eh->lpVtbl = &g_envVtbl;
-    eh->ref = 1;
-
-    hr = pfnCreateEnv(NULL, udf, NULL,
-        (ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)eh);
+    hr=pfnCreateEnv(NULL,udf,NULL,(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)eh);
+    webview2_callback_release(eh);
     if (FAILED(hr)) {
         ui_log(L"WebView2: CreateEnvironment failed (0x%08X)", hr);
-        free(eh);
         return FALSE;
     }
 
@@ -446,11 +383,7 @@ void webview2_flush_queue(void)
 
 void webview2_resize(HWND parent)
 {
-    if (g_controller) {
-        RECT rc;
-        GetClientRect(parent, &rc);
-        g_controller->lpVtbl->put_Bounds(g_controller, rc);
-    }
+    webview2_resize_controller(g_controller,parent);
 }
 
 void webview2_cleanup(void)
