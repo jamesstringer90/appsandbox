@@ -711,6 +711,7 @@ function gatherConfig() {
         templateId: selectedTemplateId || undefined,
         hddGb:       document.getElementById('hdd-size').valueAsNumber,
         ramMb:       alignRamMb(document.getElementById('ram-size').valueAsNumber),
+        memoryBacking: hostBridge.isMac ? undefined : parseInt(document.getElementById('memory-backing').value),
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
         gpuId:       gpu.gpuId,
@@ -881,6 +882,7 @@ function openCreateModal() {
     revalidateDiskDirectory();
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
+    document.getElementById('memory-backing').value = '0';
     setGpuSelection('gpu-mode', { gpuMode: 1 });
     document.getElementById('net-mode').value = '1';
     document.getElementById('admin-user').value = 'user';
@@ -1287,6 +1289,7 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
+    document.getElementById('edit-memory-backing').value = String(vm.memoryBacking || 0);
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
@@ -1321,6 +1324,7 @@ function editVmValues() {
     };
     if (!hostBridge.isMac) {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
+        values.memoryBacking = Number(document.getElementById('edit-memory-backing').value);
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
     }
@@ -1351,6 +1355,7 @@ function updateEditVmModal() {
     disk.min = vm.hddGb;
     if (!hostBridge.isMac) {
         fields.networkMode = 'edit-net-mode';
+        fields.memoryBacking = 'edit-memory-backing';
         if (vm.netAdapter !== editVmState.initial.netAdapter) {
             if (values.netAdapter === (editVmState.initial.netAdapter || '')) {
                 editVmState.netAdapter = vm.netAdapter || '';
@@ -1427,6 +1432,9 @@ async function saveEditVm() {
         if (values[field] !== draft.initial[field] && values[field] !== vm[field])
             edits.push({ field: field, value: String(values[field]) });
     });
+    if (!hostBridge.isMac && values.memoryBacking !== draft.initial.memoryBacking &&
+        values.memoryBacking !== vm.memoryBacking)
+        edits.push({ field: 'memoryBacking', value: String(values.memoryBacking) });
     if (!hostBridge.isMac && gpuSelectionValue(values) !== gpuSelectionValue(draft.initial) &&
         gpuSelectionValue(values) !== gpuSelectionValue(vm)) {
         edits.push({ field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId });

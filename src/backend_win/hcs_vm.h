@@ -27,6 +27,12 @@ typedef void *HCS_OPERATION;
 #define NET_EXTERNAL 2
 #define NET_INTERNAL 3
 
+/* How a VM's RAM is backed on the host. Virtual (the default) lets the host
+   overcommit and commit pages on demand; Physical reserves the full RAM when
+   the VM starts, so the VM will not start if that much is not free. */
+#define MEM_BACKING_VIRTUAL  0
+#define MEM_BACKING_PHYSICAL 1
+
 /* Configuration for creating a new VM */
 typedef struct {
     wchar_t name[256];
@@ -34,6 +40,7 @@ typedef struct {
     wchar_t image_path[MAX_PATH]; /* ISO path */
     wchar_t vhdx_path[MAX_PATH];  /* will be created if doesn't exist */
     DWORD   ram_mb;
+    int     memory_backing;       /* MEM_BACKING_VIRTUAL or MEM_BACKING_PHYSICAL */
     DWORD   hdd_gb;
     DWORD   cpu_cores;
     int     gpu_mode;
@@ -59,6 +66,7 @@ typedef struct {
     wchar_t     vhdx_path[MAX_PATH];
     wchar_t     image_path[MAX_PATH];
     DWORD       ram_mb;
+    int         memory_backing;       /* MEM_BACKING_VIRTUAL or MEM_BACKING_PHYSICAL */
     DWORD       hdd_gb;
     DWORD       cpu_cores;
     int         gpu_mode;

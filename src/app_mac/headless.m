@@ -1142,6 +1142,7 @@ static int handle_request(int fd, HttpReq *r) {
             if (net!=1 || [b[@"gpuId"] length] || [b[@"netAdapter"] length]) {
                 send_501(fd,@"Selected GPU or network mode");return 0;
             }
+            if (b[@"memoryBacking"]) { send_501(fd,@"Memory backing selection");return 0; }
             NSString *templateName = [b[@"templateName"] isKindOfClass:[NSString class]] ? b[@"templateName"] : @"";
             NSString *templateId = [b[@"templateId"] isKindOfClass:[NSString class]] ? b[@"templateId"] : @"";
             AsbTemplateId templateIdentity=asb_template_id_parse(templateId.UTF8String);
@@ -1256,6 +1257,7 @@ static int handle_request(int fd, HttpReq *r) {
                 NSDictionary *b = requestBody;
                 if ([b[@"gpuId"] length]) { send_501(fd,@"GPU selection");return 0; }
                 if (b[@"netAdapter"]) { send_501(fd,@"Network adapter selection");return 0; }
+                if (b[@"memoryBacking"]) { send_501(fd,@"Memory backing selection");return 0; }
                 __block int conflict = 0;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);

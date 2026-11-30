@@ -342,6 +342,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_string(jb, L"agentVersion", version_w);
     jb_string(jb, L"diskResizeAgentError", v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
     jb_int(jb, L"ramMb", (int)v->ram_mb);
+    jb_int(jb, L"memoryBacking", v->memory_backing);
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
     jb_int(jb, L"gpuMode", v->gpu_mode);
@@ -1173,6 +1174,7 @@ static void handle_webview2_message(const wchar_t *json)
 
         if (json_get_int(json, L"hddGb", &val)) cfg.hdd_gb = (DWORD)val;
         if (json_get_int(json, L"ramMb", &val)) cfg.ram_mb = (DWORD)val;
+        if (json_get_int(json, L"memoryBacking", &val)) cfg.memory_backing = val;
         if (json_get_int(json, L"cpuCores", &val)) cfg.cpu_cores = (DWORD)val;
         if (json_get_int(json, L"gpuMode", &val)) cfg.gpu_mode = val;
         if (json_get_int(json, L"networkMode", &val)) cfg.network_mode = val;
@@ -1341,6 +1343,13 @@ static void handle_webview2_message(const wchar_t *json)
                 else if (wcscmp(field, L"name") == 0) hr = asb_vm_set_name(vm, value);
                 else if (wcscmp(field, L"ramMb") == 0) hr = asb_vm_set_ram(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"cpuCores") == 0) hr = asb_vm_set_cpu(vm, (DWORD)_wtoi(value));
+                else if (wcscmp(field, L"memoryBacking") == 0) {
+                    hr = asb_vm_set_memory_backing(vm, _wtoi(value));
+                    if (hr == E_ACCESSDENIED)
+                        error = L"Memory backing can only be changed while the VM is stopped and fully installed.";
+                    else if (hr == E_INVALIDARG)
+                        error = L"Memory backing must be Virtual or Physical.";
+                }
                 else if (wcscmp(field, L"gpuMode") == 0) {
                     wchar_t gpu_id[512] = {0};
                     int mode = _wtoi(value);

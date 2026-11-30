@@ -117,6 +117,15 @@
                 <span class="host-info" id="host-ram"></span>
             </div>
 
+            <label for="memory-backing" class="windows-host-only">RAM Backing:</label>
+            <div class="form-row windows-host-only">
+                <select id="memory-backing">
+                    <option value="0" selected>Virtual (overcommit)</option>
+                    <option value="1">Physical (reserved)</option>
+                </select>
+                <span class="host-info">Physical reserves all RAM on the host at start, avoiding paging and latency spikes, but the VM will not start if that RAM is not free.</span>
+            </div>
+
             <label for="cpu-cores">CPU Cores:</label>
             <div class="form-row">
                 <input type="number" id="cpu-cores" value="8" min="1" class="input-sm">
@@ -204,6 +213,15 @@
                 <div class="form-row">
                     <input type="number" id="edit-ram-size" min="4096" step="2" class="input-sm" aria-describedby="edit-vm-warn"> MB
                     <span class="host-info" id="edit-host-ram"></span>
+                </div>
+
+                <label for="edit-memory-backing" class="win-only">RAM Backing:</label>
+                <div class="form-row win-only">
+                    <select id="edit-memory-backing" aria-describedby="edit-memory-backing-help">
+                        <option value="0">Virtual (overcommit)</option>
+                        <option value="1">Physical (reserved)</option>
+                    </select>
+                    <span class="host-info" id="edit-memory-backing-help">Physical reserves all RAM on the host at start, avoiding paging and latency spikes, but the VM will not start if that RAM is not free.</span>
                 </div>
 
                 <label for="edit-cpu-cores">CPU Cores:</label>

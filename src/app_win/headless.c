@@ -288,7 +288,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
-        "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
+        "\"ramMb\":%lu,\"memoryBacking\":%d,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
         "\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
@@ -296,7 +296,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         v->vhdx_progress,
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
-        (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
+        (unsigned long)v->ram_mb, v->memory_backing, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
         v->gpu_mode, v->network_mode,
         display_is_open(v->unique_id) ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
@@ -1228,7 +1228,7 @@ static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
 static const char *validate_create(const wchar_t *name, const wchar_t *os,
                                    const wchar_t *tpl, const wchar_t *img,
                                    BOOL is_template, int ram_mb, int hdd_gb,
-                                   int cpu_cores, int gpu_mode, int net_mode)
+                                   int cpu_cores, int gpu_mode, int net_mode, int memory_backing)
 {
     int i, len; BOOL is_linux, is_win, all_digits, from_template;
 
@@ -1272,6 +1272,8 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     if (cpu_cores != 0 && cpu_cores < 1) return "CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return "gpuMode must be 0 (None) or 1 (Default GPU).";
     if (net_mode < 0 || net_mode > 3)    return "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal).";
+    if (memory_backing < MEM_BACKING_VIRTUAL || memory_backing > MEM_BACKING_PHYSICAL)
+        return "memoryBacking must be 0 (Virtual) or 1 (Physical).";
 
     return NULL;
 }
@@ -1462,6 +1464,7 @@ static int handle_request(PHTTP_REQUEST req)
             cfg.disk_directory = disk_directory;
             cfg.gpu_id = gpu_id;
             if (api_json_get_int(body, L"ramMb", &iv)) cfg.ram_mb = (DWORD)iv;
+            if (api_json_get_int(body, L"memoryBacking", &iv)) cfg.memory_backing = iv;
             if (api_json_get_int(body, L"hddGb", &iv)) cfg.hdd_gb = (DWORD)iv;
             if (api_json_get_int(body, L"cpuCores", &iv)) cfg.cpu_cores = (DWORD)iv;
             {
@@ -1512,7 +1515,7 @@ static int handle_request(PHTTP_REQUEST req)
             {
                 const char *verr = validate_create(name, os, tpl, img,
                     cfg.is_template, (int)cfg.ram_mb, (int)cfg.hdd_gb, (int)cfg.cpu_cores,
-                    cfg.gpu_mode, cfg.network_mode);
+                    cfg.gpu_mode, cfg.network_mode, cfg.memory_backing);
                 if (verr) {
                     SecureZeroMemory(pass, sizeof(pass));
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg", verr);
@@ -1601,7 +1604,8 @@ static int handle_request(PHTTP_REQUEST req)
                 wchar_t gpu_id[512] = {0};
                 wchar_t adapter[256];
                 int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
-                BOOL has_gpu, has_adapter, has_network_mode;
+                int memory_backing = inst->memory_backing;
+                BOOL has_gpu, has_adapter, has_network_mode, has_memory_backing;
                 HRESULT hr = S_OK;
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
@@ -1645,6 +1649,12 @@ static int handle_request(PHTTP_REQUEST req)
                     (!api_json_get_int(body, L"hddGb", &hdd_gb) || hdd_gb < 1)) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be a positive whole number.");return 0;
                 }
+                has_memory_backing = api_json_has_key(body, L"memoryBacking");
+                if (has_memory_backing &&
+                    (!api_json_get_int(body, L"memoryBacking", &memory_backing) ||
+                     memory_backing < MEM_BACKING_VIRTUAL || memory_backing > MEM_BACKING_PHYSICAL)) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","memoryBacking must be 0 (Virtual) or 1 (Physical).");return 0;
+                }
                 has_adapter = api_json_has_key(body, L"netAdapter");
                 has_network_mode = api_json_get_int(body, L"networkMode", &network_mode);
                 if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
@@ -1682,6 +1692,8 @@ static int handle_request(PHTTP_REQUEST req)
                     hr = asb_vm_set_ram(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
+                if (SUCCEEDED(hr) && has_memory_backing)
+                    hr = asb_vm_set_memory_backing(vm, memory_backing);
                 if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
                 if (SUCCEEDED(hr)) {
