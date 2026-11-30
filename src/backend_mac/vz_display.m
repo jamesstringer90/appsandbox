@@ -315,6 +315,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     if (!offscreen) {
         AsbViewerWindow *viewer = (AsbViewerWindow *)window;
         viewer.vmName = vm.name;
+        viewer.vmId = vmId;
         __weak VzDisplayWindow *weakSelf = self;
         viewer.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
     }

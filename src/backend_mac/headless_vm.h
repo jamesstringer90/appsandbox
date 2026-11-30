@@ -12,7 +12,7 @@ enum {
 };
 
 typedef struct {
-    uint64_t id,run_id,ssh_session;
+    uint64_t id,run_id,ssh_session,transfer_id;
     void *channel;
     unsigned ssh_port;
     char name[256],os_type[32],user[128],key[2048],known_hosts[2048];
@@ -40,6 +40,7 @@ int asb_mac_channel_connect(const AsbMacHeadlessTarget *,unsigned,unsigned);
 int asb_mac_native_input_connect(const AsbMacHeadlessTarget *);
 void asb_mac_channel_retain(void *);
 void asb_mac_channel_release(void *);
+uint32_t asb_mac_channel_transfer(int,void *,size_t,int,int (*)(void *),void *);
 uint32_t asb_mac_channel_read(int,void *,size_t);
 uint32_t asb_mac_channel_write(int,const void *,size_t);
 AsbMacInput *asb_mac_input_session(const AsbMacHeadlessTarget *);

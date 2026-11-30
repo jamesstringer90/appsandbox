@@ -169,6 +169,7 @@ window.onHostMessage = function(msg) {
             }
             break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
+        case 'forceStopCheck': onForceStopCheck(msg); break;
         case 'adapters':      populateAdapters(msg); break;
         case 'templates':     populateTemplates(msg.templates); break;
         case 'alert':
@@ -1497,30 +1498,39 @@ function onStopVm(idx) {
             }
         });
     } else {
-        if (localStorage.getItem('suppress_force_stop_warn') === '1') {
-            sendCmd('stopVm', { vmId: vm.id });
-        } else {
-            showForceStopModal(idx);
-        }
+        sendCmd('stopVm', { vmId: vm.id, checkOnly: true });
     }
 }
 
-function showForceStopModal(idx) {
+function onForceStopCheck(msg) {
+    var idx = vmIndexById(msg.vmId);
+    var vm = vms[idx];
+    if (!vm || !vm.running || pendingConfirm) return;
+    if (msg.transfersPending || localStorage.getItem('suppress_force_stop_warn') !== '1') {
+        showForceStopModal(idx, !!msg.transfersPending);
+    } else {
+        sendCmd('stopVm', { vmId: vm.id });
+    }
+}
+
+function showForceStopModal(idx, transfersPending) {
     var vm = vms[idx];
     if (!vm) return;
     document.getElementById('modal-title').textContent = 'Force Stop';
     document.getElementById('modal-message').textContent =
-        'Force Stop will immediately power-off "' + vms[idx].name + '" which may result in corruption of its data.';
+        (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
+        'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
+        (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
     document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
 
     var cb = document.getElementById('modal-dont-show');
-    if (cb) { cb.checked = false; cb.parentElement.style.display = ''; }
+    if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
 
     document.getElementById('modal-overlay').classList.add('active');
     pendingConfirm = { resolve: function(confirmed) {
         if (confirmed) {
-            if (cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
-            sendCmd('stopVm', { vmId: vm.id });
+            if (!transfersPending && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
+            sendCmd('stopVm', { vmId: vm.id, fileTransfersConfirmed: transfersPending });
         }
         if (cb) cb.parentElement.style.display = 'none';
     }};

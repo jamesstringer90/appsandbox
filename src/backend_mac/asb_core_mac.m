@@ -9,6 +9,7 @@
 
 #import "asb_core_mac.h"
 #include "agent_version.h"
+#include "../core/file_transfer.h"
 #import <CoreGraphics/CoreGraphics.h>   /* CGSessionCopyCurrentDictionary (A-gate) */
 #import <Security/AuthSession.h>
 #import "vm_dir.h"
@@ -567,6 +568,7 @@ static void load_vm_list(void) {
 
 void asb_mac_init(void) {
     if (g_initialized) return;
+    asb_file_set_host_user([VmDir ownerUID],[VmDir ownerGID]);
     if (!g_vm_state_queue) g_vm_state_queue = dispatch_queue_create("com.appsandbox.vm-state", DISPATCH_QUEUE_SERIAL);
     g_initialized = YES;
     memset(g_vms, 0, sizeof(g_vms));
@@ -978,6 +980,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
 
     if (state == VZVirtualMachineStateStopping) {
         g_vms[idx].shutting_down = YES;
+        asb_file_forget(g_vms[idx].unique_id);
         post_list_changed();
     } else if (state == VZVirtualMachineStateStopped) {
         g_vms[idx].shutting_down = NO;
@@ -1006,6 +1009,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
         g_vms[idx].shutting_down = NO;
         g_vms[idx].starting = NO;
         g_vms[idx].running = YES;
+        asb_file_activate(g_vms[idx].unique_id,&g_vms[idx].run_id);
 
         /* Headless: the NSWindow + VZVirtualMachineView is the core's one
            window-server dependency -- skip it entirely. The Stopped/Delete
@@ -1033,6 +1037,7 @@ static void handle_qemu_state_change(int idx, QemuVmState st) {
     if (idx < 0 || idx >= g_vm_count) return;
     if (st == QemuVmStateStopping) {
         g_vms[idx].shutting_down = YES;
+        asb_file_forget(g_vms[idx].unique_id);
         post_list_changed();
     } else if (st == QemuVmStateStopped) {
         BOOL templateFinished = g_vms[idx].is_template && g_vms[idx].running &&
@@ -1071,6 +1076,7 @@ static void handle_qemu_state_change(int idx, QemuVmState st) {
         g_vms[idx].shutting_down = NO;
         g_vms[idx].starting = NO;
         g_vms[idx].running = YES;
+        asb_file_activate(g_vms[idx].unique_id,&g_vms[idx].run_id);
         QemuVm *q = g_qemu_refs[idx];
         g_transport_refs[idx] = q.transport;   /* the ivshmem transport the channel helpers ride */
 
@@ -2133,7 +2139,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
     if (vm_is_windows_idx(idx)) {
         QemuVm *qvm = g_qemu_refs[idx];
         if (!qvm) return BACKEND_ERR_NOT_RUNNING;
-        if (force || g_vms[idx].starting) { [qvm stop]; return BACKEND_OK; }
+        if (force || g_vms[idx].starting) { asb_file_forget(vm_id);[qvm stop]; return BACKEND_OK; }
         VmAgentMac *wagent = g_agent_refs[idx];
         if (wagent && g_vms[idx].agent_online) {
             post_log("[%s] Requesting graceful shutdown via agent...", name);
@@ -2144,7 +2150,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
                     if (i < 0 || g_vms[i].run_id != runId || g_qemu_refs[i] != qvm || !g_vms[i].running) return;
                     QemuVm *q = g_qemu_refs[i];
                     if ([resp isEqualToString:@"ok"]) {
-                        g_vms[i].shutting_down = YES; post_list_changed();
+                        g_vms[i].shutting_down = YES; asb_file_forget(vm_id);post_list_changed();
                     } else if (q) {
                         post_log("[%s] Agent shutdown unresponsive; ACPI power-down.", g_vms[i].name);
                         [q requestStop];
@@ -2196,6 +2202,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
                     int i = vm_index_of(vm_id);
                     if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
                     g_vms[i].shutting_down = YES;
+                    asb_file_forget(vm_id);
                     post_list_changed();
                 });
                 return;

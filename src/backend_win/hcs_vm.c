@@ -1,3 +1,5 @@
+#include <winsock2.h>
+#include "../core/file_transfer.h"
 #include "hcs_vm.h"
 #include "vm_agent.h"
 #include "ui.h"
@@ -7,6 +9,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include "../../tools/transport/asb_automation.h"
+#include "../../tools/transport/asb_files.h"
 
 /* ---- HCS function pointer types ---- */
 
@@ -1168,7 +1171,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         unsigned port;
         service_table[0] = L'\0';
         BOOL windows_guest=_wcsicmp(config->os_type,L"Windows")==0;
-        unsigned last_port=ASB_CH_SCREENSHOT;
+        unsigned last_port=ASB_CH_FILES;
         for (port = 1; port <= last_port; port++) {
             if (!windows_guest && port==7) continue;
             hcs_service_guid_str(config->os_type, port, guid_str, 64);
@@ -1522,6 +1525,7 @@ HRESULT hcs_start_vm(VmInstance *instance)
 
         /* Cache RuntimeId for AF_HYPERV agent connections */
         cache_runtime_id(instance);
+        asb_file_activate(instance->unique_id,&instance->runtime_id);
 
         /* Apply GPU-PV after start (Create → Start → ModifyGpu).
            Skip for template VMs (no GPU during template creation). */

@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #define TRUE 1
 #define FALSE 0
@@ -227,4 +230,38 @@ size_t api_json_escape_string(const wchar_t *text, wchar_t *out, size_t capacity
     }
     out[length] = L'\0';
     return length;
+}
+
+void api_json_append(ApiJsonBuffer *b,const char *text,size_t size)
+{
+    if (b->failed || size>SIZE_MAX-b->length-1 || (b->limit && (size>=b->limit || b->length>=b->limit-size))) { b->failed=1;return; }
+    size_t required=b->length+size+1;
+    if (required>b->capacity) {
+        size_t capacity=b->capacity?b->capacity:256;
+        while (capacity<required) {
+            if (capacity>SIZE_MAX/2) { b->failed=1;return; }
+            capacity*=2;
+        }
+        char *allocation=realloc(b->bytes,capacity);
+        if (!allocation) { b->failed=1;return; }
+        b->bytes=allocation;b->capacity=capacity;
+    }
+    memcpy(b->bytes+b->length,text,size);b->length+=size;b->bytes[b->length]=0;
+}
+void api_json_text(ApiJsonBuffer *b,const char *value) { api_json_append(b,value,strlen(value)); }
+char *api_json_finish(ApiJsonBuffer *b)
+{
+    if (b->failed) { free(b->bytes);return NULL; }
+    if (!b->bytes) api_json_text(b,"");
+    return b->bytes;
+}
+void api_json_quote(ApiJsonBuffer *b,const char *value)
+{
+    api_json_text(b,"\"");
+    for (const unsigned char *p=(const unsigned char *)value;*p;++p) {
+        if (*p=='"' || *p=='\\') { api_json_text(b,"\\");api_json_append(b,(const char *)p,1); }
+        else if (*p<32) { char escaped[7];snprintf(escaped,sizeof(escaped),"\\u%04x",*p);api_json_text(b,escaped); }
+        else api_json_append(b,(const char *)p,1);
+    }
+    api_json_text(b,"\"");
 }

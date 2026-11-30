@@ -1,4 +1,5 @@
 #import "agent_overlay.h"
+#import "file_explorer.h"
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include "headless_vm.h"
@@ -100,12 +101,16 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 - (void)populateViewerMenu:(NSMenu *)menu {
     [menu removeAllItems];
     if (self.populateViewerOptions) self.populateViewerOptions(menu);
+    NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
+    files.target=self;files.enabled=self.vmId!=0 && !self.attachedSheet;
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *fullscreen = [menu addItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
                                             action:@selector(toggleFullScreen:) keyEquivalent:@""];
     fullscreen.target = self;
     fullscreen.enabled = [self canChangeFullscreen];
 }
+
+- (void)openFileTransfer:(id)sender { (void)sender;asb_mac_open_file_explorer(self,self.vmId); }
 
 - (BOOL)makeFirstResponder:(NSResponder *)responder {
     if ([responder isKindOfClass:NSView.class]) {

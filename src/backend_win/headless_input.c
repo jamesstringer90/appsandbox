@@ -1,6 +1,7 @@
 #define _CRT_RAND_S
 #include "headless_vm.h"
 #include "headless_ssh.h"
+#include "../core/file_transfer.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -337,6 +338,7 @@ ASB_API void asb_headless_forget(AsbVmId id)
     ReleaseSRWLockExclusive(&registry_lock);
     for (unsigned i=0;i<count;++i) retire(removed[i]);
     asb_ssh_shutdown(id);
+    asb_file_forget(id);
 }
 
 ASB_API void asb_headless_shutdown(void)

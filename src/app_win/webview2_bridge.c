@@ -19,6 +19,47 @@
    The header uses MIDL_INTERFACE which expands to plain vtable structs in C. */
 #include "WebView2.h"
 
+WebView2Callback *webview2_callback_new(const void *vtable,const IID *iid,void *state,void (*retain)(void *),void (*release)(void *))
+{
+    WebView2Callback *cb=(WebView2Callback*)calloc(1,sizeof(*cb));
+    if (!cb) return NULL;
+    cb->lpVtbl=vtable;
+    cb->iid=iid;
+    cb->refs=1;
+    cb->state=state;
+    cb->release=release;
+    retain(state);
+    return cb;
+}
+
+HRESULT webview2_callback_query(WebView2Callback *cb,REFIID iid,void **out)
+{
+    if (!out) return E_POINTER;
+    *out=NULL;
+    if (IsEqualIID(iid,&IID_IUnknown) || IsEqualIID(iid,cb->iid)) {
+        *out=cb;
+        InterlockedIncrement(&cb->refs);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+ULONG webview2_callback_addref(WebView2Callback *cb)
+{
+    return InterlockedIncrement(&cb->refs);
+}
+
+ULONG webview2_callback_release(WebView2Callback *cb)
+{
+    LONG refs=InterlockedDecrement(&cb->refs);
+    if (!refs) {
+        cb->release(cb->state);
+        free(cb);
+    }
+    return refs;
+}
+
+
 /* ---- Dynamic loading of WebView2Loader.dll ---- */
 
 typedef HRESULT (STDAPICALLTYPE *PFN_CreateCoreWebView2EnvironmentWithOptions)(

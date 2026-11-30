@@ -18,6 +18,7 @@
 #include "asb_events.h"
 #include "api_contract.h"
 #include "headless.h"
+#include "../core/file_transfer.h"
 
 #pragma mark - Static state
 
@@ -164,6 +165,7 @@ void ui_shutdown(void) {
     g_web_ready = NO;
     g_pending_messages = nil;
     asb_events_unsubscribe(g_subscription);
+    asb_file_forget(0);
     asb_api_stop();
     g_webView = nil;
 }
@@ -272,7 +274,24 @@ static void handleStartVm(NSDictionary *msg) {
 static void handleStopVm(NSDictionary *msg) {
     AsbVmId vm_id = vmIdForMessage(msg);
     if (!vm_id) return;
+    BOOL pending=asb_file_pending(vm_id);
+    if ([msg[@"checkOnly"] boolValue] || (pending && ![msg[@"fileTransfersConfirmed"] boolValue])) {
+        postToJs(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
+        return;
+    }
     asb_mac_vm_stop(vm_id, 1);
+}
+
+BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
+    if (!asb_file_pending(vm_id)) return YES;
+    NSAlert *alert=[[NSAlert alloc] init];
+    alert.alertStyle=NSAlertStyleWarning;
+    alert.messageText=@"File transfers are in progress";
+    alert.informativeText=vm_id?@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?":
+        @"Quitting AppSandbox will cancel active and queued file transfers. Are you sure you want to quit?";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:vm_id?@"Force Stop":@"Quit"];
+    return [alert runModal]==NSAlertSecondButtonReturn;
 }
 
 static void handleShutdownVm(NSDictionary *msg) {

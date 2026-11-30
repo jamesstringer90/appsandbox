@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>File transfer</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.file-panes { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(156px,.8fr); grid-template-rows:minmax(0,1fr); gap:8px; flex:1 1 0; min-height:0; }
+.file-panes > section { display:flex; flex-direction:column; min-width:0; min-height:0; margin:0; }
+.file-pane h2, .file-transfers h2 { margin-bottom:4px; padding-bottom:3px; }
+.file-pane .vm-table-wrap { flex:1; min-height:0; overflow:auto; }
+.file-pane input { flex:1; min-width:0; }
+.file-pane td:first-child { width:100%; max-width:0; overflow:hidden; text-overflow:ellipsis; }
+.file-pane .form-row { min-height:24px; margin-bottom:4px; }
+.file-pane .file-pane-actions { margin:4px 0 0; flex-shrink:0; }
+.file-pane-actions .primary { margin-left:auto; }
+.file-pane .field-warn:empty, .file-transfers .field-warn:empty { display:none; }
+.file-pane button, .file-transfers button, .file-actions button { height:24px; padding:2px 9px; }
+.file-pane th button { height:auto; border:0; padding:0; background:transparent; color:inherit; font:inherit; }
+.file-pane th button:hover { color:var(--text); background:transparent; }
+.file-pane th button.filtered { color:var(--accent); }
+.file-pane .file-pane-actions input { min-width:0; }
+.file-search { position:relative; display:flex; flex:1; min-width:0; }
+.file-search:has(button:not([hidden])) input { padding-right:24px; }
+.file-pane .file-search button { position:absolute; right:2px; top:50%; transform:translateY(-50%); width:20px; height:20px; padding:0; border:0; background:transparent; color:var(--text-dim); display:grid; place-items:center; }
+.file-search button svg { width:16px; height:16px; display:block; }
+.file-pane .file-search button:hover { color:var(--text); background:var(--ctrl-border); }
+.file-search button[hidden] { display:none; }
+.file-filter-menu { position:fixed; display:block; width:240px; top:auto; left:auto; right:auto; margin:0; padding:8px; max-height:none; z-index:100; }
+.file-filter-menu[hidden] { display:none; }
+.file-filter-menu .form-grid { grid-template-columns:78px minmax(0,1fr); }
+.file-filter-menu input, .file-filter-menu select { min-width:0; width:100%; }
+.file-filter-menu input[type="date"] { background:var(--ctrl-bg); color:var(--text); border:1px solid var(--ctrl-border); border-radius:var(--radius); padding:3px 6px; font:inherit; height:24px; color-scheme:dark; }
+.file-filter-menu .modal-buttons { margin-top:8px; }
+.file-filter-menu .field-warn:empty { display:none; }
+.file-transfers .vm-table-wrap { flex:1; overflow:auto; min-height:0; }
+.file-transfers .section-header { margin-bottom:4px; padding-bottom:3px; }
+.file-transfers .section-header h2 { margin:0; padding:0; border:0; }
+.file-transfers .field-warn { flex:0 0 auto; }
+.file-transfers table { table-layout:fixed; }
+.file-transfers td { white-space:normal; }
+.transfer-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.transfer-details { color:var(--text-dim); font-size:11px; line-height:1.4; overflow-wrap:anywhere; }
+.transfer-destination { user-select:text; }
+.transfer-state { display:flex; align-items:center; gap:4px; justify-content:space-between; }
+.transfer-state button { flex-shrink:0; }
+.file-actions { margin-top:4px; align-items:center; }
+</style>
+</head>
+<body spellcheck="false" autocorrect="off" autocapitalize="off">
+<div class="file-panes">
+    <section class="file-pane" id="host-pane">
+        <h2>Host</h2>
+        <div class="form-row"><button data-action="up">Up</button><input type="text" data-path aria-label="Host directory"><button data-action="go">Go</button></div>
+        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody></tbody></table></div>
+        <div class="form-row file-pane-actions"><div class="file-search"><input type="text" data-search placeholder="Search folder" aria-label="Search host folder"><button data-clear-search aria-label="Clear folder search" title="Clear folder search" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><button data-action="more" hidden>More</button><span class="field-warn" role="status"></span><button class="primary" data-action="transfer" disabled>Send to VM</button></div>
+    </section>
+    <section class="file-pane" id="guest-pane">
+        <h2>Virtual machine</h2>
+        <div class="form-row"><button data-action="up">Up</button><input type="text" data-path aria-label="Guest directory"><button data-action="go">Go</button></div>
+        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody></tbody></table></div>
+        <div class="form-row file-pane-actions"><div class="file-search"><input type="text" data-search placeholder="Search folder" aria-label="Search VM folder"><button data-clear-search aria-label="Clear folder search" title="Clear folder search" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><button data-action="more" hidden>More</button><span class="field-warn" role="status"></span><button class="primary" data-action="transfer" disabled>Save to host</button></div>
+    </section>
+    <section class="file-transfers">
+        <div class="section-header"><h2>Transfers</h2><button id="clear-transfers" disabled>Clear history</button></div>
+        <div class="vm-table-wrap"><table><thead><tr><th>File or directory</th></tr></thead><tbody id="transfers"></tbody></table></div>
+        <span class="field-warn" id="transfer-error" role="status"></span>
+    </section>
+</div>
+<div class="modal-buttons file-actions"><button id="show-hidden">Show hidden and dot files</button><button id="close">Close</button></div>
+<div id="file-filter-menu" class="template-dropdown-list file-filter-menu" hidden>
+    <div class="form-grid"><label for="file-sort">Sort</label><select id="file-sort"></select><label id="file-min-label" for="file-min">Minimum</label><input id="file-min" type="number" min="0" step="any"><label id="file-max-label" for="file-max">Maximum</label><input id="file-max" type="number" min="0" step="any"></div>
+    <span class="field-warn" id="filter-error" role="status"></span>
+    <div class="modal-buttons"><button id="file-filter-clear">Clear</button><button class="primary" id="file-filter-apply">Apply</button></div>
+</div>
+<script src="file-explorer.js"></script>
+</body>
+</html>
