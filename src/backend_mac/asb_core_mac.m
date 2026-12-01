@@ -16,6 +16,7 @@
 #import "vz_vm.h"
 #import "vz_display.h"
 #import "agent_overlay.h"
+#import "file_explorer.h"
 #import "vz_network.h"
 #import "vm_agent_mac.h"
 #import "vm_ssh_proxy_mac.h"
@@ -585,6 +586,7 @@ void asb_mac_init(void) {
 }
 
 void asb_mac_cleanup(void) {
+    asb_mac_close_file_explorers();
     asb_mac_input_forget(0);
     if (!g_initialized) return;
     g_initialized = NO;

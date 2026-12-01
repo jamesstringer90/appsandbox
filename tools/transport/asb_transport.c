@@ -7,6 +7,7 @@
  * build+run pass on the dev VM (the ivshmem ring path especially).
  */
 #include "asb_transport.h"
+#include "asb_files.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN     /* keep windows.h from pulling in the old winsock.h */
@@ -93,6 +94,7 @@ struct AsbConn {
     int       channel;
     int       is_ivshmem;
     DWORD     send_timeout_ms;
+    HANDLE    poll_timer;
     /* PC */
     SOCKET    sock;
     /* Mac: pointers into the BAR for this slot */
@@ -106,6 +108,16 @@ struct AsbConn {
     AsbRing  *g2h; uint8_t *g2h_data;   /* guest writes (send) */
     AsbRing  *h2g; uint8_t *h2g_data;   /* guest reads  (recv) */
 };
+
+static void files_wait(AsbConn *c, unsigned *idle) {
+    unsigned n = *idle;
+    if (n < 32) ++*idle;
+    if (n < 4) { Sleep(0); return; }
+    LARGE_INTEGER due;
+    due.QuadPart = n < 16 ? -2000 : n < 32 ? -10000 : -50000;
+    if (!c->poll_timer || !SetWaitableTimer(c->poll_timer, &due, 0, NULL, NULL, FALSE) ||
+        WaitForSingleObject(c->poll_timer, INFINITE) != WAIT_OBJECT_0) Sleep(n < 32 ? 1 : 5);
+}
 
 /* ================================================================================
  * ivshmem helpers.
@@ -315,6 +327,7 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
            publish ESTABLISHED. The guest NEVER writes `state`, so there is no two-writer clobber and no
            hardware atomic is needed (atomics fault on the ivshmem BAR under QEMU+HVF). */
         ULONGLONG started = GetTickCount64();
+        unsigned idle = 0;
         for (;;) {
             uint32_t s;
             for (s = 0; s < l->region->n_slots; s++) {
@@ -336,6 +349,8 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
                             AsbConn *c = (AsbConn *)calloc(1, sizeof(*c));
                             if (!c) return NULL;              /* host token still live -> it times out -> FREE */
                             *c = tmp; c->channel = l->channel; c->is_ivshmem = 1;
+                            if (c->channel == ASB_CH_FILES)
+                                c->poll_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
                             c->my_owner_id = oid; c->my_host_token = tok;
                             MemoryBarrier();
                             hb_register(c);   /* begin beating this slot's liveness word */
@@ -351,7 +366,7 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
                 }
             }
             if (timeout_ms >= 0 && GetTickCount64() - started >= (ULONGLONG)timeout_ms) return NULL;
-            Sleep(1);
+            Sleep(l->channel == ASB_CH_FILES && idle++ >= 4 ? 32 : 1);
         }
     }
     {   /* PC: select + accept */
@@ -406,6 +421,7 @@ int asb_send(AsbConn *c, const void *buf, int len) {
     if (!c) return -1;
     if (c->is_ivshmem) {
         int off = 0;
+        unsigned idle = 0;
         ULONGLONG progress = c->send_timeout_ms ? GetTickCount64() : 0;
         while (off < len) {
             int n;
@@ -421,8 +437,10 @@ int asb_send(AsbConn *c, const void *buf, int len) {
             n = ring_write(c->g2h, c->g2h_data, (const uint8_t *)buf + off, len - off);
             if (n > 0) {
                 off += n;
+                idle = 0;
             } else {
-                Sleep(0);
+                if (c->channel == ASB_CH_FILES) files_wait(c, &idle);
+                else Sleep(0);
             }
         }
         return off;
@@ -446,6 +464,7 @@ int asb_recv(AsbConn *c, void *buf, int len) {
     if (!c) return -1;
     if (c->is_ivshmem) {
         int spins = 0;
+        unsigned idle = 0;
         for (;;) {
             int n = ring_read(c->h2g, c->h2g_data, buf, len);
             if (n > 0) return n;             /* drain any buffered data before reporting EOF */
@@ -459,7 +478,8 @@ int asb_recv(AsbConn *c, void *buf, int len) {
                viewer is open) does not peg a CPU core. The spin window resets per call, so
                a steady transfer (ring rarely empties) is unaffected. ivshmem-only; the PC
                recv() path below is byte-for-byte unchanged (Windows-to-Windows untouched). */
-            if (spins < 2000) { spins++; Sleep(0); }
+            if (c->channel == ASB_CH_FILES) files_wait(c, &idle);
+            else if (spins < 2000) { spins++; Sleep(0); }
             else Sleep(1);
         }
     }
@@ -470,13 +490,15 @@ int asb_poll(AsbConn *c, int timeout_ms) {
     if (!c) return -1;
     if (c->is_ivshmem) {
         ULONGLONG started = GetTickCount64();
+        unsigned idle = 0;
         for (;;) {
             MemoryBarrier();
             if (c->h2g->tail != c->h2g->head) return 1;       /* inbound bytes available */
             if (*c->state != ASB_SLOT_ESTABLISHED ||
                 (c->my_host_token != 0 && *c->host_token != c->my_host_token)) return -1; /* closed/re-armed (C4) */
             if (timeout_ms >= 0 && GetTickCount64() - started >= (ULONGLONG)timeout_ms) return 0;
-            Sleep(1);
+            if (c->channel == ASB_CH_FILES) files_wait(c, &idle);
+            else Sleep(1);
         }
     }
     {   /* PC: select on the socket */
@@ -518,6 +540,7 @@ void asb_close(AsbConn *c) {
         }
     }
     else if (c->sock != INVALID_SOCKET) closesocket(c->sock);
+    if (c->poll_timer) CloseHandle(c->poll_timer);
     free(c);
 }
 
@@ -531,6 +554,7 @@ void asb_abandon(AsbConn *c) {
     /* Free the wrapper only; leave the slot/socket untouched (the new owner controls it now). */
     if (!c) return;
     hb_unregister(c);   /* this wrapper is dead; the new owner registers its own conn */
+    if (c->poll_timer) CloseHandle(c->poll_timer);
     free(c);
 }
 

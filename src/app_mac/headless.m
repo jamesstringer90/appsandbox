@@ -970,7 +970,7 @@ static void *service_thread(void *context)
         if (!strcmp(call->operation,"edit_disk")) serve_disk_edit(call,body);
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
-            if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@"file_transfer_failed",@(asb_file_error(error)));
+            if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
             else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
             else {
                 int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");

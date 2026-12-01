@@ -988,7 +988,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     *result=(HeadlessResult){200,NULL};
     if (!wcsncmp(operation,L"file_",5)) {
         char *json=NULL;DWORD error=asb_file_execute_json(target,operation,body,target->transfer_id,&json);
-        if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json("file_transfer_failed",asb_file_error(error)); }
+        if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json(asb_file_http_error_code(error),asb_file_error(error)); }
         else {
             result->status=!wcscmp(operation,L"file_transfer_start") || !wcscmp(operation,L"file_transfer_batch")?202:200;
             result->json=json?_strdup(json):NULL;if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);

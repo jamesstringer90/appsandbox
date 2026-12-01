@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -43,12 +44,18 @@ static inline int asb_fs_remove_tree(HANDLE entry)
         int ok = 1;
         while (GetFileInformationByHandleEx(entry, type, buffer, 32768)) {
             type = FileIdBothDirectoryInfo;
-            FILE_ID_BOTH_DIR_INFO *item = (FILE_ID_BOTH_DIR_INFO *)buffer;
+            size_t offset = 0, header = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
             for (;;) {
+                FILE_ID_BOTH_DIR_INFO item;
+                size_t remaining = 32768 - offset;
+                if (remaining < header) { ok = 0; break; }
+                memcpy(&item, buffer + offset, header);
+                size_t record = item.NextEntryOffset ? item.NextEntryOffset : remaining;
+                if (record < header || record > remaining || item.FileNameLength > record - header) { ok = 0; break; }
                 wchar_t name[MAX_PATH];
-                size_t count = item->FileNameLength / sizeof(wchar_t);
-                if (count >= ARRAYSIZE(name) || (item->FileNameLength & 1)) { ok = 0; break; }
-                memcpy(name, item->FileName, item->FileNameLength);
+                size_t count = item.FileNameLength / sizeof(wchar_t);
+                if (!count || count >= ARRAYSIZE(name) || (item.FileNameLength & 1)) { ok = 0; break; }
+                memcpy(name, buffer + offset + header, item.FileNameLength);
                 name[count] = 0;
                 if (wcscmp(name, L".") && wcscmp(name, L"..")) {
                     HANDLE child = asb_fs_open_child(entry, name, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_LIST_DIRECTORY);
@@ -58,8 +65,8 @@ static inline int asb_fs_remove_tree(HANDLE entry)
                         CloseHandle(child);
                     }
                 }
-                if (!item->NextEntryOffset) break;
-                item = (FILE_ID_BOTH_DIR_INFO *)((BYTE *)item + item->NextEntryOffset);
+                if (!item.NextEntryOffset) break;
+                offset += record;
             }
             if (!ok) break;
         }

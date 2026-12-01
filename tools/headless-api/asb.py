@@ -244,13 +244,15 @@ class Client:
         return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/list',
                          dict(side=side,path=str(path),offset=offset,limit=limit))
 
-    def file_transfer_start(self,name=None,*,vm_id=None,direction,mode,host_path,guest_path):
-        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers',
-                         dict(direction=direction,mode=mode,hostPath=str(host_path),guestPath=str(guest_path)))
+    def file_transfer_start(self,name=None,*,vm_id=None,direction,mode,host_path,guest_path,skip_symbolic_links=False):
+        body=dict(direction=direction,mode=mode,hostPath=str(host_path),guestPath=str(guest_path))
+        if skip_symbolic_links: body['skipSymbolicLinks']=True
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers',body)
 
-    def file_transfer_batch(self,name=None,*,vm_id=None,direction,host_path,guest_path,items):
-        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers/batch',
-                         dict(direction=direction,hostPath=str(host_path),guestPath=str(guest_path),items=items))
+    def file_transfer_batch(self,name=None,*,vm_id=None,direction,host_path,guest_path,items,skip_symbolic_links=False):
+        body=dict(direction=direction,hostPath=str(host_path),guestPath=str(guest_path),items=items)
+        if skip_symbolic_links: body['skipSymbolicLinks']=True
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers/batch',body)
 
     def file_transfer_list(self,name=None,*,vm_id=None):
         return self._query('GET',self._vm_path(name,vm_id=vm_id)+'/files/transfers')

@@ -3,8 +3,10 @@
 let nextRequest = 0;
 const pending = new Map();
 let activeTransfer = false, startingTransfer = false, statusPending = false, initialized = false, refreshFiles = false;
-let transfers = [], showHiddenFiles = false;
+let transfers = [], showHiddenFiles = false, maxBatchItems = 0;
 let clearingHistory = false, historyRevision = 0;
+const symbolicLinksPresent = 0x10002;
+const symbolicLinkDialog = document.getElementById('symbolic-link-dialog');
 const showHidden = document.getElementById('show-hidden');
 const clearTransfers = document.getElementById('clear-transfers');
 const filterMenu = document.getElementById('file-filter-menu');
@@ -232,12 +234,12 @@ function scheduleSearch(pane, delay = 250) {
 }
 
 function listRequest(pane, path, offset, search, exactName, ranges = true) {
-    return request('file_list', Object.assign({ side: pane.side, path: path || '', offset, limit: 512,
-        hideHidden: !showHiddenFiles, search, exactName }, ranges ? filterQuery(pane) : {}));
+    return request('file_list', Object.assign({ side: pane.side, offset, limit: 512,
+        hideHidden: !showHiddenFiles, search, exactName, rememberDirectory: true }, path === null ? {} : { path: path || '' }, ranges ? filterQuery(pane) : {}));
 }
 
 async function browse(pane, path, offset = 0, options = {}) {
-    if (pane.busy || (pane === guest && (activeTransfer || startingTransfer))) return;
+    if (pane.busy || (pane === guest && (activeTransfer || startingTransfer))) return false;
     if (options.navigate) { clearTimeout(pane.searchTimer); pane.searchTimer = null; pane.searchPending = false; }
     if (filterPane === pane) closeFilter();
     pane.busy = true; pane.error.textContent = ''; controls();
@@ -260,11 +262,17 @@ async function browse(pane, path, offset = 0, options = {}) {
         pane.entries.push(...data.entries);
         pane.nextOffset = data.nextOffset;
         if (!offset && exactName && pane.entries.length === 1 && transferable(pane.entries[0])) { pane.selected.add(pane.entries[0]); pane.anchor = 0; }
-        drawPane(pane);
+        drawPane(pane);return true;
     } catch (error) {
         pane.error.textContent = error.message;
         if (pane.path) pane.input.value = pane.path;
+        return false;
     } finally { pane.busy = false; controls(); if (pane.searchPending) scheduleSearch(pane, 0); }
+}
+
+async function refreshPane(pane) {
+    if (pane.path !== null) return browse(pane, pane.path);
+    if (!await browse(pane, null)) return browse(pane, '');
 }
 
 function transferName(transfer) {
@@ -296,6 +304,7 @@ function drawTransfers() {
             if (transfer.bytesTotal) progress += ' (' + Math.floor(100 * transfer.bytesTransferred / transfer.bytesTotal) + '%)';
         } else if (transfer.mode === 'directory') progress += ' (' + transfer.filesCompleted + ' files)';
         if (transfer.state === 'running') progress += ' · ' + size(transfer.bytesPerSecond) + '/s';
+        if (transfer.state === 'completed' && transfer.symbolicLinksSkipped) progress += ' · ' + transfer.symbolicLinksSkipped + ' symbolic link' + (transfer.symbolicLinksSkipped === 1 ? '' : 's') + ' skipped';
         const details = document.createElement('div'); details.className = 'transfer-details'; details.textContent = progress;
         entry.append(details);
         const action = document.createElement('div'); action.className = 'transfer-state'; entry.append(action);
@@ -331,7 +340,7 @@ function updateTransfers(data) {
     drawTransfers(); controls();
     if ((wasActive || refreshFiles) && !activeTransfer && !startingTransfer) {
         refreshFiles = false;
-        browse(host, host.path || ''); browse(guest, guest.path || '');
+        refreshPane(host); refreshPane(guest);
     }
 }
 
@@ -355,11 +364,26 @@ clearTransfers.onclick = async () => {
     await refreshTransfers();
 };
 
+function confirmSkipLinks() {
+    symbolicLinkDialog.returnValue = 'cancel';
+    return new Promise(resolve => {
+        symbolicLinkDialog.addEventListener('close', () => resolve(symbolicLinkDialog.returnValue === 'skip'), { once: true });
+        symbolicLinkDialog.showModal();
+    });
+}
+
 async function begin(data, operation = 'file_transfer_start') {
     if (activeTransfer || startingTransfer || clearingHistory) return;
     startingTransfer = true; document.getElementById('transfer-error').textContent = ''; controls();
     try {
-        const response = await request(operation, data), added = response.transfers || [response];
+        let response;
+        try { response = await request(operation, data); }
+        catch (error) {
+            if (error.code !== symbolicLinksPresent) throw error;
+            if (!await confirmSkipLinks()) return;
+            response = await request(operation, Object.assign({}, data, { skipSymbolicLinks: true }));
+        }
+        const added = response.transfers || [response];
         refreshFiles = true;
         const existing = new Set(transfers.map(t => t.transferId));
         transfers = added.filter(t => !existing.has(t.transferId)).reverse().concat(transfers);
@@ -372,7 +396,7 @@ async function begin(data, operation = 'file_transfer_start') {
 function startTransfer(pane) {
     const selected = pane.entries.filter(entry => pane.selected.has(entry));
     if (!selected.length) return;
-    if (selected.length > 512) { pane.error.textContent = 'Select up to 512 files and folders at a time.'; return; }
+    if (selected.length > maxBatchItems) { pane.error.textContent = 'Select up to ' + maxBatchItems + ' files and folders at a time.'; return; }
     const direction = pane === host ? 'toGuest' : 'fromGuest';
     begin({ direction, hostPath: host.path, guestPath: guest.path,
         items: selected.map(entry => ({ name: entry.name, mode: entry.type })) }, 'file_transfer_batch');
@@ -382,17 +406,17 @@ document.getElementById('close').onclick = () => hostBridge.send('close');
 showHidden.onclick = () => {
     showHiddenFiles = !showHiddenFiles;
     showHidden.textContent = showHiddenFiles ? 'Hide hidden and dot files' : 'Show hidden and dot files';
-    browse(host, host.path || ''); browse(guest, guest.path || '');
+    refreshPane(host); refreshPane(guest);
 };
 window.onHostMessage = async message => {
     if (message.type === 'ready' && !initialized) {
-        initialized = true;
-        await refreshTransfers(); browse(host, ''); if (!activeTransfer) browse(guest, '');
+        initialized = true; maxBatchItems = message.maxBatchItems;
+        await refreshTransfers(); refreshPane(host); if (!activeTransfer) refreshPane(guest);
         setInterval(refreshTransfers, 1000);
     } else if (message.type === 'result') {
         const item = pending.get(message.requestId); if (!item) return;
         pending.delete(message.requestId);
-        if (message.error) item.reject(new Error(message.error)); else item.resolve(message.result);
+        if (message.error) item.reject(Object.assign(new Error(message.error), { code: message.errorCode })); else item.resolve(message.result);
     }
 };
 if (hostBridge.isWebView2) window.chrome.webview.addEventListener('message', event => window.onHostMessage(event.data));

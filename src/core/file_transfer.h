@@ -9,7 +9,7 @@ typedef AsbHeadlessTarget AsbFilesTarget;
 typedef AsbMacHeadlessTarget AsbFilesTarget;
 #endif
 
-#define ASB_FILE_BATCH_MAX 512u
+#include "api_operations.h"
 
 typedef struct { const char *name,*mode; } AsbFileItem;
 
@@ -21,7 +21,7 @@ typedef struct {
     const AsbFileItem *items;
     unsigned item_count;
     const char *search,*exact_name,*sort,*min_size,*max_size,*min_modified,*max_modified;
-    int hide_cleared;
+    int hide_cleared,skip_symbolic_links,remember_directory;
 } AsbFileRequest;
 
 ASB_API uint32_t asb_file_execute(const AsbFilesTarget *,const AsbFileRequest *,char **);
@@ -30,6 +30,7 @@ ASB_API void asb_file_forget(uint64_t);
 ASB_API int asb_file_pending(uint64_t);
 ASB_API const char *asb_file_error(uint32_t);
 ASB_API int asb_file_http_status(uint32_t);
+ASB_API const char *asb_file_http_error_code(uint32_t);
 ASB_API uint64_t asb_file_id_parse(const char *);
 #ifndef _WIN32
 void asb_file_set_host_user(unsigned,unsigned);

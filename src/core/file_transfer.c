@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include "api_json.h"
+#include "api_contract.h"
 #ifdef _WIN32
 #include <userenv.h>
 #else
@@ -16,17 +18,15 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-#define FILE_HISTORY_COUNT ASB_FILE_BATCH_MAX
-#define FILE_PENDING_COUNT ASB_FILE_BATCH_MAX
 #define FILE_LIST_LIMIT 512u
 #define FILE_JSON_MAX (8u*1024u*1024u)
 
 typedef struct Job {
     struct Job *next;
     AsbFilesTarget target;
-    uint64_t id,sequence,started,ended,bytes,total,files,current,current_total;
+    uint64_t id,sequence,started,ended,bytes,total,files,current,current_total,links_skipped;
     uint32_t direction,mode,error;
-    int running,queued,cancelled,total_known,cleared;
+    int running,queued,cancelled,total_known,cleared,link_policy;
     char host[ASB_FILES_PATH_MAX],guest[ASB_FILES_PATH_MAX];
 } Job;
 
@@ -47,7 +47,7 @@ typedef GUID RunId;
 typedef uint64_t RunId;
 #define FILE_VM_COUNT 32
 #endif
-static struct { uint64_t id;RunId run;unsigned retiring; } active_runs[FILE_VM_COUNT];
+static struct { uint64_t id;RunId run;unsigned retiring;char directories[2][ASB_FILES_PATH_MAX]; } active_runs[FILE_VM_COUNT];
 #ifdef _WIN32
 static SRWLOCK registry=SRWLOCK_INIT;
 static CONDITION_VARIABLE changed=CONDITION_VARIABLE_INIT;
@@ -152,6 +152,8 @@ void asb_file_activate(uint64_t id,const uint64_t *run)
         }
         if (slot<FILE_VM_COUNT) {
             if (active_runs[slot].retiring) { wait_changed();continue; }
+            if (active_runs[slot].id!=id || memcmp(&active_runs[slot].run,run,sizeof(*run)))
+                memset(active_runs[slot].directories,0,sizeof(active_runs[slot].directories));
             active_runs[slot].id=id;active_runs[slot].run=*run;
         }
         break;
@@ -159,17 +161,17 @@ void asb_file_activate(uint64_t id,const uint64_t *run)
     unlock();
 }
 
-static int target_active(const AsbFilesTarget *target)
+static unsigned active_run_slot(const AsbFilesTarget *target)
 {
-    if (stopping) return 0;
+    if (stopping) return FILE_VM_COUNT;
     for (unsigned i=0;i<FILE_VM_COUNT;++i) if (active_runs[i].id==target->id && !active_runs[i].retiring) {
 #ifdef _WIN32
-        return IsEqualGUID(&active_runs[i].run,&target->runtime);
+        return IsEqualGUID(&active_runs[i].run,&target->runtime)?i:FILE_VM_COUNT;
 #else
-        return active_runs[i].run==target->run_id;
+        return active_runs[i].run==target->run_id?i:FILE_VM_COUNT;
 #endif
     }
-    return 0;
+    return FILE_VM_COUNT;
 }
 
 static uint32_t result(ApiJsonBuffer *j,char **out)
@@ -194,16 +196,22 @@ ASB_API const char *asb_file_error(uint32_t error)
     case ASB_FILES_NOT_FOUND:return "The selected file, directory, or transfer was not found.";
     case ASB_FILES_CANCELLED:return "The transfer was cancelled.";
     case ASB_FILES_TIMEOUT:return "The file service timed out.";
+    case ASB_FILES_LIMIT:return "The file operation exceeds the shared API request size limit.";
+    case ASB_FILES_LINKS_PRESENT:return "The selected folders contain symbolic links. The transfer cannot proceed. Set skipSymbolicLinks to true only if symbolic links may be omitted, or cancel the transfer.";
     default:return "The file service connection was interrupted.";
     }
+}
+ASB_API const char *asb_file_http_error_code(uint32_t error)
+{
+    return error==ASB_FILES_LINKS_PRESENT?"symbolic_links_present":error==ASB_FILES_LIMIT?"file_request_limit":"file_transfer_failed";
 }
 ASB_API int asb_file_http_status(uint32_t error)
 {
     switch (error) {
-    case ASB_FILES_INVALID:case ASB_FILES_DATA:return 400;
+    case ASB_FILES_INVALID:case ASB_FILES_DATA:case ASB_FILES_LIMIT:return 400;
     case ASB_FILES_DENIED:return 403;
     case ASB_FILES_NOT_FOUND:return 404;
-    case ASB_FILES_NOT_READY:case ASB_FILES_BUSY:case ASB_FILES_EXISTS:case ASB_FILES_CANCELLED:return 409;
+    case ASB_FILES_NOT_READY:case ASB_FILES_BUSY:case ASB_FILES_EXISTS:case ASB_FILES_CANCELLED:case ASB_FILES_LINKS_PRESENT:return 409;
     case ASB_FILES_UNSUPPORTED:return 501;
     case ASB_FILES_TIMEOUT:return 504;
     default:return 500;
@@ -233,6 +241,8 @@ static void job_json(ApiJsonBuffer *j,const Job *job)
     api_json_text(j,numbers);
     if (job->total_known) { snprintf(numbers,sizeof(numbers),"%llu",(unsigned long long)job->total);api_json_text(j,numbers); }
     else api_json_text(j,"null");
+    snprintf(numbers,sizeof(numbers),",\"symbolicLinksSkipped\":%llu",(unsigned long long)job->links_skipped);api_json_text(j,numbers);
+    api_json_text(j,",\"errorName\":");api_json_quote(j,job->error?asb_file_http_error_code(job->error):"");
     api_json_text(j,",\"error\":");api_json_quote(j,asb_file_error(job->error));api_json_text(j,"}");
 }
 
@@ -294,10 +304,12 @@ static void cancel_job(Job *job)
 
 static void trim_history(void)
 {
-    unsigned count=0;Job **link=&jobs;
+    unsigned count=0;
+    for (Job *job=jobs;job;job=job->next) if (pending_job(job)) ++count;
+    Job **link=&jobs;
     while (*link) {
         Job *job=*link;
-        if (!pending_job(job) && ++count>FILE_HISTORY_COUNT) { *link=job->next;free(job); }
+        if (!pending_job(job) && ++count>ASB_FILE_BATCH_MAX) { *link=job->next;free(job); }
         else link=&job->next;
     }
 }
@@ -313,20 +325,18 @@ static Job *next_job(uint64_t vm)
 
 static Job *run_job(Job *job)
 {
-    uint32_t error=0;Channel channel=BAD_CHANNEL;
+    uint32_t error=0;uint64_t skipped=0;Channel channel=BAD_CHANNEL;
     int access=0;
-    if (!error) {
-        lock();int stop=job->cancelled;unlock();
-        if (stop) error=ASB_FILES_CANCELLED;
-        else channel=connect_channel(&job->target);
-        if (!error && channel==BAD_CHANNEL) error=ASB_FILES_NOT_READY;
-    }
+    lock();int stop=job->cancelled;unlock();
+    if (stop) error=ASB_FILES_CANCELLED;
+    else channel=connect_channel(&job->target);
+    if (!error && channel==BAD_CHANNEL) error=ASB_FILES_NOT_READY;
     if (!error) {
         access=host_access();if (!access) error=ASB_FILES_DENIED;
     }
     if (!error) {
         Connection context={channel,job,&job->cancelled};AsbFilesStream stream={&context,connection_read,connection_write,connection_cancelled,progress};
-        error=asb_files_transfer(&stream,job->direction,job->mode,job->host,job->guest);
+        error=asb_files_transfer(&stream,job->direction,job->mode,job->host,job->guest,job->link_policy,&skipped);
     }
     if (access) host_access_end(access);
     if (channel!=BAD_CHANNEL) close_channel(channel);
@@ -335,7 +345,7 @@ static Job *run_job(Job *job)
 #endif
     lock();
     if (error && job->cancelled) error=ASB_FILES_CANCELLED;
-    job->error=error;job->running=0;job->ended=milliseconds();
+    job->error=error;job->running=0;job->ended=milliseconds();job->links_skipped=skipped;
     if (!error) { job->total=job->bytes;job->total_known=1; }
     Job *next=next_job(job->target.id);trim_history();signal_changed();unlock();return next;
 }
@@ -353,9 +363,52 @@ static int active_vm(uint64_t vm)
     return 0;
 }
 
+static uint32_t begin_browse(const AsbFilesTarget *target,Browse *browse)
+{
+    lock();
+    if (active_run_slot(target)==FILE_VM_COUNT) { unlock();return ASB_FILES_CANCELLED; }
+    if (browse_count>=32 || (browse->guest && active_vm(target->id))) { unlock();return ASB_FILES_BUSY; }
+    browse->next=browsing;browsing=browse;++browse_count;unlock();return 0;
+}
+
+static uint32_t end_browse(Browse *browse,uint32_t error)
+{
+    lock();if (browse->cancelled) error=ASB_FILES_CANCELLED;
+    Browse **link=&browsing;while (*link!=browse) link=&(*link)->next;
+    *link=browse->next;--browse_count;signal_changed();unlock();return error;
+}
+
 static void free_jobs(Job *job)
 {
     while (job) { Job *next=job->next;free(job);job=next; }
+}
+
+static int scan_cancelled(void *context) { return operation_cancelled(context); }
+
+static uint32_t check_job_links(const AsbFilesTarget *target,Job *first)
+{
+    int guest=first->direction==ASB_FILES_RECEIVE;
+    Browse browse={NULL,target->id,guest,0};
+    uint32_t error=begin_browse(target,&browse);
+    if (error==ASB_FILES_BUSY && guest) return 0;
+    if (error) return error;
+    if (guest) {
+        for (Job *job=first;job && !error;job=job->next) if (job->link_policy==ASB_FILES_LINKS_REJECT) {
+            Channel channel=connect_channel(target);
+            if (channel==BAD_CHANNEL) error=ASB_FILES_NOT_READY;
+            else {
+                Connection context={channel,NULL,&browse.cancelled};AsbFilesStream stream={&context,connection_read,connection_write,connection_cancelled,NULL};
+                int unsupported=0;error=asb_files_remote_check_links(&stream,job->guest,&unsupported);close_channel(channel);
+                if (unsupported) { error=0;break; }
+            }
+        }
+    } else {
+        int access=host_access();error=access?0:ASB_FILES_DENIED;
+        for (Job *job=first;job && !error;job=job->next)
+            if (job->link_policy==ASB_FILES_LINKS_REJECT) error=asb_files_check_links(job->host,scan_cancelled,&browse.cancelled);
+        if (access) host_access_end(access);
+    }
+    return end_browse(&browse,error);
 }
 
 static uint32_t start_jobs(const AsbFilesTarget *target,const AsbFileRequest *request,char **out)
@@ -374,6 +427,7 @@ static uint32_t start_jobs(const AsbFilesTarget *target,const AsbFileRequest *re
 #else
     int host_windows=0,guest_windows=!strcasecmp(target->os_type,"Windows");
 #endif
+    int check_links=0;
     unsigned count=batch?request->item_count:1;Job *first=NULL,**tail=&first;
     for (unsigned i=0;i<count;++i) {
         const char *mode=batch?request->items[i].mode:request->mode;
@@ -381,6 +435,9 @@ static uint32_t start_jobs(const AsbFilesTarget *target,const AsbFileRequest *re
         if (!m) { free_jobs(first);return ASB_FILES_INVALID; }
         Job *job=calloc(1,sizeof(*job));if (!job) { free_jobs(first);return ASB_FILES_MEMORY; }
         *tail=job;tail=&job->next;job->target=*target;job->direction=d;job->mode=m;job->id=asb_vm_id_new();
+        job->link_policy=m!=ASB_FILES_DIRECTORY?ASB_FILES_LINKS_UNSUPPORTED:
+            request->skip_symbolic_links?ASB_FILES_LINKS_SKIP:ASB_FILES_LINKS_REJECT;
+        if (job->link_policy==ASB_FILES_LINKS_REJECT) check_links=1;
         if (!job->id) { free_jobs(first);return ASB_FILES_MEMORY; }
         if (batch) {
             const char *name=request->items[i].name;
@@ -391,12 +448,13 @@ static uint32_t start_jobs(const AsbFilesTarget *target,const AsbFileRequest *re
             memcpy(job->host,path,strlen(path)+1);memcpy(job->guest,request->guest_path,strlen(request->guest_path)+1);
         }
     }
+    if (check_links && (e=check_job_links(target,first))!=0) { free_jobs(first);return e; }
     lock();
-    if (!target_active(target)) { unlock();free_jobs(first);return ASB_FILES_CANCELLED; }
+    if (active_run_slot(target)==FILE_VM_COUNT) { unlock();free_jobs(first);return ASB_FILES_CANCELLED; }
     for (Browse *b=browsing;b;b=b->next) if (b->guest && b->id==target->id) { unlock();free_jobs(first);return ASB_FILES_BUSY; }
     unsigned pending=0;int active=0;
     for (Job *job=jobs;job;job=job->next) if (pending_job(job)) { ++pending;if (job->target.id==target->id) active=1; }
-    if (count>FILE_PENDING_COUNT-pending) { unlock();free_jobs(first);return ASB_FILES_BUSY; }
+    if (count>ASB_FILE_BATCH_MAX-pending) { unlock();free_jobs(first);return ASB_FILES_BUSY; }
     ApiJsonBuffer j={.limit=FILE_JSON_MAX};if (batch) api_json_text(&j,"{\"transfers\":[");
     for (Job *job=first;job;job=job->next) {
         job->sequence=++sequence;job->queued=1;
@@ -467,6 +525,7 @@ static int listing_entry(void *context,const char *name,const AsbFilesInfo *info
     if (!name_matches(name,list->search,0,1)) return 0;
     if (list->size_filter && (info->type!=ASB_FILES_FILE || info->size<list->min_size || info->size>list->max_size)) return 0;
     if (list->date_filter && (info->modified_ms==ASB_FILES_MODIFIED_UNKNOWN || info->modified_ms<list->min_modified || info->modified_ms>list->max_modified)) return 0;
+    if (list->seen==UINT_MAX) return ASB_FILES_MEMORY;
     if (!list->sort) {
         if (list->seen++<list->offset || list->returned>=list->limit) return 0;
         return emit_entry(list,name,info);
@@ -537,26 +596,27 @@ static uint32_t list_files(const AsbFilesTarget *target,const AsbFileRequest *re
     list.windows=guest && !strcasecmp(target->os_type,"Windows");
 #endif
     if (list.limit>FILE_LIST_LIMIT || list.offset>10000000u) return ASB_FILES_INVALID;
-    char path[ASB_FILES_PATH_MAX];uint32_t error=0;
+    char path[ASB_FILES_PATH_MAX],remembered[ASB_FILES_PATH_MAX];uint32_t error=0;
     const char *input=request->path?request->path:"";
     if (strlen(input)>=ASB_FILES_PATH_MAX) return ASB_FILES_INVALID;
     Browse browse={NULL,target->id,guest,0};list.browse=&browse;
-    lock();
-    if (!target_active(target)) { unlock();return ASB_FILES_CANCELLED; }
-    if (browse_count>=32 || (guest && active_vm(target->id))) { unlock();return ASB_FILES_BUSY; }
-    browse.next=browsing;browsing=&browse;++browse_count;
-    unlock();
+    error=begin_browse(target,&browse);if (error) return error;
+    if (request->remember_directory && !request->path) {
+        lock();unsigned slot=active_run_slot(target);
+        if (slot<FILE_VM_COUNT) { memcpy(remembered,active_runs[slot].directories[guest],sizeof(remembered));input=remembered; }
+        unlock();
+    }
     if (operation_cancelled(&browse.cancelled)) error=ASB_FILES_CANCELLED;
     else if (guest) {
         Channel channel=connect_channel(target);
         if (channel==BAD_CHANNEL) error=ASB_FILES_NOT_READY;
         else {
             Connection context={channel,NULL,&browse.cancelled};AsbFilesStream stream={&context,connection_read,connection_write,connection_cancelled,NULL};
-            error=asb_files_remote_list(&stream,input,path,listing_entry,&list,1,&list.metadata);close_channel(channel);
+            error=asb_files_remote_list(&stream,input,path,sizeof(path),listing_entry,&list,1,&list.metadata);close_channel(channel);
             if (!connection_cancelled(&context) && !list.metadata && (error==ASB_FILES_INVALID || error==ASB_FILES_UNSUPPORTED)) {
                 channel=connect_channel(target);
                 if (channel==BAD_CHANNEL) error=ASB_FILES_NOT_READY;
-                else { context.channel=channel;error=asb_files_remote_list(&stream,input,path,listing_entry,&list,0,&list.metadata);close_channel(channel); }
+                else { context.channel=channel;error=asb_files_remote_list(&stream,input,path,sizeof(path),listing_entry,&list,0,&list.metadata);close_channel(channel); }
             }
         }
     } else {
@@ -586,9 +646,12 @@ static uint32_t list_files(const AsbFilesTarget *target,const AsbFileRequest *re
         else api_json_text(&j,"null");api_json_text(&j,list.metadata?",\"modifiedAvailable\":true}":",\"modifiedAvailable\":false}");
     }
     listing_free(&list);
-    lock();if (browse.cancelled) error=ASB_FILES_CANCELLED;
-    Browse **link=&browsing;while (*link!=&browse) link=&(*link)->next;
-    *link=browse.next;--browse_count;signal_changed();unlock();
+    if (!error && !j.failed && request->remember_directory) {
+        lock();unsigned slot=active_run_slot(target);
+        if (!browse.cancelled && slot<FILE_VM_COUNT) memcpy(active_runs[slot].directories[guest],path,strlen(path)+1);
+        unlock();
+    }
+    error=end_browse(&browse,error);
     if (error) { free(j.bytes);return error; }
     return result(&j,out);
 }
@@ -631,7 +694,9 @@ ASB_API void asb_file_forget(uint64_t id)
         if (!pending) break;
         wait_changed();
     }
-    if (slot<FILE_VM_COUNT && !--active_runs[slot].retiring) active_runs[slot].id=0;
+    if (slot<FILE_VM_COUNT && !--active_runs[slot].retiring) {
+        active_runs[slot].id=0;memset(active_runs[slot].directories,0,sizeof(active_runs[slot].directories));
+    }
     trim_history();signal_changed();
 #ifdef _WIN32
     if (!id && host_token) { CloseHandle(host_token);host_token=NULL; }
@@ -649,6 +714,12 @@ static char *json_string(const ApiJson *json,int object,const wchar_t *name)
 }
 ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *target,const wchar_t *operation,const wchar_t *body,uint64_t id,char **out)
 {
+    *out=NULL;
+    if (body) {
+        size_t length=wcslen(body);if (length>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
+        char *utf8=api_json_narrow(body,length);if (!utf8) return ASB_FILES_INVALID;
+        size_t bytes=strlen(utf8);free(utf8);if (bytes>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
+    }
     ApiJsonToken local_tokens[128],*tokens=local_tokens;ApiJson json;char *op=api_json_narrow(operation,wcslen(operation));
     int batch=!wcscmp(operation,L"file_transfer_batch"),capacity=batch?(int)(ASB_FILE_BATCH_MAX*5+128):(int)(sizeof(local_tokens)/sizeof(*local_tokens));
     if (!op || strlen(op)>=64) { free(op);return ASB_FILES_INVALID; }
@@ -660,13 +731,15 @@ ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *target,const wchar_
         json_string(&json,0,L"hostPath"),json_string(&json,0,L"guestPath"),json_string(&json,0,L"transferId"),
         json_string(&json,0,L"search"),json_string(&json,0,L"exactName"),json_string(&json,0,L"sort"),json_string(&json,0,L"minSize"),
         json_string(&json,0,L"maxSize"),json_string(&json,0,L"minModified"),json_string(&json,0,L"maxModified")};
-    int offset=0,limit=0,hide_hidden=0,hide_cleared=0,field=api_json_field(&json,0,L"offset");uint32_t error=0;
+    int offset=0,limit=0,hide_hidden=0,hide_cleared=0,skip_symbolic_links=0,remember_directory=0,field=api_json_field(&json,0,L"offset");uint32_t error=0;
     const wchar_t *keys[]={L"side",L"path",L"direction",L"mode",L"hostPath",L"guestPath",L"transferId",L"search",L"exactName",L"sort",L"minSize",L"maxSize",L"minModified",L"maxModified"};
     for (unsigned i=0;i<sizeof(keys)/sizeof(*keys);++i) if (api_json_field(&json,0,keys[i])!=-1 && !values[i]) error=ASB_FILES_INVALID;
     if (field!=-1 && (!api_json_int(&json,field,&offset) || offset<0)) error=ASB_FILES_INVALID;
     field=api_json_field(&json,0,L"limit");if (field!=-1 && (!api_json_int(&json,field,&limit) || limit<1)) error=ASB_FILES_INVALID;
     field=api_json_field(&json,0,L"hideHidden");if (field!=-1 && !api_json_bool(&json,field,&hide_hidden)) error=ASB_FILES_INVALID;
     field=api_json_field(&json,0,L"hideCleared");if (field!=-1 && !api_json_bool(&json,field,&hide_cleared)) error=ASB_FILES_INVALID;
+    field=api_json_field(&json,0,L"skipSymbolicLinks");if (field!=-1 && !api_json_bool(&json,field,&skip_symbolic_links)) error=ASB_FILES_INVALID;
+    field=api_json_field(&json,0,L"rememberDirectory");if (field!=-1 && (!api_json_bool(&json,field,&remember_directory) || wcscmp(operation,L"file_list"))) error=ASB_FILES_INVALID;
     AsbFileItem *items=NULL;unsigned count=0;
     if (batch && !error) {
         int array=api_json_field(&json,0,L"items");
@@ -679,7 +752,7 @@ ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *target,const wchar_
         }
     }
     AsbFileRequest request={op,values[0],values[1],values[2],values[3],values[4],values[5],id?id:asb_file_id_parse(values[6]),(unsigned)offset,(unsigned)limit,hide_hidden,items,count,
-        values[7],values[8],values[9],values[10],values[11],values[12],values[13],hide_cleared};
+        values[7],values[8],values[9],values[10],values[11],values[12],values[13],hide_cleared,skip_symbolic_links,remember_directory};
     if (!error) error=asb_file_execute(target,&request,out);
     for (unsigned i=0;i<count;++i) { free((void *)items[i].name);free((void *)items[i].mode); }
     free(items);if (batch) free(tokens);
@@ -689,6 +762,7 @@ ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *target,const wchar_
 #ifndef _WIN32
 uint32_t asb_file_execute_utf8(const AsbFilesTarget *target,const char *operation,const char *body,uint64_t id,char **out)
 {
+    *out=NULL;if (body && strlen(body)>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
     wchar_t *op=api_json_wide(operation),*json=api_json_wide(body && *body?body:"{}");
     uint32_t error=op && json?asb_file_execute_json(target,op,json,id,out):ASB_FILES_INVALID;
     free(op);free(json);return error;

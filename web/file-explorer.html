@@ -46,6 +46,8 @@
 .transfer-state { display:flex; align-items:center; gap:4px; justify-content:space-between; }
 .transfer-state button { flex-shrink:0; }
 .file-actions { margin-top:4px; align-items:center; }
+#symbolic-link-dialog { color:var(--text); margin:auto; }
+#symbolic-link-dialog::backdrop { background:rgba(0,0,0,.6); }
 </style>
 </head>
 <body spellcheck="false" autocorrect="off" autocapitalize="off">
@@ -69,6 +71,11 @@
     </section>
 </div>
 <div class="modal-buttons file-actions"><button id="show-hidden">Show hidden and dot files</button><button id="close">Close</button></div>
+<dialog class="modal" id="symbolic-link-dialog" aria-labelledby="symbolic-link-title" aria-describedby="symbolic-link-message">
+    <h3 id="symbolic-link-title">Symbolic links detected</h3>
+    <p id="symbolic-link-message">The selected folders contain symbolic links. Skip them and copy the remaining files and folders, or cancel the transfer. Symbolic links will not be followed or copied.</p>
+    <form method="dialog" class="modal-buttons"><button value="cancel" autofocus>Cancel transfer</button><button class="primary" value="skip">Skip symbolic links</button></form>
+</dialog>
 <div id="file-filter-menu" class="template-dropdown-list file-filter-menu" hidden>
     <div class="form-grid"><label for="file-sort">Sort</label><select id="file-sort"></select><label id="file-min-label" for="file-min">Minimum</label><input id="file-min" type="number" min="0" step="any"><label id="file-max-label" for="file-max">Maximum</label><input id="file-max" type="number" min="0" step="any"></div>
     <span class="field-warn" id="filter-error" role="status"></span>

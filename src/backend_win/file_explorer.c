@@ -1,6 +1,7 @@
 #include "file_explorer.h"
 #include "webview2_bridge.h"
 #include "resource.h"
+#include "api_contract.h"
 #include <dwmapi.h>
 #include <shlwapi.h>
 #include <stdio.h>
@@ -42,7 +43,7 @@ static wchar_t *response(int id,uint32_t error,const char *body)
     wchar_t *json=calloc(capacity,sizeof(*json)),*value=count?calloc((size_t)count,sizeof(*value)):NULL;
     if (!json) { free(value);return NULL; }
     if (count && (!value || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,body,-1,value,count))) error=ASB_FILES_DATA;
-    swprintf_s(json,capacity,L"{\"type\":\"result\",\"requestId\":%d,\"error\":\"%hs\",\"result\":%ls}",id,asb_file_error(error),error||!value?L"{}":value);
+    swprintf_s(json,capacity,L"{\"type\":\"result\",\"requestId\":%d,\"errorCode\":%u,\"error\":\"%hs\",\"result\":%ls}",id,error,asb_file_error(error),error||!value?L"{}":value);
     free(value);return json;
 }
 static DWORD WINAPI worker(LPVOID context)
@@ -71,12 +72,10 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
     if (FAILED(args->lpVtbl->get_WebMessageAsJson(args,&json)) || !json) return S_OK;
     wchar_t op[64];int id;
     if (!json_get_string(json,L"action",op,ARRAYSIZE(op))) goto done;
-    if (!wcscmp(op,L"uiReady")) { post(s,L"{\"type\":\"ready\"}");goto done; }
+    if (!wcscmp(op,L"uiReady")) { wchar_t ready[96];swprintf_s(ready,ARRAYSIZE(ready),L"{\"type\":\"ready\",\"maxBatchItems\":%u}",ASB_FILE_BATCH_MAX);post(s,ready);goto done; }
     if (!wcscmp(op,L"close")) { PostMessageW(s->window,WM_CLOSE,0,0);goto done; }
     if (!json_get_int(json,L"requestId",&id) || id<1) goto done;
-    if (wcslen(json)>(!wcscmp(op,L"file_transfer_batch")?1048576u:65535u)) {
-        wchar_t *reply=response(id,ASB_FILES_INVALID,NULL);if (reply) post(s,reply);free(reply);goto done;
-    }
+    if (wcslen(json)>ASB_API_BODY_MAX) { wchar_t *reply=response(id,ASB_FILES_LIMIT,NULL);if (reply) post(s,reply);free(reply);goto done; }
     if (wcscmp(op,L"file_list") && wcscmp(op,L"file_transfer_start") && wcscmp(op,L"file_transfer_batch") && wcscmp(op,L"file_transfer_list") &&
         wcscmp(op,L"file_transfer_status") && wcscmp(op,L"file_transfer_cancel") && wcscmp(op,L"file_transfer_clear")) goto done;
     AcquireSRWLockExclusive(&s->lock);
