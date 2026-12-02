@@ -212,23 +212,31 @@
                     <span class="host-info" id="edit-host-cpu"></span>
                 </div>
 
-                <label for="edit-hdd-size">Disk Size:</label>
+                <label for="edit-hdd-size">Boot Disk Size:</label>
                 <div class="form-row">
                     <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn"> GB
                 </div>
 
                 <label for="data-slot" class="win-only">Additional Disks</label>
                 <div class="win-only">
-                    <select id="data-slot" onchange="updateDataDiskControls()"></select>
-                    <select id="data-action" aria-label="Disk action" onchange="updateDataDiskControls()">
-                        <option value="">Keep current setting</option>
-                        <option value="attach">Attach existing VHDX</option>
-                        <option value="create">Create blank VHDX</option>
-                        <option value="detach">Detach disk</option>
-                    </select>
-                    <input id="data-path" aria-label="Existing VHDX path" placeholder="Full path to .vhdx" maxlength="259" hidden>
-                    <input id="data-size" aria-label="Blank disk size in GB" placeholder="GB" type="number" min="1" max="65536" hidden>
-                    <small>Snapshots cover the boot disk only. Deleting the VM removes disks in its folder.</small>
+                    <div class="form-row">
+                        <select id="data-slot" onchange="setDataDiskAction('')"></select>
+                        <button type="button" id="data-attach" onclick="setDataDiskAction('attach')">Attach Existing</button>
+                        <button type="button" id="data-create" onclick="setDataDiskAction('create')">Create Blank</button>
+                        <button type="button" id="data-detach" onclick="setDataDiskAction('detach')" hidden>Detach</button>
+                    </div>
+                    <div class="form-row data-disk-detail" id="data-attach-fields" hidden>
+                        <input id="data-path" aria-label="Existing VHDX path" placeholder="Full path to .vhdx" maxlength="259">
+                        <button type="button" onclick="browseDataDisk()">Browse…</button>
+                    </div>
+                    <div class="form-row data-disk-detail" id="data-create-fields" hidden>
+                        <input id="data-size" aria-label="Blank disk size in GB" class="input-sm" type="number" min="1" max="65536"> GB
+                    </div>
+                    <div class="form-row data-disk-detail" id="data-pending" hidden>
+                        <span id="data-pending-label"></span>
+                        <button type="button" onclick="setDataDiskAction('')">Undo</button>
+                    </div>
+                    <small class="data-disk-note">Snapshots apply only to the boot disk.</small>
                 </div>
 
                 <label for="edit-gpu-mode" class="win-only">GPU:</label>

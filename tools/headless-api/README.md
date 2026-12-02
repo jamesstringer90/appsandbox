@@ -16,7 +16,7 @@ for vm in c.list():
 
 ## Additional VHDXs on Windows
 
-After installation, shut down the VM and open **Edit → Additional Disks**. Pick an empty slot to attach an existing local VHDX or create a blank, dynamically expanding disk. Save and start the VM. Use Disk Management in Windows or `lsblk` in Ubuntu to identify the new disk. New disks need a partition and filesystem before they can store files.
+After installation, shut down the VM and open **Edit → Additional Disks**. Pick an empty slot and choose **Attach Existing** or **Create Blank**. Use **Browse** to select an existing local VHDX, or enter a capacity to create a blank, dynamically expanding disk. Save and start the VM. Use Disk Management in Windows or `lsblk` in Ubuntu to identify the new disk. New disks need a partition and filesystem before they can store files.
 
 The same operations are available through `vm_edit`. For example:
 

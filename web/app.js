@@ -158,6 +158,13 @@ window.onHostMessage = function(msg) {
         case 'hostInfo':      updateHostInfo(msg); break;
         case 'browseResult':  onBrowseResult(msg.path); break;
         case 'diskDirectoryBrowseResult': onDiskDirectoryBrowseResult(msg.path); break;
+        case 'dataDiskBrowseResult':
+            if (editVmState?.dataDiskAction === 'attach' && editVmState.dataDiskBrowseId === msg.requestId) {
+                editVmState.dataDiskBrowseId = null;
+                document.getElementById('data-path').value = msg.path;
+                updateEditVmModal();
+            }
+            break;
         case 'diskSpace':     onDiskSpace(msg); break;
         case 'vmEditResult':
             if (pendingVmEdit && pendingVmEdit.requestId === msg.requestId) {
@@ -1295,29 +1302,45 @@ function openEditVmModal(idx) {
             option.dataset.path = disk.path;
             slots.add(option);
         });
-        document.getElementById('data-action').value = '';
-        document.getElementById('data-path').value = '';
-        document.getElementById('data-size').value = '';
-        updateDataDiskControls();
     }
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
     onNetModeChange('edit-');
-    updateEditVmModal();
+    if (hostBridge.isMac) updateEditVmModal();
+    else setDataDiskAction('');
     document.getElementById('edit-vm-overlay').classList.add('active');
     document.getElementById('edit-ram-size').focus();
 }
 
-function updateDataDiskControls() {
+function setDataDiskAction(action) {
+    if (!editVmState) return;
+    editVmState.dataDiskAction = action;
+    editVmState.dataDiskBrowseId = null;
     var slot = document.getElementById('data-slot');
-    var action = document.getElementById('data-action');
     var attached = !!slot.selectedOptions[0]?.dataset.path;
-    for (var option of action.options)
-        option.disabled = option.value === 'detach' ? !attached : !!option.value && attached;
-    if (action.selectedOptions[0].disabled) action.value = '';
-    document.getElementById('data-path').hidden = action.value !== 'attach';
-    document.getElementById('data-size').hidden = action.value !== 'create';
+    document.getElementById('data-attach').hidden = attached || !!action;
+    document.getElementById('data-create').hidden = attached || !!action;
+    document.getElementById('data-detach').hidden = !attached || !!action;
+    document.getElementById('data-attach-fields').hidden = action !== 'attach';
+    document.getElementById('data-create-fields').hidden = action !== 'create';
+    document.getElementById('data-path').value = '';
+    document.getElementById('data-size').value = '';
+    document.getElementById('data-pending').hidden = !action;
+    document.getElementById('data-pending-label').textContent = {
+        attach: 'Attach existing VHDX on save',
+        create: 'Create blank VHDX on save',
+        detach: 'Detach VHDX on save'
+    }[action] || '';
+    updateEditVmModal();
+    if (action === 'attach') document.getElementById('data-path').focus();
+    if (action === 'create') document.getElementById('data-size').focus();
+}
+
+function browseDataDisk() {
+    if (editVmState?.dataDiskAction !== 'attach') return;
+    editVmState.dataDiskBrowseId = ++vmEditRequestId;
+    sendCmd('browseDataDisk', { requestId: editVmState.dataDiskBrowseId });
 }
 
 function closeEditVmModal() {
@@ -1402,10 +1425,16 @@ function updateEditVmModal() {
             editVmState.initial.gpuId = vm.gpuId;
         }
     }
+    if (!hostBridge.isMac) {
+        var slot = document.getElementById('data-slot');
+        var diskPath = vm.dataDisks[slot.selectedIndex]?.path;
+        if (diskPath !== slot.selectedOptions[0]?.dataset.path) conflict = true;
+    }
     var disabled = !canEditVm(vm);
-    document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
+    document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select, #edit-vm-overlay .win-only button').forEach(function(el) {
         el.disabled = !!disabled;
     });
+    if (!hostBridge.isMac) document.getElementById('data-slot').disabled = disabled || !!editVmState.dataDiskAction;
     var diskError = vm.hasSnapshots ? 'Disk growth requires a VM without snapshots or branches.' : vm.diskResizeAgentError;
     disk.disabled = disabled || !!diskError;
     disk.parentElement.title = diskError || '';
@@ -1417,7 +1446,7 @@ function updateEditVmModal() {
 }
 
 function submitVmEdit(vmId, edit) {
-    if (edit.field !== 'hddGb') {
+    if (edit.field !== 'hddGb' && edit.field !== 'dataDisk') {
         sendCmd('editVm', Object.assign({ vmId: vmId }, edit));
         return;
     }
@@ -1437,8 +1466,9 @@ async function saveEditVm() {
     var vm = vms[vmIndexById(draft.id)];
     var values = editVmValues();
     var edits = [];
-    var action = document.getElementById('data-action').value;
-    if (!hostBridge.isMac && action) {
+    var action = draft.dataDiskAction;
+    var dataDiskEdit;
+    if (action) {
         var slot = Number(document.getElementById('data-slot').value);
         var path = document.getElementById('data-path').value.trim();
         var size = document.getElementById('data-size').valueAsNumber;
@@ -1447,8 +1477,8 @@ async function saveEditVm() {
             showModal('Additional Disks', 'Enter a VHDX path or a disk size from 1 to 65536 GB.', 'OK');
             return;
         }
-        edits.push({ field: 'dataDisk', slot: slot, value: action === 'attach' ? path : '',
-                     createGb: action === 'create' ? size : 0 });
+        dataDiskEdit = { field: 'dataDisk', slot: slot, value: action === 'attach' ? path : '',
+                         createGb: action === 'create' ? size : 0 };
     }
     var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
     if (values.ramMb !== draft.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
@@ -1488,6 +1518,14 @@ async function saveEditVm() {
         if (result === false) {
             document.getElementById('edit-hdd-size').value = draft.initial.hddGb;
             updateEditVmModal();
+            return;
+        }
+    }
+    if (dataDiskEdit) {
+        var diskResult = await submitVmEdit(draft.id, dataDiskEdit);
+        if (editVmState !== draft) return;
+        if (typeof diskResult === 'string') {
+            showModal('Additional Disks', diskResult, 'OK');
             return;
         }
     }

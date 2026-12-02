@@ -1416,23 +1416,30 @@ static void handle_webview2_message(const wchar_t *json)
             }
             CoTaskMemFree(selection);
         }
-    } else if (wcscmp(action, L"browseImage") == 0) {
+    } else if (wcscmp(action, L"browseImage") == 0 ||
+               wcscmp(action, L"browseDataDisk") == 0) {
+        BOOL data_disk = wcscmp(action, L"browseDataDisk") == 0;
+        int request_id = 0;
+        if (data_disk && !api_json_get_int(json, L"requestId", &request_id)) return;
         OPENFILENAMEW ofn;
         wchar_t file[MAX_PATH] = { 0 };
         ZeroMemory(&ofn, sizeof(ofn));
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+        ofn.lpstrFilter = data_disk ? L"VHDX Files (*.vhdx)\0*.vhdx\0" :
+                                     L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+        if (data_disk) ofn.lpstrTitle = L"Choose an existing VHDX";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
         if (GetOpenFileNameW(&ofn)) {
             wchar_t json_buf[2048];
             JsonBuilder jb;
-            asb_set_last_iso_path(file);
+            if (!data_disk) asb_set_last_iso_path(file);
             jb_init(&jb, json_buf, 2048);
             jb_object_begin(&jb);
-            jb_string(&jb, L"type", L"browseResult");
+            jb_string(&jb, L"type", data_disk ? L"dataDiskBrowseResult" : L"browseResult");
+            if (data_disk) jb_int(&jb, L"requestId", request_id);
             jb_string(&jb, L"path", file);
             jb_object_end(&jb);
             webview2_post(json_buf);
