@@ -3,8 +3,9 @@ Corresponding source: ../source-mirror/ (run fetch-sources.sh) and the asb-qemu 
 Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 
 QEMU emulator version 11.1.3
-  GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/517929c08937cdfa8ea6834027b0b9ce6c68921f
+  GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/957b14e47f3e30484fb2fbfcfc93a0bbc4fc4adb
   branch: asb-ivshmem-11.1.3; upstream: v11.1.3; four ivshmem changes retained
+vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     2.90.1   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  1.0   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)
 pcre2    10.49  BSD        notice only (LICENSES/pcre2-LICENCE.txt)

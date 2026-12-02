@@ -150,9 +150,9 @@
 
     NSString *qemu = [self qemuBinary];
     if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
-    NSString *worker = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"appsandbox-vhost-net"];
+    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"vmnet-io"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:worker]) {
-        done([self err:@"Bundled appsandbox-vhost-net worker not found or not executable"]); return;
+        done([self err:@"Bundled vmnet-io worker not found or not executable"]); return;
     }
     if (self.storageController != QemuStorageNvme && self.storageController != QemuStorageVirtioScsi) {
         done([self err:@"Unsupported Windows storage controller"]); return;
@@ -254,7 +254,7 @@
             @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
                         [diskPath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
             @"-netdev", @"vhost-user,id=net0,chardev=netctrl,queues=1,vhostforce=on",
-            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@,ioeventfd=off", self.macAddress],
+            @"-device", [NSString stringWithFormat:@"virtio-net-pci,netdev=net0,romfile=,mac=%@,ioeventfd=off,ctrl_guest_offloads=off", self.macAddress],
             @"-chardev", @"socket,id=netctrl,fd=0,server=off",
             @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb],
             @"-display", @"none",

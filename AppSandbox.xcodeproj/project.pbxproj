@@ -111,11 +111,6 @@
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
 		/* Framework target — Headers (public) */
 		6012000000000000000000BB /* asb_types.h in Headers */ = {isa = PBXBuildFile; fileRef = 1018000000000000000000AA /* asb_types.h */; settings = {ATTRIBUTES = (Public, ); }; };
-		2050000000000000000000FF /* vhost-user-vmnet.m in Sources */ = {isa = PBXBuildFile; fileRef = 1050000000000000000000FF /* vhost-user-vmnet.m */; };
-		2051000000000000000000FF /* libvhost-user.c in Sources */ = {isa = PBXBuildFile; fileRef = 1051000000000000000000FF /* libvhost-user.c */; };
-		4050000000000000000000FF /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3006000000000000000000AA /* Foundation.framework */; };
-		4051000000000000000000FF /* vmnet.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A5B100000000000000000005 /* vmnet.framework */; };
-		6050000000000000000000FF /* appsandbox-vhost-net in Embed Resources */ = {isa = PBXBuildFile; fileRef = C050000000000000000000FF /* appsandbox-vhost-net */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -147,13 +142,6 @@
 			remoteGlobalIDString = 8040000000000000000000EE;
 			remoteInfo = "appsandbox-clipboard";
 		};
-		D050000000000000000000FF /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = B001000000000000000000AA /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = 8050000000000000000000FF;
-			remoteInfo = "appsandbox-vhost-net";
-		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -168,16 +156,15 @@
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		A022000000000000000000CC /* Embed Host Helpers */ = {
+		A022000000000000000000CC /* Embed iso-patch-mac */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
 			dstPath = "";
 			dstSubfolderSpec = 7;
 			files = (
 				6020000000000000000000CC /* iso-patch-mac in Embed Resources */,
-				6050000000000000000000FF /* appsandbox-vhost-net in Embed Resources */,
 			);
-			name = "Embed Host Helpers";
+			name = "Embed iso-patch-mac";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A032000000000000000000DD /* Embed agent_mac */ = {
@@ -316,9 +303,6 @@
 		5004000000000000000000AA /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C001000000000000000000AA /* AppSandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppSandbox.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C002000000000000000000BB /* AppSandboxCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AppSandboxCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
-		1050000000000000000000FF /* vhost-user-vmnet.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = "vhost-user-vmnet.m"; path = "contrib/vhost-user-net/vhost-user-vmnet.m"; sourceTree = "<group>"; };
-		1051000000000000000000FF /* libvhost-user.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = "libvhost-user.c"; path = "subprojects/libvhost-user/libvhost-user.c"; sourceTree = "<group>"; };
-		C050000000000000000000FF /* appsandbox-vhost-net */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "appsandbox-vhost-net"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -381,15 +365,6 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		A051000000000000000000FF /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				4050000000000000000000FF /* Foundation.framework in Frameworks */,
-				4051000000000000000000FF /* vmnet.framework in Frameworks */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -413,7 +388,6 @@
                 A5F110000000000000000013,
 
 				7020000000000000000000CC /* iso-patch-mac */,
-				7050000000000000000000FF /* appsandbox-vhost-net */,
 				7030000000000000000000DD /* agent_mac */,
 			);
 			name = tools;
@@ -602,20 +576,9 @@
 				C020000000000000000000CC /* iso-patch-mac */,
 				C030000000000000000000DD /* appsandbox-agent */,
 				C040000000000000000000EE /* appsandbox-clipboard */,
-				C050000000000000000000FF /* appsandbox-vhost-net */,
 			);
 			name = Products;
 			sourceTree = "<group>";
-		};
-		7050000000000000000000FF /* appsandbox-vhost-net */ = {
-			isa = PBXGroup;
-			children = (
-				1050000000000000000000FF /* vhost-user-vmnet.m */,
-				1051000000000000000000FF /* libvhost-user.c */,
-			);
-			name = "appsandbox-vhost-net";
-			path = "vendor/qemu-ivshmem/source-mirror/vhost-net";
-			sourceTree = SOURCE_ROOT;
 		};
 /* End PBXGroup section */
 
@@ -641,7 +604,7 @@
 				A002000000000000000000AA /* Frameworks */,
 				A003000000000000000000AA /* Resources */,
 				A004000000000000000000BB /* Embed Frameworks */,
-				A022000000000000000000CC /* Embed Host Helpers */,
+				A022000000000000000000CC /* Embed iso-patch-mac */,
 				A032000000000000000000DD /* Embed agent_mac */,
 				A014000000000000000000CC /* Embed QEMU */,
 				A008000000000000000000AA /* Stamp version */,
@@ -653,7 +616,6 @@
 				E020000000000000000000CC /* PBXTargetDependency */,
 				E030000000000000000000DD /* PBXTargetDependency */,
 				E040000000000000000000EE /* PBXTargetDependency */,
-				E050000000000000000000FF /* PBXTargetDependency */,
 			);
 			name = AppSandbox;
 			productName = AppSandbox;
@@ -727,22 +689,6 @@
 			productReference = C002000000000000000000BB /* AppSandboxCore.framework */;
 			productType = "com.apple.product-type.framework";
 		};
-		8050000000000000000000FF /* appsandbox-vhost-net */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = 8052000000000000000000FF /* Build configuration list for PBXNativeTarget "appsandbox-vhost-net" */;
-			buildPhases = (
-				A050000000000000000000FF /* Sources */,
-				A051000000000000000000FF /* Frameworks */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-			);
-			name = "appsandbox-vhost-net";
-			productName = "appsandbox-vhost-net";
-			productReference = C050000000000000000000FF /* appsandbox-vhost-net */;
-			productType = "com.apple.product-type.tool";
-		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -767,9 +713,6 @@
 					8040000000000000000000EE = {
 						CreatedOnToolsVersion = 15.0;
 					};
-					8050000000000000000000FF = {
-						CreatedOnToolsVersion = 15.0;
-					};
 				};
 			};
 			buildConfigurationList = 8001000000000000000000AA /* Build configuration list for PBXProject "AppSandbox" */;
@@ -790,7 +733,6 @@
 				8020000000000000000000CC /* iso-patch-mac */,
 				8030000000000000000000DD /* appsandbox-agent */,
 				8040000000000000000000EE /* appsandbox-clipboard */,
-				8050000000000000000000FF /* appsandbox-vhost-net */,
 			);
 		};
 /* End PBXProject section */
@@ -990,15 +932,6 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		A050000000000000000000FF /* Sources */ = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				2050000000000000000000FF /* vhost-user-vmnet.m in Sources */,
-				2051000000000000000000FF /* libvhost-user.c in Sources */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1021,11 +954,6 @@
 			isa = PBXTargetDependency;
 			target = 8040000000000000000000EE /* appsandbox-clipboard */;
 			targetProxy = D040000000000000000000EE /* PBXContainerItemProxy */;
-		};
-		E050000000000000000000FF /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = 8050000000000000000000FF /* appsandbox-vhost-net */;
-			targetProxy = D050000000000000000000FF /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1339,42 +1267,6 @@
 			};
 			name = Release;
 		};
-		9050000000000000000000FF /* Debug */ = {
-			isa = XCBuildConfiguration;
-			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
-			buildSettings = {
-				ARCHS = arm64;
-				CODE_SIGNING_ALLOWED = YES;
-				HEADER_SEARCH_PATHS = (
-					"$(SRCROOT)/vendor/qemu-ivshmem/source-mirror/vhost-net/include",
-					"$(SRCROOT)/vendor/qemu-ivshmem/source-mirror/vhost-net/subprojects/libvhost-user",
-				);
-				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				ONLY_ACTIVE_ARCH = NO;
-				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-vhost-net";
-				PRODUCT_NAME = "appsandbox-vhost-net";
-				SKIP_INSTALL = YES;
-			};
-			name = Debug;
-		};
-		9051000000000000000000FF /* Release */ = {
-			isa = XCBuildConfiguration;
-			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
-			buildSettings = {
-				ARCHS = arm64;
-				CODE_SIGNING_ALLOWED = YES;
-				HEADER_SEARCH_PATHS = (
-					"$(SRCROOT)/vendor/qemu-ivshmem/source-mirror/vhost-net/include",
-					"$(SRCROOT)/vendor/qemu-ivshmem/source-mirror/vhost-net/subprojects/libvhost-user",
-				);
-				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				ONLY_ACTIVE_ARCH = NO;
-				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-vhost-net";
-				PRODUCT_NAME = "appsandbox-vhost-net";
-				SKIP_INSTALL = YES;
-			};
-			name = Release;
-		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1428,15 +1320,6 @@
 			buildConfigurations = (
 				9040000000000000000000EE /* Debug */,
 				9041000000000000000000EE /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		8052000000000000000000FF /* Build configuration list for PBXNativeTarget "appsandbox-vhost-net" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				9050000000000000000000FF /* Debug */,
-				9051000000000000000000FF /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
