@@ -1444,7 +1444,7 @@ async function saveEditVm() {
         var size = document.getElementById('data-size').valueAsNumber;
         if ((action === 'attach' && !path) ||
             (action === 'create' && (!Number.isInteger(size) || size < 1 || size > 65536))) {
-            showModal('Data disk', 'Enter a VHDX path or a disk size from 1 to 65536 GB.', 'OK');
+            showModal('Additional Disks', 'Enter a VHDX path or a disk size from 1 to 65536 GB.', 'OK');
             return;
         }
         edits.push({ field: 'dataDisk', slot: slot, value: action === 'attach' ? path : '',
