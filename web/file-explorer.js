@@ -5,6 +5,8 @@ const pending = new Map();
 let activeTransfer = false, startingTransfer = false, statusPending = false, initialized = false, refreshFiles = false;
 let transfers = [], showHiddenFiles = false, maxBatchItems = 0;
 let clearingHistory = false, historyRevision = 0;
+let closing = false, dragSource = null;
+const fileAccessDenied = 5, fileServiceNotReady = 21, fileNotFound = 1168, fileOperationCancelled = 1223;
 const symbolicLinksPresent = 0x10002;
 const symbolicLinkDialog = document.getElementById('symbolic-link-dialog');
 const showHidden = document.getElementById('show-hidden');
@@ -116,9 +118,9 @@ window.addEventListener('resize', closeFilter);
 
 function makePane(side) {
     const root = document.getElementById(side + '-pane');
-    const pane = { side, path: null, selected: new Set(), anchor: -1, entries: [], nextOffset: null, busy: false,
+    const pane = { side, path: null, selected: new Set(), anchor: -1, entries: [], nextOffset: null, busy: false, refreshing: null, pauseRefreshUntil: 0, refreshError: '',
         searchText: '', exactName: '', searchTimer: null, searchPending: false, sort: '', sizeMin: '', sizeMax: '', dateFrom: '', dateTo: '', metadata: false,
-        input: root.querySelector('[data-path]'), table: root.querySelector('tbody'), wrap: root.querySelector('.vm-table-wrap'), error: root.querySelector('.field-warn'),
+        input: root.querySelector('[data-path]'), table: root.querySelector('[data-files]'), incoming: root.querySelector('[data-incoming]'), wrap: root.querySelector('.vm-table-wrap'), error: root.querySelector('.field-warn'),
         search: root.querySelector('[data-search]'), clearSearch: root.querySelector('[data-clear-search]'), sizeButton: root.querySelector('[data-filter="size"]'), dateButton: root.querySelector('[data-filter="date"]'),
         up: root.querySelector('[data-action="up"]'), go: root.querySelector('[data-action="go"]'),
         more: root.querySelector('[data-action="more"]'), transfer: root.querySelector('[data-action="transfer"]') };
@@ -133,6 +135,20 @@ function makePane(side) {
     pane.clearSearch.onclick = () => { pane.search.value = ''; pane.search.focus(); controls(); scheduleSearch(pane, 0); };
     pane.search.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); scheduleSearch(pane, 0); } };
     pane.search.onpaste = () => scheduleSearch(pane);
+    for (const event of ['pointerdown', 'pointerup', 'keydown']) root.addEventListener(event, () => { pane.pauseRefreshUntil = performance.now() + 500; }, true);
+    root.ondragover = event => {
+        event.preventDefault();
+        const allowed = canDrop(pane);
+        pane.wrap.classList.toggle('drop-target', allowed);
+        event.dataTransfer.dropEffect = allowed ? 'copy' : 'none';
+    };
+    root.ondragleave = event => { if (!root.contains(event.relatedTarget)) pane.wrap.classList.remove('drop-target'); };
+    root.ondrop = event => {
+        event.preventDefault();
+        const source = canDrop(pane) ? dragSource.pane : null;
+        endDrag();
+        if (source) startTransfer(source);
+    };
     pane.wrap.tabIndex = 0;
     pane.wrap.onkeydown = event => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
@@ -144,12 +160,30 @@ function makePane(side) {
 
 const host = makePane('host'), guest = makePane('guest');
 
+function canTransfer() {
+    return initialized && !closing && !activeTransfer && !startingTransfer && !clearingHistory && !host.busy && !guest.busy && !!(host.path && guest.path);
+}
+
+function canDrop(pane) {
+    return !!(dragSource && dragSource.pane !== pane && dragSource.path === dragSource.pane.path && dragSource.destination === pane.path && canTransfer());
+}
+
+function endDrag() {
+    dragSource = null;
+    for (const pane of [host, guest]) pane.wrap.classList.remove('drop-target');
+}
+
+document.addEventListener('dragover', event => {
+    if (!event.defaultPrevented) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; }
+});
+document.addEventListener('drop', event => { event.preventDefault(); endDrag(); });
+document.addEventListener('dragend', endDrag);
+
 function controls() {
     const running = activeTransfer || startingTransfer;
     showHidden.disabled = running || host.busy || guest.busy;
     clearTransfers.disabled = clearingHistory || startingTransfer || !transfers.some(t => !pendingTransfer(t));
     for (const pane of [host, guest]) {
-        const other = pane === host ? guest : host;
         const blocked = pane.busy || (pane === guest && running);
         pane.up.disabled = blocked || (!pane.exactName && !parent(pane.path));
         pane.go.disabled = blocked;
@@ -166,8 +200,7 @@ function controls() {
         }
         pane.more.hidden = pane.nextOffset == null;
         pane.more.disabled = blocked;
-        pane.transfer.disabled = running || clearingHistory || pane.busy || other.busy || !pane.path || !other.path ||
-            !pane.selected.size;
+        pane.transfer.disabled = !canTransfer() || !pane.selected.size;
         pane.transfer.textContent = (pane === host ? 'Send to VM' : 'Save to host') + (pane.selected.size > 1 ? ' (' + pane.selected.size + ')' : '');
     }
 }
@@ -176,7 +209,7 @@ function cell(row, value) {
     const td = row.insertCell(); td.textContent = value; return td;
 }
 
-function transferable(entry) { return entry.type === 'file' || entry.type === 'directory'; }
+function transferable(entry) { return entry.type === 'file' || entry.type === 'directory' || entry.symbolicLink === true; }
 
 function updateSelection(pane) {
     for (let index = 0; index < pane.entries.length; ++index) pane.table.rows[index].classList.toggle('selected', pane.selected.has(pane.entries[index]));
@@ -191,12 +224,20 @@ function drawPane(pane) {
     for (const [index, entry] of pane.entries.entries()) {
         const row = pane.table.insertRow();
         const label = cell(row, entry.name); label.title = entry.name;
-        cell(row, entry.type === 'directory' ? 'Directory' : entry.type === 'file' ? 'File' : 'Unsupported');
+        cell(row, entry.symbolicLink ? 'Symbolic link' : entry.type === 'directory' ? 'Directory' : entry.type === 'file' ? 'File' : 'Unsupported');
         cell(row, entry.type === 'file' ? size(entry.size) : '');
         const modified = entry.modifiedMs == null ? null : new Date(entry.modifiedMs);
         const date = cell(row, modified ? modified.toLocaleDateString() : '—');
         if (modified) date.title = modified.toLocaleString();
         if (pane.selected.has(entry)) row.classList.add('selected');
+        row.draggable = transferable(entry);
+        row.ondragstart = event => {
+            if (!transferable(entry) || !canTransfer()) { event.preventDefault(); return; }
+            if (!pane.selected.has(entry)) { pane.selected = new Set([entry]); pane.anchor = index; updateSelection(pane); }
+            dragSource = { pane, path: pane.path, destination: (pane === host ? guest : host).path };
+            event.dataTransfer.effectAllowed = 'copy';
+            event.dataTransfer.setData('text/plain', 'AppSandbox');
+        };
         row.onclick = event => {
             pane.wrap.focus({ preventScroll: true });
             const additive = event.ctrlKey || event.metaKey;
@@ -216,6 +257,7 @@ function drawPane(pane) {
         };
         row.ondblclick = event => { if (!event.ctrlKey && !event.metaKey && !event.shiftKey && entry.type === 'directory' && !pane.busy && !(pane === guest && activeTransfer)) browse(pane, join(pane.path, entry.name), 0, { navigate: true }); };
     }
+    if (!pane.entries.length && pane.incoming.rows.length) pane.table.rows[0].hidden = true;
 }
 
 function scheduleSearch(pane, delay = 250) {
@@ -233,27 +275,42 @@ function scheduleSearch(pane, delay = 250) {
     }, delay);
 }
 
-function listRequest(pane, path, offset, search, exactName, ranges = true) {
-    return request('file_list', Object.assign({ side: pane.side, offset, limit: 512,
-        hideHidden: !showHiddenFiles, search, exactName, rememberDirectory: true }, path === null ? {} : { path: path || '' }, ranges ? filterQuery(pane) : {}));
+async function listRequest(pane, path, offset, search, exactName, ranges = true, background = false) {
+    const query = Object.assign({ side: pane.side, offset, limit: 512,
+        hideHidden: !showHiddenFiles, search, exactName, rememberDirectory: !background }, path === null ? {} : { path: path || '' }, ranges ? filterQuery(pane) : {});
+    const retryDelay = 1000, deadline = performance.now() + 6000;
+    for (;;) {
+        try { return await request('file_list', query); }
+        catch (error) {
+            if (background || pane !== guest || error.code !== fileServiceNotReady || closing || performance.now() + retryDelay >= deadline) throw error;
+            await new Promise(resolve => setTimeout(resolve, retryDelay));
+            if (closing || performance.now() >= deadline) throw error;
+        }
+    }
 }
 
 async function browse(pane, path, offset = 0, options = {}) {
-    if (pane.busy || (pane === guest && (activeTransfer || startingTransfer))) return false;
+    if (closing || pane.busy || (pane === guest && (activeTransfer || startingTransfer))) return false;
     if (options.navigate) { clearTimeout(pane.searchTimer); pane.searchTimer = null; pane.searchPending = false; }
     if (filterPane === pane) closeFilter();
-    pane.busy = true; pane.error.textContent = ''; controls();
+    pane.busy = true; pane.refreshError = ''; pane.error.textContent = ''; controls();
     try {
+        await pane.refreshing;
+        if (closing || (pane === guest && (activeTransfer || startingTransfer))) return false;
         let search = options.navigate ? '' : options.search ?? pane.searchText, exactName = options.navigate ? '' : options.exactName ?? pane.exactName;
         let data;
         try { data = await listRequest(pane, path, offset, search, exactName); }
         catch (error) {
-            const file = options.navigate && path ? splitFilePath(pane, path) : null;
-            if (!file) throw error;
-            data = await listRequest(pane, file.directory, 0, '', file.name, false);
-            if (!data.entries.length) throw error;
-            search = ''; exactName = data.entries[0].name;
-            pane.sizeMin = pane.sizeMax = pane.dateFrom = pane.dateTo = pane.sort = '';
+            if (closing || error.code == null || error.code === fileServiceNotReady || error.code === fileOperationCancelled) throw error;
+            if (path === null) data = await listRequest(pane, '', offset, search, exactName);
+            else {
+                const file = options.navigate && path ? splitFilePath(pane, path) : null;
+                if (!file) throw error;
+                data = await listRequest(pane, file.directory, 0, '', file.name, false);
+                if (!data.entries.length) throw error;
+                search = ''; exactName = data.entries[0].name;
+                pane.sizeMin = pane.sizeMax = pane.dateFrom = pane.dateTo = pane.sort = '';
+            }
         }
         pane.path = data.path; pane.input.value = data.path;
         pane.searchText = search; pane.exactName = exactName; pane.metadata = data.modifiedAvailable !== false;
@@ -262,7 +319,7 @@ async function browse(pane, path, offset = 0, options = {}) {
         pane.entries.push(...data.entries);
         pane.nextOffset = data.nextOffset;
         if (!offset && exactName && pane.entries.length === 1 && transferable(pane.entries[0])) { pane.selected.add(pane.entries[0]); pane.anchor = 0; }
-        drawPane(pane);return true;
+        drawPane(pane);drawIncoming(pane, true);return true;
     } catch (error) {
         pane.error.textContent = error.message;
         if (pane.path) pane.input.value = pane.path;
@@ -270,46 +327,149 @@ async function browse(pane, path, offset = 0, options = {}) {
     } finally { pane.busy = false; controls(); if (pane.searchPending) scheduleSearch(pane, 0); }
 }
 
-async function refreshPane(pane) {
-    if (pane.path !== null) return browse(pane, pane.path);
-    if (!await browse(pane, null)) return browse(pane, '');
+function refreshPane(pane) { return browse(pane, pane.path); }
+
+function canRefresh(pane) {
+    return initialized && !closing && !dragSource && pane.path !== null && !pane.busy && !startingTransfer &&
+        !(pane === guest && activeTransfer) && !pane.searchTimer && !pane.searchPending &&
+        filterPane !== pane && !symbolicLinkDialog.open && performance.now() >= pane.pauseRefreshUntil;
 }
 
-function transferName(transfer) {
-    const path = transfer.direction === 'toGuest' ? transfer.hostPath : transfer.guestPath;
+function sameEntry(a, b) { return a && b && a.name === b.name && a.type === b.type && !!a.symbolicLink === !!b.symbolicLink; }
+
+async function refreshVisible(pane) {
+    const path = pane.path, count = Math.max(512, pane.entries.length);
+    let entries = [], offset = 0, data;
+    try {
+        do {
+            data = await listRequest(pane, path, offset, pane.searchText, pane.exactName, true, true);
+            if (!canRefresh(pane) || data.path !== path) return;
+            entries.push(...data.entries);
+            if (data.nextOffset !== null && data.nextOffset <= offset) return;
+            offset = data.nextOffset;
+        } while (offset !== null && entries.length < count);
+    } catch (error) {
+        if (!canRefresh(pane) || (error.code !== fileNotFound && error.code !== fileAccessDenied)) return;
+        if (!pane.error.textContent || pane.error.textContent === pane.refreshError) {
+            pane.refreshError = error.message; pane.error.textContent = pane.refreshError;
+        }
+        if (pane.entries.length) { pane.entries = []; pane.selected.clear(); pane.anchor = -1; pane.nextOffset = null; drawPane(pane); controls(); }
+        return;
+    }
+    if (pane.refreshError && pane.error.textContent === pane.refreshError) pane.error.textContent = '';
+    pane.refreshError = '';
+    const metadata = data.modifiedAvailable !== false;
+    const changed = entries.length !== pane.entries.length || entries.some((entry, index) => {
+        const old = pane.entries[index];
+        return !sameEntry(entry, old) || entry.size !== old.size || entry.modifiedMs !== old.modifiedMs;
+    });
+    if (changed) {
+        const selected = new Map([...pane.selected].map(entry => [entry.name, entry]));
+        const anchor = pane.entries[pane.anchor], scrollTop = pane.wrap.scrollTop, scrollLeft = pane.wrap.scrollLeft;
+        pane.entries = entries;
+        pane.selected = new Set(entries.filter(entry => sameEntry(entry, selected.get(entry.name))));
+        pane.anchor = entries.findIndex(entry => sameEntry(entry, anchor));
+        drawPane(pane); pane.wrap.scrollTop = scrollTop; pane.wrap.scrollLeft = scrollLeft;
+    }
+    if (changed || pane.nextOffset !== offset || pane.metadata !== metadata) {
+        pane.nextOffset = offset; pane.metadata = metadata; controls();
+    }
+    drawIncoming(pane, true);
+}
+
+function refreshDirectory(pane) {
+    if (pane.refreshing || !canRefresh(pane)) return;
+    pane.refreshing = refreshVisible(pane).finally(() => { pane.refreshing = null; });
+}
+
+function pathName(path) {
     const windows = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\');
     return path.split(windows ? /[\\/]/ : '/').filter(Boolean).pop() || path;
 }
 
+function transferName(transfer) { return pathName(transfer.direction === 'toGuest' ? transfer.hostPath : transfer.guestPath); }
+function transferDestination(transfer) { return transfer.direction === 'toGuest' ? transfer.guestPath : transfer.hostPath; }
+function transferState(transfer) { return ({ queued: 'Queued', running: 'Transferring', cancelling: 'Cancelling', completed: 'Completed', cancelled: 'Cancelled', failed: 'Failed' })[transfer.state] || transfer.state; }
 function pendingTransfer(transfer) { return ['queued', 'running', 'cancelling'].includes(transfer.state); }
+
+function transferPercent(transfer) {
+    return transfer.state === 'completed' ? 100 : transfer.state === 'queued' ? 0 : transfer.bytesTotal > 0 ? Math.min(100, Math.floor(100 * transfer.bytesTransferred / transfer.bytesTotal)) : null;
+}
+
+function transferProgress(transfer) {
+    let progress = size(transfer.bytesTransferred);
+    if (transfer.bytesTotal != null) {
+        progress += ' / ' + size(transfer.bytesTotal);
+        if (transfer.bytesTotal) progress += ' (' + transferPercent(transfer) + '%)';
+    } else if (transfer.mode === 'directory') progress += ' (' + transfer.filesCompleted + ' files)';
+    if (transfer.state === 'running') progress += ' · ' + size(transfer.bytesPerSecond) + '/s';
+    if (transfer.state === 'completed' && transfer.symbolicLinksSkipped) progress += ' · ' + transfer.symbolicLinksSkipped + ' symbolic link' + (transfer.symbolicLinksSkipped === 1 ? '' : 's') + ' skipped';
+    return progress;
+}
+
+function orderedTransfers() {
+    return [...transfers.filter(t => t.state === 'running' || t.state === 'cancelling'),
+        ...transfers.filter(t => t.state === 'queued').reverse(), ...transfers.filter(t => !pendingTransfer(t))];
+}
+
+function incomingHere(pane, transfer) {
+    if ((transfer.direction === 'toGuest') !== (pane === guest)) return false;
+    if (pane.path === null) return true;
+    const directory = parent(transferDestination(transfer));
+    if (!directory) return false;
+    if (!windowsPath(pane, directory)) return pane.path === directory;
+    const normalize = path => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return normalize(pane.path) === normalize(directory);
+}
+
+function drawIncoming(pane, listed = false) {
+    const existing = new Map(Array.from(pane.incoming.rows, row => [row.dataset.transferId, row]));
+    let index = 0;
+    for (const transfer of orderedTransfers()) {
+        if (!incomingHere(pane, transfer) || (!pendingTransfer(transfer) && (listed || transfer.state !== 'completed' || !existing.has(transfer.transferId)))) continue;
+        const destination = transferDestination(transfer), name = pathName(destination);
+        let row = existing.get(transfer.transferId);
+        existing.delete(transfer.transferId);
+        if (!row) {
+            row = pane.incoming.insertRow(); row.className = 'incoming-transfer'; row.dataset.transferId = transfer.transferId;
+            const label = cell(row, '');
+            const filename = document.createElement('div'); filename.className = 'transfer-name'; filename.textContent = name; filename.title = destination;
+            const progress = document.createElement('div'); progress.className = 'prereq-progress'; progress.setAttribute('role', 'progressbar'); progress.setAttribute('aria-label', name);
+            const bar = document.createElement('div'); bar.className = 'prereq-progress-bar'; progress.append(bar); label.append(filename, progress);
+            cell(row, transfer.mode === 'directory' ? 'Directory' : 'File'); cell(row, ''); cell(row, '');
+        }
+        const percent = transferPercent(transfer), progress = row.querySelector('.prereq-progress');
+        progress.classList.toggle('indeterminate', percent === null);
+        progress.firstElementChild.style.width = percent === null ? '' : percent + '%';
+        if (percent === null) progress.removeAttribute('aria-valuenow'); else progress.setAttribute('aria-valuenow', percent);
+        row.cells[2].textContent = size(transfer.bytesTotal ?? transfer.bytesTransferred);
+        row.cells[3].textContent = transferState(transfer);
+        row.title = destination + '\n' + transferProgress(transfer);
+        if (pane.incoming.rows[index] !== row) pane.incoming.insertBefore(row, pane.incoming.rows[index] || null);
+        ++index;
+    }
+    for (const row of existing.values()) row.remove();
+    if (!pane.entries.length && pane.table.rows.length) pane.table.rows[0].hidden = index > 0;
+}
 
 function drawTransfers() {
     const table = document.getElementById('transfers'); table.replaceChildren();
     if (!transfers.length) {
         const td = table.insertRow().insertCell(); td.className = 'empty-state'; td.textContent = 'No transfers';
     }
-    const ordered = [...transfers.filter(t => t.state === 'running' || t.state === 'cancelling'),
-        ...transfers.filter(t => t.state === 'queued').reverse(), ...transfers.filter(t => !pendingTransfer(t))];
-    for (const transfer of ordered) {
+    for (const transfer of orderedTransfers()) {
         const entry = table.insertRow().insertCell();
         const name = document.createElement('div'); name.className = 'transfer-name';
         name.textContent = transferName(transfer); name.title = transfer.hostPath + '\n' + transfer.guestPath;
         entry.append(name);
         const destination = document.createElement('div'); destination.className = 'transfer-details transfer-destination';
-        const destinationPath = transfer.direction === 'toGuest' ? transfer.guestPath : transfer.hostPath;
+        const destinationPath = transferDestination(transfer);
         destination.textContent = 'To: ' + destinationPath; destination.title = destinationPath; entry.append(destination);
-        let progress = size(transfer.bytesTransferred);
-        if (transfer.bytesTotal != null) {
-            progress += ' / ' + size(transfer.bytesTotal);
-            if (transfer.bytesTotal) progress += ' (' + Math.floor(100 * transfer.bytesTransferred / transfer.bytesTotal) + '%)';
-        } else if (transfer.mode === 'directory') progress += ' (' + transfer.filesCompleted + ' files)';
-        if (transfer.state === 'running') progress += ' · ' + size(transfer.bytesPerSecond) + '/s';
-        if (transfer.state === 'completed' && transfer.symbolicLinksSkipped) progress += ' · ' + transfer.symbolicLinksSkipped + ' symbolic link' + (transfer.symbolicLinksSkipped === 1 ? '' : 's') + ' skipped';
-        const details = document.createElement('div'); details.className = 'transfer-details'; details.textContent = progress;
+        const details = document.createElement('div'); details.className = 'transfer-details'; details.textContent = transferProgress(transfer);
         entry.append(details);
         const action = document.createElement('div'); action.className = 'transfer-state'; entry.append(action);
         const state = document.createElement('span'); state.className = 'transfer-details';
-        state.textContent = (transfer.direction === 'toGuest' ? 'To VM' : 'To host') + ' · ' + (({ queued: 'Queued', running: 'Transferring', cancelling: 'Cancelling', completed: 'Completed', cancelled: 'Cancelled', failed: 'Failed' })[transfer.state] || transfer.state);
+        state.textContent = (transfer.direction === 'toGuest' ? 'To VM' : 'To host') + ' · ' + transferState(transfer);
         state.title = transfer.error || state.textContent;
         if (transfer.error && transfer.state === 'failed') state.style.color = 'var(--warning)';
         action.append(state);
@@ -323,7 +483,8 @@ function drawTransfers() {
             }; action.append(button);
         } else if (transfer.state === 'failed' || transfer.state === 'cancelled') {
             const button = document.createElement('button'); button.textContent = 'Retry'; button.disabled = activeTransfer || startingTransfer || clearingHistory;
-            button.onclick = () => begin({ direction: transfer.direction, mode: transfer.mode, hostPath: transfer.hostPath, guestPath: transfer.guestPath });
+            button.onclick = () => begin({ direction: transfer.direction, mode: transfer.mode, hostPath: transfer.hostPath, guestPath: transfer.guestPath },
+                'file_transfer_start', transfer.errorCode === symbolicLinksPresent ? new Set() : null);
             action.append(button);
         }
         if (transfer.error && transfer.state === 'failed') {
@@ -331,6 +492,7 @@ function drawTransfers() {
             error.style.color = 'var(--warning)'; entry.append(error);
         }
     }
+    for (const pane of [host, guest]) drawIncoming(pane);
 }
 
 function updateTransfers(data) {
@@ -340,12 +502,12 @@ function updateTransfers(data) {
     drawTransfers(); controls();
     if ((wasActive || refreshFiles) && !activeTransfer && !startingTransfer) {
         refreshFiles = false;
-        refreshPane(host); refreshPane(guest);
+        for (const pane of [host, guest]) { if (pane.path === null) refreshPane(pane); else refreshDirectory(pane); }
     }
 }
 
 async function refreshTransfers() {
-    if (statusPending || clearingHistory) return;
+    if (closing || statusPending || clearingHistory) return;
     statusPending = true;
     const revision = historyRevision;
     try {
@@ -372,14 +534,25 @@ function confirmSkipLinks() {
     });
 }
 
-async function begin(data, operation = 'file_transfer_start') {
+async function begin(data, operation = 'file_transfer_start', knownLinks = null) {
     if (activeTransfer || startingTransfer || clearingHistory) return;
     startingTransfer = true; document.getElementById('transfer-error').textContent = ''; controls();
     try {
+        if (knownLinks) {
+            if (!await confirmSkipLinks()) return;
+            if (data.items) {
+                const items = data.items.filter(item => !knownLinks.has(item.name));
+                if (!items.length) return;
+                data = Object.assign({}, data, { items });
+            }
+            data = Object.assign({}, data, { skipSymbolicLinks: true });
+        }
+        await Promise.all([host.refreshing, guest.refreshing]);
+        if (closing || activeTransfer) return;
         let response;
         try { response = await request(operation, data); }
         catch (error) {
-            if (error.code !== symbolicLinksPresent) throw error;
+            if (error.code !== symbolicLinksPresent || data.skipSymbolicLinks) throw error;
             if (!await confirmSkipLinks()) return;
             response = await request(operation, Object.assign({}, data, { skipSymbolicLinks: true }));
         }
@@ -394,15 +567,19 @@ async function begin(data, operation = 'file_transfer_start') {
 }
 
 function startTransfer(pane) {
+    if (!canTransfer()) return;
     const selected = pane.entries.filter(entry => pane.selected.has(entry));
     if (!selected.length) return;
     if (selected.length > maxBatchItems) { pane.error.textContent = 'Select up to ' + maxBatchItems + ' files and folders at a time.'; return; }
     const direction = pane === host ? 'toGuest' : 'fromGuest';
+    const links = new Set(selected.filter(entry => entry.symbolicLink).map(entry => entry.name));
     begin({ direction, hostPath: host.path, guestPath: guest.path,
-        items: selected.map(entry => ({ name: entry.name, mode: entry.type })) }, 'file_transfer_batch');
+        items: selected.map(entry => ({ name: entry.name, mode: entry.type === 'directory' ? 'directory' : 'file' })) },
+        'file_transfer_batch', links.size ? links : null);
 }
 
-document.getElementById('close').onclick = () => hostBridge.send('close');
+document.getElementById('close').onclick = () => { closing = true; hostBridge.send('close'); };
+window.addEventListener('pagehide', () => { closing = true; });
 showHidden.onclick = () => {
     showHiddenFiles = !showHiddenFiles;
     showHidden.textContent = showHiddenFiles ? 'Hide hidden and dot files' : 'Show hidden and dot files';
@@ -413,6 +590,7 @@ window.onHostMessage = async message => {
         initialized = true; maxBatchItems = message.maxBatchItems;
         await refreshTransfers(); refreshPane(host); if (!activeTransfer) refreshPane(guest);
         setInterval(refreshTransfers, 1000);
+        setInterval(() => { refreshDirectory(host); refreshDirectory(guest); }, 333);
     } else if (message.type === 'result') {
         const item = pending.get(message.requestId); if (!item) return;
         pending.delete(message.requestId);

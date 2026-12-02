@@ -191,6 +191,7 @@ static inline void asb_shm_set_region(AsbShmDirectory *dir, uint32_t idx,
 /* Publish the directory + initialize every slot (state FREE, ring caps set). Sets the magic LAST,
  * after a barrier, so a guest reading the page never sees a half-written table. The launcher calls
  * this once, before QEMU starts. Idempotent: re-publishing rewrites identical values. */
+#ifndef _WIN32
 static inline void asb_shm_publish(uint8_t *bar, uint64_t bar_size)
 {
     AsbShmDirectory *dir = (AsbShmDirectory *)bar;
@@ -210,5 +211,6 @@ static inline void asb_shm_publish(uint8_t *bar, uint64_t bar_size)
     dir->magic = ASB_SHM_DIR_MAGIC;
     __sync_synchronize();
 }
+#endif
 
 #endif /* ASB_SHM_LAYOUT_H */

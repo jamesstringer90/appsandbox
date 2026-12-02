@@ -385,6 +385,7 @@ void *asb_ivshmem_pump_main(void *arg)
            (__sync_synchronize(), *p->host_token == p->my_host_token)) {
         int did_work = 0;
         int peer_closed = *p->owner_id != p->my_owner_id;
+        if (peer_closed && !p->files) break;
 
         /* Guest liveness beacon staleness check (covers ALL channels + both directions + idle, unlike the
            write-only h2g stall below). Only enforced once the beacon has been seen to advance at least once. */

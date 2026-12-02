@@ -10,6 +10,7 @@
 .file-panes > section { display:flex; flex-direction:column; min-width:0; min-height:0; margin:0; }
 .file-pane h2, .file-transfers h2 { margin-bottom:4px; padding-bottom:3px; }
 .file-pane .vm-table-wrap { flex:1; min-height:0; overflow:auto; }
+.file-pane .vm-table-wrap.drop-target { border-color:var(--accent); }
 .file-pane input { flex:1; min-width:0; }
 .file-pane td:first-child { width:100%; max-width:0; overflow:hidden; text-overflow:ellipsis; }
 .file-pane .form-row { min-height:24px; margin-bottom:4px; }
@@ -42,6 +43,10 @@
 .file-transfers td { white-space:normal; }
 .transfer-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .transfer-details { color:var(--text-dim); font-size:11px; line-height:1.4; overflow-wrap:anywhere; }
+.incoming-transfer td { color:var(--text-dim); }
+.incoming-transfer .prereq-progress { margin-top:3px; }
+.incoming-transfer .indeterminate .prereq-progress-bar { width:35%; animation:incoming-progress 1s ease-in-out infinite alternate; }
+@keyframes incoming-progress { from { transform:translateX(0); } to { transform:translateX(185%); } }
 .transfer-destination { user-select:text; }
 .transfer-state { display:flex; align-items:center; gap:4px; justify-content:space-between; }
 .transfer-state button { flex-shrink:0; }
@@ -55,13 +60,13 @@
     <section class="file-pane" id="host-pane">
         <h2>Host</h2>
         <div class="form-row"><button data-action="up">Up</button><input type="text" data-path aria-label="Host directory"><button data-action="go">Go</button></div>
-        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody></tbody></table></div>
+        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody data-incoming></tbody><tbody data-files></tbody></table></div>
         <div class="form-row file-pane-actions"><div class="file-search"><input type="text" data-search placeholder="Search folder" aria-label="Search host folder"><button data-clear-search aria-label="Clear folder search" title="Clear folder search" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><button data-action="more" hidden>More</button><span class="field-warn" role="status"></span><button class="primary" data-action="transfer" disabled>Send to VM</button></div>
     </section>
     <section class="file-pane" id="guest-pane">
         <h2>Virtual machine</h2>
         <div class="form-row"><button data-action="up">Up</button><input type="text" data-path aria-label="Guest directory"><button data-action="go">Go</button></div>
-        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody></tbody></table></div>
+        <div class="vm-table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th><button data-filter="size">Size ▾</button></th><th><button data-filter="date">Modified ▾</button></th></tr></thead><tbody data-incoming></tbody><tbody data-files></tbody></table></div>
         <div class="form-row file-pane-actions"><div class="file-search"><input type="text" data-search placeholder="Search folder" aria-label="Search VM folder"><button data-clear-search aria-label="Clear folder search" title="Clear folder search" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div><button data-action="more" hidden>More</button><span class="field-warn" role="status"></span><button class="primary" data-action="transfer" disabled>Save to host</button></div>
     </section>
     <section class="file-transfers">
@@ -73,7 +78,7 @@
 <div class="modal-buttons file-actions"><button id="show-hidden">Show hidden and dot files</button><button id="close">Close</button></div>
 <dialog class="modal" id="symbolic-link-dialog" aria-labelledby="symbolic-link-title" aria-describedby="symbolic-link-message">
     <h3 id="symbolic-link-title">Symbolic links detected</h3>
-    <p id="symbolic-link-message">The selected folders contain symbolic links. Skip them and copy the remaining files and folders, or cancel the transfer. Symbolic links will not be followed or copied.</p>
+    <p id="symbolic-link-message">Symbolic links were found in the selected items or their paths. Skip the links and copy the remaining items, or cancel. If no items remain, nothing will be copied.</p>
     <form method="dialog" class="modal-buttons"><button value="cancel" autofocus>Cancel transfer</button><button class="primary" value="skip">Skip symbolic links</button></form>
 </dialog>
 <div id="file-filter-menu" class="template-dropdown-list file-filter-menu" hidden>

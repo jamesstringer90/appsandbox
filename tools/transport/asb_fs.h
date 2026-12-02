@@ -5,26 +5,38 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winternl.h>
-static inline HANDLE asb_fs_open_child(HANDLE parent, const wchar_t *name, ACCESS_MASK access)
+static inline DWORD asb_fs_status_error(NTSTATUS status)
+{
+    typedef ULONG (NTAPI *StatusErrorFn)(NTSTATUS);
+    StatusErrorFn status_error = (StatusErrorFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError");
+    return status_error ? status_error(status) : ERROR_NOT_SUPPORTED;
+}
+static inline HANDLE asb_fs_open(HANDLE parent, const wchar_t *name, ACCESS_MASK access,
+    ULONG attributes, ULONG share, ULONG disposition, ULONG options, ULONG file_attributes)
 {
     typedef NTSTATUS (NTAPI *CreateFileFn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
         PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
-    typedef ULONG (NTAPI *StatusErrorFn)(NTSTATUS);
     HMODULE module = GetModuleHandleW(L"ntdll.dll");
     CreateFileFn create_file = (CreateFileFn)GetProcAddress(module, "NtCreateFile");
-    StatusErrorFn status_error = (StatusErrorFn)GetProcAddress(module, "RtlNtStatusToDosError");
-    if (!create_file || !status_error || wcslen(name) >= MAX_PATH) {
+    size_t length = wcslen(name);
+    if (!create_file || length > 65535u / sizeof(wchar_t)) {
         SetLastError(ERROR_NOT_SUPPORTED);
         return INVALID_HANDLE_VALUE;
     }
-    UNICODE_STRING path = {(USHORT)(wcslen(name) * sizeof(wchar_t)), (USHORT)(wcslen(name) * sizeof(wchar_t)), (PWSTR)name};
-    OBJECT_ATTRIBUTES attributes = {sizeof(attributes), parent, &path, 0x40, NULL, NULL};
+    UNICODE_STRING path = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
+    OBJECT_ATTRIBUTES object = {sizeof(object), parent, &path, attributes, NULL, NULL};
     IO_STATUS_BLOCK status;
     HANDLE result = INVALID_HANDLE_VALUE;
-    NTSTATUS error = create_file(&result, access | SYNCHRONIZE, &attributes, &status,
-        NULL, 0, FILE_SHARE_READ, 1, 0x00200020, NULL, 0);
-    if (error < 0) { SetLastError(status_error(error)); return INVALID_HANDLE_VALUE; }
+    NTSTATUS error = create_file(&result, access | SYNCHRONIZE, &object, &status,
+        NULL, file_attributes, share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (error < 0) { SetLastError(asb_fs_status_error(error)); return INVALID_HANDLE_VALUE; }
     return result;
+}
+
+static inline HANDLE asb_fs_open_child(HANDLE parent, const wchar_t *name, ACCESS_MASK access)
+{
+    if (wcslen(name) >= MAX_PATH) { SetLastError(ERROR_NOT_SUPPORTED);return INVALID_HANDLE_VALUE; }
+    return asb_fs_open(parent,name,access,OBJ_CASE_INSENSITIVE,FILE_SHARE_READ,FILE_OPEN,FILE_OPEN_REPARSE_POINT,0);
 }
 
 static inline int asb_fs_delete_handle(HANDLE handle)

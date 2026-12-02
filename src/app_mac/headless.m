@@ -687,7 +687,6 @@ static void cleanup_and_exit(int code) {
     static int done = 0;
     if (done) return;
     done = 1;
-    asb_file_forget(0);
     asb_api_stop();
     hlog(@"stopping: cleaning up (VMs terminate with the application).");
     /* Orderly teardown of agent/proxy/clipboard threads; the VZ VMs themselves
@@ -1592,7 +1591,6 @@ static void *server_thread(void *param) {
         if (rc == 1) {                   /* POST /v1/shutdown accepted */
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (g_gui_mode) {
-                    asb_file_forget(0);
                     asb_api_stop();
                     asb_mac_cleanup();
                     [NSApp terminate:nil];
@@ -1672,6 +1670,7 @@ int asb_api_start(int with_gui) {
 }
 
 void asb_api_stop(void) {
+    asb_file_forget(0);
     if (!g_api_started) return;
     g_api_started = NO;
     g_stop_all = 1;
@@ -1688,6 +1687,10 @@ void asb_api_stop(void) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
     pthread_join(g_server_thread, NULL);
     close(g_listen_fd); g_listen_fd = -1;
+    for (int i=0;i<asb_mac_vm_count();++i) {
+        AsbVmMac *vm=asb_mac_vm_get(i);
+        if (vm && (vm->running || vm->starting)) asb_mac_vm_stop(vm->unique_id,1);
+    }
     for (;;) {
         pthread_mutex_lock(&g_clients_mu);BOOL pending=g_clients!=NULL;pthread_mutex_unlock(&g_clients_mu);
         if (!pending) break;

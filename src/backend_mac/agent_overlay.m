@@ -3,6 +3,7 @@
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include "headless_vm.h"
+#include "../core/file_transfer.h"
 #include "asb_events.h"
 #include <math.h>
 
@@ -102,7 +103,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     [menu removeAllItems];
     if (self.populateViewerOptions) self.populateViewerOptions(menu);
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
-    files.target=self;files.enabled=self.vmId!=0 && !self.attachedSheet;
+    files.target=self;files.enabled=asb_file_supported(self.vmId) && !self.attachedSheet;
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *fullscreen = [menu addItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
                                             action:@selector(toggleFullScreen:) keyEquivalent:@""];
@@ -110,7 +111,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     fullscreen.enabled = [self canChangeFullscreen];
 }
 
-- (void)openFileTransfer:(id)sender { (void)sender;asb_mac_open_file_explorer(self,self.vmId); }
+- (void)openFileTransfer:(id)sender {
+    (void)sender;
+    if (asb_file_supported(self.vmId)) asb_mac_open_file_explorer(self,self.vmId);
+}
 
 - (BOOL)makeFirstResponder:(NSResponder *)responder {
     if ([responder isKindOfClass:NSView.class]) {

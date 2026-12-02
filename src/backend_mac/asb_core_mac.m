@@ -614,6 +614,7 @@ void asb_mac_cleanup(void) {
         clear_admin_password(&g_vms[i]);
     }
     g_vm_count = 0;
+    asb_file_drain();
     [AsbNatNetwork reset];
 }
 
@@ -869,11 +870,17 @@ static void start_agent_for(int idx) {
         if (changed || vm->state_save_pending) save_vm_state_json(vm);
         if (changed) post_list_changed();
     };
+    agent.onFileTransferSupported = ^{
+        int i = vm_index_of(vm_id);
+        if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
+        if (asb_file_set_supported(vm_id, &runId, YES)) post_list_changed();
+    };
     agent.onOnlineChange = ^(BOOL online, uint32_t version) {
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
         AsbVmMac *vm = &g_vms[i];
         BOOL install_finished = online && !vm->install_complete;
+        asb_file_set_supported(vm_id, &runId, NO);
         vm->agent_online = online;
         if (online) {
             BOOL changed = vm->agent_version != version || vm->disk_resize_supported || install_finished;
@@ -2152,7 +2159,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
     if (vm_is_windows_idx(idx)) {
         QemuVm *qvm = g_qemu_refs[idx];
         if (!qvm) return BACKEND_ERR_NOT_RUNNING;
-        if (force || g_vms[idx].starting) { asb_file_forget(vm_id);[qvm stop]; return BACKEND_OK; }
+        if (force || g_vms[idx].starting) { [qvm stop]; asb_file_forget(vm_id); return BACKEND_OK; }
         VmAgentMac *wagent = g_agent_refs[idx];
         if (wagent && g_vms[idx].agent_online) {
             post_log("[%s] Requesting graceful shutdown via agent...", name);
@@ -2480,6 +2487,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"agentOnline":     @(vm->agent_online),
         @"agentVersion":    @(version),
         @"diskResizeSupported": @(vm->disk_resize_supported),
+        @"fileTransferSupported": @((BOOL)asb_file_supported(vm->unique_id)),
         @"diskResizeAgentError": vm->disk_resize_supported ? @"" : @(ASB_DISK_GROW_AGENT_ERROR),
         @"ramMb":           @(vm->ram_mb),
         @"hddGb":           @(vm->hdd_gb),

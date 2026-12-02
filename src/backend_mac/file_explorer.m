@@ -107,6 +107,8 @@ void asb_mac_close_file_explorers(void)
 void asb_mac_open_file_explorer(NSWindow *viewer,uint64_t identity)
 {
     if (!viewer || viewer.attachedSheet || !identity) return;
+    AsbVmMac *vm=asb_mac_vm_find_by_id(identity);
+    if (!vm) return;
     NSURL *page=[NSBundle.mainBundle URLForResource:@"file-explorer" withExtension:@"html" subdirectory:@"web"];
     if (!page) {
         NSAlert *alert=[NSAlert new];
@@ -129,7 +131,7 @@ void asb_mac_open_file_explorer(NSWindow *viewer,uint64_t identity)
     NSRect frame=[NSWindow contentRectForFrameRect:outer styleMask:style];frame.origin=NSZeroPoint;
     AsbFileExplorer *explorer=[AsbFileExplorer new];explorer.owner=viewer;explorer.identity=identity;explorer.page=page;
     explorer.window=[[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
-    explorer.window.minSize=NSMakeSize(MIN(580,outer.size.width),MIN(380,outer.size.height));explorer.window.title=@"File transfer";explorer.window.releasedWhenClosed=NO;explorer.window.delegate=explorer;
+    explorer.window.minSize=NSMakeSize(MIN(580,outer.size.width),MIN(380,outer.size.height));explorer.window.title=[NSString stringWithFormat:@"File Transfer - %@",@(vm->name)];explorer.window.releasedWhenClosed=NO;explorer.window.delegate=explorer;
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     [config.userContentController addScriptMessageHandler:explorer name:@"host"];
     explorer.web=[[WKWebView alloc] initWithFrame:frame configuration:config];

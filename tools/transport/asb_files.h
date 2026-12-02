@@ -4,6 +4,7 @@
 #include "asb_automation.h"
 
 #define ASB_CH_FILES 9
+#define ASB_FILES_CAPABILITY "file_transfer:supported"
 #define ASB_FILES_PATH_MAX 4096
 #define ASB_FILES_FILE 1u
 #define ASB_FILES_DIRECTORY 2u
@@ -48,7 +49,7 @@ int asb_files_valid_child(const char *,int);
 uint32_t asb_files_resolve(const char *,const char *,char *);
 uint32_t asb_files_list(const char *,AsbFilesEntry,void *);
 uint32_t asb_files_check_links(const char *,int (*)(void *),void *);
-uint32_t asb_files_remote_check_links(AsbFilesStream *,const char *,int *);
+uint32_t asb_files_check_destination(const char *);
 uint32_t asb_files_remote_list(AsbFilesStream *,const char *,char *,size_t,AsbFilesEntry,void *,int,int *);
 uint32_t asb_files_transfer(AsbFilesStream *,uint32_t,uint32_t,const char *,const char *,int,uint64_t *);
 uint32_t asb_files_serve(AsbFilesStream *,const char *);

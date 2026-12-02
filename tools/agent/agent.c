@@ -1932,6 +1932,7 @@ static void handle_client(AsbConn *client)
 
     /* Send hello */
     if (send_line(client, "hello v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
+        send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         asb_close(client);

@@ -542,6 +542,7 @@ static void handle_client(int client) {
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     if (send_line(client, "hello v" ASB_VERSION_STRING) <= 0 ||
+        send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         goto done;

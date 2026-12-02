@@ -64,6 +64,42 @@ static void postToJs(NSDictionary *message) {
     });
 }
 
+@interface AsbVmContextMenuTarget : NSObject
+- (void)selectAction:(NSMenuItem *)item;
+@end
+
+@implementation AsbVmContextMenuTarget
+- (void)selectAction:(NSMenuItem *)item {
+    postToJs(item.representedObject);
+}
+@end
+
+static void showVmContextMenu(NSDictionary *message) {
+    NSString *vmId=message[@"vmId"];
+    NSArray *items=message[@"items"];
+    NSNumber *x=message[@"x"],*y=message[@"y"];
+    if (![vmId isKindOfClass:NSString.class] || ![items isKindOfClass:NSArray.class] || !items.count || items.count>8 ||
+        ![x isKindOfClass:NSNumber.class] || ![y isKindOfClass:NSNumber.class] ||
+        !(x.doubleValue>=0 && x.doubleValue<=1 && y.doubleValue>=0 && y.doubleValue<=1)) return;
+    dispatch_async(dispatch_get_main_queue(),^{
+        WKWebView *view=g_webView;
+        if (!g_web_ready || !view.window) return;
+        NSMenu *menu=[NSMenu new];menu.autoenablesItems=NO;
+        AsbVmContextMenuTarget *target __attribute__((objc_precise_lifetime))=[AsbVmContextMenuTarget new];
+        for (id entry in items) {
+            if (![entry isKindOfClass:NSDictionary.class]) return;
+            NSString *label=entry[@"label"],*action=entry[@"action"];
+            if (![label isKindOfClass:NSString.class] || ![action isKindOfClass:NSString.class]) return;
+            NSMenuItem *item=[menu addItemWithTitle:label action:@selector(selectAction:) keyEquivalent:@""];
+            item.target=target;item.representedObject=@{@"type":@"vmContextAction",@"vmId":vmId,@"menuAction":action};
+        }
+        NSRect bounds=view.bounds;
+        NSPoint point=NSMakePoint(NSMinX(bounds)+x.doubleValue*NSWidth(bounds),
+            NSMinY(bounds)+(view.isFlipped?y.doubleValue:1-y.doubleValue)*NSHeight(bounds));
+        [menu popUpMenuPositioningItem:nil atLocation:point inView:view];
+    });
+}
+
 #pragma mark - Event translation
 
 static NSDictionary *buildHostInfoDict(void) {
@@ -165,7 +201,6 @@ void ui_shutdown(void) {
     g_web_ready = NO;
     g_pending_messages = nil;
     asb_events_unsubscribe(g_subscription);
-    asb_file_forget(0);
     asb_api_stop();
     g_webView = nil;
 }
@@ -446,6 +481,8 @@ void ui_handle_message(NSString *json) {
         if (message) sendLog(message);
     } else if ([action isEqualToString:@"selectVm"]) {
         /* Selection is a UI-local concept; the native side doesn't care. */
+    } else if ([action isEqualToString:@"vmContextMenu"]) {
+        showVmContextMenu(msg);
     } else if ([action isEqualToString:@"sshConnect"]) {
         AsbVmId vm_id = vmIdForMessage(msg);
         if (!vm_id) return;

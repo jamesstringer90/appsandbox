@@ -186,7 +186,8 @@ BOOL asb_file_explorer_show(HWND owner,ICoreWebView2Environment *environment,con
         x=max(monitor.rcWork.left,min(x,monitor.rcWork.right-width));
         y=max(monitor.rcWork.top,min(y,monitor.rcWork.bottom-height));
     }
-    HWND window=CreateWindowExW(0,FILE_WINDOW_CLASS,L"File transfer",WS_OVERLAPPEDWINDOW,x,y,width,height,owner,NULL,instance,s);
+    wchar_t title[300];swprintf_s(title,ARRAYSIZE(title),L"File Transfer - %s",target->name);
+    HWND window=CreateWindowExW(0,FILE_WINDOW_CLASS,title,WS_OVERLAPPEDWINDOW,x,y,width,height,owner,NULL,instance,s);
     if (!window) { release(s);return FALSE; }
     SetPropW(owner,FILE_WINDOW_PROPERTY,window);
     BOOL dark=TRUE;DwmSetWindowAttribute(window,20,&dark,sizeof(dark));

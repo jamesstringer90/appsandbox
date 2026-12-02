@@ -338,10 +338,10 @@ ASB_API void asb_headless_forget(AsbVmId id)
     ReleaseSRWLockExclusive(&registry_lock);
     for (unsigned i=0;i<count;++i) retire(removed[i]);
     asb_ssh_shutdown(id);
-    asb_file_forget(id);
 }
 
 ASB_API void asb_headless_shutdown(void)
 {
     asb_headless_forget(0);
+    asb_file_forget(0);
 }

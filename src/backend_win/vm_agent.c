@@ -2,6 +2,7 @@
 #include "vm_agent.h"
 #include "agent_version.h"
 #include "asb_events.h"
+#include "file_transfer.h"
 #include "vm_ssh_proxy.h"
 #include "asb_core.h"
 #include "hcn_network.h"
@@ -309,6 +310,8 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         BOOL changed = !InterlockedExchange(&vm->disk_resize_supported, TRUE);
         if (changed || vm->state_save_pending) vm_save_state_json(vm);
         if (changed) asb_events_changed();
+    } else if (strcmp(buf, ASB_FILES_CAPABILITY) == 0) {
+        if (asb_file_set_supported(vm->unique_id, &vm->runtime_id, TRUE)) asb_events_changed();
     } else if (strncmp(buf, "display_monitor:", 16) == 0) {
         LONG state = !strcmp(buf + 16, "enabled") ? 1 : !strcmp(buf + 16, "disabled") ? 2 : 0;
         InterlockedExchange(&vm->display_monitor_state, state);
@@ -434,6 +437,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         BOOL state_changed = InterlockedExchange(&vm->agent_version, (LONG)version) != (LONG)version;
         if (InterlockedExchange(&vm->disk_resize_supported, FALSE)) state_changed = TRUE;
         conn->shim_delivery.requested = 0;
+        asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         vm->agent_online = TRUE;
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
@@ -546,6 +550,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         disconnected:
         /* Connection lost */
         vm->agent_online = FALSE;
+        asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;

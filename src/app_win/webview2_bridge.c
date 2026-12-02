@@ -113,6 +113,8 @@ static ICoreWebView2Controller *g_controller;
 static HWND g_parent_hwnd;
 static HINSTANCE g_hInstance;
 static BOOL g_ready;
+static BOOL g_context_menu_registered;
+static EventRegistrationToken g_context_menu_token;
 
 /* Message queue for messages sent before WebView2 is ready */
 #define MAX_QUEUED 64
@@ -175,6 +177,132 @@ static ICoreWebView2WebMessageReceivedEventHandlerVtbl g_msgVtbl = {
     MsgH_qi, MsgH_addref, MsgH_release, MsgH_Invoke
 };
 
+typedef struct {
+    ICoreWebView2ContextMenuRequestedEventArgs *args;
+    ICoreWebView2Deferral *deferral;
+    ICoreWebView2Environment9 *environment;
+} ContextMenuRequest;
+
+static void menu_environment_retain(void *state) { ICoreWebView2Environment9 *env=state;env->lpVtbl->AddRef(env); }
+static void menu_environment_release(void *state) { ICoreWebView2Environment9 *env=state;env->lpVtbl->Release(env); }
+
+static void menu_request_complete(ContextMenuRequest *request)
+{
+    ICoreWebView2Deferral *deferral=request->deferral;
+    request->deferral=NULL;
+    if (deferral) {
+        deferral->lpVtbl->Complete(deferral);
+        deferral->lpVtbl->Release(deferral);
+    }
+}
+
+static void menu_request_release(void *state)
+{
+    ContextMenuRequest *request=state;
+    menu_request_complete(request);
+    request->args->lpVtbl->Release(request->args);
+    menu_environment_release(request->environment);
+    free(request);
+}
+
+WEBVIEW2_CALLBACK_METHODS(MenuSelected,ICoreWebView2CustomItemSelectedEventHandler)
+static HRESULT STDMETHODCALLTYPE MenuSelected_Invoke(ICoreWebView2CustomItemSelectedEventHandler *self,ICoreWebView2ContextMenuItem *sender,IUnknown *args)
+{
+    (void)sender;(void)args;
+    if (g_webview && g_ready) webview2_post(((WebView2Callback *)self)->state);
+    return S_OK;
+}
+static ICoreWebView2CustomItemSelectedEventHandlerVtbl g_menuSelectedVtbl={MenuSelected_qi,MenuSelected_addref,MenuSelected_release,MenuSelected_Invoke};
+
+static HRESULT menu_create_item(ICoreWebView2Environment9 *environment,const wchar_t *id,const wchar_t *action,const wchar_t *label,ICoreWebView2ContextMenuItem **item)
+{
+    HRESULT hr=environment->lpVtbl->CreateContextMenuItem(environment,label,NULL,COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,item);
+    if (FAILED(hr)) return hr;
+    wchar_t message[512];JsonBuilder jb;jb_init(&jb,message,ARRAYSIZE(message));jb_object_begin(&jb);
+    jb_string(&jb,L"type",L"vmContextAction");jb_string(&jb,L"vmId",id);jb_string(&jb,L"menuAction",action);jb_object_end(&jb);
+    wchar_t *copy=_wcsdup(message);
+    if (!copy) return E_OUTOFMEMORY;
+    WebView2Callback *cb=webview2_callback_new(&g_menuSelectedVtbl,&IID_ICoreWebView2CustomItemSelectedEventHandler,copy,NULL,free);
+    if (!cb) { free(copy);return E_OUTOFMEMORY; }
+    EventRegistrationToken token;
+    hr=(*item)->lpVtbl->add_CustomItemSelected(*item,(ICoreWebView2CustomItemSelectedEventHandler *)cb,&token);
+    webview2_callback_release(cb);
+    return hr;
+}
+
+WEBVIEW2_CALLBACK_METHODS(MenuResult,ICoreWebView2ExecuteScriptCompletedHandler)
+static HRESULT STDMETHODCALLTYPE MenuResult_Invoke(ICoreWebView2ExecuteScriptCompletedHandler *self,HRESULT hr,LPCWSTR result)
+{
+    ContextMenuRequest *request=((WebView2Callback *)self)->state;
+    ApiJsonToken tokens[128];ApiJson json;wchar_t id[64];
+    if (SUCCEEDED(hr) && result && api_json_parse(&json,result,tokens,ARRAYSIZE(tokens)) && tokens[0].type==API_JSON_OBJECT &&
+        api_json_string(&json,api_json_field(&json,0,L"vmId"),id,ARRAYSIZE(id))) {
+        int array=api_json_field(&json,0,L"items");
+        ICoreWebView2ContextMenuItem *custom[8]={0};unsigned count=0;
+        ICoreWebView2ContextMenuItemCollection *items=NULL;
+        hr=E_INVALIDARG;
+        if (array>=0 && tokens[array].type==API_JSON_ARRAY) {
+            hr=S_OK;
+            for (int i=array+1;i<tokens[array].next;i=tokens[i].next) {
+                wchar_t action[64],label[128];
+                if (count>=ARRAYSIZE(custom) || tokens[i].type!=API_JSON_OBJECT ||
+                    !api_json_string(&json,api_json_field(&json,i,L"action"),action,ARRAYSIZE(action)) ||
+                    !api_json_string(&json,api_json_field(&json,i,L"label"),label,ARRAYSIZE(label))) { hr=E_INVALIDARG;break; }
+                hr=menu_create_item(request->environment,id,action,label,&custom[count]);
+                ++count;if (FAILED(hr)) break;
+            }
+        }
+        if (SUCCEEDED(hr) && count) {
+            UINT32 old_count=0;
+            hr=request->args->lpVtbl->get_MenuItems(request->args,&items);
+            if (SUCCEEDED(hr)) hr=items->lpVtbl->get_Count(items,&old_count);
+            while (SUCCEEDED(hr) && old_count) hr=items->lpVtbl->RemoveValueAtIndex(items,--old_count);
+            for (unsigned i=0;SUCCEEDED(hr) && i<count;++i) hr=items->lpVtbl->InsertValueAtIndex(items,i,custom[i]);
+        }
+        if (FAILED(hr) || !count) request->args->lpVtbl->put_Handled(request->args,TRUE);
+        if (items) items->lpVtbl->Release(items);
+        for (unsigned i=0;i<count;++i) if (custom[i]) custom[i]->lpVtbl->Release(custom[i]);
+    }
+    menu_request_complete(request);
+    return S_OK;
+}
+static ICoreWebView2ExecuteScriptCompletedHandlerVtbl g_menuResultVtbl={MenuResult_qi,MenuResult_addref,MenuResult_release,MenuResult_Invoke};
+
+WEBVIEW2_CALLBACK_METHODS(ContextMenu,ICoreWebView2ContextMenuRequestedEventHandler)
+static HRESULT STDMETHODCALLTYPE ContextMenu_Invoke(ICoreWebView2ContextMenuRequestedEventHandler *self,ICoreWebView2 *sender,ICoreWebView2ContextMenuRequestedEventArgs *args)
+{
+    ContextMenuRequest *request=calloc(1,sizeof(*request));if (!request) return S_OK;
+    if (FAILED(args->lpVtbl->GetDeferral(args,&request->deferral))) { free(request);return S_OK; }
+    request->args=args;args->lpVtbl->AddRef(args);
+    request->environment=((WebView2Callback *)self)->state;menu_environment_retain(request->environment);
+    WebView2Callback *cb=webview2_callback_new(&g_menuResultVtbl,&IID_ICoreWebView2ExecuteScriptCompletedHandler,request,NULL,menu_request_release);
+    if (!cb) { menu_request_release(request);return S_OK; }
+    sender->lpVtbl->ExecuteScript(sender,L"typeof takeVmContextItems === 'function' ? takeVmContextItems() : null",(ICoreWebView2ExecuteScriptCompletedHandler *)cb);
+    webview2_callback_release(cb);
+    return S_OK;
+}
+static ICoreWebView2ContextMenuRequestedEventHandlerVtbl g_contextMenuVtbl={ContextMenu_qi,ContextMenu_addref,ContextMenu_release,ContextMenu_Invoke};
+
+static void register_context_menu(ICoreWebView2 *webview)
+{
+    ICoreWebView2_11 *web11=NULL;ICoreWebView2_2 *web2=NULL;
+    ICoreWebView2Environment *environment=NULL;ICoreWebView2Environment9 *env9=NULL;
+    if (SUCCEEDED(webview->lpVtbl->QueryInterface(webview,&IID_ICoreWebView2_11,(void **)&web11)) &&
+        SUCCEEDED(webview->lpVtbl->QueryInterface(webview,&IID_ICoreWebView2_2,(void **)&web2)) &&
+        SUCCEEDED(web2->lpVtbl->get_Environment(web2,&environment)) &&
+        SUCCEEDED(environment->lpVtbl->QueryInterface(environment,&IID_ICoreWebView2Environment9,(void **)&env9))) {
+        WebView2Callback *cb=webview2_callback_new(&g_contextMenuVtbl,&IID_ICoreWebView2ContextMenuRequestedEventHandler,env9,menu_environment_retain,menu_environment_release);
+        if (cb) {
+            g_context_menu_registered=SUCCEEDED(web11->lpVtbl->add_ContextMenuRequested(web11,(ICoreWebView2ContextMenuRequestedEventHandler *)cb,&g_context_menu_token));
+            webview2_callback_release(cb);
+        }
+    }
+    if (env9) env9->lpVtbl->Release(env9);
+    if (environment) environment->lpVtbl->Release(environment);
+    if (web2) web2->lpVtbl->Release(web2);
+    if (web11) web11->lpVtbl->Release(web11);
+}
+
 /* ---- Callback implementations ---- */
 
 static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
@@ -222,6 +350,7 @@ static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     }
     g_webview=webview;
     webview2_register_message(webview,&g_msgVtbl,NULL,NULL,NULL,&token);
+    register_context_menu(webview);
 
     /* Resize to fill parent */
     webview2_resize(g_parent_hwnd);
@@ -389,6 +518,14 @@ void webview2_resize(HWND parent)
 void webview2_cleanup(void)
 {
     int i;
+    if (g_context_menu_registered && g_webview) {
+        ICoreWebView2_11 *web11=NULL;
+        if (SUCCEEDED(g_webview->lpVtbl->QueryInterface(g_webview,&IID_ICoreWebView2_11,(void **)&web11))) {
+            web11->lpVtbl->remove_ContextMenuRequested(web11,g_context_menu_token);
+            web11->lpVtbl->Release(web11);
+        }
+    }
+    g_context_menu_registered=FALSE;
     if (g_controller) {
         g_controller->lpVtbl->Close(g_controller);
         g_controller->lpVtbl->Release(g_controller);

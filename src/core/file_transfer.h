@@ -24,10 +24,14 @@ typedef struct {
     int hide_cleared,skip_symbolic_links,remember_directory;
 } AsbFileRequest;
 
+#define ASB_FILES_AGENT_UNSUPPORTED 0x10004u
+
 ASB_API uint32_t asb_file_execute(const AsbFilesTarget *,const AsbFileRequest *,char **);
 ASB_API void asb_file_free(char *);
 ASB_API void asb_file_forget(uint64_t);
+void asb_file_drain(void);
 ASB_API int asb_file_pending(uint64_t);
+ASB_API int asb_file_supported(uint64_t);
 ASB_API const char *asb_file_error(uint32_t);
 ASB_API int asb_file_http_status(uint32_t);
 ASB_API const char *asb_file_http_error_code(uint32_t);
@@ -35,8 +39,10 @@ ASB_API uint64_t asb_file_id_parse(const char *);
 #ifndef _WIN32
 void asb_file_set_host_user(unsigned,unsigned);
 void asb_file_activate(uint64_t,const uint64_t *);
+int asb_file_set_supported(uint64_t,const uint64_t *,int);
 #else
 void asb_file_activate(uint64_t,const GUID *);
+int asb_file_set_supported(uint64_t,const GUID *,int);
 ASB_API void asb_file_init(void);
 #endif
 ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *,const wchar_t *,const wchar_t *,uint64_t,char **);
