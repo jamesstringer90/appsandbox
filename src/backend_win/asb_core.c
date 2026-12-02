@@ -319,6 +319,23 @@ static void notify_removed(int index, void *ud) {
 
 /* ---- Internal logging (writes to appsandbox.log and the registered log callback) ---- */
 
+void asb_write_log_line(const wchar_t *message)
+{
+    wchar_t path[MAX_PATH + ARRAYSIZE(L"appsandbox.log")];
+    DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    wchar_t *filename = wcsrchr(path, L'\\');
+    if (!filename) return;
+    ++filename;
+    wcscpy_s(filename, ARRAYSIZE(path) - (filename - path), L"appsandbox.log");
+
+    FILE *log = NULL;
+    if (_wfopen_s(&log, path, L"a") == 0) {
+        fwprintf(log, L"%s\n", message);
+        fclose(log);
+    }
+}
+
 static void asb_log(const wchar_t *fmt, ...)
 {
     wchar_t buf[4096];
@@ -327,14 +344,7 @@ static void asb_log(const wchar_t *fmt, ...)
     _vsnwprintf_s(buf, 4096, _TRUNCATE, fmt, args);
     va_end(args);
 
-    /* Write to log file */
-    {
-        FILE *lf = NULL;
-        if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-            fwprintf(lf, L"%s\n", buf);
-            fclose(lf);
-        }
-    }
+    asb_write_log_line(buf);
 
     notify_log(buf, g_log_ud);
 }
@@ -354,14 +364,7 @@ ASB_API void ui_log(const wchar_t *fmt, ...)
     _vsnwprintf_s(buf, 4096, _TRUNCATE, fmt, args);
     va_end(args);
 
-    /* Write to log file */
-    {
-        FILE *lf = NULL;
-        if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-            fwprintf(lf, L"%s\n", buf);
-            fclose(lf);
-        }
-    }
+    asb_write_log_line(buf);
 
     notify_log(buf, g_log_ud);
 }

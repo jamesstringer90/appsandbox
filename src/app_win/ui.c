@@ -27,7 +27,9 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
+#pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -635,6 +637,40 @@ static void ui_show_alert(const wchar_t *message)
             PostMessageW(g_hwnd_main, WM_SHOW_ALERT, 0, (LPARAM)copy);
         }
     }
+}
+
+static BOOL browse_data_disk(wchar_t file[MAX_PATH])
+{
+    const COMDLG_FILTERSPEC filter = { L"VHDX Files (*.vhdx)", L"*.vhdx" };
+    IFileOpenDialog *dialog = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileOpenDialog, (void **)&dialog);
+    if (FAILED(hr)) return FALSE;
+
+    hr = dialog->lpVtbl->SetOptions(dialog, FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
+                                            FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->SetFileTypes(dialog, 1, &filter);
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->SetTitle(dialog, L"Choose an existing VHDX");
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->Show(dialog, g_hwnd_main);
+
+    IShellItem *item = NULL;
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->GetResult(dialog, &item);
+    if (SUCCEEDED(hr)) {
+        PWSTR path = NULL;
+        hr = item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+        if (SUCCEEDED(hr)) {
+            if (wcslen(path) >= MAX_PATH) {
+                ui_show_alert(L"The VHDX path is too long.");
+                hr = HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+            } else {
+                wcscpy_s(file, MAX_PATH, path);
+            }
+            CoTaskMemFree(path);
+        }
+        item->lpVtbl->Release(item);
+    }
+    dialog->lpVtbl->Release(dialog);
+    return SUCCEEDED(hr);
 }
 
 static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
@@ -1421,18 +1457,21 @@ static void handle_webview2_message(const wchar_t *json)
         BOOL data_disk = wcscmp(action, L"browseDataDisk") == 0;
         int request_id = 0;
         if (data_disk && !api_json_get_int(json, L"requestId", &request_id)) return;
-        OPENFILENAMEW ofn;
         wchar_t file[MAX_PATH] = { 0 };
-        ZeroMemory(&ofn, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = data_disk ? L"VHDX Files (*.vhdx)\0*.vhdx\0" :
-                                     L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
-        if (data_disk) ofn.lpstrTitle = L"Choose an existing VHDX";
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        if (GetOpenFileNameW(&ofn)) {
+        BOOL selected;
+        if (data_disk) {
+            selected = browse_data_disk(file);
+        } else {
+            OPENFILENAMEW ofn = { 0 };
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_hwnd_main;
+            ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            selected = GetOpenFileNameW(&ofn);
+        }
+        if (selected) {
             wchar_t json_buf[2048];
             JsonBuilder jb;
             if (!data_disk) asb_set_last_iso_path(file);

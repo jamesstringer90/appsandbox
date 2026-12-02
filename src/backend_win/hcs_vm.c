@@ -1,4 +1,5 @@
 #include "hcs_vm.h"
+#include "asb_core.h"
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
@@ -365,15 +366,12 @@ static const wchar_t *hcs_notify_name_v2(DWORD type)
    if the UI thread is blocked on an HCS/COM operation. */
 static void hcs_cb_log(const wchar_t *fmt, ...)
 {
-    FILE *lf = NULL;
+    wchar_t message[1024];
     va_list ap;
-    if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-        va_start(ap, fmt);
-        vfwprintf(lf, fmt, ap);
-        va_end(ap);
-        fwprintf(lf, L"\n");
-        fclose(lf);
-    }
+    va_start(ap, fmt);
+    _vsnwprintf_s(message, ARRAYSIZE(message), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    asb_write_log_line(message);
 }
 
 /* V1 callback signature */

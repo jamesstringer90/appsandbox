@@ -121,6 +121,9 @@ ASB_API void asb_detach(void);
 
 /* Set callbacks.  All are optional; pass NULL to disable. */
 ASB_API void asb_set_log_callback(AsbLogCallback cb, void *user_data);
+
+/* File-only logging for HCS callbacks, where notifying the UI can deadlock. */
+void asb_write_log_line(const wchar_t *message);
 ASB_API void asb_set_state_callback(AsbStateCallback cb, void *user_data);
 ASB_API void asb_set_progress_callback(AsbProgressCallback cb, void *user_data);
 ASB_API void asb_set_alert_callback(AsbAlertCallback cb, void *user_data);
