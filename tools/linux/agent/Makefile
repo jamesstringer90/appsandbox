@@ -30,11 +30,11 @@ USER_UNITS   :=
 
 all: $(BINS)
 
-appsandbox-agent: appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_fs.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
+appsandbox-agent: appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(LDFLAGS)
 
 # Display daemon needs libdrm for drmModeGetFB2 + drmPrimeHandleToFD.
-appsandbox-display: appsandbox-display.c display-gpu.c display-gpu.h $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_socket.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_capture_service.c $(CAPTURE_DIR)/asb_capture_service.h $(CAPTURE_DIR)/asb_automation.h $(wildcard protocol.h ../../../src/core/protocol.h) \
+appsandbox-display: appsandbox-display.c display-gpu.c display-gpu.h $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_socket.h $(CAPTURE_DIR)/asb_capture_service.c $(CAPTURE_DIR)/asb_capture_service.h $(CAPTURE_DIR)/asb_automation.h $(wildcard protocol.h ../../../src/core/protocol.h) \
                     $(wildcard ../asb_drm/asb_drm_uapi.h ../asb_drm-src/asb_drm_uapi.h) \
                     $(wildcard ../dxgkrnl/.source/src/include/uapi/misc/d3dkmthk.h ../dxgkrnl-src/include/uapi/misc/d3dkmthk.h)
 	$(CC) $(CFLAGS) $(shell pkg-config --cflags libdrm DirectX-Headers) \
@@ -53,7 +53,7 @@ appsandbox-audio: appsandbox-audio.c
 # Clipboard daemon: XCB (with XFIXES) for X11 selection ownership,
 # libc iconv for text format conversion. libpng would be added when
 # we wire the DIB ↔ PNG path; today CF_DIB → image/bmp is header-munge.
-appsandbox-clipboard: appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(CAPTURE_DIR)/asb_clipboard_temp.h $(CAPTURE_DIR)/asb_fs.h
+appsandbox-clipboard: appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(CAPTURE_DIR)/asb_clipboard_temp.h
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(LDFLAGS) -lxcb -lxcb-xfixes
 
 install-pointer:

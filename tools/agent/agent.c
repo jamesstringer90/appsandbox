@@ -2583,10 +2583,17 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
 }
 
 typedef struct { AsbConn *connection;HANDLE stop; } FilesConnection;
+static volatile LONG files_workers;
 
 static int files_cancelled(void *context)
 {
     return WaitForSingleObject(((FilesConnection *)context)->stop,0)==WAIT_OBJECT_0;
+}
+
+static int files_scan_cancelled(void *context)
+{
+    FilesConnection *c=context;
+    return files_cancelled(c) || asb_poll(c->connection,0)!=0;
 }
 
 static int files_read(void *context,void *buffer,size_t size)
@@ -2616,25 +2623,48 @@ static int files_write(void *context,const void *buffer,size_t size)
     return size?ASB_FILES_CANCELLED:0;
 }
 
+static DWORD WINAPI files_worker(LPVOID parameter)
+{
+    FilesConnection *context=parameter;
+    AsbFilesStream stream={context,files_read,files_write,files_cancelled,NULL};
+    HANDLE token=NULL;char home[ASB_FILES_PATH_MAX];wchar_t path[ASB_FILES_PATH_MAX];DWORD length=ARRAYSIZE(path);
+    if (WTSQueryUserToken(WTSGetActiveConsoleSessionId(),&token) &&
+        GetUserProfileDirectoryW(token,path,&length) &&
+        WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path,-1,home,sizeof(home),NULL,NULL) &&
+        ImpersonateLoggedOnUser(token)) {
+        asb_files_serve(&stream,home,files_scan_cancelled);
+        RevertToSelf();
+    } else asb_files_serve(&stream,NULL,files_scan_cancelled);
+    if (token) CloseHandle(token);
+    asb_close(context->connection);CloseHandle(context->stop);free(context);
+    InterlockedDecrement(&files_workers);return 0;
+}
+
 static DWORD WINAPI files_thread(LPVOID parameter)
 {
     HANDLE stop=parameter;
-    AsbListener *listener=asb_listen(ASB_CH_FILES);
-    if (listener) {
+    while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+        AsbListener *listener=asb_listen(ASB_CH_FILES);
+        if (!listener) {
+            agent_log("asb_listen(ASB_CH_FILES) failed, retrying in 3s");
+            if (WaitForSingleObject(stop,3000)==WAIT_OBJECT_0) break;
+            continue;
+        }
         while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+            if (InterlockedCompareExchange(&files_workers,0,0)>=(LONG)ASB_FILES_MAX_CONNECTIONS) {
+                if (WaitForSingleObject(stop,100)==WAIT_OBJECT_0) break;
+                continue;
+            }
             AsbConn *connection=asb_accept(listener,1000);if (!connection) continue;
             asb_set_timeout(connection,120000,120000);
-            FilesConnection context={connection,stop};
-            AsbFilesStream stream={&context,files_read,files_write,files_cancelled,NULL};
-            HANDLE token=NULL;char home[ASB_FILES_PATH_MAX];wchar_t path[ASB_FILES_PATH_MAX];DWORD length=ARRAYSIZE(path);
-            if (WTSQueryUserToken(WTSGetActiveConsoleSessionId(),&token) &&
-                GetUserProfileDirectoryW(token,path,&length) &&
-                WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path,-1,home,sizeof(home),NULL,NULL) &&
-                ImpersonateLoggedOnUser(token)) {
-                asb_files_serve(&stream,home);
-                RevertToSelf();
-            } else asb_files_serve(&stream,NULL);
-            if (token) CloseHandle(token);
+            FilesConnection *context=calloc(1,sizeof(*context));
+            if (context && DuplicateHandle(GetCurrentProcess(),stop,GetCurrentProcess(),&context->stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                context->connection=connection;InterlockedIncrement(&files_workers);
+                HANDLE worker=CreateThread(NULL,0,files_worker,context,0,NULL);
+                if (worker) { CloseHandle(worker);continue; }
+                InterlockedDecrement(&files_workers);CloseHandle(context->stop);
+            }
+            free(context);
             asb_close(connection);
         }
         asb_close_listener(listener);
@@ -2731,7 +2761,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
         CloseHandle(thread);
         agent_log("Listener thread exited.");
     }
-    if (file_thread) { WaitForSingleObject(file_thread,5000);CloseHandle(file_thread); }
+    if (file_thread) CloseHandle(file_thread);
     CloseHandle(g_stop_event);
     DeleteCriticalSection(&g_clip_proc_cs);
     DeleteCriticalSection(&g_send_cs);

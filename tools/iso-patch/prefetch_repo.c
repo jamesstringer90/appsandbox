@@ -418,14 +418,7 @@ int do_prefetch_repo(const wchar_t *tag, const wchar_t *mesa_tag,
             }
         }
         const wchar_t *clipboard_files[] = { L"asb_clipboard_temp.c", L"asb_clipboard_temp.h" };
-        const wchar_t *transfer_files[] = { L"asb_files.c", L"asb_files.h", L"asb_files_posix.c", L"asb_files_posix.h" };
-        const wchar_t *shared_files[] = { L"asb_fs.h", L"asb_socket_io.h" };
-        for (size_t i = 0; i < ARRAYSIZE(shared_files); ++i) {
-            swprintf_s(capture_src, MAX_PATH, L"%s\\tools\\transport\\%s", extracted_root, shared_files[i]);
-            if (GetFileAttributesW(capture_src) == INVALID_FILE_ATTRIBUTES) continue;
-            swprintf_s(dst, MAX_PATH, L"%s\\transport\\%s", out_agent, shared_files[i]);
-            if (u_cp_file(capture_src, dst) != 0) goto failed;
-        }
+        const wchar_t *transfer_files[] = { L"asb_files.c", L"asb_files.h", L"asb_files_posix.c", L"asb_files_posix.h", L"asb_socket_io.h" };
         swprintf_s(capture_src, MAX_PATH, L"%s\\tools\\transport\\asb_files.c", extracted_root);
         if (GetFileAttributesW(capture_src) != INVALID_FILE_ATTRIBUTES) for (size_t i = 0; i < ARRAYSIZE(transfer_files); ++i) {
             swprintf_s(capture_src, MAX_PATH, L"%s\\tools\\transport\\%s", extracted_root, transfer_files[i]);

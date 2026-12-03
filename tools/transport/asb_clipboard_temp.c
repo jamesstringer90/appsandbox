@@ -46,8 +46,6 @@ typedef struct AsbClipboardTempRecord {
 #define TEMP_PATH_DUP strdup
 #endif
 
-#include "asb_fs.h"
-
 typedef struct AsbClipboardSession AsbClipboardSession;
 
 struct AsbClipboardTemp {
@@ -147,12 +145,85 @@ static int record_write(HANDLE lease, const AsbClipboardTempRecord *record, int 
            (!flush || FlushFileBuffers(lease));
 }
 
+static HANDLE open_child(HANDLE parent, const wchar_t *name, ACCESS_MASK access)
+{
+    typedef NTSTATUS (NTAPI *CreateFileFn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+        PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    typedef ULONG (NTAPI *StatusErrorFn)(NTSTATUS);
+    HMODULE module = GetModuleHandleW(L"ntdll.dll");
+    CreateFileFn create_file = (CreateFileFn)GetProcAddress(module, "NtCreateFile");
+    StatusErrorFn status_error = (StatusErrorFn)GetProcAddress(module, "RtlNtStatusToDosError");
+    if (!create_file || !status_error || wcslen(name) >= MAX_PATH) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    UNICODE_STRING path = {(USHORT)(wcslen(name) * sizeof(wchar_t)), (USHORT)(wcslen(name) * sizeof(wchar_t)), (PWSTR)name};
+    OBJECT_ATTRIBUTES attributes = {sizeof(attributes), parent, &path, 0x40, NULL, NULL};
+    IO_STATUS_BLOCK status;
+    HANDLE result = INVALID_HANDLE_VALUE;
+    NTSTATUS error = create_file(&result, access | SYNCHRONIZE, &attributes, &status,
+        NULL, 0, FILE_SHARE_READ, 1, 0x00200020, NULL, 0);
+    if (error < 0) { SetLastError(status_error(error)); return INVALID_HANDLE_VALUE; }
+    return result;
+}
+
+static int delete_handle(HANDLE handle)
+{
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    return SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+}
+
+static int remove_tree(HANDLE entry)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(entry, &info)) return 0;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        BYTE *buffer = malloc(32768);
+        if (!buffer) return 0;
+        FILE_INFO_BY_HANDLE_CLASS type = FileIdBothDirectoryRestartInfo;
+        int ok = 1;
+        while (GetFileInformationByHandleEx(entry, type, buffer, 32768)) {
+            type = FileIdBothDirectoryInfo;
+            FILE_ID_BOTH_DIR_INFO *item = (FILE_ID_BOTH_DIR_INFO *)buffer;
+            for (;;) {
+                wchar_t name[MAX_PATH];
+                size_t count = item->FileNameLength / sizeof(wchar_t);
+                if (count >= ARRAYSIZE(name) || (item->FileNameLength & 1)) { ok = 0; break; }
+                memcpy(name, item->FileName, item->FileNameLength);
+                name[count] = 0;
+                if (wcscmp(name, L".") && wcscmp(name, L"..")) {
+                    HANDLE child = open_child(entry, name, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_LIST_DIRECTORY);
+                    if (child == INVALID_HANDLE_VALUE) ok = 0;
+                    else {
+                        if (!remove_tree(child)) ok = 0;
+                        CloseHandle(child);
+                    }
+                }
+                if (!item->NextEntryOffset) break;
+                item = (FILE_ID_BOTH_DIR_INFO *)((BYTE *)item + item->NextEntryOffset);
+            }
+            if (!ok) break;
+        }
+        if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
+        free(buffer);
+        if (!ok) return 0;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) && info.nNumberOfLinks == 1) {
+        FILE_BASIC_INFO basic;
+        if (!GetFileInformationByHandleEx(entry, FileBasicInfo, &basic, sizeof(basic))) return 0;
+        basic.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+        if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (!SetFileInformationByHandle(entry, FileBasicInfo, &basic, sizeof(basic))) return 0;
+    }
+    return delete_handle(entry);
+}
+
 static int remove_data(HANDLE root)
 {
-    HANDLE data = asb_fs_open_child(root, L"d", DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_LIST_DIRECTORY);
+    HANDLE data = open_child(root, L"d", DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_LIST_DIRECTORY);
     if (data == INVALID_HANDLE_VALUE)
         return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
-    int removed = asb_fs_remove_tree(data);
+    int removed = remove_tree(data);
     CloseHandle(data);
     return removed;
 }
@@ -224,7 +295,7 @@ static AsbClipboardTemp *temp_create(const wchar_t *parent, const char *session)
     return temp;
 fail:
     if (temp->lease == INVALID_HANDLE_VALUE) {
-        asb_fs_delete_handle(temp->root_handle);
+        delete_handle(temp->root_handle);
         temp_close(temp);
         return NULL;
     }
@@ -282,7 +353,7 @@ static int write_retired(AsbClipboardTemp *temp)
         (((uint64_t)root_info.nFileIndexHigh << 32) | root_info.nFileIndexLow) == temp->record.inode;
     int done = !owned;
     if (owned) {
-        HANDLE lease = asb_fs_open_child(root, L"s", GENERIC_READ | GENERIC_WRITE);
+        HANDLE lease = open_child(root, L"s", GENERIC_READ | GENERIC_WRITE);
         if (lease != INVALID_HANDLE_VALUE) {
             int valid = GetFileInformationByHandle(lease, &info) && info.nNumberOfLinks == 1 &&
                 !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
@@ -307,7 +378,7 @@ static int session_active(const wchar_t *parent, const char *name)
     int active = 0;
     if (GetFileInformationByHandle(root, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
         !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        HANDLE lease = asb_fs_open_child(root, L"s", GENERIC_READ);
+        HANDLE lease = open_child(root, L"s", GENERIC_READ);
         if (lease == INVALID_HANDLE_VALUE) active = GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_ACCESS_DENIED;
         else CloseHandle(lease);
     }
@@ -335,7 +406,7 @@ static void collect_parent(const wchar_t *parent)
             CloseHandle(root_handle);
             continue;
         }
-        HANDLE lease = asb_fs_open_child(root_handle, L"s", DELETE | GENERIC_READ | GENERIC_WRITE);
+        HANDLE lease = open_child(root_handle, L"s", DELETE | GENERIC_READ | GENERIC_WRITE);
         if (lease == INVALID_HANDLE_VALUE) { CloseHandle(root_handle); continue; }
         BY_HANDLE_FILE_INFORMATION info;
         AsbClipboardTempRecord record = {0};
@@ -355,9 +426,9 @@ static void collect_parent(const wchar_t *parent)
         } else if (valid && intact && record.deadline && record.deadline <= now) {
             remove = remove_data(root_handle);
         }
-        if (remove && !asb_fs_delete_handle(lease)) remove = 0;
+        if (remove && !delete_handle(lease)) remove = 0;
         CloseHandle(lease);
-        if (remove) asb_fs_delete_handle(root_handle);
+        if (remove) delete_handle(root_handle);
         CloseHandle(root_handle);
     } while (FindNextFileW(find, &item));
     FindClose(find);
@@ -379,6 +450,30 @@ static int record_write(int lease, const AsbClipboardTempRecord *record, int flu
     int rc;
     do { rc = fsync(lease); } while (rc < 0 && errno == EINTR);
     return rc == 0;
+}
+
+static int remove_contents(int fd)
+{
+    int scan = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan < 0) return 0;
+    DIR *dir = fdopendir(scan);
+    if (!dir) { close(scan); return 0; }
+    struct dirent *item;
+    int ok = 1;
+    while ((item = readdir(dir)) != NULL) {
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(fd, item->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { if (errno != ENOENT) ok = 0; continue; }
+        if (S_ISDIR(st.st_mode)) {
+            int child = openat(fd, item->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child < 0) { ok = 0; continue; }
+            int removed = remove_contents(child);
+            close(child);
+            if (!removed || unlinkat(fd, item->d_name, AT_REMOVEDIR) < 0) ok = 0;
+        } else if (unlinkat(fd, item->d_name, 0) < 0 && errno != ENOENT) ok = 0;
+    }
+    closedir(dir);
+    return ok;
 }
 
 static void release_handles(AsbClipboardTemp *temp, int keep_lease)
@@ -605,7 +700,7 @@ static void collect_parent(const char *parent)
             record_write(lease, &record, 1);
         } else if (valid && intact && record.deadline && record.deadline <= now) {
             int data = openat(root, "d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (data >= 0) { remove = asb_fs_remove_contents(data); close(data); }
+            if (data >= 0) { remove = remove_contents(data); close(data); }
             else if (errno == ENOENT) remove = 1;
             if (remove && unlinkat(root, "d", AT_REMOVEDIR) < 0 && errno != ENOENT) remove = 0;
             if (remove && unlinkat(root, "s", 0) < 0) remove = 0;

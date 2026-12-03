@@ -2292,22 +2292,21 @@ BOOL asb_api_start(HINSTANCE instance, HWND owner)
     g_gui_hwnd = owner;
     g_gui_thread = owner ? GetCurrentThreadId() : 0;
     gen_token();
-    if (!http_start(&port)) { asb_api_stop(FALSE); return FALSE; }
+    if (!http_start(&port)) { asb_api_stop(); return FALSE; }
     AsbMcpEvents mcp_events={NULL,mcp_event_cursor,mcp_read_events};
     g_mcp=asb_mcp_create((unsigned)port,g_token,ASB_PRODUCT_VER,&mcp_events);
-    if (!g_mcp) { asb_api_stop(FALSE);return FALSE; }
+    if (!g_mcp) { asb_api_stop();return FALSE; }
     g_api_subscription = asb_events_subscribe(api_event, NULL);
-    if (!g_api_subscription) { asb_api_stop(FALSE); return FALSE; }
+    if (!g_api_subscription) { asb_api_stop(); return FALSE; }
     g_server_thread = CreateThread(NULL, 0, api_thread, NULL, 0, NULL);
-    if (!g_server_thread) { asb_api_stop(FALSE); return FALSE; }
-    if (!write_discovery(port)) { asb_api_stop(FALSE); return FALSE; }
+    if (!g_server_thread) { asb_api_stop(); return FALSE; }
+    if (!write_discovery(port)) { asb_api_stop(); return FALSE; }
     asb_api_log_endpoints((unsigned)port);
     return TRUE;
 }
 
-void asb_api_stop(BOOL terminate_vms)
+void asb_api_stop(void)
 {
-    if (terminate_vms) asb_file_forget(0);
     if (!g_api_initialized) return;
     InterlockedExchange(&g_stop_all, 1);
     asb_events_unsubscribe(g_api_subscription);
@@ -2324,18 +2323,6 @@ void asb_api_stop(BOOL terminate_vms)
                 DispatchMessageW(&msg);
         }
         CloseHandle(g_server_thread); g_server_thread = NULL;
-    }
-    if (terminate_vms) {
-        AsbVmId ids[ASB_MAX_VMS];
-        int count=asb_vm_count();
-        for (int i=0;i<count;++i) {
-            VmInstance *vm=asb_vm_instance(asb_vm_get(i));
-            ids[i]=vm && vm->running?vm->unique_id:0;
-        }
-        for (int i=0;i<count;++i) {
-            VmInstance *vm=ids[i]?asb_find_vm_by_id(ids[i]):NULL;
-            if (vm && vm->running && !vm->starting && !vm->building_vhdx) asb_vm_stop((AsbVm)vm);
-        }
     }
     EnterCriticalSection(&g_ev_cs);
     while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
@@ -2407,7 +2394,8 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 
     if (!asb_api_start(hInst, NULL)) { asb_cleanup(); return 1; }
     WaitForSingleObject(g_server_thread, INFINITE);
-    asb_api_stop(TRUE);
+    asb_file_forget(0);
+    asb_api_stop();
 
     asb_cleanup();
     hlog(L"cleaned up (VMs terminated). exit 0.");

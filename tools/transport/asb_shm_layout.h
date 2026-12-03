@@ -69,7 +69,7 @@
 #define ASB_FILES_REGION_OFF (ASB_SCREENSHOT_REGION_OFF + ASB_SCREENSHOT_REGION_SIZE)
 #define ASB_FILES_REGION_SIZE (8ull * 1024 * 1024)
 #define ASB_FILES_RING_CAP 0x100000u
-#define ASB_FILES_N_SLOTS 2u
+#define ASB_FILES_N_SLOTS ASB_FILES_MAX_CONNECTIONS
 #define ASB_FILES_SLOT_STRIDE (ASB_SLOT_HDR + 2u * (ASB_RING_HDR + ASB_FILES_RING_CAP))
 
 /* Stream slot strides: [hdr][g2h hdr+cap][h2g hdr+cap]. Display is asymmetric (big g2h, tiny h2g). */

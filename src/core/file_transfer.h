@@ -29,7 +29,6 @@ typedef struct {
 ASB_API uint32_t asb_file_execute(const AsbFilesTarget *,const AsbFileRequest *,char **);
 ASB_API void asb_file_free(char *);
 ASB_API void asb_file_forget(uint64_t);
-void asb_file_drain(void);
 ASB_API int asb_file_pending(uint64_t);
 ASB_API int asb_file_supported(uint64_t);
 ASB_API const char *asb_file_error(uint32_t);

@@ -1241,7 +1241,7 @@ int main(int argc, char **argv)
 
     ls = listen_vsock();
     if (ls < 0) return 1;
-    AsbFilesProcess files=asb_files_posix_start("/proc/self/exe");
+    asb_files_posix_start("/proc/self/exe");
 
     /* Start the clipboard monitor thread BEFORE accepting any control
      * clients. It'll spawn the helper as soon as the user session is
@@ -1266,7 +1266,7 @@ int main(int argc, char **argv)
     }
 
     close(ls);
-    asb_files_posix_stop(files);
+    asb_files_posix_stop();
     agent_log("agent stopped");
     return 0;
 }

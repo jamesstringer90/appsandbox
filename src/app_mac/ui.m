@@ -322,10 +322,9 @@ BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
     NSAlert *alert=[[NSAlert alloc] init];
     alert.alertStyle=NSAlertStyleWarning;
     alert.messageText=@"File transfers are in progress";
-    alert.informativeText=vm_id?@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?":
-        @"Quitting AppSandbox will cancel active and queued file transfers. Are you sure you want to quit?";
+    alert.informativeText=@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
     [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:vm_id?@"Force Stop":@"Quit"];
+    [alert addButtonWithTitle:@"Force Stop"];
     return [alert runModal]==NSAlertSecondButtonReturn;
 }
 

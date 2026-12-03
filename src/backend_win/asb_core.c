@@ -3146,7 +3146,6 @@ ASB_API void asb_cleanup(void)
     }
     if (stopped_running_vm) save_vm_list();
 
-    asb_file_drain();
     hcs_cleanup();
     hcn_cleanup();
     asb_clipboard_temp_shutdown();
@@ -4168,11 +4167,6 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     inst->running = FALSE;
     inst->shutdown_requested = FALSE;
     asb_file_forget(inst->unique_id);
-    asb_log(L"Force stopping VM \"%s\"...", inst->name);
-    hr = hcs_terminate_vm(inst);
-    if (FAILED(hr))
-        asb_log(L"Error: Terminate failed (0x%08X)", hr);
-
     asb_headless_forget(inst->unique_id);
     inst->hyperv_video_off = FALSE;
     inst->ssh_key_deployed = FALSE;   /* disk may change while stopped (revert) -- re-deploy next boot */
@@ -4180,6 +4174,11 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     vm_ssh_proxy_stop(inst);
     vm_agent_stop(inst);
     idd_probe_stop(inst);
+
+    asb_log(L"Force stopping VM \"%s\"...", inst->name);
+    hr = hcs_terminate_vm(inst);
+    if (FAILED(hr))
+        asb_log(L"Error: Terminate failed (0x%08X)", hr);
 
     hcs_close_vm(inst);
 

@@ -323,8 +323,6 @@ static NSImage *menuBarLogo(void) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
 
-    if (!ui_confirm_transfer_shutdown(0)) return NSTerminateCancel;
-
     NSMutableArray<NSString *> *inProgress = [NSMutableArray array];
     NSMutableArray<NSString *> *provisioning = [NSMutableArray array];
     int count = asb_mac_vm_count();

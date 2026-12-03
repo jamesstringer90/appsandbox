@@ -1687,10 +1687,6 @@ void asb_api_stop(void) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
     pthread_join(g_server_thread, NULL);
     close(g_listen_fd); g_listen_fd = -1;
-    for (int i=0;i<asb_mac_vm_count();++i) {
-        AsbVmMac *vm=asb_mac_vm_get(i);
-        if (vm && (vm->running || vm->starting)) asb_mac_vm_stop(vm->unique_id,1);
-    }
     for (;;) {
         pthread_mutex_lock(&g_clients_mu);BOOL pending=g_clients!=NULL;pthread_mutex_unlock(&g_clients_mu);
         if (!pending) break;

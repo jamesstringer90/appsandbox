@@ -210,13 +210,11 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
 }
 
 - (void)stopWithCompletion:(void (^)(NSError * _Nullable))completion {
-    dispatch_block_t stop = ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         [self.machine stopWithCompletionHandler:^(NSError * _Nullable err) {
             if (completion) completion(err);
         }];
-    };
-    if ([NSThread isMainThread]) stop();
-    else dispatch_async(dispatch_get_main_queue(), stop);
+    });
 }
 
 - (void)requestStopWithCompletion:(void (^)(NSError * _Nullable))completion {

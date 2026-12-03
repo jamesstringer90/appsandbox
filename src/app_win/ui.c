@@ -166,12 +166,6 @@ void ui_refresh_from_core(void)
             InterlockedExchange(&g_refresh_pending, 0);
 }
 
-static void force_stop_vm(VmInstance *vm)
-{
-    asb_vm_stop((AsbVm)vm);
-    reconcile_displays();
-}
-
 /* ---- JSON state builders ---- */
 
 static int query_disk_free_gb(const wchar_t *selected)
@@ -981,15 +975,14 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
 static BOOL confirm_transfer_shutdown(HWND hwnd, AsbVmId id)
 {
     if (!asb_file_pending(id)) return TRUE;
-    TASKDIALOG_BUTTON buttons[]={{IDOK,id?L"Force Stop":L"Exit"},{IDCANCEL,L"Cancel"}};
+    TASKDIALOG_BUTTON buttons[]={{IDOK,L"Force Stop"},{IDCANCEL,L"Cancel"}};
     TASKDIALOGCONFIG tdc={0};
     tdc.cbSize=sizeof(tdc);
     tdc.hwndParent=hwnd;
     tdc.pszWindowTitle=L"App Sandbox";
     tdc.pszMainIcon=TD_WARNING_ICON;
     tdc.pszMainInstruction=L"File transfers are in progress";
-    tdc.pszContent=id?L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?":
-        L"Exiting App Sandbox will cancel active and queued file transfers. Are you sure you want to exit?";
+    tdc.pszContent=L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
     tdc.cButtons=ARRAYSIZE(buttons);
     tdc.pButtons=buttons;
     tdc.nDefaultButton=IDCANCEL;
@@ -1044,7 +1037,7 @@ static void tray_show_menu(HWND hwnd)
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
     } else if (cmd == TRAY_CMD_EXIT) {
-        if (confirm_transfer_shutdown(hwnd,0)) DestroyWindow(hwnd);
+        DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
@@ -1054,7 +1047,10 @@ static void tray_show_menu(HWND hwnd)
         vm=asb_find_vm_by_id(vm_ids[slot]);
         vi=vm?asb_vm_index((AsbVm)vm):-1;
         if (vi<0) return;
-        force_stop_vm(vm);
+        reconcile_displays();
+        safe_destroy_rdp(vi);
+        safe_destroy_idd(vi);
+        asb_vm_stop((AsbVm)vm);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
@@ -1270,7 +1266,9 @@ static void handle_webview2_message(const wchar_t *json)
                 send_force_stop_check(vm,pending);
                 return;
             }
-            force_stop_vm(vm);
+            safe_destroy_rdp(idx);
+            safe_destroy_idd(idx);
+            asb_vm_stop(asb_vm_get(idx));
             send_vm_list();
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
@@ -1914,7 +1912,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
     {
         int i;
-        asb_api_stop(TRUE);
+        asb_file_forget(0);
+        asb_api_stop();
         asb_events_unsubscribe(g_core_subscription);
         g_core_subscription = 0;
         tray_remove();

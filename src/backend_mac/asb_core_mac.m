@@ -614,7 +614,6 @@ void asb_mac_cleanup(void) {
         clear_admin_password(&g_vms[i]);
     }
     g_vm_count = 0;
-    asb_file_drain();
     [AsbNatNetwork reset];
 }
 

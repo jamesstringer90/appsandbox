@@ -1,7 +1,6 @@
 #include "api_contract.h"
 #include "api_operations.h"
 #include "asb_events.h"
-#include "asb_vm_id.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -368,8 +367,15 @@ int asb_api_validate_start_options(int snapshot,int branch,int named_branch)
 
 static uint64_t route_session_id(const wchar_t *digits)
 {
-    wchar_t id[ASB_VM_ID_TEXT_SIZE]=L"vm-";
-    wmemcpy(id+3,digits,16);return asb_vm_id_parse_w(id);
+    uint64_t id=0;
+    for (int i=0;i<16;++i) {
+        unsigned c=(unsigned)digits[i];
+        if (c>='0' && c<='9') c-='0';
+        else if (c>='a' && c<='f') c-='a'-10;
+        else return 0;
+        id=(id<<4)|c;
+    }
+    return id;
 }
 
 const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uint64_t *session_id)

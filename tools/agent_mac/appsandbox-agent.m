@@ -746,7 +746,7 @@ int main(int argc, char *argv[]) {
     signal(SIGCHLD, SIG_IGN);
 
     agent_log("Service starting (pid %d).", getpid());
-    AsbFilesProcess files=asb_files_posix_start(argv[0]);
+    asb_files_posix_start(argv[0]);
 
     /* Clipboard: we (root) own the vsock bind; the user LaunchAgent
      * receives accepted fds over our XPC Mach service and speaks the
@@ -808,7 +808,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    asb_files_posix_stop(files);
+    asb_files_posix_stop();
     agent_log("Service stopped.");
     return 0;
 }

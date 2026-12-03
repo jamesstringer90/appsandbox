@@ -6,6 +6,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#include <winternl.h>
 #include <wchar.h>
 #include <io.h>
 #include <fcntl.h>
@@ -20,15 +21,9 @@
 #endif
 #endif
 
-#include "asb_fs.h"
-
 #define FILES_MAGIC 0x46425341u
-#define FILES_VERSION 1u
-#define FILES_LEGACY_POLICY_VERSION 3u
-#define FILES_POLICY_VERSION 4u
-#define FILES_CHECK_LINKS 4u
+#define FILES_VERSION 4u
 #define FILES_SEND_SKIP 5u
-#define FILES_CHECK_DESTINATION 6u
 #define FILES_CHUNK (1024u*1024u)
 #define FILES_END 4u
 #define FILES_PATH 5u
@@ -152,6 +147,97 @@ static const char *destination_parent(const char *path,char *parent)
 }
 
 #ifdef _WIN32
+static DWORD asb_fs_status_error(NTSTATUS status)
+{
+    typedef ULONG (NTAPI *StatusErrorFn)(NTSTATUS);
+    StatusErrorFn status_error = (StatusErrorFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError");
+    return status_error ? status_error(status) : ERROR_NOT_SUPPORTED;
+}
+static HANDLE asb_fs_open(HANDLE parent, const wchar_t *name, ACCESS_MASK access,
+    ULONG attributes, ULONG share, ULONG disposition, ULONG options, ULONG file_attributes)
+{
+    typedef NTSTATUS (NTAPI *CreateFileFn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+        PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    HMODULE module = GetModuleHandleW(L"ntdll.dll");
+    CreateFileFn create_file = (CreateFileFn)GetProcAddress(module, "NtCreateFile");
+    size_t length = wcslen(name);
+    if (!create_file || length > 65535u / sizeof(wchar_t)) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    UNICODE_STRING path = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
+    OBJECT_ATTRIBUTES object = {sizeof(object), parent, &path, attributes, NULL, NULL};
+    IO_STATUS_BLOCK status;
+    HANDLE result = INVALID_HANDLE_VALUE;
+    NTSTATUS error = create_file(&result, access | SYNCHRONIZE, &object, &status,
+        NULL, file_attributes, share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (error < 0) { SetLastError(asb_fs_status_error(error)); return INVALID_HANDLE_VALUE; }
+    return result;
+}
+
+static HANDLE asb_fs_open_child(HANDLE parent, const wchar_t *name, ACCESS_MASK access)
+{
+    if (wcslen(name) >= MAX_PATH) { SetLastError(ERROR_NOT_SUPPORTED);return INVALID_HANDLE_VALUE; }
+    return asb_fs_open(parent,name,access,OBJ_CASE_INSENSITIVE,FILE_SHARE_READ,FILE_OPEN,FILE_OPEN_REPARSE_POINT,0);
+}
+
+static int asb_fs_delete_handle(HANDLE handle)
+{
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    return SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+}
+
+static int asb_fs_remove_tree(HANDLE entry)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(entry, &info)) return 0;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        BYTE *buffer = malloc(32768);
+        if (!buffer) return 0;
+        FILE_INFO_BY_HANDLE_CLASS type = FileIdBothDirectoryRestartInfo;
+        int ok = 1;
+        while (GetFileInformationByHandleEx(entry, type, buffer, 32768)) {
+            type = FileIdBothDirectoryInfo;
+            size_t offset = 0, header = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
+            for (;;) {
+                FILE_ID_BOTH_DIR_INFO item;
+                size_t remaining = 32768 - offset;
+                if (remaining < header) { ok = 0; break; }
+                memcpy(&item, buffer + offset, header);
+                size_t record = item.NextEntryOffset ? item.NextEntryOffset : remaining;
+                if (record < header || record > remaining || item.FileNameLength > record - header) { ok = 0; break; }
+                wchar_t name[MAX_PATH];
+                size_t count = item.FileNameLength / sizeof(wchar_t);
+                if (!count || count >= ARRAYSIZE(name) || (item.FileNameLength & 1)) { ok = 0; break; }
+                memcpy(name, buffer + offset + header, item.FileNameLength);
+                name[count] = 0;
+                if (wcscmp(name, L".") && wcscmp(name, L"..")) {
+                    HANDLE child = asb_fs_open_child(entry, name, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_LIST_DIRECTORY);
+                    if (child == INVALID_HANDLE_VALUE) ok = 0;
+                    else {
+                        if (!asb_fs_remove_tree(child)) ok = 0;
+                        CloseHandle(child);
+                    }
+                }
+                if (!item.NextEntryOffset) break;
+                offset += record;
+            }
+            if (!ok) break;
+        }
+        if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
+        free(buffer);
+        if (!ok) return 0;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) && info.nNumberOfLinks == 1) {
+        FILE_BASIC_INFO basic;
+        if (!GetFileInformationByHandleEx(entry, FileBasicInfo, &basic, sizeof(basic))) return 0;
+        basic.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+        if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        if (!SetFileInformationByHandle(entry, FileBasicInfo, &basic, sizeof(basic))) return 0;
+    }
+    return asb_fs_delete_handle(entry);
+}
+
 static int64_t modified_ms(FILETIME time)
 {
     uint64_t ticks=((uint64_t)time.dwHighDateTime<<32)|time.dwLowDateTime;
@@ -349,6 +435,30 @@ static uint32_t stage_directory(const char *parent,FileStage *stage)
     CloseHandle(stage->parent);return error==ASB_FILES_EXISTS?ASB_FILES_BUSY:error;
 }
 #else
+static int asb_fs_remove_contents(int fd)
+{
+    int scan = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan < 0) return 0;
+    DIR *dir = fdopendir(scan);
+    if (!dir) { close(scan); return 0; }
+    struct dirent *item;
+    int ok = 1;
+    while ((item = readdir(dir)) != NULL) {
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(fd, item->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { if (errno != ENOENT) ok = 0; continue; }
+        if (S_ISDIR(st.st_mode)) {
+            int child = openat(fd, item->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child < 0) { ok = 0; continue; }
+            int removed = asb_fs_remove_contents(child);
+            close(child);
+            if (!removed || unlinkat(fd, item->d_name, AT_REMOVEDIR) < 0) ok = 0;
+        } else if (unlinkat(fd, item->d_name, 0) < 0 && errno != ENOENT) ok = 0;
+    }
+    closedir(dir);
+    return ok;
+}
+
 typedef struct { int parent,root;char name[64];struct stat identity; } FileStage;
 
 static int open_parent_at(int root,const char *path,char *name)
@@ -619,12 +729,12 @@ static uint32_t receiver_error(AsbFilesStream *s,uint32_t error)
     if (!message_read(s,&message,path,sizeof(path)) && (message.type==ASB_FILES_FILE || message.type==ASB_FILES_DIRECTORY)) status_write(s,error);
     return error;
 }
-static uint32_t request_write(AsbFilesStream *s,uint32_t version,uint32_t operation,uint32_t mode,const char *path)
+static uint32_t request_write(AsbFilesStream *s,uint32_t operation,uint32_t mode,const char *path)
 {
     size_t n=strlen(path);if (n>=ASB_FILES_PATH_MAX) return ASB_FILES_INVALID;
-    Request request={FILES_MAGIC,version,operation,mode,(uint32_t)n};
+    Request request={FILES_MAGIC,FILES_VERSION,operation,mode,(uint32_t)n};
     uint32_t e=write_bytes(s,&request,sizeof(request));
-    if (!e && version!=FILES_VERSION) e=status_read(s);
+    if (!e) e=status_read(s);
     if (!e && n) e=write_bytes(s,path,n);
     return e?e:status_read(s);
 }
@@ -761,31 +871,27 @@ static uint32_t receive_transfer(AsbFilesStream *s,const char *destination,uint3
     return complete?0:e;
 }
 
-typedef struct { AsbFilesStream *stream;int metadata,links; } ListStream;
-
 static int list_entry(void *context,const char *name,const AsbFilesInfo *value)
 {
-    ListStream *list=context;uint32_t type=value->type==ASB_FILES_SYMLINK && !list->links?ASB_FILES_OTHER:value->type;
-    uint32_t e=message_write(list->stream,type,0,name,type==ASB_FILES_FILE?value->size:0,value->hidden);
-    if (!e && list->metadata) e=write_bytes(list->stream,&value->modified_ms,sizeof(value->modified_ms));
+    AsbFilesStream *s=context;
+    uint32_t e=message_write(s,value->type,0,name,value->type==ASB_FILES_FILE?value->size:0,value->hidden);
+    if (!e) e=write_bytes(s,&value->modified_ms,sizeof(value->modified_ms));
     return (int)e;
 }
 
-uint32_t asb_files_remote_list(AsbFilesStream *s,const char *path,char *resolved,size_t capacity,AsbFilesEntry callback,void *context,int metadata,int *supported)
+uint32_t asb_files_remote_list(AsbFilesStream *s,const char *path,char *resolved,size_t capacity,AsbFilesEntry callback,void *context)
 {
-    *supported=0;
-    uint32_t e=request_write(s,metadata?FILES_POLICY_VERSION:FILES_VERSION,ASB_FILES_LIST,metadata?ASB_FILES_LIST_METADATA:0,path);if (e) return e;
-    *supported=metadata;
+    uint32_t e=request_write(s,ASB_FILES_LIST,ASB_FILES_LIST_METADATA,path);if (e) return e;
     Message message;e=message_read(s,&message,resolved,capacity);
     if (e || message.type!=FILES_PATH || message.error || message.flags || message.size || !*resolved) return e?e:ASB_FILES_DATA;
     for (;;) {
         char name[ASB_FILES_PATH_MAX];e=message_read(s,&message,name,sizeof(name));if (e) return e;
         if (message.type==FILES_END) return message.flags || message.path_length || message.size?ASB_FILES_DATA:message.error;
-        if ((message.type<ASB_FILES_FILE || message.type>ASB_FILES_OTHER) && (message.type!=ASB_FILES_SYMLINK || !metadata)) return ASB_FILES_DATA;
+        if ((message.type<ASB_FILES_FILE || message.type>ASB_FILES_OTHER) && message.type!=ASB_FILES_SYMLINK) return ASB_FILES_DATA;
         if (message.error ||
             (message.type!=ASB_FILES_FILE && message.size) || !asb_files_valid_child(name,0)) return ASB_FILES_DATA;
         AsbFilesInfo value={message.type,message.flags,message.size,ASB_FILES_MODIFIED_UNKNOWN};
-        if (metadata) { e=read_bytes(s,&value.modified_ms,sizeof(value.modified_ms));if (e) return e; }
+        e=read_bytes(s,&value.modified_ms,sizeof(value.modified_ms));if (e) return e;
         e=(uint32_t)callback(context,name,&value);if (e) return e;
     }
 }
@@ -801,45 +907,39 @@ uint32_t asb_files_transfer(AsbFilesStream *s,uint32_t operation,uint32_t mode,c
     }
     if (e) return e;
     int remote_skip=operation==ASB_FILES_RECEIVE && links==ASB_FILES_LINKS_SKIP;
-    e=request_write(s,FILES_POLICY_VERSION,operation==ASB_FILES_SEND?ASB_FILES_RECEIVE:remote_skip?FILES_SEND_SKIP:ASB_FILES_SEND,mode,remote);
+    e=request_write(s,operation==ASB_FILES_SEND?ASB_FILES_RECEIVE:remote_skip?FILES_SEND_SKIP:ASB_FILES_SEND,mode,remote);
     if (e) return e;
     return operation==ASB_FILES_SEND?send_transfer(s,local,mode,links,skipped,0):receive_transfer(s,local,mode,remote_skip?skipped:NULL);
 }
 
-uint32_t asb_files_serve(AsbFilesStream *s,const char *home)
+uint32_t asb_files_serve(AsbFilesStream *s,const char *home,int (*scan_cancelled)(void *))
 {
     Request request;char path[ASB_FILES_PATH_MAX],resolved[ASB_FILES_PATH_MAX];
     uint32_t e=read_bytes(s,&request,sizeof(request));if (e) return e;
-    int strict=request.version==FILES_POLICY_VERSION,extended=strict || request.version==FILES_LEGACY_POLICY_VERSION;
-    if (request.magic!=FILES_MAGIC || (!extended && request.version!=FILES_VERSION)) { status_write(s,ASB_FILES_UNSUPPORTED);return ASB_FILES_UNSUPPORTED; }
-    int legacy_policy=request.operation==FILES_CHECK_LINKS || request.operation==FILES_SEND_SKIP;
-    int basic=request.operation>=ASB_FILES_LIST && request.operation<=ASB_FILES_RECEIVE;
-    if (request.path_length>=sizeof(path) || !(strict?(basic || legacy_policy || request.operation==FILES_CHECK_DESTINATION):
-        extended?(legacy_policy && request.mode==ASB_FILES_DIRECTORY):basic) ||
-        (request.operation==ASB_FILES_LIST?request.mode!=0 && request.mode!=ASB_FILES_LIST_METADATA:
+    if (request.magic!=FILES_MAGIC || request.version!=FILES_VERSION) { status_write(s,ASB_FILES_UNSUPPORTED);return ASB_FILES_UNSUPPORTED; }
+    if (request.path_length>=sizeof(path) || ((request.operation<ASB_FILES_LIST || request.operation>ASB_FILES_RECEIVE) && request.operation!=FILES_SEND_SKIP) ||
+        (request.operation==ASB_FILES_LIST?request.mode!=ASB_FILES_LIST_METADATA:
             request.mode!=ASB_FILES_FILE && request.mode!=ASB_FILES_DIRECTORY)) {
         status_write(s,ASB_FILES_INVALID);return ASB_FILES_INVALID;
     }
-    if (extended && (e=status_write(s,0))!=0) return e;
+    if ((e=status_write(s,0))!=0) return e;
     e=read_bytes(s,path,request.path_length);if (e) return e;
     if (memchr(path,0,request.path_length)) e=ASB_FILES_INVALID;
     path[request.path_length]=0;
     if (!e) e=home?asb_files_resolve(home,path,resolved):ASB_FILES_NOT_READY;
-    if (!e && (request.operation==ASB_FILES_RECEIVE || request.operation==FILES_CHECK_DESTINATION))
+    if (!e && request.operation==ASB_FILES_RECEIVE)
         e=asb_files_check_destination(resolved);
     else if (!e) {
         AsbFilesInfo value;e=info(resolved,&value);
         if (!e && value.type==ASB_FILES_SYMLINK) e=ASB_FILES_LINKS_PRESENT;
-        if (!e && request.operation!=FILES_CHECK_LINKS && value.type!=(request.operation==ASB_FILES_LIST?ASB_FILES_DIRECTORY:request.mode)) e=ASB_FILES_INVALID;
+        if (!e && value.type!=(request.operation==ASB_FILES_LIST?ASB_FILES_DIRECTORY:request.mode)) e=ASB_FILES_INVALID;
     }
-    if (!e && (request.operation==FILES_CHECK_LINKS || (request.operation==ASB_FILES_SEND && request.mode==ASB_FILES_DIRECTORY)))
-        e=asb_files_check_links(resolved,s->cancelled,s->context);
+    if (!e && request.operation==ASB_FILES_SEND && request.mode==ASB_FILES_DIRECTORY)
+        e=asb_files_check_links(resolved,scan_cancelled,s->context);
     uint32_t ack=status_write(s,e);if (e || ack) return e?e:ack;
-    if (request.operation==FILES_CHECK_LINKS || request.operation==FILES_CHECK_DESTINATION) return 0;
     if (request.operation==ASB_FILES_LIST) {
         e=message_write(s,FILES_PATH,0,resolved,0,0);
-        ListStream list={s,request.mode==ASB_FILES_LIST_METADATA,strict};
-        if (!e) e=asb_files_list(resolved,list_entry,&list);
+        if (!e) e=asb_files_list(resolved,list_entry,s);
         ack=message_write(s,FILES_END,e,NULL,0,0);return e?e:ack;
     }
     if (request.operation==FILES_SEND_SKIP) {

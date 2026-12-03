@@ -11,6 +11,8 @@ const symbolicLinksPresent = 0x10002;
 const symbolicLinkDialog = document.getElementById('symbolic-link-dialog');
 const showHidden = document.getElementById('show-hidden');
 const clearTransfers = document.getElementById('clear-transfers');
+const transferHistory = document.getElementById('transfer-history'), transferHistoryButton = document.getElementById('transfer-history-button');
+const transferError = document.getElementById('transfer-error');
 const filterMenu = document.getElementById('file-filter-menu');
 const filterSort = document.getElementById('file-sort'), filterMin = document.getElementById('file-min'), filterMax = document.getElementById('file-max');
 let filterPane = null, filterKind = null;
@@ -119,7 +121,7 @@ window.addEventListener('resize', closeFilter);
 function makePane(side) {
     const root = document.getElementById(side + '-pane');
     const pane = { side, path: null, selected: new Set(), anchor: -1, entries: [], nextOffset: null, busy: false, refreshing: null, pauseRefreshUntil: 0, refreshError: '',
-        searchText: '', exactName: '', searchTimer: null, searchPending: false, sort: '', sizeMin: '', sizeMax: '', dateFrom: '', dateTo: '', metadata: false,
+        searchText: '', exactName: '', searchTimer: null, searchPending: false, sort: '', sizeMin: '', sizeMax: '', dateFrom: '', dateTo: '', lasso: null,
         input: root.querySelector('[data-path]'), table: root.querySelector('[data-files]'), incoming: root.querySelector('[data-incoming]'), wrap: root.querySelector('.vm-table-wrap'), error: root.querySelector('.field-warn'),
         search: root.querySelector('[data-search]'), clearSearch: root.querySelector('[data-clear-search]'), sizeButton: root.querySelector('[data-filter="size"]'), dateButton: root.querySelector('[data-filter="date"]'),
         up: root.querySelector('[data-action="up"]'), go: root.querySelector('[data-action="go"]'),
@@ -150,8 +152,31 @@ function makePane(side) {
         if (source) startTransfer(source);
     };
     pane.wrap.tabIndex = 0;
+    pane.wrap.onpointerdown = event => {
+        if (event.button !== 0 || !event.isPrimary || pane.busy || startingTransfer || dragSource || pane.lasso) return;
+        const row = event.target.closest('tr');
+        if (row && (row.closest('thead') || pane.incoming.contains(row) || pane.entries.length)) return;
+        const bounds = pane.wrap.getBoundingClientRect(), top = bounds.top + pane.wrap.clientTop, left = bounds.left + pane.wrap.clientLeft;
+        if (event.clientX < left || event.clientX >= left + pane.wrap.clientWidth || event.clientY < top || event.clientY >= top + pane.wrap.clientHeight) return;
+        event.preventDefault(); pane.wrap.focus({ preventScroll: true });
+        pane.lasso = { pointer: event.pointerId, origin: event.clientY - top + pane.wrap.scrollTop, y: event.clientY,
+            initial: new Set(pane.selected), anchor: pane.anchor, toggle: event.ctrlKey || event.metaKey, additive: event.shiftKey };
+        pane.wrap.setPointerCapture(event.pointerId);
+        updateLasso(pane, event.clientY);
+    };
+    pane.wrap.onpointermove = event => { if (pane.lasso?.pointer === event.pointerId) updateLasso(pane, event.clientY); };
+    pane.wrap.onpointerup = event => {
+        if (pane.lasso?.pointer !== event.pointerId) return;
+        updateLasso(pane, event.clientY); finishLasso(pane, false);
+    };
+    pane.wrap.onpointercancel = pane.wrap.onlostpointercapture = event => {
+        if (pane.lasso?.pointer === event.pointerId) finishLasso(pane, true);
+    };
+    pane.wrap.onscroll = () => { if (pane.lasso) updateLasso(pane, pane.lasso.y); };
     pane.wrap.onkeydown = event => {
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+        if (event.key === 'Escape' && pane.lasso) {
+            event.preventDefault(); finishLasso(pane, true);
+        } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
             event.preventDefault(); pane.selected = new Set(pane.entries.filter(transferable)); pane.anchor = -1; updateSelection(pane);
         }
     };
@@ -161,7 +186,7 @@ function makePane(side) {
 const host = makePane('host'), guest = makePane('guest');
 
 function canTransfer() {
-    return initialized && !closing && !activeTransfer && !startingTransfer && !clearingHistory && !host.busy && !guest.busy && !!(host.path && guest.path);
+    return initialized && !closing && !activeTransfer && !startingTransfer && !clearingHistory && !host.busy && !guest.busy && !host.lasso && !guest.lasso && !!(host.path && guest.path);
 }
 
 function canDrop(pane) {
@@ -180,20 +205,19 @@ document.addEventListener('drop', event => { event.preventDefault(); endDrag(); 
 document.addEventListener('dragend', endDrag);
 
 function controls() {
-    const running = activeTransfer || startingTransfer;
-    showHidden.disabled = running || host.busy || guest.busy;
+    showHidden.disabled = startingTransfer || host.busy || guest.busy;
     clearTransfers.disabled = clearingHistory || startingTransfer || !transfers.some(t => !pendingTransfer(t));
     for (const pane of [host, guest]) {
-        const blocked = pane.busy || (pane === guest && running);
+        const blocked = pane.busy || startingTransfer;
         pane.up.disabled = blocked || (!pane.exactName && !parent(pane.path));
         pane.go.disabled = blocked;
         pane.input.disabled = blocked;
-        pane.search.disabled = !pane.path || (pane === guest && running);
+        pane.search.disabled = !pane.path || startingTransfer;
         pane.clearSearch.hidden = !pane.search.value;
         pane.clearSearch.disabled = pane.search.disabled;
         pane.sizeButton.disabled = blocked || !pane.path;
-        pane.dateButton.disabled = blocked || !pane.path || !pane.metadata;
-        pane.dateButton.title = pane.metadata ? 'Sort or filter by modification date' : 'Modification dates require an updated guest agent';
+        pane.dateButton.disabled = blocked || !pane.path;
+        pane.dateButton.title = 'Sort or filter by modification date';
         for (const [kind, button, label, hasRange] of [['size', pane.sizeButton, 'Size', pane.sizeMin !== '' || pane.sizeMax !== ''], ['date', pane.dateButton, 'Modified', !!(pane.dateFrom || pane.dateTo)]]) {
             button.textContent = label + (pane.sort === kind + 'Asc' ? ' ↑' : pane.sort === kind + 'Desc' ? ' ↓' : ' ▾') + (hasRange ? ' *' : '');
             button.classList.toggle('filtered', hasRange || pane.sort.startsWith(kind));
@@ -214,6 +238,35 @@ function transferable(entry) { return entry.type === 'file' || entry.type === 'd
 function updateSelection(pane) {
     for (let index = 0; index < pane.entries.length; ++index) pane.table.rows[index].classList.toggle('selected', pane.selected.has(pane.entries[index]));
     controls();
+}
+
+function updateLasso(pane, y) {
+    const lasso = pane.lasso;
+    lasso.y = y;
+    const bounds = pane.wrap.getBoundingClientRect(), top = bounds.top + pane.wrap.clientTop;
+    const header = pane.wrap.querySelector('thead').getBoundingClientRect();
+    const current = Math.min(top + pane.wrap.clientHeight, Math.max(header.bottom, top, y)) - top + pane.wrap.scrollTop;
+    const low = Math.min(lasso.origin, current), high = Math.max(lasso.origin, current);
+    pane.selected = new Set(lasso.toggle || lasso.additive ? lasso.initial : []);
+    pane.anchor = lasso.toggle || lasso.additive ? lasso.anchor : -1;
+    if (high > low) {
+        for (const [index, entry] of pane.entries.entries()) {
+            if (!transferable(entry)) continue;
+            const row = pane.table.rows[index].getBoundingClientRect();
+            const rowTop = row.top - top + pane.wrap.scrollTop, rowBottom = row.bottom - top + pane.wrap.scrollTop;
+            if (rowBottom <= low || rowTop >= high) continue;
+            if (lasso.toggle && lasso.initial.has(entry)) pane.selected.delete(entry); else pane.selected.add(entry);
+            if (current >= lasso.origin || pane.anchor < 0) pane.anchor = index;
+        }
+    }
+    updateSelection(pane);
+}
+
+function finishLasso(pane, cancelled) {
+    const lasso = pane.lasso; pane.lasso = null;
+    if (cancelled) { pane.selected = lasso.initial; pane.anchor = lasso.anchor; }
+    if (pane.wrap.hasPointerCapture(lasso.pointer)) pane.wrap.releasePointerCapture(lasso.pointer);
+    pane.pauseRefreshUntil = performance.now() + 500; updateSelection(pane);
 }
 
 function drawPane(pane) {
@@ -255,7 +308,7 @@ function drawPane(pane) {
             }
             updateSelection(pane);
         };
-        row.ondblclick = event => { if (!event.ctrlKey && !event.metaKey && !event.shiftKey && entry.type === 'directory' && !pane.busy && !(pane === guest && activeTransfer)) browse(pane, join(pane.path, entry.name), 0, { navigate: true }); };
+        row.ondblclick = event => { if (!event.ctrlKey && !event.metaKey && !event.shiftKey && entry.type === 'directory' && !pane.busy && !startingTransfer) browse(pane, join(pane.path, entry.name), 0, { navigate: true }); };
     }
     if (!pane.entries.length && pane.incoming.rows.length) pane.table.rows[0].hidden = true;
 }
@@ -264,7 +317,7 @@ function scheduleSearch(pane, delay = 250) {
     clearTimeout(pane.searchTimer);
     pane.searchTimer = setTimeout(() => {
         pane.searchTimer = null;
-        if (pane.busy || (pane === guest && (activeTransfer || startingTransfer))) { pane.searchPending = true; return; }
+        if (pane.busy || startingTransfer) { pane.searchPending = true; return; }
         pane.searchPending = false;
         const value = unquote(pane.search.value);
         if (value.includes('/') || (windowsPath(pane, value) && value.includes('\\'))) {
@@ -290,13 +343,13 @@ async function listRequest(pane, path, offset, search, exactName, ranges = true,
 }
 
 async function browse(pane, path, offset = 0, options = {}) {
-    if (closing || pane.busy || (pane === guest && (activeTransfer || startingTransfer))) return false;
+    if (closing || pane.busy || startingTransfer) return false;
     if (options.navigate) { clearTimeout(pane.searchTimer); pane.searchTimer = null; pane.searchPending = false; }
     if (filterPane === pane) closeFilter();
     pane.busy = true; pane.refreshError = ''; pane.error.textContent = ''; controls();
     try {
         await pane.refreshing;
-        if (closing || (pane === guest && (activeTransfer || startingTransfer))) return false;
+        if (closing || startingTransfer) return false;
         let search = options.navigate ? '' : options.search ?? pane.searchText, exactName = options.navigate ? '' : options.exactName ?? pane.exactName;
         let data;
         try { data = await listRequest(pane, path, offset, search, exactName); }
@@ -313,7 +366,7 @@ async function browse(pane, path, offset = 0, options = {}) {
             }
         }
         pane.path = data.path; pane.input.value = data.path;
-        pane.searchText = search; pane.exactName = exactName; pane.metadata = data.modifiedAvailable !== false;
+        pane.searchText = search; pane.exactName = exactName;
         if (options.navigate) pane.search.value = exactName || '';
         if (!offset) { pane.selected.clear(); pane.anchor = -1; pane.entries = []; }
         pane.entries.push(...data.entries);
@@ -330,7 +383,7 @@ async function browse(pane, path, offset = 0, options = {}) {
 function refreshPane(pane) { return browse(pane, pane.path); }
 
 function canRefresh(pane) {
-    return initialized && !closing && !dragSource && pane.path !== null && !pane.busy && !startingTransfer &&
+    return initialized && !closing && !dragSource && !pane.lasso && pane.path !== null && !pane.busy && !startingTransfer &&
         !(pane === guest && activeTransfer) && !pane.searchTimer && !pane.searchPending &&
         filterPane !== pane && !symbolicLinkDialog.open && performance.now() >= pane.pauseRefreshUntil;
 }
@@ -358,7 +411,6 @@ async function refreshVisible(pane) {
     }
     if (pane.refreshError && pane.error.textContent === pane.refreshError) pane.error.textContent = '';
     pane.refreshError = '';
-    const metadata = data.modifiedAvailable !== false;
     const changed = entries.length !== pane.entries.length || entries.some((entry, index) => {
         const old = pane.entries[index];
         return !sameEntry(entry, old) || entry.size !== old.size || entry.modifiedMs !== old.modifiedMs;
@@ -371,8 +423,8 @@ async function refreshVisible(pane) {
         pane.anchor = entries.findIndex(entry => sameEntry(entry, anchor));
         drawPane(pane); pane.wrap.scrollTop = scrollTop; pane.wrap.scrollLeft = scrollLeft;
     }
-    if (changed || pane.nextOffset !== offset || pane.metadata !== metadata) {
-        pane.nextOffset = offset; pane.metadata = metadata; controls();
+    if (changed || pane.nextOffset !== offset) {
+        pane.nextOffset = offset; controls();
     }
     drawIncoming(pane, true);
 }
@@ -414,7 +466,7 @@ function orderedTransfers() {
 
 function incomingHere(pane, transfer) {
     if ((transfer.direction === 'toGuest') !== (pane === guest)) return false;
-    if (pane.path === null) return true;
+    if (pane.path === null) return false;
     const directory = parent(transferDestination(transfer));
     if (!directory) return false;
     if (!windowsPath(pane, directory)) return pane.path === directory;
@@ -453,6 +505,11 @@ function drawIncoming(pane, listed = false) {
 }
 
 function drawTransfers() {
+    for (const pane of [host, guest]) drawIncoming(pane);
+    const count = transfers.filter(pendingTransfer).length;
+    transferHistoryButton.title = count ? 'Transfer history (' + count + ' active)' : 'Transfer history';
+    transferHistoryButton.setAttribute('aria-label', transferHistoryButton.title);
+    if (transferHistory.hidden) return;
     const table = document.getElementById('transfers'); table.replaceChildren();
     if (!transfers.length) {
         const td = table.insertRow().insertCell(); td.className = 'empty-state'; td.textContent = 'No transfers';
@@ -478,7 +535,7 @@ function drawTransfers() {
             button.onclick = async () => {
                 button.disabled = true;
                 try { await request('file_transfer_cancel', { transferId: transfer.transferId }); }
-                catch (error) { document.getElementById('transfer-error').textContent = error.message; }
+                catch (error) { setTransferError(error.message); }
                 await refreshTransfers();
             }; action.append(button);
         } else if (transfer.state === 'failed' || transfer.state === 'cancelled') {
@@ -492,11 +549,28 @@ function drawTransfers() {
             error.style.color = 'var(--warning)'; entry.append(error);
         }
     }
-    for (const pane of [host, guest]) drawIncoming(pane);
 }
+
+function setTransferError(message) { transferError.textContent = message; transferError.title = message; }
+
+function toggleTransferHistory(open) {
+    transferHistory.hidden = !open;
+    transferHistoryButton.setAttribute('aria-expanded', String(open));
+    if (open) { drawTransfers(); refreshTransfers(); }
+}
+
+transferHistoryButton.onclick = () => toggleTransferHistory(transferHistory.hidden);
+document.addEventListener('pointerdown', event => {
+    if (!transferHistory.hidden && !transferHistory.contains(event.target) && !transferHistoryButton.contains(event.target)) toggleTransferHistory(false);
+});
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !transferHistory.hidden) { toggleTransferHistory(false); transferHistoryButton.focus(); }
+});
 
 function updateTransfers(data) {
     const wasActive = activeTransfer;
+    const failed = data.transfers.find(transfer => transfer.state === 'failed' && transfers.some(previous => previous.transferId === transfer.transferId && pendingTransfer(previous)));
+    if (failed) setTransferError(transferName(failed) + ': ' + failed.error);
     transfers = data.transfers;
     activeTransfer = transfers.some(pendingTransfer);
     drawTransfers(); controls();
@@ -513,15 +587,15 @@ async function refreshTransfers() {
     try {
         const data = await request('file_transfer_list', { hideCleared: true });
         if (revision === historyRevision) updateTransfers(data);
-    } catch (error) { if (revision === historyRevision) document.getElementById('transfer-error').textContent = error.message; }
+    } catch (error) { if (revision === historyRevision) setTransferError(error.message); }
     finally { statusPending = false; }
 }
 
 clearTransfers.onclick = async () => {
     if (clearingHistory || startingTransfer) return;
     clearingHistory = true; ++historyRevision; controls();
-    try { updateTransfers(await request('file_transfer_clear')); }
-    catch (error) { document.getElementById('transfer-error').textContent = error.message; }
+    try { updateTransfers(await request('file_transfer_clear')); setTransferError(''); }
+    catch (error) { setTransferError(error.message); }
     finally { clearingHistory = false; controls(); }
     await refreshTransfers();
 };
@@ -536,7 +610,7 @@ function confirmSkipLinks() {
 
 async function begin(data, operation = 'file_transfer_start', knownLinks = null) {
     if (activeTransfer || startingTransfer || clearingHistory) return;
-    startingTransfer = true; document.getElementById('transfer-error').textContent = ''; controls();
+    startingTransfer = true; setTransferError(''); controls();
     try {
         if (knownLinks) {
             if (!await confirmSkipLinks()) return;
@@ -561,7 +635,7 @@ async function begin(data, operation = 'file_transfer_start', knownLinks = null)
         const existing = new Set(transfers.map(t => t.transferId));
         transfers = added.filter(t => !existing.has(t.transferId)).reverse().concat(transfers);
         activeTransfer = transfers.some(pendingTransfer); drawTransfers();
-    } catch (error) { document.getElementById('transfer-error').textContent = error.message; }
+    } catch (error) { setTransferError(error.message); }
     finally { startingTransfer = false; controls(); }
     await refreshTransfers();
 }
@@ -588,7 +662,7 @@ showHidden.onclick = () => {
 window.onHostMessage = async message => {
     if (message.type === 'ready' && !initialized) {
         initialized = true; maxBatchItems = message.maxBatchItems;
-        await refreshTransfers(); refreshPane(host); if (!activeTransfer) refreshPane(guest);
+        await refreshTransfers(); refreshPane(host); refreshPane(guest);
         setInterval(refreshTransfers, 1000);
         setInterval(() => { refreshDirectory(host); refreshDirectory(guest); }, 333);
     } else if (message.type === 'result') {
