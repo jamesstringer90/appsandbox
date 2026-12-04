@@ -4,6 +4,7 @@ let nextRequest = 0;
 const pending = new Map();
 let activeTransfer = false, startingTransfer = false, statusPending = false, initialized = false, refreshFiles = false;
 let transfers = [], showHiddenFiles = false, maxBatchItems = 0;
+let linkReview = null;
 let clearingHistory = false, historyRevision = 0;
 let closing = false, dragSource = null;
 const fileAccessDenied = 5, fileServiceNotReady = 21, fileNotFound = 1168, fileOperationCancelled = 1223;
@@ -184,6 +185,14 @@ function makePane(side) {
 }
 
 const host = makePane('host'), guest = makePane('guest');
+
+document.addEventListener('contextmenu', event => event.preventDefault());
+
+if (hostBridge.isMac) document.addEventListener('keydown', event => {
+    if (event.metaKey && event.key.toLowerCase() === 'a' && event.target instanceof HTMLInputElement && event.target.type === 'text') {
+        event.preventDefault(); event.target.select();
+    }
+});
 
 function canTransfer() {
     return initialized && !closing && !activeTransfer && !startingTransfer && !clearingHistory && !host.busy && !guest.busy && !host.lasso && !guest.lasso && !!(host.path && guest.path);
@@ -443,6 +452,7 @@ function transferName(transfer) { return pathName(transfer.direction === 'toGues
 function transferDestination(transfer) { return transfer.direction === 'toGuest' ? transfer.guestPath : transfer.hostPath; }
 function transferState(transfer) { return ({ queued: 'Queued', running: 'Transferring', cancelling: 'Cancelling', completed: 'Completed', cancelled: 'Cancelled', failed: 'Failed' })[transfer.state] || transfer.state; }
 function pendingTransfer(transfer) { return ['queued', 'running', 'cancelling'].includes(transfer.state); }
+function transferErrorText(transfer) { return transfer.errorCode === symbolicLinksPresent ? 'Symbolic links were found. Skip them on retry, or cancel the transfer.' : transfer.error; }
 
 function transferPercent(transfer) {
     return transfer.state === 'completed' ? 100 : transfer.state === 'queued' ? 0 : transfer.bytesTotal > 0 ? Math.min(100, Math.floor(100 * transfer.bytesTransferred / transfer.bytesTotal)) : null;
@@ -527,7 +537,7 @@ function drawTransfers() {
         const action = document.createElement('div'); action.className = 'transfer-state'; entry.append(action);
         const state = document.createElement('span'); state.className = 'transfer-details';
         state.textContent = (transfer.direction === 'toGuest' ? 'To VM' : 'To host') + ' · ' + transferState(transfer);
-        state.title = transfer.error || state.textContent;
+        state.title = transferErrorText(transfer) || state.textContent;
         if (transfer.error && transfer.state === 'failed') state.style.color = 'var(--warning)';
         action.append(state);
         if (pendingTransfer(transfer)) {
@@ -545,7 +555,7 @@ function drawTransfers() {
             action.append(button);
         }
         if (transfer.error && transfer.state === 'failed') {
-            const error = document.createElement('div'); error.className = 'transfer-details'; error.textContent = transfer.error;
+            const error = document.createElement('div'); error.className = 'transfer-details'; error.textContent = transferErrorText(transfer);
             error.style.color = 'var(--warning)'; entry.append(error);
         }
     }
@@ -570,13 +580,26 @@ document.addEventListener('keydown', event => {
 function updateTransfers(data) {
     const wasActive = activeTransfer;
     const failed = data.transfers.find(transfer => transfer.state === 'failed' && transfers.some(previous => previous.transferId === transfer.transferId && pendingTransfer(previous)));
-    if (failed) setTransferError(transferName(failed) + ': ' + failed.error);
+    if (failed) setTransferError(transferName(failed) + ': ' + transferErrorText(failed));
+    if (linkReview) {
+        for (const transfer of data.transfers) {
+            if (linkReview.ids.has(transfer.transferId) && transfer.state === 'failed' && transfer.errorCode === symbolicLinksPresent)
+                linkReview.failed.add(transferName(transfer));
+        }
+    }
     transfers = data.transfers;
     activeTransfer = transfers.some(pendingTransfer);
     drawTransfers(); controls();
     if ((wasActive || refreshFiles) && !activeTransfer && !startingTransfer) {
         refreshFiles = false;
         for (const pane of [host, guest]) { if (pane.path === null) refreshPane(pane); else refreshDirectory(pane); }
+    }
+    if (linkReview && !activeTransfer && !startingTransfer && !clearingHistory && !closing) {
+        const review = linkReview; linkReview = null;
+        if (review.failed.size) {
+            const retry = review.data.items ? Object.assign({}, review.data, { items: review.data.items.filter(item => review.failed.has(item.name)) }) : review.data;
+            begin(retry, review.operation, new Set());
+        }
     }
 }
 
@@ -628,9 +651,11 @@ async function begin(data, operation = 'file_transfer_start', knownLinks = null)
         catch (error) {
             if (error.code !== symbolicLinksPresent || data.skipSymbolicLinks) throw error;
             if (!await confirmSkipLinks()) return;
-            response = await request(operation, Object.assign({}, data, { skipSymbolicLinks: true }));
+            data = Object.assign({}, data, { skipSymbolicLinks: true });
+            response = await request(operation, data);
         }
         const added = response.transfers || [response];
+        if (!data.skipSymbolicLinks) linkReview = { data, operation, ids: new Set(added.map(t => t.transferId)), failed: new Set() };
         refreshFiles = true;
         const existing = new Set(transfers.map(t => t.transferId));
         transfers = added.filter(t => !existing.has(t.transferId)).reverse().concat(transfers);

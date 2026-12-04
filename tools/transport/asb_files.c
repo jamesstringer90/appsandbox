@@ -13,6 +13,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -25,6 +26,9 @@
 #define FILES_VERSION 4u
 #define FILES_SEND_SKIP 5u
 #define FILES_CHUNK (1024u*1024u)
+#define FILES_WINDOW_BYTES (256u*1024u)
+#define FILES_WINDOW_STATUSES 64u
+#define FILES_WINDOW_FILE_MAX (64u*1024u)
 #define FILES_END 4u
 #define FILES_PATH 5u
 #define FILES_ERROR 6u
@@ -739,23 +743,51 @@ static uint32_t request_write(AsbFilesStream *s,uint32_t operation,uint32_t mode
     return e?e:status_read(s);
 }
 
-typedef struct { AsbFilesStream *stream;const char *path,*relative;unsigned depth;int links;uint64_t *skipped; } SendTree;
-static uint32_t send_tree(AsbFilesStream *,const char *,const char *,uint32_t,unsigned,int,uint64_t *);
+typedef struct {
+    AsbFilesStream *stream;
+    unsigned pending;
+    size_t bytes;
+    unsigned char file_complete[FILES_WINDOW_STATUSES];
+} SendWindow;
+
+static uint32_t drain_window(SendWindow *window)
+{
+    AsbFilesStream *s=window->stream;uint32_t error=0;unsigned completed=0;
+    for (unsigned i=0;i<window->pending;++i) {
+        error=status_read(s);if (error) break;
+        completed+=window->file_complete[i];
+    }
+    window->pending=0;window->bytes=0;
+    if (completed && s->progress) s->progress(s->context,0,0,completed);
+    return error;
+}
+
+static uint32_t reserve_window(SendWindow *window,size_t bytes,unsigned statuses)
+{
+    if (bytes>FILES_WINDOW_BYTES || statuses>FILES_WINDOW_STATUSES) return ASB_FILES_INVALID;
+    if (bytes>FILES_WINDOW_BYTES-window->bytes || statuses>FILES_WINDOW_STATUSES-window->pending) return drain_window(window);
+    return 0;
+}
+
+typedef struct { SendWindow *window;const char *path,*relative;unsigned depth;int links;uint64_t *skipped; } SendTree;
+static uint32_t send_tree(SendWindow *,const char *,const char *,uint32_t,unsigned,int,uint64_t *);
 
 static int send_child(void *context,const char *name,const AsbFilesInfo *value)
 {
     SendTree *tree=context;
-    char *path=malloc(ASB_FILES_PATH_MAX*2u);if (!path) return (int)sender_error(tree->stream,ASB_FILES_MEMORY);
+    AsbFilesStream *s=tree->window->stream;
+    char *path=malloc(ASB_FILES_PATH_MAX*2u);if (!path) return (int)sender_error(s,ASB_FILES_MEMORY);
     char *relative=path+ASB_FILES_PATH_MAX;
     uint32_t error=ASB_FILES_INVALID;
     if (join_path(path,tree->path,name) && join_path(relative,tree->relative,name) && relative_path(relative))
-        error=send_tree(tree->stream,path,relative,value->type,tree->depth+1,tree->links,tree->skipped);
-    else sender_error(tree->stream,error);
+        error=send_tree(tree->window,path,relative,value->type,tree->depth+1,tree->links,tree->skipped);
+    else sender_error(s,error);
     free(path);return (int)error;
 }
 
-static uint32_t send_tree(AsbFilesStream *s,const char *path,const char *relative,uint32_t type,unsigned depth,int links,uint64_t *skipped)
+static uint32_t send_tree(SendWindow *window,const char *path,const char *relative,uint32_t type,unsigned depth,int links,uint64_t *skipped)
 {
+    AsbFilesStream *s=window->stream;
     if (cancelled(s)) return ASB_FILES_CANCELLED;
     if (depth>128) return sender_error(s,ASB_FILES_INVALID);
     AsbFilesInfo value;uint32_t e=info(path,&value);
@@ -767,15 +799,24 @@ static uint32_t send_tree(AsbFilesStream *s,const char *path,const char *relativ
     if (value.type!=type) return sender_error(s,ASB_FILES_UNSUPPORTED);
     if (type!=ASB_FILES_FILE && type!=ASB_FILES_DIRECTORY) return sender_error(s,ASB_FILES_UNSUPPORTED);
     if (type==ASB_FILES_DIRECTORY) {
-        e=message_write(s,type,0,relative,0,0);if (!e) e=status_read(s);
-        SendTree tree={s,path,relative,depth,links,skipped};return e?e:asb_files_list(path,send_child,&tree);
+        size_t bytes=sizeof(Message)+strlen(relative);
+        if (*relative) e=reserve_window(window,bytes,1);
+        if (!e) e=message_write(s,type,0,relative,0,0);
+        if (!e && *relative) { window->bytes+=bytes;window->file_complete[window->pending++]=0; }
+        else if (!e) e=status_read(s);
+        SendTree tree={window,path,relative,depth,links,skipped};return e?e:asb_files_list(path,send_child,&tree);
     }
     uint64_t size=0;FILE *file=open_file(path,NULL,&size);if (!file) return sender_error(s,io_error());
     FileStamp before,after;
     if (!file_stamp(file,&before) || before.size!=size) { fclose(file);return sender_error(s,ASB_FILES_DATA); }
     size_t capacity=(size_t)(size>FILES_CHUNK?FILES_CHUNK:size);
     unsigned char *buffer=malloc(capacity+sizeof(uint64_t));if (!buffer) { fclose(file);return sender_error(s,ASB_FILES_MEMORY); }
-    e=message_write(s,type,0,relative,size,0);if (!e) e=status_read(s);
+    int pipelined=*relative && size<=FILES_WINDOW_FILE_MAX;
+    size_t bytes=pipelined?sizeof(Message)+strlen(relative)+(size_t)size+sizeof(uint64_t):0;
+    e=pipelined?reserve_window(window,bytes,2):drain_window(window);
+    if (!e) e=message_write(s,type,0,relative,size,0);
+    if (!e && pipelined) { window->bytes+=bytes;window->file_complete[window->pending++]=0; }
+    else if (!e) e=status_read(s);
     uint64_t remain=size,hash=14695981039346656037ull;
     if (s->progress) s->progress(s->context,0,size,0);
     while (!e) {
@@ -792,14 +833,22 @@ static uint32_t send_tree(AsbFilesStream *s,const char *path,const char *relativ
         if (!e) { remain-=n;if (n && s->progress) s->progress(s->context,n,size,0); }
         if (last) break;
     }
-    if (!e) e=status_read(s);
-    if (!e && s->progress) s->progress(s->context,0,size,1);
+    if (!e && pipelined) window->file_complete[window->pending++]=1;
+    else if (!e) {
+        e=status_read(s);
+        if (!e && s->progress) s->progress(s->context,0,size,1);
+    }
     free(buffer);fclose(file);return e;
 }
 
 static uint32_t send_transfer(AsbFilesStream *s,const char *path,uint32_t mode,int links,uint64_t *skipped,int report_skipped)
 {
-    uint32_t e=send_tree(s,path,"",mode,0,links,skipped);
+    SendWindow window={.stream=s};
+    uint32_t e=send_tree(&window,path,"",mode,0,links,skipped);
+    if (e==ASB_FILES_PIPE || e==ASB_FILES_TIMEOUT) {
+        uint32_t pending=drain_window(&window);
+        if (pending && pending!=ASB_FILES_PIPE && pending!=ASB_FILES_TIMEOUT) e=pending;
+    } else if (!e) e=drain_window(&window);
     if (e) return e;
     e=message_write(s,FILES_END,0,NULL,report_skipped && skipped?*skipped:0,0);return e?e:status_read(s);
 }

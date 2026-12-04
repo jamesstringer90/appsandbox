@@ -6,6 +6,8 @@
 <title>File transfer</title>
 <link rel="stylesheet" href="style.css">
 <style>
+body { -webkit-user-select:none; user-select:none; }
+input { -webkit-user-select:text; user-select:text; }
 .file-panes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); gap:8px; flex:1 1 0; min-height:0; }
 .file-panes > section { display:flex; flex-direction:column; min-width:0; min-height:0; margin:0; }
 .file-pane h2, .file-transfers h2 { margin-bottom:4px; padding-bottom:3px; }
@@ -49,7 +51,6 @@
 .incoming-transfer .prereq-progress { margin-top:3px; }
 .incoming-transfer .indeterminate .prereq-progress-bar { width:35%; animation:incoming-progress 1s ease-in-out infinite alternate; }
 @keyframes incoming-progress { from { transform:translateX(0); } to { transform:translateX(185%); } }
-.transfer-destination { user-select:text; }
 .transfer-state { display:flex; align-items:center; gap:4px; justify-content:space-between; }
 .transfer-state button { flex-shrink:0; }
 .file-actions { margin-top:4px; align-items:center; }

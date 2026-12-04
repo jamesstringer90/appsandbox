@@ -2,6 +2,20 @@
 #import <WebKit/WebKit.h>
 #import "asb_core_mac.h"
 
+@interface AsbFileExplorerWindow : NSWindow
+@end
+
+@implementation AsbFileExplorerWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ((event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift))==NSEventModifierFlagCommand) {
+        NSString *key=event.charactersIgnoringModifiers.lowercaseString;
+        SEL action=[key isEqualToString:@"c"]?@selector(copy:):[key isEqualToString:@"x"]?@selector(cut:):[key isEqualToString:@"v"]?@selector(paste:):NULL;
+        if (action && [NSApp sendAction:action to:nil from:self]) return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
 @interface AsbFileExplorer : NSObject <WKScriptMessageHandler,WKNavigationDelegate,NSWindowDelegate>
 @property(nonatomic,weak) NSWindow *owner;
 @property(nonatomic,strong) NSWindow *window;
@@ -89,10 +103,10 @@
     if (self.closed) return;self.closed=YES;
     if (self.ownerCloseObserver) [NSNotificationCenter.defaultCenter removeObserver:self.ownerCloseObserver];
     self.ownerCloseObserver=nil;
-    [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"host"];
+    WKWebView *web=self.web;
     self.window.delegate=nil;self.web.navigationDelegate=nil;
-    if (self.owner.attachedSheet==self.window) [self.owner endSheet:self.window];
-    [self.window orderOut:nil];
+    [self.window close];
+    [web.configuration.userContentController removeScriptMessageHandlerForName:@"host"];
 }
 @end
 
@@ -107,6 +121,10 @@ void asb_mac_close_file_explorers(void)
 void asb_mac_open_file_explorer(NSWindow *viewer,uint64_t identity)
 {
     if (!viewer || viewer.attachedSheet || !identity) return;
+    for (NSWindow *window in NSApp.windows) {
+        id delegate=window.delegate;
+        if ([delegate isKindOfClass:AsbFileExplorer.class] && ((AsbFileExplorer *)delegate).owner==viewer) { [window makeKeyAndOrderFront:nil];return; }
+    }
     AsbVmMac *vm=asb_mac_vm_find_by_id(identity);
     if (!vm) return;
     NSURL *page=[NSBundle.mainBundle URLForResource:@"file-explorer" withExtension:@"html" subdirectory:@"web"];
@@ -128,17 +146,24 @@ void asb_mac_open_file_explorer(NSWindow *viewer,uint64_t identity)
         outer.size.width=MIN(outer.size.width,work.size.width);
         outer.size.height=MIN(outer.size.height,work.size.height);
     }
-    NSRect frame=[NSWindow contentRectForFrameRect:outer styleMask:style];frame.origin=NSZeroPoint;
+    outer.origin=NSMakePoint(NSMidX(viewer.frame)-outer.size.width/2,NSMidY(viewer.frame)-outer.size.height/2);
+    if (screen) {
+        NSRect work=screen.visibleFrame;
+        outer.origin.x=MAX(NSMinX(work),MIN(outer.origin.x,NSMaxX(work)-outer.size.width));
+        outer.origin.y=MAX(NSMinY(work),MIN(outer.origin.y,NSMaxY(work)-outer.size.height));
+    }
+    NSRect frame=[NSWindow contentRectForFrameRect:outer styleMask:style];
     AsbFileExplorer *explorer=[AsbFileExplorer new];explorer.owner=viewer;explorer.identity=identity;explorer.page=page;
-    explorer.window=[[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    explorer.window=[[AsbFileExplorerWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
     explorer.window.minSize=NSMakeSize(MIN(580,outer.size.width),MIN(380,outer.size.height));explorer.window.title=[NSString stringWithFormat:@"File Transfer - %@",@(vm->name)];explorer.window.releasedWhenClosed=NO;explorer.window.delegate=explorer;
+    explorer.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenAuxiliary;
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     [config.userContentController addScriptMessageHandler:explorer name:@"host"];
-    explorer.web=[[WKWebView alloc] initWithFrame:frame configuration:config];
+    explorer.web=[[WKWebView alloc] initWithFrame:NSMakeRect(0,0,frame.size.width,frame.size.height) configuration:config];
     explorer.web.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;explorer.web.navigationDelegate=explorer;
     explorer.window.contentView=explorer.web;
     __weak AsbFileExplorer *weakExplorer=explorer;
     explorer.ownerCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:viewer queue:nil usingBlock:^(NSNotification *note) { (void)note;[weakExplorer close]; }];
-    [viewer beginSheet:explorer.window completionHandler:^(NSModalResponse response) { (void)response;[explorer close]; }];
+    [explorer.window makeKeyAndOrderFront:nil];
     [explorer.web loadFileURL:page allowingReadAccessToURL:directory];
 }
