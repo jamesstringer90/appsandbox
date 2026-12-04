@@ -15,6 +15,7 @@
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"
+#include "../core/file_transfer.h"
 #include "input_keys.h"
 #include <ImageIO/ImageIO.h>
 #include <stdatomic.h>
@@ -818,6 +819,7 @@ static int copy_label(NSDictionary *body,NSString *key,char *out,size_t capacity
 static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
 {
     const AsbMacHeadlessTarget *target=&call->target;const char *operation=call->operation;
+    if (!strncmp(operation,"file_",5)) return asb_mac_file_execute(target,operation,call->body,target->transfer_id,result);
     char vm[ASB_VM_ID_TEXT_SIZE],ssh[24];asb_vm_id_format(target->id,vm);
     if (!strncmp(operation,"ssh_",4)) {
         uint64_t session=target->ssh_session;uint32_t error=0;
@@ -967,8 +969,12 @@ static void *service_thread(void *context)
         if (!strcmp(call->operation,"edit_disk")) serve_disk_edit(call,body);
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
-            if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
-            else send_json(call->client->fd,200,"OK",json_str(result ?: @{}));
+            if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
+            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
+            else {
+                int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
+                send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
+            }
         }
         asb_mac_channel_release(call->target.channel);client_close(call->client);free(call);--g_service_count;
     }
@@ -990,10 +996,11 @@ static int defer_service(int fd,const HttpReq *request,uint64_t identity,const w
             strlcpy(target.name,vm->name,sizeof(target.name));strlcpy(target.os_type,vm->os_type,sizeof(target.os_type));
         }
     });
-    if (!exists || (!running && wcscmp(operation,L"input_status") && wcscmp(operation,L"edit_disk"))) {
+    if (!exists || (!running && wcscmp(operation,L"input_status") && wcscmp(operation,L"edit_disk") &&
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel"))) {
         --g_service_count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
     }
-    call->target=target;call->target.ssh_session=session_id;call->client=g_serving_client;
+    call->target=target;call->target.ssh_session=session_id;call->target.transfer_id=session_id;call->client=g_serving_client;
     for (size_t i=0;operation[i] && i+1<sizeof(call->operation);++i) call->operation[i]=(char)operation[i];
     memcpy(call->body,request->body,strlen(request->body)+1);pthread_t thread;
     if (pthread_create(&thread,NULL,service_thread,call)) {
@@ -1663,6 +1670,7 @@ int asb_api_start(int with_gui) {
 }
 
 void asb_api_stop(void) {
+    asb_file_forget(0);
     if (!g_api_started) return;
     g_api_started = NO;
     g_stop_all = 1;

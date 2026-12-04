@@ -525,6 +525,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
     window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.vmId = self.vmId;
     _transport = transport;
     _stop = 1;
     _displayFd = -1;

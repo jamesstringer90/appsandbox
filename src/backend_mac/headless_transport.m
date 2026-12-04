@@ -2,6 +2,7 @@
 #import <Virtualization/Virtualization.h>
 #import "asb_ivshmem_transport.h"
 #include "headless_vm.h"
+#include "../../tools/transport/asb_socket_io.h"
 #include <sys/socket.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -74,25 +75,23 @@ int asb_mac_channel_connect(const AsbMacHeadlessTarget *target,unsigned channel,
     }
 }
 
-static uint32_t transfer(int fd,void *data,size_t size,int sending)
+uint32_t asb_mac_channel_transfer(int fd,void *data,size_t size,int sending,int (*cancelled)(void *),void *context)
 {
-    unsigned char *bytes=data;uint64_t deadline=asb_mac_milliseconds()+12000;
+    unsigned char *bytes=data;uint64_t deadline=asb_mac_milliseconds()+(cancelled?120000:12000);
     while (size) {
+        if (cancelled && cancelled(context)) return ASB_CANCELLED;
         uint64_t now=asb_mac_milliseconds();if (now>=deadline) return ASB_TIMEOUT;
-        struct pollfd pending={fd,sending?POLLOUT:POLLIN,0};
-        int ready=poll(&pending,1,(int)(deadline-now));
-        if (ready<0 && errno==EINTR) continue;
-        if (ready<=0) return ready?ASB_PIPE:ASB_TIMEOUT;
-        ssize_t count=sending?send(fd,bytes,size,0):recv(fd,bytes,size,0);
-        if (count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
-        if (count<=0) return ASB_PIPE;
+        ssize_t count=asb_socket_io(fd,-1,bytes,size,sending,(unsigned)(deadline-now),cancelled,context);
+        if (count<0) return errno==ECANCELED?ASB_CANCELLED:errno==ETIMEDOUT?ASB_TIMEOUT:ASB_PIPE;
+        if (!count) return ASB_PIPE;
         bytes+=count;size-=(size_t)count;
+        if (cancelled) deadline=asb_mac_milliseconds()+120000;
     }
     return 0;
 }
 
-uint32_t asb_mac_channel_read(int fd,void *data,size_t size) { return transfer(fd,data,size,0); }
-uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return transfer(fd,(void *)data,size,1); }
+uint32_t asb_mac_channel_read(int fd,void *data,size_t size) { return asb_mac_channel_transfer(fd,data,size,0,NULL,NULL); }
+uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return asb_mac_channel_transfer(fd,(void *)data,size,1,NULL,NULL); }
 
 int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *keyboardVersion,int *mouseVersion) {
     InputPacket queries[] = {

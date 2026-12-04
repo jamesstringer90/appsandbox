@@ -365,6 +365,19 @@ int asb_api_validate_start_options(int snapshot,int branch,int named_branch)
     return 1;
 }
 
+static uint64_t route_session_id(const wchar_t *digits)
+{
+    uint64_t id=0;
+    for (int i=0;i<16;++i) {
+        unsigned c=(unsigned)digits[i];
+        if (c>='0' && c<='9') c-='0';
+        else if (c>='a' && c<='f') c-='a'-10;
+        else return 0;
+        id=(id<<4)|c;
+    }
+    return id;
+}
+
 const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uint64_t *session_id)
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
@@ -374,15 +387,16 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
     if (!wcscmp(path,L"input/control")) return post?L"request_control":del?L"finish":NULL;
     if (post && !wcscmp(path,L"input/wait")) return L"wait_control";
     if (post && !wcscmp(path,L"ssh/sessions")) return L"ssh_open";
+    if (post && !wcscmp(path,L"files/list")) return L"file_list";
+    if (!wcscmp(path,L"files/transfers")) return post?L"file_transfer_start":get?L"file_transfer_list":NULL;
+    if (post && !wcscmp(path,L"files/transfers/batch")) return L"file_transfer_batch";
+    if (!wcsncmp(path,L"files/transfers/ft-",19) && wcslen(path)==35) {
+        uint64_t id=route_session_id(path+19);
+        if (!id || (!get && !del)) return NULL;
+        *session_id=id;return get?L"file_transfer_status":L"file_transfer_cancel";
+    }
     if (!wcsncmp(path,L"ssh/sessions/ssh-",17) && wcslen(path)>=33) {
-        uint64_t id=0;
-        for (int i=17;i<33;++i) {
-            unsigned c=(unsigned)path[i];
-            if (c>='0' && c<='9') c-='0';
-            else if (c>='a' && c<='f') c-='a'-10;
-            else return NULL;
-            id=(id<<4)|c;
-        }
+        uint64_t id=route_session_id(path+17);
         if (!id) return NULL;
         const wchar_t *operation=!path[33]?(get?L"ssh_read":post?L"ssh_write":del?L"ssh_close":NULL):
             post && !wcscmp(path+33,L"/read")?L"ssh_read":NULL;
@@ -420,10 +434,10 @@ int asb_api_snapshot_route(const char *method,const wchar_t *path,int *snapshot,
 const char *asb_api_capabilities_json(int windows_host)
 {
     return windows_host?
-        "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,\"diskResize\":true,"
+        "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,\"diskResize\":true,\"fileTransfers\":true,"
         "\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
         "\"templateGuestOs\":[\"windows11\"],\"networkModes\":[0,1,2,3]}":
-        "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,\"diskResize\":true,"
+        "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,\"diskResize\":true,\"fileTransfers\":true,"
         "\"guestOs\":[\"windows11\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"macos27\":\"macOS 27\"},"
         "\"templateGuestOs\":[\"windows11\",\"macos27\"],\"networkModes\":[1]}";
 }
@@ -443,6 +457,6 @@ const char *asb_api_vm_fields_json(void)
     return "[\"id\",\"name\",\"osType\",\"osName\",\"diskDirectory\",\"state\",\"running\","
         "\"agentOnline\",\"installComplete\",\"building\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
-        "\"displayOpen\",\"gpuId\",\"gpuName\",\"diskResizeSupported\","
+        "\"displayOpen\",\"gpuId\",\"gpuName\",\"diskResizeSupported\",\"fileTransferSupported\","
         "\"agentVersion\"]";
 }

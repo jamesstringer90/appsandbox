@@ -18,6 +18,7 @@
 #include "asb_events.h"
 #include "api_contract.h"
 #include "headless.h"
+#include "../core/file_transfer.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -64,6 +65,42 @@ static void postToJs(NSDictionary *message) {
         NSString *script = [NSString stringWithFormat:
             @"window.onHostMessage && window.onHostMessage(JSON.parse(%@[0]))", literal];
         [wv evaluateJavaScript:script completionHandler:nil];
+    });
+}
+
+@interface AsbVmContextMenuTarget : NSObject
+- (void)selectAction:(NSMenuItem *)item;
+@end
+
+@implementation AsbVmContextMenuTarget
+- (void)selectAction:(NSMenuItem *)item {
+    postToJs(item.representedObject);
+}
+@end
+
+static void showVmContextMenu(NSDictionary *message) {
+    NSString *vmId=message[@"vmId"];
+    NSArray *items=message[@"items"];
+    NSNumber *x=message[@"x"],*y=message[@"y"];
+    if (![vmId isKindOfClass:NSString.class] || ![items isKindOfClass:NSArray.class] || !items.count || items.count>8 ||
+        ![x isKindOfClass:NSNumber.class] || ![y isKindOfClass:NSNumber.class] ||
+        !(x.doubleValue>=0 && x.doubleValue<=1 && y.doubleValue>=0 && y.doubleValue<=1)) return;
+    dispatch_async(dispatch_get_main_queue(),^{
+        WKWebView *view=g_webView;
+        if (!g_web_ready || !view.window) return;
+        NSMenu *menu=[NSMenu new];menu.autoenablesItems=NO;
+        AsbVmContextMenuTarget *target __attribute__((objc_precise_lifetime))=[AsbVmContextMenuTarget new];
+        for (id entry in items) {
+            if (![entry isKindOfClass:NSDictionary.class]) return;
+            NSString *label=entry[@"label"],*action=entry[@"action"];
+            if (![label isKindOfClass:NSString.class] || ![action isKindOfClass:NSString.class]) return;
+            NSMenuItem *item=[menu addItemWithTitle:label action:@selector(selectAction:) keyEquivalent:@""];
+            item.target=target;item.representedObject=@{@"type":@"vmContextAction",@"vmId":vmId,@"menuAction":action};
+        }
+        NSRect bounds=view.bounds;
+        NSPoint point=NSMakePoint(NSMinX(bounds)+x.doubleValue*NSWidth(bounds),
+            NSMinY(bounds)+(view.isFlipped?y.doubleValue:1-y.doubleValue)*NSHeight(bounds));
+        [menu popUpMenuPositioningItem:nil atLocation:point inView:view];
     });
 }
 
@@ -280,7 +317,23 @@ static void handleStartVm(NSDictionary *msg) {
 static void handleStopVm(NSDictionary *msg) {
     AsbVmId vm_id = vmIdForMessage(msg);
     if (!vm_id) return;
+    BOOL pending=asb_file_pending(vm_id);
+    if ([msg[@"checkOnly"] boolValue] || (pending && ![msg[@"fileTransfersConfirmed"] boolValue])) {
+        postToJs(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
+        return;
+    }
     asb_mac_vm_stop(vm_id, 1);
+}
+
+BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
+    if (!asb_file_pending(vm_id)) return YES;
+    NSAlert *alert=[[NSAlert alloc] init];
+    alert.alertStyle=NSAlertStyleWarning;
+    alert.messageText=@"File transfers are in progress";
+    alert.informativeText=@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Force Stop"];
+    return [alert runModal]==NSAlertSecondButtonReturn;
 }
 
 static void handleShutdownVm(NSDictionary *msg) {
@@ -435,6 +488,8 @@ void ui_handle_message(NSString *json) {
         if (message) sendLog(message);
     } else if ([action isEqualToString:@"selectVm"]) {
         /* Selection is a UI-local concept; the native side doesn't care. */
+    } else if ([action isEqualToString:@"vmContextMenu"]) {
+        showVmContextMenu(msg);
     } else if ([action isEqualToString:@"sshConnect"]) {
         AsbVmId vm_id = vmIdForMessage(msg);
         if (!vm_id) return;

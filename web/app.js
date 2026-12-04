@@ -19,6 +19,7 @@ let diskSpacePending = false;
 let diskDirectoryBeforeEdit = null;
 let rowCache = {};
 let rowSigCache = {};
+let vmContextTarget = null;
 
 /* ---- Collapsible sections ---- */
 function toggleSection(id) {
@@ -49,26 +50,6 @@ const netNames = ['None', 'NAT', 'External', 'Internal'];
  * is the existing, tested route — onHostMessage is simply wired into the
  * same listener.
  */
-
-var hostBridge = (function() {
-    var isWebView2 = !!(window.chrome && window.chrome.webview);
-    var isWKWebView = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.host);
-
-    function send(action, data) {
-        var msg = Object.assign({ action: action }, data || {});
-        if (isWebView2) {
-            window.chrome.webview.postMessage(msg);
-        } else if (isWKWebView) {
-            /* WKWebView only accepts JSON-serializable values; strings round-trip
-             * most reliably so we hand the native side the raw JSON text. */
-            window.webkit.messageHandlers.host.postMessage(JSON.stringify(msg));
-        } else {
-            console.warn('[hostBridge] no native host available; dropping', msg);
-        }
-    }
-
-    return { send: send, isWebView2: isWebView2, isWKWebView: isWKWebView, isMac: isWKWebView };
-})();
 
 function sendCmd(action, data) {
     if (data && data.vmId && vmIndexById(data.vmId) < 0) return;
@@ -169,6 +150,8 @@ window.onHostMessage = function(msg) {
             }
             break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
+        case 'forceStopCheck': onForceStopCheck(msg); break;
+        case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
         case 'adapters':      populateAdapters(msg); break;
         case 'templates':     populateTemplates(msg.templates); break;
         case 'alert':
@@ -1080,7 +1063,7 @@ function buildRowCells(vm, i, statusTd) {
     var bld = vm.buildingVhdx || vm.starting;
 
     var sshActive = vm.sshEnabled && (vm.sshState === 2 || vm.sshState === 4) && vm.running && !bld;
-    var sshCell = makeIconCell('ssh', '>_', sshActive, function() { sendCmd('sshConnect', {vmId: vm.id}); }, !vm.sshEnabled ? 'hidden' : '');
+    var sshCell = makeIconCell('ssh', 'SSH', '>_', sshActive, function() { sendCmd('sshConnect', {vmId: vm.id}); }, !vm.sshEnabled ? 'hidden' : '');
     if (vm.sshEnabled) {
         var sshBtn = sshCell.querySelector('.icon-btn');
         if (vm.sshState === 1) sshBtn.title = 'Installing OpenSSH in the guest...';
@@ -1108,13 +1091,13 @@ function buildRowCells(vm, i, statusTd) {
     ];
     if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i));
     cells.push(
-        makeIconCell('start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
-        makeIconCell('connect-idd', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
+        makeIconCell('start', 'Start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
+        makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
         sshCell,
-        makeIconCell('shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
-        makeIconCell('stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
-        makeIconCell('delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
-        makeIconCell('edit', '\u270F\uFE0F', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped and fully installed'),
+        makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
+        makeIconCell('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
+        makeIconCell('delete', 'Delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
+        makeIconCell('edit', 'Edit', '\u270F\uFE0F', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped and fully installed'),
     );
     return cells;
 }
@@ -1169,6 +1152,7 @@ function renderVmTable() {
         var firstBuild = !tr;
         if (!tr) {
             tr = document.createElement('tr');
+            tr.dataset.vmId = vm.id;
             rowCache[vm.id] = tr;
         }
 
@@ -1232,18 +1216,54 @@ function makeCell(text, title) {
     return td;
 }
 
-function makeIconCell(cls, icon, active, handler, extraClass, title) {
+function makeIconCell(cls, label, icon, active, handler, extraClass, title) {
     var td = document.createElement('td');
     td.className = 'icon-col';
     var btn = document.createElement('button');
     btn.className = 'icon-btn ' + cls + (active ? '' : ' inactive') + (extraClass ? ' ' + extraClass : '');
     btn.textContent = icon;
+    btn.dataset.vmAction = cls;
+    btn.dataset.menuLabel = label;
+    btn.setAttribute('aria-label', label);
     if (title) btn.title = title;
     if (active) btn.onclick = handler;
     else btn.disabled = true;
     td.appendChild(btn);
     return td;
 }
+
+function vmContextItems(id) {
+    var row = rowCache[id], index = vmIndexById(id);
+    if (!row || index < 0) return null;
+    if (index !== selectedVm) selectVm(index);
+    var order = ['start', 'connect-idd', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
+    var buttons = order.map(function(action) { return row.querySelector('[data-vm-action="' + action + '"]'); })
+        .filter(function(btn) { return btn && !btn.disabled && !btn.classList.contains('hidden'); });
+    return { vmId: id, items: buttons.map(function(btn) { return { action: btn.dataset.vmAction, label: btn.dataset.menuLabel }; }) };
+}
+
+function takeVmContextItems() {
+    var target = vmContextTarget;
+    vmContextTarget = null;
+    return target ? vmContextItems(target) : null;
+}
+
+function invokeVmContextAction(id, action) {
+    var row = rowCache[id];
+    if (!row || vmIndexById(id) < 0) return;
+    var button = Array.from(row.querySelectorAll('[data-vm-action]')).find(function(btn) { return btn.dataset.vmAction === action; });
+    if (button && !button.disabled && !button.classList.contains('hidden')) button.click();
+}
+
+document.addEventListener('contextmenu', function(event) {
+    var row = event.target.closest('#vm-tbody tr[data-vm-id]');
+    vmContextTarget = row ? row.dataset.vmId : null;
+    if (hostBridge.isMac && row) {
+        event.preventDefault();
+        var menu = takeVmContextItems();
+        if (menu && menu.items.length) hostBridge.send('vmContextMenu', Object.assign(menu, { x: event.clientX / innerWidth, y: event.clientY / innerHeight }));
+    }
+});
 
 /* ---- VM Selection ---- */
 
@@ -1497,30 +1517,39 @@ function onStopVm(idx) {
             }
         });
     } else {
-        if (localStorage.getItem('suppress_force_stop_warn') === '1') {
-            sendCmd('stopVm', { vmId: vm.id });
-        } else {
-            showForceStopModal(idx);
-        }
+        sendCmd('stopVm', { vmId: vm.id, checkOnly: true });
     }
 }
 
-function showForceStopModal(idx) {
+function onForceStopCheck(msg) {
+    var idx = vmIndexById(msg.vmId);
+    var vm = vms[idx];
+    if (!vm || !vm.running || pendingConfirm) return;
+    if (msg.transfersPending || localStorage.getItem('suppress_force_stop_warn') !== '1') {
+        showForceStopModal(idx, !!msg.transfersPending);
+    } else {
+        sendCmd('stopVm', { vmId: vm.id });
+    }
+}
+
+function showForceStopModal(idx, transfersPending) {
     var vm = vms[idx];
     if (!vm) return;
     document.getElementById('modal-title').textContent = 'Force Stop';
     document.getElementById('modal-message').textContent =
-        'Force Stop will immediately power-off "' + vms[idx].name + '" which may result in corruption of its data.';
+        (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
+        'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
+        (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
     document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
 
     var cb = document.getElementById('modal-dont-show');
-    if (cb) { cb.checked = false; cb.parentElement.style.display = ''; }
+    if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
 
     document.getElementById('modal-overlay').classList.add('active');
     pendingConfirm = { resolve: function(confirmed) {
         if (confirmed) {
-            if (cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
-            sendCmd('stopVm', { vmId: vm.id });
+            if (!transfersPending && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
+            sendCmd('stopVm', { vmId: vm.id, fileTransfersConfirmed: transfersPending });
         }
         if (cb) cb.parentElement.style.display = 'none';
     }};
@@ -1588,6 +1617,8 @@ function makeSnapCell(vm, vmIdx) {
     td.className = 'snap-cell';
     var button = document.createElement('button');
     button.className = 'snap-open';
+    button.dataset.vmAction = 'snapshots';
+    button.dataset.menuLabel = 'Snapshots';
     button.textContent = vm.hasSnapshots ? snapshotPath(vm, selectedSnap.get(vm.id) || 'current') : 'No snapshots';
     button.title = 'Snapshots — ' + button.textContent;
     button.setAttribute('aria-haspopup', 'dialog');

@@ -4,6 +4,7 @@
 FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 @interface AsbViewerWindow:NSWindow
 @property(nonatomic,copy) NSString *vmName;
+@property(nonatomic) uint64_t vmId;
 @property(nonatomic,readonly) BOOL viewerFullscreen;
 @property(nonatomic,copy) void (^populateViewerOptions)(NSMenu *menu);
 - (BOOL)setFullscreenEnabled:(BOOL)enabled;

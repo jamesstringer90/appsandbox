@@ -1,5 +1,6 @@
 #import "vm_agent_mac.h"
 #include "agent_version.h"
+#include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
 
 #include <sys/socket.h>
@@ -308,6 +309,11 @@
 - (void)processAsyncMessage:(const char *)line {
     if (strcmp(line, "disk_resize:supported") == 0) {
         dispatch_block_t cb = self.onDiskResizeSupported;
+        if (cb) dispatch_async(dispatch_get_main_queue(), cb);
+        return;
+    }
+    if (strcmp(line, ASB_FILES_CAPABILITY) == 0) {
+        dispatch_block_t cb = self.onFileTransferSupported;
         if (cb) dispatch_async(dispatch_get_main_queue(), cb);
         return;
     }

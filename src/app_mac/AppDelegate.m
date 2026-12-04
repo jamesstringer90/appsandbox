@@ -236,7 +236,9 @@ static NSImage *menuBarLogo(void) {
     switch (item.tag) {
         case VmMenuConnect: rc = asb_mac_open_display(vm_id); break;
         case VmMenuShutdown: rc = asb_mac_vm_stop(vm_id, 0); break;
-        case VmMenuForceStop: rc = asb_mac_vm_stop(vm_id, 1); break;
+        case VmMenuForceStop:
+            if (!ui_confirm_transfer_shutdown(vm_id)) return;
+            rc = asb_mac_vm_stop(vm_id, 1); break;
     }
     if (rc != BACKEND_OK && rc != BACKEND_ERR_NOT_FOUND && rc != BACKEND_ERR_NOT_RUNNING) {
         NSAlert *alert = [[NSAlert alloc] init];

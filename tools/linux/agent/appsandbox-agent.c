@@ -41,6 +41,8 @@
 #include <sys/wait.h>
 
 #include <linux/vm_sockets.h>
+#include "asb_files.h"
+#include "asb_files_posix.h"
 
 /* ---- Constants ---- */
 
@@ -1072,6 +1074,7 @@ static void handle_client(int fd)
     agent_log("client connected (fd=%d)", fd);
 
     if (send_line(fd, "hello v" ASB_AGENT_VERSION) < 0 ||
+        send_line(fd, ASB_FILES_CAPABILITY) < 0 ||
         send_line(fd, "disk_resize:supported") < 0) {
         agent_log("handshake: send failed");
         goto out;
@@ -1221,7 +1224,12 @@ int main(int argc, char **argv)
     struct sigaction sa;
     int ls;
 
-    (void)argc; (void)argv;
+    if (argc==2 && !strcmp(argv[1],"--file-transfer-service")) {
+        char home[ASB_FILES_PATH_MAX];uid_t uid;gid_t gid;
+        if (geteuid()!=0 || !find_primary_user(home,sizeof(home),&uid,&gid)) return 1;
+        int listener=vsock_bind_listen_privileged(ASB_CH_FILES);
+        return listener<0?1:asb_files_posix_run(listener,home,uid,gid);
+    }
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_term;
@@ -1233,6 +1241,7 @@ int main(int argc, char **argv)
 
     ls = listen_vsock();
     if (ls < 0) return 1;
+    asb_files_posix_start("/proc/self/exe");
 
     /* Start the clipboard monitor thread BEFORE accepting any control
      * clients. It'll spawn the helper as soon as the user session is
@@ -1257,6 +1266,7 @@ int main(int argc, char **argv)
     }
 
     close(ls);
+    asb_files_posix_stop();
     agent_log("agent stopped");
     return 0;
 }
