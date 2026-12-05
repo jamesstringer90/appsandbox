@@ -398,6 +398,35 @@ foreach ($sub in @('examples', 'tests')) {
     $global:LASTEXITCODE = 0
 }
 
+$upgradeZip = Join-Path 'vm-upgrade' ("VM-Upgrade-{0}-win-{1}.zip" -f $asb.Short, $Platform.ToLower())
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'vm-upgrade') | Out-Null
+$upgradeTool = Join-Path $bin 'appsandbox-upgrade.exe'
+$upgradeFiles = @(
+    'resources\appsandbox-agent.exe', 'resources\appsandbox-input.exe',
+    'resources\appsandbox-displays.exe', 'resources\appsandbox-clipboard.exe',
+    'resources\appsandbox-clipboard-reader.exe', 'resources\appsandbox-audio.exe',
+    'drivers\devcon.exe',
+    'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat', 'drivers\AppSandboxVDD.dll',
+    'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat', 'drivers\AppSandboxVAD.sys',
+    'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat', 'drivers\AppSandboxSHM.sys'
+)
+if (-not (Test-Path -LiteralPath $upgradeTool -PathType Leaf)) { throw "Missing upgrade tool: $upgradeTool" }
+foreach ($file in $upgradeFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "Missing upgrade payload: $file" }
+}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$upgradeArchive = [IO.Compression.ZipFile]::Open((Join-Path $stage $upgradeZip), [IO.Compression.ZipArchiveMode]::Create)
+try {
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($upgradeArchive, $upgradeTool, 'appsandbox-upgrade.exe') | Out-Null
+    foreach ($file in $upgradeFiles) {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($upgradeArchive, (Join-Path $stage $file), $file.Replace('\', '/')) | Out-Null
+    }
+} finally {
+    $upgradeArchive.Dispose()
+}
+Write-Host "Guest upgrade package: $upgradeZip"
+
 # Tripwire: the signed drivers come from the deposit (not the build) - fail loudly if any
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
@@ -405,7 +434,7 @@ $required = @(
     'drivers\AppSandboxVDD.dll', 'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat',
     'drivers\AppSandboxVAD.sys', 'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat',
     'drivers\AppSandboxSHM.sys', 'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat',
-    'drivers\devcon.exe', 'resources', 'web',
+    'drivers\devcon.exe', 'resources', 'web', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
 )
 if ($Platform -eq 'x64') {
