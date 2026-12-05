@@ -860,6 +860,15 @@ static void start_agent_for(int idx) {
         agent = [[VmAgentMac alloc] initWithName:nsName socketDevice:vsock];
     }
     agent.sshEnabled = g_vms[idx].ssh_enabled;
+    agent.onVersionChange = ^(uint32_t version) {
+        int i = vm_index_of(vm_id);
+        if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
+        AsbVmMac *vm = &g_vms[i];
+        BOOL changed = vm->agent_version != version;
+        vm->agent_version = version;
+        if (changed || vm->state_save_pending) save_vm_state_json(vm);
+        if (changed) post_list_changed();
+    };
     agent.onDiskResizeSupported = ^{
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
