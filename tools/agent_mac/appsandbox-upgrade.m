@@ -35,6 +35,7 @@ static NSString *const live_directory = @"/Library/AppSandbox";
 static NSString *const agent_plist = @"/Library/LaunchDaemons/com.appsandbox.agent.plist";
 static NSString *const clipboard_plist = @"/Library/LaunchAgents/com.appsandbox.clipboard.plist";
 static NSFileHandle *log_handle;
+static BOOL elevated_child;
 
 static NSString *path_string(const char *path)
 {
@@ -54,6 +55,10 @@ static void report(NSString *message)
 static int fail(NSString *message, BOOL quiet)
 {
     report(message);
+    if (elevated_child) {
+        fprintf(stdout, "%s\n", message.UTF8String);
+        fflush(stdout);
+    }
     if (!quiet) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleCritical;
@@ -307,9 +312,10 @@ static BOOL confirm(NSString *table, BOOL current)
     return [alert runModal] == NSAlertSecondButtonReturn;
 }
 
-static int elevate(void)
+static int elevate(BOOL force)
 {
     AuthorizationRef authorization = NULL;
+    FILE *pipe = NULL;
     OSStatus status = AuthorizationCreate(NULL, NULL, kAuthorizationFlagDefaults, &authorization);
     if (status == errAuthorizationSuccess) {
         AuthorizationItem item = { kAuthorizationRightExecute, 0, NULL, 0 };
@@ -318,16 +324,26 @@ static int elevate(void)
             kAuthorizationFlagInteractionAllowed | kAuthorizationFlagExtendRights, NULL);
     }
     if (status == errAuthorizationSuccess) {
-        char *args[] = { "--elevated", NULL };
+        char *args[] = { "--elevated", "--yes", force ? "--force" : NULL, NULL };
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         status = AuthorizationExecuteWithPrivileges(authorization, NSBundle.mainBundle.executablePath.fileSystemRepresentation,
-            kAuthorizationFlagDefaults, args, NULL);
+            kAuthorizationFlagDefaults, args, &pipe);
 #pragma clang diagnostic pop
     }
     if (authorization) AuthorizationFree(authorization, kAuthorizationFlagDefaults);
     if (status == errAuthorizationCanceled) return 0;
-    return status == errAuthorizationSuccess ? 0 : fail(@"Could not obtain administrator authorization.", NO);
+    if (status != errAuthorizationSuccess || !pipe)
+        return fail(@"Could not obtain administrator authorization.", NO);
+    NSMutableData *response = [NSMutableData data];
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0)
+        [response appendBytes:buf length:n];
+    fclose(pipe);
+    NSString *message = [[NSString alloc] initWithData:response encoding:NSUTF8StringEncoding];
+    if ([message isEqualToString:@"ok\n"]) return 0;
+    return fail(message.length ? message : @"The upgrade did not complete.", NO);
 }
 
 static int install_upgrade(BOOL quiet, BOOL force)
@@ -351,20 +367,24 @@ static int install_upgrade(BOOL quiet, BOOL force)
     if (!valid_payload(payload, target))
         return fail(@"The upgrade package is incomplete or has invalid component versions.", quiet);
 
-    NSString *lock_path = [live_directory stringByAppendingPathComponent:@".upgrade.lock"];
-    int lock = open(lock_path.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
-        if (lock >= 0) close(lock);
-        return fail(@"Another AppSandbox upgrade is already running.", quiet);
+    BOOL root = geteuid() == 0;
+    int lock = -1;
+    if (root) {
+        NSString *lock_path = [live_directory stringByAppendingPathComponent:@".upgrade.lock"];
+        lock = open(lock_path.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            if (lock >= 0) close(lock);
+            return fail(@"Another AppSandbox upgrade is already running.", quiet);
+        }
     }
     BOOL current, compatible;
     NSString *table = inventory(payload, target, &current, &compatible);
-    report(table);
     if (!compatible) {
-        close(lock);
+        if (lock >= 0) close(lock);
         return fail(@"This package is older than an installed AppSandbox component.", quiet);
     }
-    if ((current && quiet && !force) || (!quiet && !confirm(table, current))) {
+    if (!root) return confirm(table, current) ? elevate(current) : 0;
+    if (current && !force) {
         close(lock);
         return 0;
     }
@@ -479,15 +499,13 @@ int main(int argc, char *argv[])
             else if (!elevated && !strcmp(argv[i], "--elevated")) elevated = YES;
             else return 1;
         }
-        if (!quiet) {
+        if (!quiet && geteuid() != 0) {
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             [NSApp activateIgnoringOtherApps:YES];
         }
-        if (geteuid() != 0) {
-            if (quiet || elevated) return fail(@"Run the upgrade as an administrator.", quiet);
-            return elevate();
-        }
+        if (geteuid() != 0 && (quiet || elevated)) return fail(@"Run the upgrade as an administrator.", quiet);
+        if (geteuid() == 0 && !quiet) return fail(@"Run the upgrade with --yes as an administrator.", YES);
         if (elevated) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -496,6 +514,12 @@ int main(int argc, char *argv[])
                 AuthorizationFree(authorization, kAuthorizationFlagDestroyRights);
 #pragma clang diagnostic pop
         }
-        return install_upgrade(quiet, force);
+        elevated_child = elevated;
+        int result = install_upgrade(quiet, force);
+        if (elevated_child && result == 0) {
+            fputs("ok\n", stdout);
+            fflush(stdout);
+        }
+        return result;
     }
 }
