@@ -434,14 +434,13 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
 
         /* Wait for hello from agent */
         n = recv_line(s, buf, sizeof(buf));
-        uint32_t version;
-        if (n <= 0 || !asb_agent_version_read_hello(buf, &version)) {
+        if (n <= 0 || strcmp(buf, "hello") != 0) {
             closesocket(s);
             conn->sock = INVALID_SOCKET;
             continue;
         }
 
-        BOOL state_changed = InterlockedExchange(&vm->agent_version, (LONG)version) != (LONG)version;
+        BOOL state_changed = InterlockedExchange(&vm->agent_version, 0) != 0;
         if (InterlockedExchange(&vm->disk_resize_supported, FALSE)) state_changed = TRUE;
         conn->shim_delivery.requested = 0;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);

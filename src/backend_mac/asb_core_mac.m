@@ -883,7 +883,7 @@ static void start_agent_for(int idx) {
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
         if (asb_file_set_supported(vm_id, &runId, YES)) post_list_changed();
     };
-    agent.onOnlineChange = ^(BOOL online, uint32_t version) {
+    agent.onOnlineChange = ^(BOOL online) {
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
         AsbVmMac *vm = &g_vms[i];
@@ -891,8 +891,8 @@ static void start_agent_for(int idx) {
         asb_file_set_supported(vm_id, &runId, NO);
         vm->agent_online = online;
         if (online) {
-            BOOL changed = vm->agent_version != version || vm->disk_resize_supported || install_finished;
-            vm->agent_version = version;
+            BOOL changed = vm->agent_version != 0 || vm->disk_resize_supported || install_finished;
+            vm->agent_version = 0;
             vm->disk_resize_supported = NO;
             vm->agent_last_heartbeat_ms = 0;
             if (install_finished) {
