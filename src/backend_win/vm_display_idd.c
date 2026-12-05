@@ -50,6 +50,7 @@
 #include "agent_overlay.h"
 #include "asb_events.h"
 #include "headless_vm.h"
+#include "file_transfer.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -382,7 +383,8 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_AUTO_DISPLAYS  0x1050
 #define IDM_SEND_SAS       0x1060
 #define IDM_FULLSCREEN     0x1070
-static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE};
+#define IDM_FILE_TRANSFER  0x1080
+static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE,IDM_FILE_TRANSFER};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -3242,6 +3244,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
             AppendMenuW(sysmenu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
             AppendMenuW(sysmenu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
             AppendMenuW(sysmenu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
+            AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
             AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
             if (!_wcsicmp(d->os_type, L"Windows"))
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
@@ -3430,6 +3433,7 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
 static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
 {
     *enabled=28;*checked=0;
+    if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
     if (asb_vm_sas_supported((AsbVm)asb_find_vm_by_id(d->vm_id))) *enabled|=1;
     if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
         (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
@@ -3502,6 +3506,15 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_SYSCOMMAND:
+        if (d && (wp & 0xFFF0) == IDM_FILE_TRANSFER) {
+            if (!asb_file_supported(d->vm_id)) return 0;
+            AsbHeadlessTarget target={0};target.id=d->vm_id;target.runtime=d->runtime_id;
+            wcscpy_s(target.name,ARRAYSIZE(target.name),d->vm_name);
+            wcscpy_s(target.os_type,ARRAYSIZE(target.os_type),d->os_type);
+            if (!agent_overlay_open_files(d->agent_overlay,&target))
+                MessageBoxW(hwnd,L"The file explorer is unavailable.",L"App Sandbox",MB_OK|MB_ICONERROR);
+            return 0;
+        }
         if (d && (wp & 0xFFF0)==IDM_FULLSCREEN) {
             vm_display_idd_set_fullscreen(d,!d->fullscreen);
             return 0;

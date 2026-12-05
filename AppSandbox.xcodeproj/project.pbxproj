@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A5F110000000000000000001 = {isa = PBXBuildFile; fileRef = A5F110000000000000000011; };
+        A5F110000000000000000002 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
+        A5F110000000000000000003 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
+        A5F110000000000000000004 = {isa = PBXBuildFile; fileRef = A5F110000000000000000013; };
+        A5F110000000000000000005 = {isa = PBXBuildFile; fileRef = A5F110000000000000000014; };
         A5BC11000000000000000001 = {isa = PBXBuildFile; fileRef = A5BC11000000000000000003; };
         A5BC11000000000000000002 = {isa = PBXBuildFile; fileRef = A5BC11000000000000000003; };
         A5B3D0000000000000000001 = {isa = PBXBuildFile; fileRef = A5B3D0000000000000000002; };
@@ -25,6 +30,7 @@
         A5B2A0000000000000000021 = {isa = PBXBuildFile; fileRef = A5B2A0000000000000000020; };
 
         A5BF00000000000000000001 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
+        A5BF00000000000000000006 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
         A5BF00000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000013; };
         A5BF00000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000017; };
@@ -180,6 +186,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+        A5F110000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = file_transfer.c; sourceTree = "<group>"; };
+        A5F110000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files.c; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files_posix.c; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = src/backend_mac/file_explorer.m; sourceTree = SOURCE_ROOT; };
+        A5F110000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = file_transfer.h; sourceTree = "<group>"; };
         A5BC11000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "tools/transport/asb_clipboard_temp.c"; sourceTree = SOURCE_ROOT; };
         A5BC11000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "tools/transport/asb_clipboard_temp.h"; sourceTree = SOURCE_ROOT; };
         A5B3D0000000000000000002 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOSurface.framework; path = System/Library/Frameworks/IOSurface.framework; sourceTree = SDKROOT; };
@@ -373,6 +384,8 @@
 			isa = PBXGroup;
 			children = (
                 A5B2A0000000000000000018,
+                A5F110000000000000000012,
+                A5F110000000000000000013,
 
 				7020000000000000000000CC /* iso-patch-mac */,
 				7030000000000000000000DD /* agent_mac */,
@@ -462,6 +475,8 @@
 			children = (
                 A5BC11000000000000000003,
                 A5BC11000000000000000004,
+                A5F110000000000000000011,
+                A5F110000000000000000015,
                 A5B2A0000000000000000010,
                 A5B2A0000000000000000012,
 
@@ -487,6 +502,7 @@
 			isa = PBXGroup;
 			children = (
                 A5B3C0000000000000000001,
+                A5F110000000000000000014,
 
                 A5B2A0000000000000000001,
                 A5B2A0000000000000000003,
@@ -842,6 +858,10 @@
                 A5BC11000000000000000001,
                 A5B3C0000000000000000002,
                 A5B3C0000000000000000003,
+                A5BF00000000000000000006,
+                A5F110000000000000000001,
+                A5F110000000000000000002,
+                A5F110000000000000000005,
 
                 A5B2A0000000000000000002,
                 A5B2A0000000000000000004,
@@ -897,6 +917,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				2030000000000000000000DD /* appsandbox-agent.m in Sources */,
+                A5F110000000000000000003,
+                A5F110000000000000000004,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

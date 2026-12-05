@@ -159,10 +159,12 @@ xcopy /Y "$(TargetPath)" "$(SolutionDir)release\resources\"</Command>
     <ClCompile Include="gl_vk_provision.c" />
     <ClCompile Include="p9copy.c" />
     <ClCompile Include="..\transport\asb_transport.c" />
+    <ClCompile Include="..\transport\asb_files.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="p9copy.h" />
     <ClInclude Include="gl_vk_provision.h" />
+    <ClInclude Include="..\transport\asb_files.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

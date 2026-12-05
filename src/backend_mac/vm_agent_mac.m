@@ -1,5 +1,6 @@
 #import "vm_agent_mac.h"
 #include "agent_version.h"
+#include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
 
 #include <sys/socket.h>
@@ -83,7 +84,7 @@
     [_cmdCond broadcast];
     [_cmdCond unlock];
     if (self.online) {
-        [self setOnlineOnMain:NO version:0];
+        [self setOnlineOnMain:NO];
     }
     self.running = NO;
 }
@@ -120,8 +121,7 @@
 
         char buf[512];
         int n = [self recvLine:fd into:buf size:sizeof(buf)];
-        uint32_t version;
-        if (n <= 0 || !asb_agent_version_read_hello(buf, &version)) {
+        if (n <= 0 || strcmp(buf, "hello") != 0) {
             [self closeSocket];
             continue;
         }
@@ -129,7 +129,7 @@
         [self logFmt:@"Agent online for \"%@\".", self.vmName];
         self.lastHeartbeatMs = [self nowMs];
         self.keyDeploySent = NO;   /* re-attempt deploy on each (re)connection until it lands */
-        [self setOnlineOnMain:YES version:version];
+        [self setOnlineOnMain:YES];
 
         /* Request SSH bring-up if configured. Matches Windows vm_agent.c. */
         if (self.sshEnabled) {
@@ -143,7 +143,7 @@
                     /* Connection dropped while waiting. Let the outer read loop
                      * handle reconnect. */
                     [self closeSocket];
-                    [self setOnlineOnMain:NO version:0];
+                    [self setOnlineOnMain:NO];
                     continue;
                 }
             }
@@ -202,7 +202,7 @@
 
         [self logFmt:@"Agent offline for \"%@\".", self.vmName];
         [self closeSocket];
-        [self setOnlineOnMain:NO version:0];
+        [self setOnlineOnMain:NO];
         [self deliverResponse:nil];
     }
 }
@@ -306,8 +306,19 @@
 }
 
 - (void)processAsyncMessage:(const char *)line {
+    if (strncmp(line, "agent_version:", sizeof("agent_version:") - 1) == 0) {
+        uint32_t version = asb_agent_version_parse(line + sizeof("agent_version:") - 1);
+        VmAgentVersionChange cb = self.onVersionChange;
+        if (version && cb) dispatch_async(dispatch_get_main_queue(), ^{ cb(version); });
+        return;
+    }
     if (strcmp(line, "disk_resize:supported") == 0) {
         dispatch_block_t cb = self.onDiskResizeSupported;
+        if (cb) dispatch_async(dispatch_get_main_queue(), cb);
+        return;
+    }
+    if (strcmp(line, ASB_FILES_CAPABILITY) == 0) {
+        dispatch_block_t cb = self.onFileTransferSupported;
         if (cb) dispatch_async(dispatch_get_main_queue(), cb);
         return;
     }
@@ -432,14 +443,14 @@
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-- (void)setOnlineOnMain:(BOOL)online version:(uint32_t)version {
+- (void)setOnlineOnMain:(BOOL)online {
     if (!online) self.displayMonitorState = -1;
     if (!online) self.sasSupported = NO;
     if (self.online == online) return;
     self.online = online;
     VmAgentOnlineChange block = self.onOnlineChange;
     if (block) {
-        dispatch_async(dispatch_get_main_queue(), ^{ block(online, version); });
+        dispatch_async(dispatch_get_main_queue(), ^{ block(online); });
     }
 }
 

@@ -18,6 +18,11 @@
 #include "asb_events.h"
 #include "api_contract.h"
 #include "headless.h"
+#include "../core/file_transfer.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #pragma mark - Static state
 
@@ -60,6 +65,42 @@ static void postToJs(NSDictionary *message) {
         NSString *script = [NSString stringWithFormat:
             @"window.onHostMessage && window.onHostMessage(JSON.parse(%@[0]))", literal];
         [wv evaluateJavaScript:script completionHandler:nil];
+    });
+}
+
+@interface AsbVmContextMenuTarget : NSObject
+- (void)selectAction:(NSMenuItem *)item;
+@end
+
+@implementation AsbVmContextMenuTarget
+- (void)selectAction:(NSMenuItem *)item {
+    postToJs(item.representedObject);
+}
+@end
+
+static void showVmContextMenu(NSDictionary *message) {
+    NSString *vmId=message[@"vmId"];
+    NSArray *items=message[@"items"];
+    NSNumber *x=message[@"x"],*y=message[@"y"];
+    if (![vmId isKindOfClass:NSString.class] || ![items isKindOfClass:NSArray.class] || !items.count || items.count>8 ||
+        ![x isKindOfClass:NSNumber.class] || ![y isKindOfClass:NSNumber.class] ||
+        !(x.doubleValue>=0 && x.doubleValue<=1 && y.doubleValue>=0 && y.doubleValue<=1)) return;
+    dispatch_async(dispatch_get_main_queue(),^{
+        WKWebView *view=g_webView;
+        if (!g_web_ready || !view.window) return;
+        NSMenu *menu=[NSMenu new];menu.autoenablesItems=NO;
+        AsbVmContextMenuTarget *target __attribute__((objc_precise_lifetime))=[AsbVmContextMenuTarget new];
+        for (id entry in items) {
+            if (![entry isKindOfClass:NSDictionary.class]) return;
+            NSString *label=entry[@"label"],*action=entry[@"action"];
+            if (![label isKindOfClass:NSString.class] || ![action isKindOfClass:NSString.class]) return;
+            NSMenuItem *item=[menu addItemWithTitle:label action:@selector(selectAction:) keyEquivalent:@""];
+            item.target=target;item.representedObject=@{@"type":@"vmContextAction",@"vmId":vmId,@"menuAction":action};
+        }
+        NSRect bounds=view.bounds;
+        NSPoint point=NSMakePoint(NSMinX(bounds)+x.doubleValue*NSWidth(bounds),
+            NSMinY(bounds)+(view.isFlipped?y.doubleValue:1-y.doubleValue)*NSHeight(bounds));
+        [menu popUpMenuPositioningItem:nil atLocation:point inView:view];
     });
 }
 
@@ -174,14 +215,18 @@ void ui_shutdown(void) {
  * runs. They're harmless but have stale ssh ports baked in; easier to
  * nuke them than explain to a user who finds them. */
 static void cleanupStaleSshScripts(void) {
+    uid_t uid = [VmDir ownerUID];
+    if (!uid) return;
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *tmpDir = NSTemporaryDirectory();
+    NSString *tmpDir = @"/private/tmp";
+    NSString *prefix = [NSString stringWithFormat:@"appsandbox-ssh-%u-", uid];
     NSArray *entries = [fm contentsOfDirectoryAtPath:tmpDir error:nil];
     for (NSString *f in entries) {
-        if ([f hasPrefix:@"appsandbox-ssh-"] && [f hasSuffix:@".command"]) {
-            [fm removeItemAtPath:[tmpDir stringByAppendingPathComponent:f]
-                           error:nil];
-        }
+        if (![f hasPrefix:prefix] || ![f hasSuffix:@".command"]) continue;
+        NSString *path = [tmpDir stringByAppendingPathComponent:f];
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == uid)
+            unlink(path.fileSystemRepresentation);
     }
 }
 
@@ -272,7 +317,23 @@ static void handleStartVm(NSDictionary *msg) {
 static void handleStopVm(NSDictionary *msg) {
     AsbVmId vm_id = vmIdForMessage(msg);
     if (!vm_id) return;
+    BOOL pending=asb_file_pending(vm_id);
+    if ([msg[@"checkOnly"] boolValue] || (pending && ![msg[@"fileTransfersConfirmed"] boolValue])) {
+        postToJs(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
+        return;
+    }
     asb_mac_vm_stop(vm_id, 1);
+}
+
+BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
+    if (!asb_file_pending(vm_id)) return YES;
+    NSAlert *alert=[[NSAlert alloc] init];
+    alert.alertStyle=NSAlertStyleWarning;
+    alert.messageText=@"File transfers are in progress";
+    alert.informativeText=@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Force Stop"];
+    return [alert runModal]==NSAlertSecondButtonReturn;
 }
 
 static void handleShutdownVm(NSDictionary *msg) {
@@ -427,6 +488,8 @@ void ui_handle_message(NSString *json) {
         if (message) sendLog(message);
     } else if ([action isEqualToString:@"selectVm"]) {
         /* Selection is a UI-local concept; the native side doesn't care. */
+    } else if ([action isEqualToString:@"vmContextMenu"]) {
+        showVmContextMenu(msg);
     } else if ([action isEqualToString:@"sshConnect"]) {
         AsbVmId vm_id = vmIdForMessage(msg);
         if (!vm_id) return;
@@ -438,58 +501,72 @@ void ui_handle_message(NSString *json) {
             return;
         }
 
-        /* Write a temp .command script and `open` it. Terminal.app is the
-         * default handler for .command files, so it launches and runs the
-         * script. No AppleScript, no Apple-Events TCC prompt. */
+        uid_t uid = [VmDir ownerUID];
+        gid_t gid = [VmDir ownerGID];
+        if (!uid) {
+            sendLog(@"SSH: no desktop user available for Terminal");
+            return;
+        }
         NSString *user = [NSString stringWithUTF8String:
             vm->admin_user[0] ? vm->admin_user : "user"];
         NSString *quotedUser = [NSString stringWithFormat:@"'%@'",
             [user stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
-        /* If this VM had the AppSandbox key deployed, use it (-i) so the
-         * terminal logs in with key auth instead of a password prompt.
-         * IdentitiesOnly avoids offering the user's other keys, and -- since
-         * these are ephemeral loopback VMs -- StrictHostKeyChecking=no + a
-         * throwaway known_hosts skips the fingerprint prompt and keeps it out
-         * of the user's real known_hosts. Mirrors the Windows sshConnect. */
         NSString *keyopt = @"";
         if (vm->ssh_deploy_key) {
+            NSString *keyPath = asb_mac_ssh_key_path();
             keyopt = [NSString stringWithFormat:
                 @"-i '%@' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
-                @"-o UserKnownHostsFile='%@' ",
-                asb_mac_ssh_key_path(),
-                [NSTemporaryDirectory() stringByAppendingPathComponent:
-                    @"appsandbox_known_hosts"]];
+                @"-o \"UserKnownHostsFile=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)appsandbox_known_hosts\" ",
+                [keyPath stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
         }
         /* \033c full-reset clears Terminal's "Last login" banner and the
          * auto-echoed path it types before running a .command. */
         NSString *body = [NSString stringWithFormat:
             @"#!/bin/sh\n"
+            @"/bin/rm -f -- \"$0\"\n"
             @"printf '\\033c'\n"
-            @"exec ssh %@-l %@ -p %d 127.0.0.1\n",
+            @"exec /usr/bin/ssh %@-l %@ -p %d 127.0.0.1\n",
             keyopt, quotedUser, vm->ssh_port];
-        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"appsandbox-ssh-%@-%u.command",
-             msg[@"vmId"], arc4random()]];
-        NSError *wErr = nil;
-        if (![body writeToFile:tmp atomically:YES
-                      encoding:NSUTF8StringEncoding error:&wErr]) {
-            sendLog([NSString stringWithFormat:@"SSH: temp script write failed: %@",
-                     wErr.localizedDescription]);
+        char path[128];
+        snprintf(path, sizeof(path), "/private/tmp/appsandbox-ssh-%u-XXXXXX.command", uid);
+        int fd = mkstemps(path, (int)strlen(".command"));
+        if (fd < 0) {
+            sendLog([NSString stringWithFormat:@"SSH: temp script creation failed: %s", strerror(errno)]);
             return;
         }
-        chmod(tmp.fileSystemRepresentation, 0755);
+        NSString *tmp = @(path);
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+        NSError *wErr = nil;
+        BOOL written = [file writeData:[body dataUsingEncoding:NSUTF8StringEncoding] error:&wErr];
+        BOOL ready = written && fchmod(fd, 0700) == 0 && fchown(fd, uid, gid) == 0;
+        int error = errno;
+        if (close(fd) != 0 && ready) { ready = NO; error = errno; }
+        if (!ready) {
+            unlink(path);
+            sendLog([NSString stringWithFormat:@"SSH: temp script preparation failed: %@",
+                     wErr.localizedDescription ?: @(strerror(error))]);
+            return;
+        }
 
         NSTask *t = [[NSTask alloc] init];
-        t.launchPath = @"/usr/bin/open";
-        t.arguments  = @[@"-a", @"Terminal", tmp];
+        t.launchPath = @"/bin/launchctl";
+        t.arguments = @[@"asuser", [NSString stringWithFormat:@"%u", uid], @"/usr/bin/sudo", @"-n", @"-H",
+                        @"-u", [NSString stringWithFormat:@"#%u", uid], @"--", @"/usr/bin/open", @"-a", @"Terminal", tmp];
+        NSString *success = [NSString stringWithFormat:@"SSH: opened Terminal (127.0.0.1:%d as %@)", vm->ssh_port, user];
+        t.terminationHandler = ^(NSTask *task) {
+            if (task.terminationStatus == 0) sendLog(success);
+            else {
+                unlink(tmp.fileSystemRepresentation);
+                sendLog([NSString stringWithFormat:@"SSH: open Terminal failed (exit %d)", task.terminationStatus]);
+            }
+        };
         NSError *runErr = nil;
         if (![t launchAndReturnError:&runErr]) {
+            unlink(path);
             sendLog([NSString stringWithFormat:@"SSH: open Terminal failed: %@",
                      runErr.localizedDescription]);
             return;
         }
-        sendLog([NSString stringWithFormat:@"SSH: opened Terminal (127.0.0.1:%d as %@)",
-                 vm->ssh_port, user]);
     } else if ([action isEqualToString:@"deleteTemplate"]) {
         AsbVmMac *vm = asb_mac_vm_find_by_id(asb_template_id_parse([msg[@"templateId"] UTF8String]));
         if (!vm || !vm->is_template || asb_mac_template_delete(vm->unique_id) != BACKEND_OK)

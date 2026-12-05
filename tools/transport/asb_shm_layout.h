@@ -21,6 +21,7 @@
 #include <string.h>
 #include "asb_transport.h"
 #include "asb_automation.h"
+#include "asb_files.h"
 
 #define ASB_RING_HDR   ((uint32_t)sizeof(AsbRing))
 #define ASB_SHM_BAR_SIZE (128ull * 1024 * 1024)
@@ -65,6 +66,12 @@
 #define ASB_SCREENSHOT_RING_CAP 0x10000u
 #define ASB_SCREENSHOT_SLOT_STRIDE (ASB_SLOT_HDR + 2u * (ASB_RING_HDR + ASB_SCREENSHOT_RING_CAP))
 
+#define ASB_FILES_REGION_OFF (ASB_SCREENSHOT_REGION_OFF + ASB_SCREENSHOT_REGION_SIZE)
+#define ASB_FILES_REGION_SIZE (8ull * 1024 * 1024)
+#define ASB_FILES_RING_CAP 0x100000u
+#define ASB_FILES_N_SLOTS ASB_FILES_MAX_CONNECTIONS
+#define ASB_FILES_SLOT_STRIDE (ASB_SLOT_HDR + 2u * (ASB_RING_HDR + ASB_FILES_RING_CAP))
+
 /* Stream slot strides: [hdr][g2h hdr+cap][h2g hdr+cap]. Display is asymmetric (big g2h, tiny h2g). */
 #define ASB_DISPLAY_SLOT_STRIDE (ASB_SLOT_HDR + (ASB_RING_HDR + ASB_DISPLAY_RING_CAP) + (ASB_RING_HDR + ASB_DISPLAY_H2G_CAP))
 #define ASB_INPUT_SLOT_STRIDE   (ASB_SLOT_HDR + 2u * (ASB_RING_HDR + ASB_INPUT_RING_CAP))
@@ -89,9 +96,11 @@ typedef char asb_fits_ssh    [((uint64_t)ASB_SSH_N_SLOTS * ASB_SSH_SLOT_STRIDE <
 typedef char asb_fits_p9     [((uint64_t)ASB_P9_N_SLOTS  * ASB_P9_SLOT_STRIDE  <= ASB_P9_REGION_SIZE)  ? 1 : -1];
 
 typedef char asb_fits_screenshot[(ASB_SCREENSHOT_SLOT_STRIDE <= ASB_SCREENSHOT_REGION_SIZE) ? 1 : -1];
+typedef char asb_fits_files[(ASB_FILES_N_SLOTS * ASB_FILES_SLOT_STRIDE <= ASB_FILES_REGION_SIZE && ASB_FILES_REGION_OFF + ASB_FILES_REGION_SIZE <= ASB_SHM_BAR_SIZE) ? 1 : -1];
 
 #define ASB_SHM_LEGACY_N_REGIONS 8u
-#define ASB_SHM_N_REGIONS        9u
+#define ASB_SHM_SCREENSHOT_N_REGIONS 9u
+#define ASB_SHM_N_REGIONS        10u
 
 typedef struct AsbShmRegionLayout {
     AsbShmRegionDesc region;
@@ -109,6 +118,7 @@ static const AsbShmRegionLayout asb_shm_regions[ASB_SHM_N_REGIONS] = {
     { { ASB_CH_SSH,              ASB_REGION_STREAM, ASB_SSH_REGION_OFF,        ASB_SSH_REGION_SIZE,        ASB_SSH_N_SLOTS, ASB_SSH_SLOT_STRIDE        }, ASB_SSH_RING_CAP,        ASB_SSH_RING_CAP },
     { { ASB_CH_9P,               ASB_REGION_STREAM, ASB_P9_REGION_OFF,         ASB_P9_REGION_SIZE,         ASB_P9_N_SLOTS,  ASB_P9_SLOT_STRIDE         }, ASB_P9_RING_CAP,         ASB_P9_RING_CAP },
     { { ASB_CH_SCREENSHOT,       ASB_REGION_STREAM, ASB_SCREENSHOT_REGION_OFF, ASB_SCREENSHOT_REGION_SIZE, 1,               ASB_SCREENSHOT_SLOT_STRIDE }, ASB_SCREENSHOT_RING_CAP, ASB_SCREENSHOT_RING_CAP },
+    { { ASB_CH_FILES,            ASB_REGION_STREAM, ASB_FILES_REGION_OFF,      ASB_FILES_REGION_SIZE,      ASB_FILES_N_SLOTS, ASB_FILES_SLOT_STRIDE }, ASB_FILES_RING_CAP, ASB_FILES_RING_CAP },
 };
 
 static inline int asb_shm_region_matches(const AsbShmRegionDesc *actual,
@@ -128,7 +138,7 @@ static inline uint32_t asb_shm_validate_directory(const AsbShmDirectory *dir,
     if (!dir || mapping_size != ASB_SHM_BAR_SIZE ||
         dir->magic != ASB_SHM_DIR_MAGIC || dir->version != ASB_SHM_VERSION ||
         dir->bar_size != ASB_SHM_BAR_SIZE ||
-        (dir->n_regions != ASB_SHM_LEGACY_N_REGIONS && dir->n_regions != ASB_SHM_N_REGIONS))
+        (dir->n_regions != ASB_SHM_LEGACY_N_REGIONS && dir->n_regions != ASB_SHM_SCREENSHOT_N_REGIONS && dir->n_regions != ASB_SHM_N_REGIONS))
         return 0;
 
     for (uint32_t i = 0; i < dir->n_regions; i++) {
@@ -150,7 +160,7 @@ static inline uint32_t asb_shm_validate_directory(const AsbShmDirectory *dir,
 static inline const AsbShmRegionLayout *asb_shm_region_for_channel(uint32_t channel,
                                                                    uint32_t n_regions)
 {
-    if (n_regions != ASB_SHM_LEGACY_N_REGIONS && n_regions != ASB_SHM_N_REGIONS) return NULL;
+    if (n_regions != ASB_SHM_LEGACY_N_REGIONS && n_regions != ASB_SHM_SCREENSHOT_N_REGIONS && n_regions != ASB_SHM_N_REGIONS) return NULL;
     for (uint32_t i = 0; i < n_regions; i++)
         if (asb_shm_regions[i].region.channel_id == channel) return &asb_shm_regions[i];
     return NULL;
@@ -181,6 +191,7 @@ static inline void asb_shm_set_region(AsbShmDirectory *dir, uint32_t idx,
 /* Publish the directory + initialize every slot (state FREE, ring caps set). Sets the magic LAST,
  * after a barrier, so a guest reading the page never sees a half-written table. The launcher calls
  * this once, before QEMU starts. Idempotent: re-publishing rewrites identical values. */
+#ifndef _WIN32
 static inline void asb_shm_publish(uint8_t *bar, uint64_t bar_size)
 {
     AsbShmDirectory *dir = (AsbShmDirectory *)bar;
@@ -200,5 +211,6 @@ static inline void asb_shm_publish(uint8_t *bar, uint64_t bar_size)
     dir->magic = ASB_SHM_DIR_MAGIC;
     __sync_synchronize();
 }
+#endif
 
 #endif /* ASB_SHM_LAYOUT_H */

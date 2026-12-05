@@ -187,6 +187,7 @@ class Client:
             if key=='vm_id' and not _is_vm_id(value): raise ValueError('Invalid vm_id')
             if key=='template_id' and not _is_template_id(value): raise ValueError('Invalid template_id')
             if key=='ssh_session_id': self._ssh_id(value)
+            if key=='transfer_id': self._transfer_id(value)
             if key.endswith('_index') and type(value) is not int: raise ValueError('Index must be an integer')
             return urllib.parse.quote(str(value),safe='')
         path=re.sub(r'\{([a-z_]+)\}',substitute,operation['path'])
@@ -232,6 +233,35 @@ class Client:
 
     def ssh_close(self,name=None,ssh_session_id=None,*,vm_id=None):
         return self._req('DELETE',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions/'+self._ssh_id(ssh_session_id))
+
+    @staticmethod
+    def _transfer_id(value):
+        if not isinstance(value,str) or not re.fullmatch(r'ft-(?!0000000000000000$)[0-9a-f]{16}',value):
+            raise ValueError('Invalid file transfer ID')
+        return value
+
+    def file_list(self,name=None,*,vm_id=None,side='guest',path='',offset=0,limit=512):
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/list',
+                         dict(side=side,path=str(path),offset=offset,limit=limit))
+
+    def file_transfer_start(self,name=None,*,vm_id=None,direction,mode,host_path,guest_path,skip_symbolic_links=False):
+        body=dict(direction=direction,mode=mode,hostPath=str(host_path),guestPath=str(guest_path))
+        if skip_symbolic_links: body['skipSymbolicLinks']=True
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers',body)
+
+    def file_transfer_batch(self,name=None,*,vm_id=None,direction,host_path,guest_path,items,skip_symbolic_links=False):
+        body=dict(direction=direction,hostPath=str(host_path),guestPath=str(guest_path),items=items)
+        if skip_symbolic_links: body['skipSymbolicLinks']=True
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/files/transfers/batch',body)
+
+    def file_transfer_list(self,name=None,*,vm_id=None):
+        return self._query('GET',self._vm_path(name,vm_id=vm_id)+'/files/transfers')
+
+    def file_transfer_status(self,name=None,transfer_id=None,*,vm_id=None):
+        return self._query('GET',self._vm_path(name,vm_id=vm_id)+'/files/transfers/'+self._transfer_id(transfer_id))
+
+    def file_transfer_cancel(self,name=None,transfer_id=None,*,vm_id=None):
+        return self._req('DELETE',self._vm_path(name,vm_id=vm_id)+'/files/transfers/'+self._transfer_id(transfer_id))
 
     # ---- host / templates / ssh / snapshots ----
     def host(self):              return self._query("GET", "/host")

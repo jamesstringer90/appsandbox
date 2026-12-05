@@ -19,7 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 #define VM_AGENT_MAC_PORT 1     /* == ASB_CH_AGENT for the ivshmem path */
 
-typedef void (^VmAgentOnlineChange)(BOOL online, uint32_t version);
+typedef void (^VmAgentOnlineChange)(BOOL online);
+typedef void (^VmAgentVersionChange)(uint32_t version);
 typedef void (^VmAgentLog)(NSString *line);
 /* Mirrors Windows ssh_state: 0=disabled, 1=installing, 2=ready, 3=failed. */
 typedef void (^VmAgentSshStateChange)(int state);
@@ -63,7 +64,9 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 
 /* Fires on main queue from the guest's idd_status: line (Windows guest / ivshmem path). */
 @property (nonatomic, copy, nullable)     VmAgentIddStatus onIddStatusChange;
+@property (nonatomic, copy, nullable)     VmAgentVersionChange onVersionChange;
 @property (nonatomic, copy, nullable)     dispatch_block_t onDiskResizeSupported;
+@property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
 
 /* VZ path (macOS guest): reach the agent over a VZVirtioSocketDevice. */
 - (instancetype)initWithName:(NSString *)vmName

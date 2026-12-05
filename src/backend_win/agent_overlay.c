@@ -7,6 +7,7 @@
 #include <math.h>
 #include "WebView2.h"
 #include "agent_overlay.h"
+#include "file_explorer.h"
 #include "headless_vm.h"
 #include "dcomp_c.h"
 #include "webview2_bridge.h"
@@ -42,14 +43,8 @@ struct AgentOverlay {
     ICoreWebView2CompositionController *composition;
     ICoreWebView2Controller *controller;
     ICoreWebView2 *webview;
+    ICoreWebView2Environment *environment;
 };
-
-typedef struct OverlayCallback {
-    const void *lpVtbl;
-    LONG refs;
-    const IID *iid;
-    AgentOverlay *state;
-} OverlayCallback;
 
 static HMODULE g_loader;
 static SRWLOCK g_loader_lock = SRWLOCK_INIT;
@@ -70,64 +65,21 @@ static void overlay_error(AgentOverlay *s,const wchar_t *step,HRESULT hr)
     ui_log(L"Agent overlay: %s failed (0x%08X)",step,(unsigned)hr);
 }
 
-static void state_addref(AgentOverlay *s)
+static void state_addref(void *state)
 {
+    AgentOverlay *s=state;
     InterlockedIncrement(&s->refs);
 }
 
-static void state_release(AgentOverlay *s)
+static void state_release(void *state)
 {
+    AgentOverlay *s=state;
     if (!InterlockedDecrement(&s->refs)) free(s);
 }
 
-static OverlayCallback *callback_new(const void *vtable,const IID *iid,AgentOverlay *state)
-{
-    OverlayCallback *cb=(OverlayCallback*)calloc(1,sizeof(*cb));
-    if (!cb) return NULL;
-    cb->lpVtbl=vtable;
-    cb->iid=iid;
-    cb->refs=1;
-    cb->state=state;
-    state_addref(state);
-    return cb;
-}
-
-static HRESULT callback_qi(OverlayCallback *cb,REFIID iid,void **out)
-{
-    if (!out) return E_POINTER;
-    *out=NULL;
-    if (IsEqualIID(iid,&IID_IUnknown) || IsEqualIID(iid,cb->iid)) {
-        *out=cb;
-        InterlockedIncrement(&cb->refs);
-        return S_OK;
-    }
-    return E_NOINTERFACE;
-}
-
-static ULONG callback_addref(OverlayCallback *cb)
-{
-    return InterlockedIncrement(&cb->refs);
-}
-
-static ULONG callback_release(OverlayCallback *cb)
-{
-    LONG refs=InterlockedDecrement(&cb->refs);
-    if (!refs) {
-        AgentOverlay *s=cb->state;
-        free(cb);
-        state_release(s);
-    }
-    return refs;
-}
-
-#define CALLBACK_COMMON(prefix,type) \
-static HRESULT STDMETHODCALLTYPE prefix##_qi(type *self,REFIID iid,void **out) { return callback_qi((OverlayCallback*)self,iid,out); } \
-static ULONG STDMETHODCALLTYPE prefix##_addref(type *self) { return callback_addref((OverlayCallback*)self); } \
-static ULONG STDMETHODCALLTYPE prefix##_release(type *self) { return callback_release((OverlayCallback*)self); }
-
-CALLBACK_COMMON(env,ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
-CALLBACK_COMMON(ctrl,ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler)
-CALLBACK_COMMON(message,ICoreWebView2WebMessageReceivedEventHandler)
+WEBVIEW2_CALLBACK_METHODS(env,ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
+WEBVIEW2_CALLBACK_METHODS(ctrl,ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler)
+WEBVIEW2_CALLBACK_METHODS(message,ICoreWebView2WebMessageReceivedEventHandler)
 
 static void leave(AgentOverlay *s)
 {
@@ -193,6 +145,7 @@ static void close_overlay(AgentOverlay *s)
     if (s->target) s->target->lpVtbl->SetRoot(s->target,NULL);
     if (s->device) s->device->lpVtbl->Commit(s->device);
     if (s->webview) { s->webview->lpVtbl->Release(s->webview);s->webview=NULL; }
+    if (s->environment) { s->environment->lpVtbl->Release(s->environment);s->environment=NULL; }
     if (s->controller) { s->controller->lpVtbl->Release(s->controller);s->controller=NULL; }
     if (s->composition) { s->composition->lpVtbl->Release(s->composition);s->composition=NULL; }
     if (s->visual) { s->visual->lpVtbl->Release(s->visual);s->visual=NULL; }
@@ -250,7 +203,7 @@ static void layout(AgentOverlay *s,const wchar_t *json)
 static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedEventHandler *self,
     ICoreWebView2 *sender,ICoreWebView2WebMessageReceivedEventArgs *args)
 {
-    AgentOverlay *s=((OverlayCallback*)self)->state;
+    AgentOverlay *s=((WebView2Callback*)self)->state;
     LPWSTR text=NULL;
     (void)sender;
     if (s->closed) return S_OK;
@@ -259,9 +212,9 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
     else if (!wcscmp(text,L"exit_fullscreen") && s->fullscreen && !IsRectEmpty(&s->exit_bounds))
         PostMessageW(s->notify,s->fullscreen_message,FALSE,0);
     else if (s->fullscreen && !IsRectEmpty(&s->exit_bounds) && !wcscmp(text,L"viewer_options"))
-        PostMessageW(s->notify,s->options_message,5,0);
+        PostMessageW(s->notify,s->options_message,6,0);
     else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14) &&
-        text[14]>=L'0' && text[14]<=L'4' && !text[15])
+        text[14]>=L'0' && text[14]<=L'5' && !text[15])
         PostMessageW(s->notify,s->options_message,text[14]-L'0',0);
     else if (!wcscmp(text,L"take_control") && active(s)) {
         s->state=ASB_CONTROL_USER;
@@ -316,12 +269,11 @@ static wchar_t *load_page(void)
 static HRESULT STDMETHODCALLTYPE ctrl_invoke(ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *self,
     HRESULT result,ICoreWebView2CompositionController *composition)
 {
-    AgentOverlay *s=((OverlayCallback*)self)->state;
+    AgentOverlay *s=((WebView2Callback*)self)->state;
     ICoreWebView2Controller2 *transparent=NULL;
     ICoreWebView2Controller4 *drops=NULL;
     ICoreWebView2Settings *settings=NULL;
     ICoreWebView2Settings3 *accelerators=NULL;
-    OverlayCallback *messages;
     COREWEBVIEW2_COLOR color={0};
     wchar_t *page;
     HRESULT hr;
@@ -363,10 +315,7 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(ICoreWebView2CreateCoreWebView2Comp
         drops->lpVtbl->put_AllowExternalDrop(drops,FALSE);
         drops->lpVtbl->Release(drops);
     }
-    messages=callback_new(&message_vtable,&IID_ICoreWebView2WebMessageReceivedEventHandler,s);
-    if (!messages) { close_overlay(s);return E_OUTOFMEMORY; }
-    hr=s->webview->lpVtbl->add_WebMessageReceived(s->webview,(ICoreWebView2WebMessageReceivedEventHandler*)messages,&s->message_token);
-    callback_release(messages);
+    hr=webview2_register_message(s->webview,&message_vtable,s,state_addref,state_release,&s->message_token);
     s->has_message_token=SUCCEEDED(hr);
     if (SUCCEEDED(hr)) hr=composition->lpVtbl->put_RootVisualTarget(composition,s->visual);
     if (SUCCEEDED(hr)) hr=s->device->lpVtbl->Commit(s->device);
@@ -386,19 +335,20 @@ static const ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandle
 static HRESULT STDMETHODCALLTYPE env_invoke(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *self,
     HRESULT result,ICoreWebView2Environment *environment)
 {
-    AgentOverlay *s=((OverlayCallback*)self)->state;
+    AgentOverlay *s=((WebView2Callback*)self)->state;
     ICoreWebView2Environment3 *env3=NULL;
-    OverlayCallback *cb;
+    WebView2Callback *cb;
     HRESULT hr;
     if (s->closed) return S_OK;
     if (FAILED(result) || !environment) { overlay_error(s,L"environment",result);return S_OK; }
+    s->environment=environment;environment->lpVtbl->AddRef(environment);
     hr=environment->lpVtbl->QueryInterface(environment,&IID_ICoreWebView2Environment3,(void**)&env3);
     if (FAILED(hr)) { overlay_error(s,L"composition environment",hr);return S_OK; }
-    cb=callback_new(&ctrl_vtable,&IID_ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler,s);
+    cb=webview2_callback_new(&ctrl_vtable,&IID_ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler,s,state_addref,state_release);
     if (!cb) { env3->lpVtbl->Release(env3);return E_OUTOFMEMORY; }
     hr=env3->lpVtbl->CreateCoreWebView2CompositionController(env3,s->render,
         (ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler*)cb);
-    callback_release(cb);
+    webview2_callback_release(cb);
     env3->lpVtbl->Release(env3);
     if (FAILED(hr)) overlay_error(s,L"controller creation",hr);
     return S_OK;
@@ -413,7 +363,7 @@ AgentOverlay *agent_overlay_create(HWND render,HWND notify,UINT take_message,UIN
     typedef HRESULT (STDAPICALLTYPE *CreateEnvironment)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
     AgentOverlay *s=(AgentOverlay*)calloc(1,sizeof(*s));
-    OverlayCallback *cb;
+    WebView2Callback *cb;
     CreateEnvironment create;
     wchar_t path[MAX_PATH],base[MAX_PATH],profile[MAX_PATH],*slash;
     HRESULT hr;
@@ -442,10 +392,10 @@ AgentOverlay *agent_overlay_create(HWND render,HWND notify,UINT take_message,UIN
     if (!create) { agent_overlay_destroy(s);return NULL; }
     if (!GetEnvironmentVariableW(L"ProgramData",base,ARRAYSIZE(base))) wcscpy_s(base,ARRAYSIZE(base),L"C:\\ProgramData");
     swprintf_s(profile,ARRAYSIZE(profile),L"%s\\AppSandbox\\AgentOverlayWebView2Data",base);
-    cb=callback_new(&env_vtable,&IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,s);
+    cb=webview2_callback_new(&env_vtable,&IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,s,state_addref,state_release);
     if (!cb) { agent_overlay_destroy(s);return NULL; }
     hr=create(NULL,profile,NULL,(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*)cb);
-    callback_release(cb);
+    webview2_callback_release(cb);
     if (FAILED(hr)) { overlay_error(s,L"environment creation",hr);agent_overlay_destroy(s);return NULL; }
     return s;
 }
@@ -455,6 +405,11 @@ void agent_overlay_destroy(AgentOverlay *s)
     if (!s) return;
     close_overlay(s);
     state_release(s);
+}
+
+BOOL agent_overlay_open_files(AgentOverlay *s,const AsbHeadlessTarget *target)
+{
+    return s && !s->closed && asb_file_explorer_show(s->notify,s->environment,target);
 }
 
 void agent_overlay_update(AgentOverlay *s,int state,int x,int y,UINT width,UINT height,BOOL waiting,BOOL finished)

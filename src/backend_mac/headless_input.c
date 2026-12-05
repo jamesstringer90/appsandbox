@@ -1,4 +1,5 @@
 #include "headless_vm.h"
+#include "../core/file_transfer.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -308,4 +309,5 @@ void asb_mac_input_forget(uint64_t id)
     pthread_mutex_unlock(&registry_lock);
     for (unsigned i=0;i<count;++i) retire(removed[i]);
     asb_mac_ssh_shutdown(id);
+    asb_file_forget(id);
 }

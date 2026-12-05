@@ -100,7 +100,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ImportLibrary>$(OutDir)appsandbox_core.lib</ImportLibrary>
     </Link>
   </ItemDefinitionGroup>
@@ -118,7 +118,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ImportLibrary>$(OutDir)appsandbox_core.lib</ImportLibrary>
     </Link>
   </ItemDefinitionGroup>
@@ -140,7 +140,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ImportLibrary>$(OutDir)appsandbox_core.lib</ImportLibrary>
     </Link>
   </ItemDefinitionGroup>
@@ -162,7 +162,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>virtdisk.lib;setupapi.lib;cfgmgr32.lib;ole32.lib;oleaut32.lib;ws2_32.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ImportLibrary>$(OutDir)appsandbox_core.lib</ImportLibrary>
     </Link>
   </ItemDefinitionGroup>
@@ -174,6 +174,8 @@
     <ClCompile Include="src\backend_win\headless_input.c" />
     <ClCompile Include="src\backend_win\headless_capture.c" />
     <ClCompile Include="src\backend_win\headless_ssh.c" />
+    <ClCompile Include="src\core\file_transfer.c" />
+    <ClCompile Include="tools\transport\asb_files.c" />
     <ClCompile Include="src\backend_win\asb_core.c" />
     <ClCompile Include="src\backend_win\asb_display.c" />
     <ClCompile Include="src\backend_win\hcs_vm.c" />
@@ -197,6 +199,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\core\asb_events.h" />
+    <ClInclude Include="src\core\file_transfer.h" />
+    <ClInclude Include="tools\transport\asb_files.h" />
     <ClInclude Include="src\core\win_file_hash.h" />
     <ClInclude Include="src\core\input_router.h" />
     <ClInclude Include="src\backend_win\headless_vm.h" />

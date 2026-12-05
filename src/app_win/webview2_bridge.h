@@ -2,6 +2,29 @@
 #define WEBVIEW2_BRIDGE_H
 
 #include <windows.h>
+#include "WebView2.h"
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+    const IID *iid;
+    void *state;
+    void (*release)(void *);
+} WebView2Callback;
+WebView2Callback *webview2_callback_new(const void *,const IID *,void *,void (*)(void *),void (*)(void *));
+HRESULT webview2_callback_query(WebView2Callback *,REFIID,void **);
+ULONG webview2_callback_addref(WebView2Callback *);
+ULONG webview2_callback_release(WebView2Callback *);
+
+HRESULT webview2_configure_controller(ICoreWebView2Controller *,BOOL,ICoreWebView2 **);
+HRESULT webview2_register_message(ICoreWebView2 *,const void *,void *,void (*)(void *),void (*)(void *),EventRegistrationToken *);
+void webview2_resize_controller(ICoreWebView2Controller *,HWND);
+
+#define WEBVIEW2_CALLBACK_METHODS(prefix,type) \
+static HRESULT STDMETHODCALLTYPE prefix##_qi(type *self,REFIID iid,void **out) { return webview2_callback_query((WebView2Callback*)self,iid,out); } \
+static ULONG STDMETHODCALLTYPE prefix##_addref(type *self) { return webview2_callback_addref((WebView2Callback*)self); } \
+static ULONG STDMETHODCALLTYPE prefix##_release(type *self) { return webview2_callback_release((WebView2Callback*)self); }
+
 
 /* Initialize WebView2 in the given parent window.
    Returns TRUE if initialization started (async completion). */

@@ -39,24 +39,29 @@ fail:
     return INVALID_SOCKET;
 }
 
-DWORD asb_channel_read(SOCKET s,void *data,size_t size)
+DWORD asb_channel_transfer(SOCKET s,void *data,size_t size,int sending,int (*cancelled)(void *),void *context)
 {
-    BYTE *p=data;
+    BYTE *p=data;ULONGLONG deadline=GetTickCount64()+120000;
+    if (cancelled) { u_long mode=1;if (ioctlsocket(s,FIONBIO,&mode)) return WSAGetLastError(); }
     while (size) {
-        int n=recv(s,(char *)p,(int)min(size,1024*1024),0);
+        if (cancelled) {
+            if (cancelled(context)) return ERROR_CANCELLED;
+            if (GetTickCount64()>=deadline) return ERROR_TIMEOUT;
+            fd_set pending;FD_ZERO(&pending);FD_SET(s,&pending);
+            struct timeval wait={0,100000};
+            int ready=select(0,sending?NULL:&pending,sending?&pending:NULL,NULL,&wait);
+            if (ready==SOCKET_ERROR) { if (WSAGetLastError()==WSAEINTR) continue;return WSAGetLastError(); }
+            if (!ready) continue;
+        }
+        int count=(int)min(size,1024u*1024u);
+        int n=sending?send(s,(const char *)p,count,0):recv(s,(char *)p,count,0);
+        if (n==SOCKET_ERROR && cancelled && (WSAGetLastError()==WSAEWOULDBLOCK || WSAGetLastError()==WSAEINTR)) continue;
         if (n<=0) return n?WSAGetLastError():ERROR_BROKEN_PIPE;
         p+=n;size-=n;
+        if (cancelled) deadline=GetTickCount64()+120000;
     }
     return 0;
 }
 
-DWORD asb_channel_write(SOCKET s,const void *data,size_t size)
-{
-    const BYTE *p=data;
-    while (size) {
-        int n=send(s,(const char *)p,(int)min(size,1024*1024),0);
-        if (n<=0) return n?WSAGetLastError():ERROR_BROKEN_PIPE;
-        p+=n;size-=n;
-    }
-    return 0;
-}
+DWORD asb_channel_read(SOCKET s,void *data,size_t size) { return asb_channel_transfer(s,data,size,0,NULL,NULL); }
+DWORD asb_channel_write(SOCKET s,const void *data,size_t size) { return asb_channel_transfer(s,(void *)data,size,1,NULL,NULL); }

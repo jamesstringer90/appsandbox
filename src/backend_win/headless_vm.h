@@ -8,7 +8,7 @@ typedef struct {
     GUID runtime;
     wchar_t name[256],os_type[32],user[128];
     DWORD ssh_port;
-    UINT64 ssh_session;
+    UINT64 ssh_session,transfer_id;
 } AsbHeadlessTarget;
 typedef struct AsbInputSession AsbInputSession;
 typedef struct {
@@ -41,3 +41,5 @@ ASB_API void asb_capture_free(AsbCapture *capture);
 SOCKET asb_channel_connect(const AsbHeadlessTarget *target,unsigned channel,DWORD timeout);
 DWORD asb_channel_read(SOCKET connection,void *data,size_t size);
 DWORD asb_channel_write(SOCKET connection,const void *data,size_t size);
+
+DWORD asb_channel_transfer(SOCKET,void *,size_t,int,int (*)(void *),void *);

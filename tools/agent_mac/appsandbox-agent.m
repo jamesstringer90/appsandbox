@@ -13,6 +13,8 @@
 #import <Foundation/Foundation.h>
 #import "clipboard_xpc.h"
 #include "asb_agent_build_version.h"
+#include "../transport/asb_files.h"
+#include "../transport/asb_files_posix.h"
 
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -539,7 +541,9 @@ static void handle_client(int client) {
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    if (send_line(client, "hello v" ASB_VERSION_STRING) <= 0 ||
+    if (send_line(client, "hello") <= 0 ||
+        send_line(client, "agent_version:v" ASB_VERSION_STRING) <= 0 ||
+        send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         goto done;
@@ -670,7 +674,7 @@ done:
     g_client_sock = -1;
 }
 
-static int open_listener(void) {
+static int open_listener(unsigned port) {
     int s = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (s < 0) {
         agent_log("socket(AF_VSOCK) failed: %s", strerror(errno));
@@ -682,7 +686,7 @@ static int open_listener(void) {
     addr.svm_len = sizeof(addr);
     addr.svm_family = AF_VSOCK;
     addr.svm_cid = VMADDR_CID_ANY;
-    addr.svm_port = AGENT_VSOCK_PORT;
+    addr.svm_port = port;
 
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         agent_log("bind failed: %s", strerror(errno));
@@ -695,7 +699,7 @@ static int open_listener(void) {
         return -1;
     }
 
-    agent_log("Listening on AF_VSOCK port %d.", AGENT_VSOCK_PORT);
+    agent_log("Listening on AF_VSOCK port %u.", port);
     return s;
 }
 
@@ -725,7 +729,12 @@ static void handle_signal(int sig) {
 }
 
 int main(int argc, char *argv[]) {
-    (void)argc; (void)argv;
+    if (argc==2 && !strcmp(argv[1],"--file-transfer-service")) {
+        char home[ASB_FILES_PATH_MAX];uid_t uid;gid_t gid;
+        if (geteuid()!=0 || !find_primary_user(home,sizeof(home),&uid,&gid)) return 1;
+        int listener=open_listener(ASB_CH_FILES);
+        return listener<0?1:asb_files_posix_run(listener,home,uid,gid);
+    }
 
     struct sigaction sa = {0};
     sa.sa_handler = handle_signal;
@@ -738,6 +747,7 @@ int main(int argc, char *argv[]) {
     signal(SIGCHLD, SIG_IGN);
 
     agent_log("Service starting (pid %d).", getpid());
+    asb_files_posix_start(argv[0]);
 
     /* Clipboard: we (root) own the vsock bind; the user LaunchAgent
      * receives accepted fds over our XPC Mach service and speaks the
@@ -771,7 +781,7 @@ int main(int argc, char *argv[]) {
     if (rc != 0) agent_log("Could not start system volume expansion: %s", strerror(rc));
 
     while (!g_stop) {
-        g_listen_sock = open_listener();
+        g_listen_sock = open_listener(AGENT_VSOCK_PORT);
         if (g_listen_sock < 0) {
             sleep(3);
             continue;
@@ -799,6 +809,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    asb_files_posix_stop();
     agent_log("Service stopped.");
     return 0;
 }

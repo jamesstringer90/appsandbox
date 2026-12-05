@@ -30,6 +30,7 @@
 #include "gl_vk_provision.h"
 #include "display_settings.h"
 #include "../transport/asb_transport.h"
+#include "../transport/asb_files.h"
 
 #define ASB_AGENT_STRINGIZE_VALUE(value) #value
 #define ASB_AGENT_STRINGIZE(value) ASB_AGENT_STRINGIZE_VALUE(value)
@@ -1930,7 +1931,9 @@ static void handle_client(AsbConn *client)
     asb_set_timeout(client, 10000, 10000);
 
     /* Send hello */
-    if (send_line(client, "hello v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
+    if (send_line(client, "hello") <= 0 ||
+        send_line(client, "agent_version:v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
+        send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         asb_close(client);
@@ -2580,9 +2583,100 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+typedef struct { AsbConn *connection;HANDLE stop; } FilesConnection;
+static volatile LONG files_workers;
+
+static int files_cancelled(void *context)
+{
+    return WaitForSingleObject(((FilesConnection *)context)->stop,0)==WAIT_OBJECT_0;
+}
+
+static int files_scan_cancelled(void *context)
+{
+    FilesConnection *c=context;
+    return files_cancelled(c) || asb_poll(c->connection,0)!=0;
+}
+
+static int files_read(void *context,void *buffer,size_t size)
+{
+    FilesConnection *c=context;unsigned char *p=buffer;
+    ULONGLONG deadline=GetTickCount64()+120000;
+    while (size && !files_cancelled(c)) {
+        int ready=asb_poll(c->connection,1000);
+        if (ready<0) return ASB_FILES_PIPE;
+        if (!ready) { if (GetTickCount64()>=deadline) return ASB_FILES_TIMEOUT;continue; }
+        int n=asb_recv(c->connection,p,(int)min(size,1024u*1024u));
+        if (n<=0) return ASB_FILES_PIPE;
+        p+=n;size-=(size_t)n;
+        deadline=GetTickCount64()+120000;
+    }
+    return size?ASB_FILES_CANCELLED:0;
+}
+
+static int files_write(void *context,const void *buffer,size_t size)
+{
+    FilesConnection *c=context;const unsigned char *p=buffer;
+    while (size && !files_cancelled(c)) {
+        int n=asb_send(c->connection,p,(int)min(size,1024u*1024u));
+        if (n<=0) return ASB_FILES_PIPE;
+        p+=n;size-=(size_t)n;
+    }
+    return size?ASB_FILES_CANCELLED:0;
+}
+
+static DWORD WINAPI files_worker(LPVOID parameter)
+{
+    FilesConnection *context=parameter;
+    AsbFilesStream stream={context,files_read,files_write,files_cancelled,NULL};
+    HANDLE token=NULL;char home[ASB_FILES_PATH_MAX];wchar_t path[ASB_FILES_PATH_MAX];DWORD length=ARRAYSIZE(path);
+    if (WTSQueryUserToken(WTSGetActiveConsoleSessionId(),&token) &&
+        GetUserProfileDirectoryW(token,path,&length) &&
+        WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path,-1,home,sizeof(home),NULL,NULL) &&
+        ImpersonateLoggedOnUser(token)) {
+        asb_files_serve(&stream,home,files_scan_cancelled);
+        RevertToSelf();
+    } else asb_files_serve(&stream,NULL,files_scan_cancelled);
+    if (token) CloseHandle(token);
+    asb_close(context->connection);CloseHandle(context->stop);free(context);
+    InterlockedDecrement(&files_workers);return 0;
+}
+
+static DWORD WINAPI files_thread(LPVOID parameter)
+{
+    HANDLE stop=parameter;
+    while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+        AsbListener *listener=asb_listen(ASB_CH_FILES);
+        if (!listener) {
+            agent_log("asb_listen(ASB_CH_FILES) failed, retrying in 3s");
+            if (WaitForSingleObject(stop,3000)==WAIT_OBJECT_0) break;
+            continue;
+        }
+        while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+            if (InterlockedCompareExchange(&files_workers,0,0)>=(LONG)ASB_FILES_MAX_CONNECTIONS) {
+                if (WaitForSingleObject(stop,100)==WAIT_OBJECT_0) break;
+                continue;
+            }
+            AsbConn *connection=asb_accept(listener,1000);if (!connection) continue;
+            asb_set_timeout(connection,120000,120000);
+            FilesConnection *context=calloc(1,sizeof(*context));
+            if (context && DuplicateHandle(GetCurrentProcess(),stop,GetCurrentProcess(),&context->stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                context->connection=connection;InterlockedIncrement(&files_workers);
+                HANDLE worker=CreateThread(NULL,0,files_worker,context,0,NULL);
+                if (worker) { CloseHandle(worker);continue; }
+                InterlockedDecrement(&files_workers);CloseHandle(context->stop);
+            }
+            free(context);
+            asb_close(connection);
+        }
+        asb_close_listener(listener);
+    }
+    CloseHandle(stop);return 0;
+}
+
 static void WINAPI service_main(DWORD argc, LPSTR *argv)
 {
     HANDLE thread;
+    HANDLE file_stop=NULL,file_thread=NULL;
     BOOL listener_stopped = TRUE;
     g_display_monitor_enabled = asb_display_settings_enabled();
 
@@ -2610,7 +2704,12 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     disable_hyperv_adapter();
 
     /* Start listener on a worker thread */
+    asb_transport_init();
     thread = CreateThread(NULL, 0, listener_thread, NULL, 0, NULL);
+    if (DuplicateHandle(GetCurrentProcess(),g_stop_event,GetCurrentProcess(),&file_stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+        file_thread=CreateThread(NULL,0,files_thread,file_stop,0,NULL);
+        if (!file_thread) CloseHandle(file_stop);
+    }
 
     /* Start input helper monitor (spawns/respawns in console session as SYSTEM) */
     start_input_monitor();
@@ -2663,6 +2762,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
         CloseHandle(thread);
         agent_log("Listener thread exited.");
     }
+    if (file_thread) CloseHandle(file_thread);
     CloseHandle(g_stop_event);
     DeleteCriticalSection(&g_clip_proc_cs);
     DeleteCriticalSection(&g_send_cs);

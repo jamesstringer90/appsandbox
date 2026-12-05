@@ -32,13 +32,4 @@ static inline void asb_agent_version_format(uint32_t version, char out[ASB_AGENT
                  (unsigned)(version % 1000));
 }
 
-static inline int asb_agent_version_read_hello(const char *line, uint32_t *version)
-{
-    *version = 0;
-    if (!strcmp(line, "hello")) return 1;
-    if (strncmp(line, "hello ", sizeof("hello ") - 1)) return 0;
-    *version = asb_agent_version_parse(line + sizeof("hello ") - 1);
-    return *version != 0;
-}
-
 #endif

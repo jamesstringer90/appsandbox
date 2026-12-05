@@ -9,12 +9,14 @@
 
 #import "asb_core_mac.h"
 #include "agent_version.h"
+#include "../core/file_transfer.h"
 #import <CoreGraphics/CoreGraphics.h>   /* CGSessionCopyCurrentDictionary (A-gate) */
 #import <Security/AuthSession.h>
 #import "vm_dir.h"
 #import "vz_vm.h"
 #import "vz_display.h"
 #import "agent_overlay.h"
+#import "file_explorer.h"
 #import "vz_network.h"
 #import "vm_agent_mac.h"
 #import "vm_ssh_proxy_mac.h"
@@ -567,6 +569,7 @@ static void load_vm_list(void) {
 
 void asb_mac_init(void) {
     if (g_initialized) return;
+    asb_file_set_host_user([VmDir ownerUID],[VmDir ownerGID]);
     if (!g_vm_state_queue) g_vm_state_queue = dispatch_queue_create("com.appsandbox.vm-state", DISPATCH_QUEUE_SERIAL);
     g_initialized = YES;
     memset(g_vms, 0, sizeof(g_vms));
@@ -583,6 +586,7 @@ void asb_mac_init(void) {
 }
 
 void asb_mac_cleanup(void) {
+    asb_mac_close_file_explorers();
     asb_mac_input_forget(0);
     if (!g_initialized) return;
     g_initialized = NO;
@@ -632,6 +636,17 @@ AsbVmMac *asb_mac_vm_find(const char *name) {
 AsbVmMac *asb_mac_vm_find_by_id(AsbVmId vm_id) {
     int idx = vm_index_of(vm_id);
     return idx >= 0 ? &g_vms[idx] : NULL;
+}
+
+uint32_t asb_mac_file_execute(const AsbFilesTarget *target,const char *operation,const char *body,uint64_t identity,id *result)
+{
+    char *json=NULL;uint32_t error=asb_file_execute_utf8(target,operation,body,identity,&json);
+    if (!error) {
+        NSData *data=[NSData dataWithBytes:json length:strlen(json)];
+        *result=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (!*result) error=ASB_FILES_DATA;
+    }
+    asb_file_free(json);return error;
 }
 
 int asb_mac_target(uint64_t identity,AsbMacHeadlessTarget *target)
@@ -845,6 +860,15 @@ static void start_agent_for(int idx) {
         agent = [[VmAgentMac alloc] initWithName:nsName socketDevice:vsock];
     }
     agent.sshEnabled = g_vms[idx].ssh_enabled;
+    agent.onVersionChange = ^(uint32_t version) {
+        int i = vm_index_of(vm_id);
+        if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
+        AsbVmMac *vm = &g_vms[i];
+        BOOL changed = vm->agent_version != version;
+        vm->agent_version = version;
+        if (changed || vm->state_save_pending) save_vm_state_json(vm);
+        if (changed) post_list_changed();
+    };
     agent.onDiskResizeSupported = ^{
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
@@ -854,15 +878,21 @@ static void start_agent_for(int idx) {
         if (changed || vm->state_save_pending) save_vm_state_json(vm);
         if (changed) post_list_changed();
     };
-    agent.onOnlineChange = ^(BOOL online, uint32_t version) {
+    agent.onFileTransferSupported = ^{
+        int i = vm_index_of(vm_id);
+        if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
+        if (asb_file_set_supported(vm_id, &runId, YES)) post_list_changed();
+    };
+    agent.onOnlineChange = ^(BOOL online) {
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
         AsbVmMac *vm = &g_vms[i];
         BOOL install_finished = online && !vm->install_complete;
+        asb_file_set_supported(vm_id, &runId, NO);
         vm->agent_online = online;
         if (online) {
-            BOOL changed = vm->agent_version != version || vm->disk_resize_supported || install_finished;
-            vm->agent_version = version;
+            BOOL changed = vm->agent_version != 0 || vm->disk_resize_supported || install_finished;
+            vm->agent_version = 0;
             vm->disk_resize_supported = NO;
             vm->agent_last_heartbeat_ms = 0;
             if (install_finished) {
@@ -978,6 +1008,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
 
     if (state == VZVirtualMachineStateStopping) {
         g_vms[idx].shutting_down = YES;
+        asb_file_forget(g_vms[idx].unique_id);
         post_list_changed();
     } else if (state == VZVirtualMachineStateStopped) {
         g_vms[idx].shutting_down = NO;
@@ -1006,6 +1037,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
         g_vms[idx].shutting_down = NO;
         g_vms[idx].starting = NO;
         g_vms[idx].running = YES;
+        asb_file_activate(g_vms[idx].unique_id,&g_vms[idx].run_id);
 
         /* Headless: the NSWindow + VZVirtualMachineView is the core's one
            window-server dependency -- skip it entirely. The Stopped/Delete
@@ -1033,6 +1065,7 @@ static void handle_qemu_state_change(int idx, QemuVmState st) {
     if (idx < 0 || idx >= g_vm_count) return;
     if (st == QemuVmStateStopping) {
         g_vms[idx].shutting_down = YES;
+        asb_file_forget(g_vms[idx].unique_id);
         post_list_changed();
     } else if (st == QemuVmStateStopped) {
         BOOL templateFinished = g_vms[idx].is_template && g_vms[idx].running &&
@@ -1071,6 +1104,7 @@ static void handle_qemu_state_change(int idx, QemuVmState st) {
         g_vms[idx].shutting_down = NO;
         g_vms[idx].starting = NO;
         g_vms[idx].running = YES;
+        asb_file_activate(g_vms[idx].unique_id,&g_vms[idx].run_id);
         QemuVm *q = g_qemu_refs[idx];
         g_transport_refs[idx] = q.transport;   /* the ivshmem transport the channel helpers ride */
 
@@ -2133,7 +2167,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
     if (vm_is_windows_idx(idx)) {
         QemuVm *qvm = g_qemu_refs[idx];
         if (!qvm) return BACKEND_ERR_NOT_RUNNING;
-        if (force || g_vms[idx].starting) { [qvm stop]; return BACKEND_OK; }
+        if (force || g_vms[idx].starting) { [qvm stop]; asb_file_forget(vm_id); return BACKEND_OK; }
         VmAgentMac *wagent = g_agent_refs[idx];
         if (wagent && g_vms[idx].agent_online) {
             post_log("[%s] Requesting graceful shutdown via agent...", name);
@@ -2144,7 +2178,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
                     if (i < 0 || g_vms[i].run_id != runId || g_qemu_refs[i] != qvm || !g_vms[i].running) return;
                     QemuVm *q = g_qemu_refs[i];
                     if ([resp isEqualToString:@"ok"]) {
-                        g_vms[i].shutting_down = YES; post_list_changed();
+                        g_vms[i].shutting_down = YES; asb_file_forget(vm_id);post_list_changed();
                     } else if (q) {
                         post_log("[%s] Agent shutdown unresponsive; ACPI power-down.", g_vms[i].name);
                         [q requestStop];
@@ -2196,6 +2230,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
                     int i = vm_index_of(vm_id);
                     if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
                     g_vms[i].shutting_down = YES;
+                    asb_file_forget(vm_id);
                     post_list_changed();
                 });
                 return;
@@ -2460,6 +2495,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"agentOnline":     @(vm->agent_online),
         @"agentVersion":    @(version),
         @"diskResizeSupported": @(vm->disk_resize_supported),
+        @"fileTransferSupported": @((BOOL)asb_file_supported(vm->unique_id)),
         @"diskResizeAgentError": vm->disk_resize_supported ? @"" : @(ASB_DISK_GROW_AGENT_ERROR),
         @"ramMb":           @(vm->ram_mb),
         @"hddGb":           @(vm->hdd_gb),
