@@ -1073,7 +1073,8 @@ static void handle_client(int fd)
     g_client_fd = fd;
     agent_log("client connected (fd=%d)", fd);
 
-    if (send_line(fd, "hello v" ASB_AGENT_VERSION) < 0 ||
+    if (send_line(fd, "hello") < 0 ||
+        send_line(fd, "agent_version:v" ASB_AGENT_VERSION) < 0 ||
         send_line(fd, ASB_FILES_CAPABILITY) < 0 ||
         send_line(fd, "disk_resize:supported") < 0) {
         agent_log("handshake: send failed");
