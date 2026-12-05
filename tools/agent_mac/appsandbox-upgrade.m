@@ -296,8 +296,8 @@ static BOOL confirm(NSString *table, BOOL current)
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = current ? @"AppSandbox is already up to date" : @"AppSandbox VM Upgrade";
     alert.informativeText = current
-        ? @"Press F to force reinstall and restart macOS immediately. Return or Esc exits. Save your work; running applications will be closed."
-        : @"Press Y to install and restart macOS immediately. Return or Esc exits. Save your work; running applications will be closed.";
+        ? @"Reinstall the current AppSandbox guest integration in this VM. Your apps, files and settings will be preserved. Save your work before the VM restarts."
+        : @"Update this VM's AppSandbox guest integration to the version included in this package. Your apps, files and settings will be preserved. Save your work before the VM restarts.";
     NSTextField *field = [NSTextField wrappingLabelWithString:table];
     field.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
     field.selectable = YES;
@@ -305,9 +305,7 @@ static BOOL confirm(NSString *table, BOOL current)
     alert.accessoryView = field;
     NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
     cancel.keyEquivalent = @"\033";
-    NSButton *install = [alert addButtonWithTitle:current ? @"Force reinstall and restart" : @"Install and restart"];
-    install.keyEquivalent = current ? @"f" : @"y";
-    install.keyEquivalentModifierMask = 0;
+    [alert addButtonWithTitle:current ? @"Force reinstall and restart" : @"Install and restart"].keyEquivalent = @"";
     alert.window.defaultButtonCell = (NSButtonCell *)cancel.cell;
     return [alert runModal] == NSAlertSecondButtonReturn;
 }
