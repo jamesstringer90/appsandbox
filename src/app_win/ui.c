@@ -82,6 +82,7 @@ static int g_command_depth;
 #define TRAY_CMD_STOP_BASE     300
 
 static NOTIFYICONDATAW g_nid;
+static UINT g_taskbar_created;
 
 /* UI thread ID for thread-safe log dispatch */
 static DWORD g_ui_thread_id;
@@ -797,7 +798,7 @@ void ui_display_close(UINT64 id)
 
 /* ---- System tray ---- */
 
-static void tray_add(HWND hwnd)
+static BOOL tray_add(HWND hwnd)
 {
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
@@ -807,7 +808,8 @@ static void tray_add(HWND hwnd)
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadIconW(g_hInstance, MAKEINTRESOURCEW(IDI_APPSANDBOX));
     wcscpy_s(g_nid.szTip, 128, L"App Sandbox");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    return Shell_NotifyIconW(NIM_ADD, &g_nid) ||
+           Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 static void tray_remove(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
@@ -1629,9 +1631,22 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (g_taskbar_created && msg == g_taskbar_created) {
+        if (tray_add(hwnd))
+            ui_log(L"Tray icon registered after taskbar recreation.");
+        else
+            ui_log(L"Tray icon registration failed after taskbar recreation.");
+        return 0;
+    }
+
     switch (msg) {
 
     case WM_CREATE:
+        g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+        /* Explorer can run at a lower integrity level than App Sandbox. */
+        if (g_taskbar_created &&
+            !ChangeWindowMessageFilterEx(hwnd, g_taskbar_created, MSGFLT_ALLOW, NULL))
+            ui_log(L"Failed to allow TaskbarCreated (error %lu).", GetLastError());
         hcs_set_monitor_hwnd(hwnd);
         vm_agent_set_hwnd(hwnd);
         asb_idd_probe_set_hwnd(hwnd);
