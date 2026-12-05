@@ -320,6 +320,23 @@ static void notify_removed(int index, void *ud) {
 
 /* ---- Internal logging (writes to appsandbox.log and the registered log callback) ---- */
 
+void asb_write_log_line(const wchar_t *message)
+{
+    wchar_t path[MAX_PATH + ARRAYSIZE(L"appsandbox.log")];
+    DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    wchar_t *filename = wcsrchr(path, L'\\');
+    if (!filename) return;
+    ++filename;
+    wcscpy_s(filename, ARRAYSIZE(path) - (filename - path), L"appsandbox.log");
+
+    FILE *log = NULL;
+    if (_wfopen_s(&log, path, L"a") == 0) {
+        fwprintf(log, L"%s\n", message);
+        fclose(log);
+    }
+}
+
 static void asb_log(const wchar_t *fmt, ...)
 {
     wchar_t buf[4096];
@@ -328,14 +345,7 @@ static void asb_log(const wchar_t *fmt, ...)
     _vsnwprintf_s(buf, 4096, _TRUNCATE, fmt, args);
     va_end(args);
 
-    /* Write to log file */
-    {
-        FILE *lf = NULL;
-        if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-            fwprintf(lf, L"%s\n", buf);
-            fclose(lf);
-        }
-    }
+    asb_write_log_line(buf);
 
     notify_log(buf, g_log_ud);
 }
@@ -355,14 +365,7 @@ ASB_API void ui_log(const wchar_t *fmt, ...)
     _vsnwprintf_s(buf, 4096, _TRUNCATE, fmt, args);
     va_end(args);
 
-    /* Write to log file */
-    {
-        FILE *lf = NULL;
-        if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-            fwprintf(lf, L"%s\n", buf);
-            fclose(lf);
-        }
-    }
+    asb_write_log_line(buf);
 
     notify_log(buf, g_log_ud);
 }
@@ -776,6 +779,9 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"OsType=%s\n", VM_AT(i).os_type);
         fwprintf(f, L"ImagePath=%s\n", VM_AT(i).image_path);
         fwprintf(f, L"VhdxPath=%s\n", VM_AT(i).vhdx_path);
+        for (int slot = 0; slot < ASB_DATA_DISK_COUNT; ++slot)
+            if (VM_AT(i).data_disks.path[slot][0])
+                fwprintf(f, L"DataDisk%d=%s\n", slot, VM_AT(i).data_disks.path[slot]);
         fwprintf(f, L"RamMB=%lu\n", VM_AT(i).ram_mb);
         fwprintf(f, L"CpuCores=%lu\n", VM_AT(i).cpu_cores);
         fwprintf(f, L"GpuMode=%d\n", VM_AT(i).gpu_mode);
@@ -957,6 +963,9 @@ static void load_vm_list(void)
             wcscpy_s(vm->image_path, MAX_PATH, line + 10);
         else if (wcsncmp(line, L"VhdxPath=", 9) == 0)
             wcscpy_s(vm->vhdx_path, MAX_PATH, line + 9);
+        else if (wcsncmp(line, L"DataDisk", 8) == 0 && line[8] >= L'0' &&
+                 line[8] < L'0' + ASB_DATA_DISK_COUNT && line[9] == L'=' && wcslen(line+10) < MAX_PATH)
+            wcscpy_s(vm->data_disks.path[line[8]-L'0'], MAX_PATH, line+10);
         else if (wcsncmp(line, L"RamMB=", 6) == 0)
             vm->ram_mb = (DWORD)_wtoi(line + 6);
         else if (wcsncmp(line, L"HddGB=", 6) == 0)
@@ -4071,6 +4080,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.image_path, MAX_PATH, inst->image_path);
         wcscpy_s(args->config.vhdx_path, MAX_PATH, inst->vhdx_path);
         args->config.ram_mb = inst->ram_mb;
+        args->config.data_disks = inst->data_disks;
         args->config.hdd_gb = inst->hdd_gb;
         args->config.cpu_cores = inst->cpu_cores;
         args->config.gpu_mode = inst->gpu_mode;
@@ -4472,6 +4482,64 @@ ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores)
         return E_FAIL;
     }
     notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_data_disk(AsbVm vm, int slot, const wchar_t *path, int create_gb)
+{
+    wchar_t full[MAX_PATH] = L"", previous[MAX_PATH], root[MAX_PATH];
+    int idx = vm_index_of(vm);
+    if (idx < 0 || slot < 0 || slot >= ASB_DATA_DISK_COUNT || !path ||
+        create_gb < 0 || create_gb > 65536 || (create_gb && *path)) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst) || inst->is_template) return E_ACCESSDENIED;
+    wchar_t *entry = inst->data_disks.path[slot];
+    if (*entry && (*path || create_gb))
+        return _wcsicmp(entry, path) == 0 ? S_FALSE : HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED);
+
+    HRESULT hr;
+    if (create_gb) {
+        GUID id;
+        wchar_t guid[40];
+        hr = CoCreateGuid(&id);
+        if (FAILED(hr)) return hr;
+        if (!get_vm_disk_root(inst->vhdx_path, root) || !StringFromGUID2(&id, guid, ARRAYSIZE(guid)) ||
+            _snwprintf_s(full, MAX_PATH, _TRUNCATE, L"%s\\data-%s.vhdx", root, guid) < 0)
+            return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+        hr = vhdx_create_new(full, create_gb);
+        if (FAILED(hr)) return hr;
+    } else if (*path) {
+        if (wcslen(path) < 8 || path[1] != L':' || path[2] != L'\\' ||
+            _wcsicmp(path + wcslen(path) - 5, L".vhdx") != 0) return E_INVALIDARG;
+        for (const wchar_t *p = path + 2; *p; ++p)
+            if (*p < 32 || wcschr(L":*?\"<>|", *p)) return E_INVALIDARG;
+        DWORD len = GetFullPathNameW(path, MAX_PATH, full, NULL);
+        if (!len || len >= MAX_PATH) return E_INVALIDARG;
+        for (int i = 0; i < g_vm_count; ++i) {
+            if (get_vm_disk_root(VM_AT(i).vhdx_path, root) &&
+                !_wcsnicmp(full, root, wcslen(root)) && full[wcslen(root)] == L'\\') {
+                const wchar_t *file = full + wcslen(root) + 1;
+                if (i != idx || wcsncmp(file, L"data-{", 6) || wcschr(file, L'\\')) return E_INVALIDARG;
+            }
+            for (int j = 0; j < ASB_DATA_DISK_COUNT; ++j)
+                if (!_wcsicmp(full, VM_AT(i).data_disks.path[j]))
+                    return HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED);
+        }
+        for (int i = 0; i < g_template_count; ++i)
+            if (!_wcsicmp(full, g_templates[i].vhdx_path)) return E_INVALIDARG;
+        ULONGLONG bytes;
+        hr = vhdx_get_virtual_size(full, &bytes);
+        if (FAILED(hr)) return hr;
+    }
+    wcscpy_s(previous, MAX_PATH, entry);
+    wcscpy_s(entry, MAX_PATH, full);
+    if (!save_vm_list()) {
+        wcscpy_s(entry, MAX_PATH, previous);
+        if (create_gb) DeleteFileW(full);
+        return E_FAIL;
+    }
+    if (inst->handle) hcs_close_vm(inst);
+    notify_state(vm, FALSE, g_state_ud);
     return S_OK;
 }
 

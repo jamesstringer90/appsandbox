@@ -40,6 +40,13 @@ static const GUID VHDX_VENDOR_MS = {
 
 HRESULT vhdx_create(const wchar_t *path, ULONGLONG size_gb)
 {
+    if (path && size_gb && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+        return S_OK;
+    return vhdx_create_new(path, size_gb);
+}
+
+HRESULT vhdx_create_new(const wchar_t *path, ULONGLONG size_gb)
+{
     VIRTUAL_STORAGE_TYPE storage_type;
     CREATE_VIRTUAL_DISK_PARAMETERS params;
     HANDLE vhd_handle = INVALID_HANDLE_VALUE;
@@ -48,9 +55,6 @@ HRESULT vhdx_create(const wchar_t *path, ULONGLONG size_gb)
     if (!path || size_gb == 0)
         return E_INVALIDARG;
 
-    /* Reuse existing VHDX if it already exists */
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-        return S_OK;
 
     storage_type.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_VHDX;
     storage_type.VendorId = VHDX_VENDOR_MS;

@@ -453,6 +453,11 @@ th.icon-col, td.icon-col {
 .modal-form-body .form-row, .modal-form-body .cred-row,
 .modal-form-body .image-row { min-width: 0; flex-wrap: wrap; }
 .modal-form-body .cred-row input { min-width: 0; }
+#data-slot { max-width: 100%; }
+#data-path { flex: 1; min-width: 140px; }
+.data-disk-detail, .data-disk-note { margin-top: 6px; }
+.data-disk-detail[hidden] { display: none; }
+.data-disk-note { display: block; }
 #edit-vm-warn, #snapshot-warn { display: block; margin-top: 12px; }
 #edit-vm-warn:empty, #snapshot-warn:empty { display: none; }
 #snapshot-current { overflow-wrap: anywhere; }
