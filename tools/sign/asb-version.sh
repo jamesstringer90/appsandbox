@@ -24,5 +24,9 @@ PATCHN="$(num AsbVersionPatch)"; REV="$(num AsbVersionRevision)"
 case "${1:-short}" in
     short) echo "$MAJ.$MIN.$PATCHN" ;;
     full)  echo "$MAJ.$MIN.$PATCHN.$REV" ;;
-    *) echo "usage: asb-version.sh [short|full]" >&2; exit 2 ;;
+    plist)
+        [[ "${2:-}" =~ ^[A-Za-z0-9.-]+$ ]] || exit 2
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleShortVersionString</key><string>%s</string><key>CFBundleVersion</key><string>%s</string></dict></plist>\n' "$2" "$MAJ.$MIN.$PATCHN" "$MAJ.$MIN.$PATCHN.$REV"
+        ;;
+    *) echo "usage: asb-version.sh [short|full|plist bundle-id]" >&2; exit 2 ;;
 esac

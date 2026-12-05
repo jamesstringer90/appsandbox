@@ -81,6 +81,9 @@ APP_PW="$(jget "$LOCAL" appSpecificPassword)"
 SUBMIT_ZIP="$(dirname "$APP_PATH")/.notarize-submit.zip"
 # PKG_ZIP is set after the version sync (it embeds the version in the name).
 PKG_ZIP=""
+UPGRADE_WORK=""
+UPGRADE_APP=""
+trap 'if [[ -n "$UPGRADE_WORK" ]]; then rm -rf "$UPGRADE_WORK"; fi' EXIT
 
 # Publish ONLY the final zip into a clean package dir — nothing else (no dSYMs,
 # no loose products, no build scratch) ever lands there. This is a production
@@ -102,6 +105,8 @@ publish_package() {
     # __pycache__/*.pyc are local build cruft, never shipped.
     find "$dst" -type d -name __pycache__ -prune -exec rm -rf {} +
     find "$dst" -type f -name '*.pyc' -delete
+    mkdir -p "$stage/vm-upgrade"
+    ditto -c -k --keepParent "$UPGRADE_APP" "$stage/vm-upgrade/VM-Upgrade-${VERSION}-${OS_TAG}-${PLATFORM}.zip"
     ditto -c -k "$stage" "$PKG_ZIP"
     rm -rf "$stage"
     rm -f "$SUBMIT_ZIP"
@@ -157,6 +162,43 @@ if [[ -n "$EXPECTED_IDENTITY" && "$ACTUAL_AUTH" != "$EXPECTED_IDENTITY"* ]]; the
     die "signing identity '$ACTUAL_AUTH' does not match expected '$EXPECTED_IDENTITY' (check LocalUser.xcconfig)"
 fi
 
+step "Assembling and signing macOS guest upgrade"
+UPGRADE_WORK="$(mktemp -d)"
+UPGRADE_APP="$UPGRADE_WORK/AppSandbox VM Upgrade.app"
+UPGRADE_TOOL="$(dirname "$APP_PATH")/appsandbox-upgrade"
+GUEST_PAYLOAD="$APP_PATH/Contents/Resources/agent_mac"
+UPGRADE_PAYLOAD="$UPGRADE_APP/Contents/Resources/agent_mac"
+[[ -f "$UPGRADE_TOOL" ]] || die "missing $UPGRADE_TOOL"
+[[ "$(lipo -archs "$UPGRADE_TOOL")" == arm64 ]] || die "wrong architecture: guest upgrade tool"
+mkdir -p "$UPGRADE_APP/Contents/MacOS" "$UPGRADE_PAYLOAD"
+ditto "$UPGRADE_TOOL" "$UPGRADE_APP/Contents/MacOS/appsandbox-upgrade"
+for component in appsandbox-agent appsandbox-clipboard; do
+    [[ "$(lipo -archs "$GUEST_PAYLOAD/$component")" == arm64 ]] || die "wrong architecture: $component"
+    codesign --verify --strict "$GUEST_PAYLOAD/$component"
+    ditto "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component"
+done
+for component in com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
+    plutil -lint "$GUEST_PAYLOAD/$component"
+    ditto "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component"
+done
+cp "$ROOT/tools/agent_mac/AppSandboxUpgrade.icns" "$UPGRADE_APP/Contents/Resources/"
+UPGRADE_INFO="$UPGRADE_APP/Contents/Info.plist"
+"$SCRIPT_DIR/asb-version.sh" plist com.appsandbox.vm-upgrade > "$UPGRADE_INFO"
+plutil -insert CFBundleExecutable -string appsandbox-upgrade "$UPGRADE_INFO"
+plutil -insert CFBundleName -string 'AppSandbox VM Upgrade' "$UPGRADE_INFO"
+plutil -insert CFBundleDisplayName -string 'AppSandbox VM Upgrade' "$UPGRADE_INFO"
+plutil -insert CFBundlePackageType -string APPL "$UPGRADE_INFO"
+plutil -insert CFBundleInfoDictionaryVersion -string 6.0 "$UPGRADE_INFO"
+plutil -insert CFBundleIconFile -string AppSandboxUpgrade.icns "$UPGRADE_INFO"
+plutil -insert LSMinimumSystemVersion -string 13.0 "$UPGRADE_INFO"
+plutil -insert NSHighResolutionCapable -bool YES "$UPGRADE_INFO"
+codesign --force --options runtime --timestamp --sign "$SIGNID" "$UPGRADE_APP"
+codesign --verify --deep --strict --verbose=1 "$UPGRADE_APP"
+for component in appsandbox-agent appsandbox-clipboard com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
+    cmp -s "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component" || die "upgrade payload differs from release: $component"
+done
+"$UPGRADE_APP/Contents/MacOS/appsandbox-upgrade" --verify-package
+
 if [[ "$NOTARIZE" -eq 0 ]]; then
     # Local signed build only — publish the signed (not notarized) zip.
     step "Packaging signed (NOT notarized) app to $PKG_ZIP"
@@ -168,7 +210,8 @@ fi
 # --- 3. zip for notarization submission (working copy, not shipped) ---
 step "Zipping for submission"
 rm -f "$SUBMIT_ZIP"
-ditto -c -k --keepParent "$APP_PATH" "$SUBMIT_ZIP"
+ditto "$APP_PATH" "$UPGRADE_WORK/$(basename "$APP_PATH")"
+ditto -c -k "$UPGRADE_WORK" "$SUBMIT_ZIP"
 
 # --- 4. notarize (recursive — covers the framework + iso-patch-mac +
 #         appsandbox-agent + appsandbox-clipboard nested in the .app) ---
@@ -185,9 +228,11 @@ fi
 # --- 5. staple + verify ---
 step "Stapling ticket"
 xcrun stapler staple "$APP_PATH"
+xcrun stapler staple "$UPGRADE_APP"
 
 step "Gatekeeper assessment"
 spctl -a -t exec -vvv "$APP_PATH"
+spctl -a -t exec -vvv "$UPGRADE_APP"
 
 # --- 6. publish ONLY the final stapled zip into a clean package folder ---
 step "Packaging release to $PKG_ZIP"

@@ -111,6 +111,9 @@
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
 		/* Framework target — Headers (public) */
 		6012000000000000000000BB /* asb_types.h in Headers */ = {isa = PBXBuildFile; fileRef = 1018000000000000000000AA /* asb_types.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */ = {isa = PBXBuildFile; fileRef = A90F00000000000000000001 /* appsandbox-upgrade.m */; };
+		A90F00000000000000000004 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA /* Cocoa.framework */; };
+		A90F00000000000000000005 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -141,6 +144,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 8040000000000000000000EE;
 			remoteInfo = "appsandbox-clipboard";
+		};
+		A90F00000000000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B001000000000000000000AA /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A90F00000000000000000008;
+			remoteInfo = "appsandbox-upgrade";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -303,6 +313,8 @@
 		5004000000000000000000AA /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C001000000000000000000AA /* AppSandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppSandbox.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C002000000000000000000BB /* AppSandboxCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AppSandboxCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		A90F00000000000000000001 /* appsandbox-upgrade.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-upgrade.m"; sourceTree = "<group>"; };
+		A90F00000000000000000002 /* appsandbox-upgrade */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "appsandbox-upgrade"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -362,6 +374,15 @@
 
 				4040000000000000000000EE /* Foundation.framework in Frameworks */,
 				4041000000000000000000EE /* Cocoa.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A90F00000000000000000007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A90F00000000000000000004 /* Cocoa.framework in Frameworks */,
+				A90F00000000000000000005 /* Security.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -434,6 +455,7 @@
 				1033000000000000000000DD /* firstboot.sh */,
 				1034000000000000000000DD /* com.appsandbox.clipboard.plist */,
 				1040000000000000000000EE /* appsandbox-clipboard.m */,
+				A90F00000000000000000001 /* appsandbox-upgrade.m */,
 			);
 			name = agent_mac;
 			path = tools/agent_mac;
@@ -576,6 +598,7 @@
 				C020000000000000000000CC /* iso-patch-mac */,
 				C030000000000000000000DD /* appsandbox-agent */,
 				C040000000000000000000EE /* appsandbox-clipboard */,
+				A90F00000000000000000002 /* appsandbox-upgrade */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -616,6 +639,7 @@
 				E020000000000000000000CC /* PBXTargetDependency */,
 				E030000000000000000000DD /* PBXTargetDependency */,
 				E040000000000000000000EE /* PBXTargetDependency */,
+				A90F0000000000000000000A /* PBXTargetDependency */,
 			);
 			name = AppSandbox;
 			productName = AppSandbox;
@@ -659,6 +683,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 8042000000000000000000EE /* Build configuration list for PBXNativeTarget "appsandbox-clipboard" */;
 			buildPhases = (
+				A90F0000000000000000000E /* Generate component build version */,
 				A040000000000000000000EE /* Sources */,
 				A041000000000000000000EE /* Frameworks */,
 			);
@@ -688,6 +713,20 @@
 			productName = AppSandboxCore;
 			productReference = C002000000000000000000BB /* AppSandboxCore.framework */;
 			productType = "com.apple.product-type.framework";
+		};
+		A90F00000000000000000008 /* appsandbox-upgrade */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A90F0000000000000000000D /* Build configuration list for PBXNativeTarget "appsandbox-upgrade" */;
+			buildPhases = (
+				A90F00000000000000000006 /* Sources */,
+				A90F00000000000000000007 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "appsandbox-upgrade";
+			productName = "appsandbox-upgrade";
+			productReference = A90F00000000000000000002 /* appsandbox-upgrade */;
+			productType = "com.apple.product-type.tool";
 		};
 /* End PBXNativeTarget section */
 
@@ -733,6 +772,7 @@
 				8020000000000000000000CC /* iso-patch-mac */,
 				8030000000000000000000DD /* appsandbox-agent */,
 				8040000000000000000000EE /* appsandbox-clipboard */,
+				A90F00000000000000000008 /* appsandbox-upgrade */,
 			);
 		};
 /* End PBXProject section */
@@ -814,10 +854,22 @@
 			name = "Generate agent build version";
 			outputPaths = (
 				"$(DERIVED_FILE_DIR)/asb_agent_build_version.h",
+				"$(DERIVED_FILE_DIR)/asb-component-version.plist",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nversion=$(\"$SRCROOT/tools/sign/asb-version.sh\" short)\nprintf '#define ASB_VERSION_STRING \"%s\"\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			shellScript = "set -e\nversion=$(\"$SRCROOT/tools/sign/asb-version.sh\" short)\nprintf '#define ASB_VERSION_STRING \"%s\"\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_1\"\n";
+		};
+		A90F0000000000000000000E /* Generate component build version */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/Directory.Build.props", "$(SRCROOT)/tools/sign/asb-version.sh");
+			name = "Generate component build version";
+			outputPaths = ("$(DERIVED_FILE_DIR)/asb-component-version.plist");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -932,6 +984,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A90F00000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -954,6 +1014,11 @@
 			isa = PBXTargetDependency;
 			target = 8040000000000000000000EE /* appsandbox-clipboard */;
 			targetProxy = D040000000000000000000EE /* PBXContainerItemProxy */;
+		};
+		A90F0000000000000000000A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A90F00000000000000000008 /* appsandbox-upgrade */;
+			targetProxy = A90F00000000000000000009 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1216,6 +1281,9 @@
 				HEADER_SEARCH_PATHS = "$(DERIVED_FILE_DIR)";
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1232,6 +1300,9 @@
 				HEADER_SEARCH_PATHS = "$(DERIVED_FILE_DIR)";
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1247,6 +1318,9 @@
 				CODE_SIGNING_ALLOWED = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-clipboard";
 				PRODUCT_NAME = "appsandbox-clipboard";
 				SKIP_INSTALL = YES;
@@ -1261,9 +1335,42 @@
 				CODE_SIGNING_ALLOWED = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				ONLY_ACTIVE_ARCH = NO;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-clipboard";
 				PRODUCT_NAME = "appsandbox-clipboard";
 				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		A90F0000000000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.vm-upgrade;
+				PRODUCT_NAME = "appsandbox-upgrade";
+				SKIP_INSTALL = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+			};
+			name = Debug;
+		};
+		A90F0000000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.vm-upgrade;
+				PRODUCT_NAME = "appsandbox-upgrade";
+				SKIP_INSTALL = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
 			};
 			name = Release;
 		};
@@ -1320,6 +1427,15 @@
 			buildConfigurations = (
 				9040000000000000000000EE /* Debug */,
 				9041000000000000000000EE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A90F0000000000000000000D /* Build configuration list for PBXNativeTarget "appsandbox-upgrade" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90F0000000000000000000B /* Debug */,
+				A90F0000000000000000000C /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
