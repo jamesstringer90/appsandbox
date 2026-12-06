@@ -121,6 +121,9 @@ ASB_API void asb_detach(void);
 
 /* Set callbacks.  All are optional; pass NULL to disable. */
 ASB_API void asb_set_log_callback(AsbLogCallback cb, void *user_data);
+
+/* File-only logging for HCS callbacks, where notifying the UI can deadlock. */
+void asb_write_log_line(const wchar_t *message);
 ASB_API void asb_set_state_callback(AsbStateCallback cb, void *user_data);
 ASB_API void asb_set_progress_callback(AsbProgressCallback cb, void *user_data);
 ASB_API void asb_set_alert_callback(AsbAlertCallback cb, void *user_data);
@@ -201,6 +204,7 @@ ASB_API DWORD   asb_vm_ssh_port(AsbVm vm);
 
 ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name);
 ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb);
+ASB_API HRESULT asb_vm_set_data_disk(AsbVm vm, int slot, const wchar_t *path, int create_gb);
 ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
 ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);

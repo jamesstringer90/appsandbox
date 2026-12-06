@@ -29,7 +29,9 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
+#pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -333,6 +335,14 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_string(jb, L"osName", asb_api_guest_os_name(v->os_type));
     asb_vm_disk_directory(asb_vm_get(i), disk_directory, MAX_PATH);
     jb_string(jb, L"diskDirectory", disk_directory);
+    jb_array_begin(jb, L"dataDisks");
+    for (int slot = 0; slot < ASB_DATA_DISK_COUNT; ++slot) {
+        if (slot) jb_append(jb, L",");
+        jb_object_begin(jb);
+        jb_string(jb, L"path", v->data_disks.path[slot]);
+        jb_object_end(jb);
+    }
+    jb_array_end(jb);
     jb_bool(jb, L"running", v->running);
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
@@ -629,6 +639,40 @@ static void ui_show_alert(const wchar_t *message)
             PostMessageW(g_hwnd_main, WM_SHOW_ALERT, 0, (LPARAM)copy);
         }
     }
+}
+
+static BOOL browse_data_disk(wchar_t file[MAX_PATH])
+{
+    const COMDLG_FILTERSPEC filter = { L"VHDX Files (*.vhdx)", L"*.vhdx" };
+    IFileOpenDialog *dialog = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileOpenDialog, (void **)&dialog);
+    if (FAILED(hr)) return FALSE;
+
+    hr = dialog->lpVtbl->SetOptions(dialog, FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
+                                            FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->SetFileTypes(dialog, 1, &filter);
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->SetTitle(dialog, L"Choose an existing VHDX");
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->Show(dialog, g_hwnd_main);
+
+    IShellItem *item = NULL;
+    if (SUCCEEDED(hr)) hr = dialog->lpVtbl->GetResult(dialog, &item);
+    if (SUCCEEDED(hr)) {
+        PWSTR path = NULL;
+        hr = item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+        if (SUCCEEDED(hr)) {
+            if (wcslen(path) >= MAX_PATH) {
+                ui_show_alert(L"The VHDX path is too long.");
+                hr = HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+            } else {
+                wcscpy_s(file, MAX_PATH, path);
+            }
+            CoTaskMemFree(path);
+        }
+        item->lpVtbl->Release(item);
+    }
+    dialog->lpVtbl->Release(dialog);
+    return SUCCEEDED(hr);
 }
 
 static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
@@ -1361,7 +1405,7 @@ static void handle_webview2_message(const wchar_t *json)
         }
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
-        wchar_t field[64], value[256];
+        wchar_t field[64], value[MAX_PATH];
         const wchar_t *error = L"VM configuration could not be updated.";
         if (!json_has_key(json, L"templateId") &&
             json_vm_index(json, &idx) && idx >= 0 && idx < asb_vm_count() &&
@@ -1385,6 +1429,13 @@ static void handle_webview2_message(const wchar_t *json)
                         error = L"Enter a whole number no smaller than the current disk size.";
                     else if (hr == E_ACCESSDENIED)
                         error = L"Stop the VM before changing its disk size.";
+                }
+                else if (wcscmp(field, L"dataDisk") == 0) {
+                    int slot, gb = 0;
+                    if (api_json_get_int(json, L"slot", &slot) &&
+                        (!json_has_key(json, L"createGb") || api_json_get_int(json, L"createGb", &gb)))
+                        hr = asb_vm_set_data_disk(vm, slot, value, gb);
+                    if (FAILED(hr)) error = L"Could not update data disk. Check the slot, path, capacity and whether the disk is already assigned.";
                 }
                 else if (wcscmp(field, L"name") == 0) hr = asb_vm_set_name(vm, value);
                 else if (wcscmp(field, L"ramMb") == 0) hr = asb_vm_set_ram(vm, (DWORD)_wtoi(value));
@@ -1449,23 +1500,33 @@ static void handle_webview2_message(const wchar_t *json)
             }
             CoTaskMemFree(selection);
         }
-    } else if (wcscmp(action, L"browseImage") == 0) {
-        OPENFILENAMEW ofn;
+    } else if (wcscmp(action, L"browseImage") == 0 ||
+               wcscmp(action, L"browseDataDisk") == 0) {
+        BOOL data_disk = wcscmp(action, L"browseDataDisk") == 0;
+        int request_id = 0;
+        if (data_disk && !api_json_get_int(json, L"requestId", &request_id)) return;
         wchar_t file[MAX_PATH] = { 0 };
-        ZeroMemory(&ofn, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        if (GetOpenFileNameW(&ofn)) {
+        BOOL selected;
+        if (data_disk) {
+            selected = browse_data_disk(file);
+        } else {
+            OPENFILENAMEW ofn = { 0 };
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_hwnd_main;
+            ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            selected = GetOpenFileNameW(&ofn);
+        }
+        if (selected) {
             wchar_t json_buf[2048];
             JsonBuilder jb;
-            asb_set_last_iso_path(file);
+            if (!data_disk) asb_set_last_iso_path(file);
             jb_init(&jb, json_buf, 2048);
             jb_object_begin(&jb);
-            jb_string(&jb, L"type", L"browseResult");
+            jb_string(&jb, L"type", data_disk ? L"dataDiskBrowseResult" : L"browseResult");
+            if (data_disk) jb_int(&jb, L"requestId", request_id);
             jb_string(&jb, L"path", file);
             jb_object_end(&jb);
             webview2_post(json_buf);
