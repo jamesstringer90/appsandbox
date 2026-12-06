@@ -16,7 +16,9 @@ Windows features:
 - GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12, 11, 10, 9 (Windows only), OpenGL, Vulkan, CUDA, OpenCL
 - When an NVIDIA GPU is shared, DLSS and CUDA is supported
 - GPU Hardware Video Decoder/Encoder support
+- HDR (Windows and Ubuntu 26.04 Guests)
 - SSH via Hyper-V socket proxy (no network required)
+- File Transfer
 - Snapshots
 - Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
 - Host to client hot-key support
@@ -31,6 +33,9 @@ Mac features:
 - 2 Channel Audio
 - macOS: GPU Acceleration via Paravirtualization with support for Metal, Windows: No GPU Acceleration
 - SSH via virtio-vsock (no network required)
+- File Transfer
+- Host to client hot-key support
+- Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
 - Dynamic display sizing (optional on Windows) and fullscreen mode
 - Provision and boot with / without internet
 - Local API, MCP server, and Python SDK
