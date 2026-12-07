@@ -1398,7 +1398,16 @@ static HRESULT connect_vm_network(VmInstance *vm, VmConfig *config,
     switch (mode) {
     case NET_NAT:      hr = hcn_create_nat_network(network_id); break;
     case NET_INTERNAL: hr = hcn_create_internal_network(network_id); break;
-    case NET_EXTERNAL: hr = hcn_prepare_external_network(network_id, vm->net_adapter); break;
+    case NET_EXTERNAL: {
+        wchar_t wifi[256];
+        hr = hcn_prepare_external_network(network_id, vm->net_adapter, wifi);
+        /* Notify outside the HCN lock. The GUI may enumerate existing switches.
+           A failed creation has no durable VM to update. */
+        if (FAILED(hr) && wifi[0])
+            core_event(CORE_VM_EVENT_WIFI_BIND_FAILED, creating ? NULL : vm_handle(vm),
+                       !vm->net_adapter[0], wifi, FALSE);
+        break;
+    }
     default:           return E_INVALIDARG;
     }
     if (SUCCEEDED(hr)) {
@@ -1411,13 +1420,9 @@ static HRESULT connect_vm_network(VmInstance *vm, VmConfig *config,
         }
     }
 
-    if (mode == NET_EXTERNAL) {
-        EnterCriticalSection(&g_cs);
-        vm->network_mode = NET_NONE;
-        vm->net_adapter[0] = L'\0';
-        LeaveCriticalSection(&g_cs);
-        save_vm_list();
-    } else if (!creating) {
+    /* An External VM needs its LAN endpoint. Keep the requested adapter
+       for retry and never start it silently disconnected. */
+    if (mode == NET_EXTERNAL || !creating) {
         return hr;
     }
     asb_log(L"Warning: Network failed (0x%08X). Continuing without.", hr);
