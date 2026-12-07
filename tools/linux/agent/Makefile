@@ -30,7 +30,12 @@ USER_UNITS   :=
 
 all: $(BINS)
 
-appsandbox-agent: appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
+# Embed the same migration that owners of older guests can run manually.
+restore-dhcp.inc: restore-dhcp.sh
+	sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$$/\\n"/' $< > $@.tmp
+	mv $@.tmp $@
+
+appsandbox-agent: appsandbox-agent.c restore-dhcp.inc $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(LDFLAGS)
 
 # Display daemon needs libdrm for drmModeGetFB2 + drmPrimeHandleToFD.
@@ -87,6 +92,6 @@ disable:
 	-systemctl disable --now appsandbox-agent.service
 
 clean:
-	rm -f $(BINS)
+	rm -f $(BINS) restore-dhcp.inc
 
 .PHONY: all install install-pointer enable disable clean
