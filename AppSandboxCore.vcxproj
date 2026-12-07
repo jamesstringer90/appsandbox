@@ -176,6 +176,8 @@
     <ClCompile Include="src\backend_win\headless_ssh.c" />
     <ClCompile Include="src\core\file_transfer.c" />
     <ClCompile Include="tools\transport\asb_files.c" />
+    <ResourceCompile Include="src\backend_win\ubuntu_install.rc" />
+    <ClCompile Include="src\backend_win\ubuntu_install.c" />
     <ClCompile Include="src\backend_win\asb_core.c" />
     <ClCompile Include="src\backend_win\asb_display.c" />
     <ClCompile Include="src\backend_win\hcs_vm.c" />
@@ -210,6 +212,9 @@
     <ClInclude Include="src\backend_win\asb_display.h" />
     <ClInclude Include="src\ui.h" />
     <ClInclude Include="src\backend_win\hcs_vm.h" />
+    <ClInclude Include="src\backend_win\hv_connect.h" />
+    <ClInclude Include="src\backend_win\ubuntu_install.h" />
+    <None Include="src\backend_win\ubuntu_install.py" />
     <ClInclude Include="src\backend_win\hcn_network.h" />
     <ClInclude Include="src\backend_win\gpu_enum.h" />
     <ClInclude Include="src\backend_win\gpu_delivery.h" />

@@ -158,6 +158,21 @@
                 <span class="field-warn" id="admin-pass-warn"></span>
             </div>
 
+            <label class="ubuntu-encryption" style="display:none">Encryption:</label>
+            <div class="ubuntu-encryption" style="display:none">
+                <label><input type="checkbox" id="encrypt-disk"> Encrypt Ubuntu disk (LUKS2)</label>
+                <div id="disk-credentials" hidden>
+                    <p>Enter this passphrase in the VM console at every boot, including the setup restart.
+                        Keep a copy. AppSandbox cannot recover it. EFI and /boot remain unencrypted.</p>
+                    <div class="cred-row">
+                        <input type="password" id="disk-pass" aria-label="Disk passphrase" placeholder="Disk passphrase" autocomplete="new-password" maxlength="127">
+                        <input type="password" id="disk-confirm" aria-label="Confirm disk passphrase" placeholder="Confirm passphrase" autocomplete="new-password" maxlength="127">
+                    </div>
+                    <small>Use 12–127 printable US keyboard characters. The boot keyboard layout may differ.</small>
+                    <div class="field-warn" id="disk-pass-warn" role="status"></div>
+                </div>
+            </div>
+
             <label>Options:</label>
             <div class="form-row">
                 <label class="needs-windows" title="Disable Secure Boot and enable test-signing (required to load the test-signed guest drivers)"><input type="checkbox" id="test-mode"> Test Mode</label>

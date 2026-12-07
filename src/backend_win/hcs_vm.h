@@ -48,6 +48,8 @@ typedef struct {
     BOOL    test_mode;               /* TRUE = disable Secure Boot (for test-signed drivers) */
     BOOL    ssh_enabled;             /* TRUE = install OpenSSH Server in guest */
     BOOL    ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
+    BOOL encrypted_root;
+    wchar_t install_target[MAX_PATH]; /* Blank second disk for the isolated Ubuntu installer only. */
 } VmConfig;
 
 /* Runtime state of a VM */
@@ -103,6 +105,7 @@ typedef struct {
     volatile BOOL idd_probe_stop;
     char        nat_ip[32];              /* Allocated NAT IP (e.g. "172.20.0.2"), empty if not NAT */
     wchar_t     admin_user[128];          /* Guest local admin username */
+    BOOL        encrypted_root; /* Open the pre-agent console for LUKS unlock. */
     BOOL        ssh_enabled;             /* TRUE = OpenSSH Server installed in guest */
     DWORD       ssh_port;                /* Host-side TCP port for SSH tunnel (e.g. 2222) */
     volatile int ssh_state;              /* 0=pending, 1=installing, 2=ready, 3=failed

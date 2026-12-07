@@ -307,6 +307,8 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         InterlockedExchange(&vm->sas_supported, !strcmp(buf + 4, "supported"));
         asb_events_changed();
     } else if (strcmp(buf, "disk_resize:supported") == 0) {
+        /* The current guest grow helper only handles a plain ext4 partition. */
+        if (vm->encrypted_root) return 0;
         BOOL changed = !InterlockedExchange(&vm->disk_resize_supported, TRUE);
         if (changed || vm->state_save_pending) vm_save_state_json(vm);
         if (changed) asb_events_changed();
