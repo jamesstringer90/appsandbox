@@ -9,6 +9,10 @@ select **External** and an existing external switch or the Wi-Fi adapter.
 Normal startup, NAT and working direct connections do not trigger optional
 feature installation.
 
+The recovery dialog and embedded PowerShell helper ship only in the Windows
+desktop build. The macOS host keeps its existing networking behavior. Only
+the Windows backend requests DHCP migration in a Linux guest.
+
 ## If Windows rejects direct Wi-Fi binding
 
 When HCN returns `0x80070057` while creating a network on Wi-Fi, the Windows
