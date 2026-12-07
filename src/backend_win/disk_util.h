@@ -14,6 +14,7 @@
 
 /* Create a new dynamically-expanding VHDX file.
    size_gb: maximum virtual size in gigabytes. */
+HRESULT vhdx_create_new(const wchar_t *path, ULONGLONG size_gb);
 HRESULT vhdx_create(const wchar_t *path, ULONGLONG size_gb);
 
 /* Create a differencing (child) VHDX that references parent_path.

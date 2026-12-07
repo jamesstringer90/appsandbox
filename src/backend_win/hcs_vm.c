@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "asb_core.h"
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
@@ -368,15 +369,12 @@ static const wchar_t *hcs_notify_name_v2(DWORD type)
    if the UI thread is blocked on an HCS/COM operation. */
 static void hcs_cb_log(const wchar_t *fmt, ...)
 {
-    FILE *lf = NULL;
+    wchar_t message[1024];
     va_list ap;
-    if (_wfopen_s(&lf, L"appsandbox.log", L"a") == 0 && lf) {
-        va_start(ap, fmt);
-        vfwprintf(lf, fmt, ap);
-        va_end(ap);
-        fwprintf(lf, L"\n");
-        fclose(lf);
-    }
+    va_start(ap, fmt);
+    _vsnwprintf_s(message, ARRAYSIZE(message), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    asb_write_log_line(message);
 }
 
 /* V1 callback signature */
@@ -984,6 +982,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t res_esc[MAX_PATH * 2];
     wchar_t vmgs_esc[MAX_PATH * 2];
     wchar_t vmrs_esc[MAX_PATH * 2];
+    wchar_t data_section[ASB_DATA_DISK_COUNT * (MAX_PATH * 2 + 64)] = L"";
     wchar_t res_section[512];
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
@@ -1006,6 +1005,16 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     is_windows = (_wcsicmp(config->os_type, L"Windows") == 0);
 
     escape_json_path(config->vhdx_path, vhdx_esc, MAX_PATH * 2);
+
+    for (int i = 0; i < ASB_DATA_DISK_COUNT; ++i) {
+        if (!config->data_disks.path[i][0]) continue;
+        wchar_t escaped[MAX_PATH * 2];
+        escape_json_path(config->data_disks.path[i], escaped, ARRAYSIZE(escaped));
+        size_t used = wcslen(data_section);
+        if (swprintf_s(data_section + used, ARRAYSIZE(data_section) - used,
+                       L",\"%d\":{\"Type\":\"VirtualDisk\",\"Path\":\"%s\"}", i + 3, escaped) < 0)
+            return FALSE;
+    }
 
     /* Optional resources ISO at SCSI slot 2 (autounattend + agent + helpers) */
     res_section[0] = L'\0';
@@ -1223,7 +1232,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"Primary\":{"
                         L"\"Attachments\":{"
                             L"\"0\":{\"Type\":\"VirtualDisk\",\"Path\":\"%s\"}"
-                            L"%s"
+                            L"%s%s"
                         L"}"
                     L"}"
                 L"},"
@@ -1248,6 +1257,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         nested_section,
         vhdx_esc,
         res_section,
+        data_section,
         video_section,
         comports_section,
         service_table,
@@ -1259,6 +1269,21 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     return written > 0;
 }
 
+static HRESULT grant_data_disk_access(const VmConfig *config)
+{
+    HRESULT hr;
+    for (int i = 0; i < ASB_DATA_DISK_COUNT; ++i) {
+        if (!config->data_disks.path[i][0]) continue;
+        if (!pfnGrantAccess) return E_NOTIMPL;
+        hr = pfnGrantAccess(config->name, config->data_disks.path[i]);
+        if (FAILED(hr)) {
+            ui_log(L"Cannot grant VM access to data disk %s (0x%08X)", config->data_disks.path[i], hr);
+            return hr;
+        }
+    }
+    return S_OK;
+}
+
 HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
 {
     wchar_t json[16384];
@@ -1267,6 +1292,9 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
 
     if (!g_hcs_dll || !pfnCreate)
         return E_NOT_VALID_STATE;
+
+    hr = grant_data_disk_access(config);
+    if (FAILED(hr)) return hr;
 
     /* Wait for VHDX to be released by old vmwp.exe (up to 3s) */
     if (!wait_for_file_available(config->vhdx_path, 3000)) {
@@ -1359,6 +1387,9 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
 
     if (!g_hcs_dll || !pfnCreate)
         return E_NOT_VALID_STATE;
+
+    hr = grant_data_disk_access(config);
+    if (FAILED(hr)) return hr;
 
     /* Wait for VHDX to be released by old vmwp.exe (up to 3s) */
     if (!wait_for_file_available(config->vhdx_path, 3000)) {
