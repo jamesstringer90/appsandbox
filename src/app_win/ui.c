@@ -337,12 +337,15 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
     jb_bool(jb, L"agentOnline", v->agent_online);
+    jb_bool(jb, L"encryptedRoot", v->encrypted_root);
     char version[ASB_AGENT_VERSION_TEXT_SIZE];
     wchar_t version_w[ASB_AGENT_VERSION_TEXT_SIZE];
     asb_agent_version_format((uint32_t)v->agent_version, version);
     swprintf_s(version_w, ARRAYSIZE(version_w), L"%S", version);
     jb_string(jb, L"agentVersion", version_w);
-    jb_string(jb, L"diskResizeAgentError", v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
+    jb_string(jb, L"diskResizeAgentError", v->encrypted_root
+        ? L"Automatic disk growth is unavailable for LUKS2 guests."
+        : v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
     jb_int(jb, L"ramMb", (int)v->ram_mb);
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
@@ -719,19 +722,7 @@ static void do_connect_idd(int idx)
     asb_events_changed();
 }
 
-/* User-initiated Connect: open BOTH the IDD display and the RDP
-   basic-session display side-by-side.
-     - IDD renders the in-VM agent's captured framebuffer (Windows: VDD,
-       Linux: appsandbox-display via vsock :2). Empty until the agent
-       comes online.
-     - RDP renders the Hyper-V Video adapter framebuffer via vmwp.exe's
-       BasicSession named pipe. Works from BIOS / GRUB onward, no guest
-       cooperation needed. Crucial for debugging install / first boot —
-       you can watch cloud-init, kernel messages, GDM coming up.
-   Both windows are independent; either can be closed manually. The
-   automatic RDP -> IDD switching handlers (WM_VM_AGENT_ONLINE,
-   WM_VM_HYPERV_VIDEO_OFF) keep using the per-display functions so they
-   can close one without re-opening the other. */
+/* LUKS unlock needs the firmware console until the guest agent connects. */
 static void do_connect_vm(int idx)
 {
     VmInstance *vm;
@@ -740,21 +731,17 @@ static void do_connect_vm(int idx)
     vm = asb_vm_instance(asb_vm_get(idx));
     if (!vm || !vm->running) return;
     asb_vm_set_display_suppressed((AsbVm)vm, FALSE);
-    /* Direct ISO->VHDX flow boots straight into the configured rootfs with
-       IDD live from the start, so the RDP fallback window is no longer
-       needed. do_connect_rdp() + vm_display.c stay on disk as reference
-       for the RDP-over-named-pipe pattern but are no longer invoked.
-       The g_displays[]/safe_destroy_rdp cleanup paths remain inert
-       because nothing populates the slots. */
-    do_connect_idd(idx);
+    if (vm->encrypted_root && !vm->agent_online) do_connect_rdp(idx);
+    else do_connect_idd(idx);
 }
 
 BOOL ui_display_is_open(UINT64 id)
 {
     int i;
     for (i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_display_vm_ids[i] == id && g_idd_displays[i])
-            return vm_display_idd_is_open(g_idd_displays[i]);
+        if (g_display_vm_ids[i] == id)
+            return (g_displays[i] && vm_display_is_open(g_displays[i])) ||
+                   (g_idd_displays[i] && vm_display_idd_is_open(g_idd_displays[i]));
     return FALSE;
 }
 BOOL ui_display_open(UINT64 id)
@@ -765,6 +752,7 @@ BOOL ui_display_open(UINT64 id)
     vm = asb_find_vm_by_id(id);
     if (!vm) return FALSE;
     do_connect_vm(asb_vm_index((AsbVm)vm));
+    if (vm->encrypted_root && !vm->agent_online) return ui_display_is_open(id);
     for (i = 0; i < ASB_MAX_VMS; ++i)
         if (g_display_vm_ids[i] == id && g_idd_displays[i])
             return vm_display_idd_is_active(g_idd_displays[i]);
@@ -1126,7 +1114,7 @@ static void handle_webview2_message(const wchar_t *json)
         send_full_state();
     } else if (wcscmp(action, L"getAdapters") == 0) {
         send_adapters();
-    } else if (wcscmp(action, L"createVm") == 0) {
+    } else if (!wcscmp(action, L"createVm") || !wcscmp(action, L"createEncryptedVm")) {
         if (!g_prereq_ok) {
             webview2_post(g_prereq_reboot_pending
                 ? L"{\"type\":\"prereqReboot\"}"
@@ -1226,7 +1214,16 @@ static void handle_webview2_message(const wchar_t *json)
                 return;
             }
         }
-        asb_vm_create(&cfg);
+        if (!wcscmp(action, L"createEncryptedVm") || json_has_key(json, L"diskPassphrase")) {
+            wchar_t disk_pass[128] = {0};
+            HRESULT hr = E_INVALIDARG;
+            if (json_get_string(json, L"diskPassphrase", disk_pass, ARRAYSIZE(disk_pass)))
+                hr = asb_vm_create_encrypted(&cfg, disk_pass);
+            SecureZeroMemory(disk_pass, sizeof(disk_pass));
+            if (FAILED(hr)) ui_show_alert(L"Could not create encrypted Ubuntu VM. Check the passphrase and log.");
+        } else {
+            asb_vm_create(&cfg);
+        }
         SecureZeroMemory(pass_buf, sizeof(pass_buf));
         send_vm_list();
     } else if (wcscmp(action, L"startVm") == 0) {
@@ -1558,7 +1555,11 @@ static void ui_core_event(const CoreVmEvent *event, void *context)
             MultiByteToWideChar(CP_UTF8, 0, event->str_value, -1, message, ARRAYSIZE(message));
         if (event->type == CORE_VM_EVENT_LOG) ui_log_callback(message, NULL);
         else ui_show_alert(message);
-    } else ui_refresh_from_core();
+    } else {
+        if (event->type == CORE_VM_EVENT_STATE_CHANGED && event->int_value && g_hwnd_main)
+            PostMessageW(g_hwnd_main, WM_VM_STATE_CHANGED, 0, (LPARAM)event->vm_id);
+        ui_refresh_from_core();
+    }
 }
 
 static void on_webview2_message(const wchar_t *json)
@@ -1684,10 +1685,27 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         send_templates();
         return 0;
 
+    case WM_VM_STATE_CHANGED:
+    {
+        VmInstance *vm = asb_find_vm_by_id((UINT64)lp);
+        if (vm && vm->encrypted_root && vm->running && !vm->agent_online &&
+            !vm->display_suppressed && !vm->shutdown_requested && !ui_display_is_open(vm->unique_id))
+            do_connect_vm(asb_vm_index((AsbVm)vm));
+        return 0;
+    }
+
     case WM_VM_AGENT_STATUS:
     {
         reconcile_displays();
         VmInstance *inst = asb_find_vm_by_id((UINT64)lp);
+        /* A guest reboot can keep the HCS instance alive while the agent
+           disconnects. Make the unlock console reachable again. */
+        if (inst && inst->encrypted_root && inst->running && !inst->agent_online &&
+            !inst->display_suppressed && !inst->shutdown_requested) {
+            int idx = asb_vm_index((AsbVm)inst);
+            safe_destroy_idd(idx);
+            do_connect_rdp(idx);
+        }
         if (inst && inst->running && inst->agent_online && !inst->display_suppressed && !inst->shutdown_requested) {
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {

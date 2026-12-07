@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include "asb_display.h"
+#include "hv_connect.h"
 #include "asb_core.h"
 #include "hcs_vm.h"
 #include "ui.h"
@@ -130,7 +131,7 @@ static BOOL recv_exact(SOCKET s, void *buf, int len)
     return TRUE;
 }
 
-static SOCKET connect_hv_service(const GUID *vm_runtime_id, const GUID *service_guid, int timeout_ms)
+SOCKET connect_hv_service(const GUID *vm_runtime_id, const GUID *service_guid, int timeout_ms)
 {
     SOCKET s;
     SOCKADDR_HV addr;

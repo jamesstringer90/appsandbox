@@ -168,6 +168,7 @@ static HRESULT STDMETHODCALLTYPE MsgH_Invoke(
     if (SUCCEEDED(args->lpVtbl->get_WebMessageAsJson(args, &json)) && json) {
         if (g_message_callback)
             g_message_callback(json);
+        SecureZeroMemory(json, wcslen(json) * sizeof(*json));
         CoTaskMemFree(json);
     }
     return S_OK;

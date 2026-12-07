@@ -92,6 +92,11 @@ function applyOsTypeUI() {
     modal.querySelectorAll('.templates-supported').forEach(function(el) {
         el.style.display = (isWindows || osType === 'macos27') ? '' : 'none';
     });
+    var canEncrypt = isLinux && !hostBridge.isMac;
+    modal.querySelectorAll('.ubuntu-encryption').forEach(function(el) {
+        el.style.display = canEncrypt ? '' : 'none';
+    });
+    if (!canEncrypt) resetDiskEncryption();
     populateTemplates(currentTemplates);
     updateDiskMinimum();
     var winOnly = modal.querySelectorAll('.win-only');
@@ -566,6 +571,7 @@ function createValidationError(isTemplate) {
     if (document.getElementById('admin-pass').value !== document.getElementById('admin-confirm').value)
         return 'Passwords do not match.';
 
+    if (diskPassphraseError()) return diskPassphraseError();
     var numericFields = [
         ['hdd-size', 'Disk size must be a whole number of at least ' + document.getElementById('hdd-size').min + ' GB.'],
         ['ram-size', 'RAM must be an even number of at least 4096 MB.'],
@@ -589,7 +595,36 @@ function createValidationError(isTemplate) {
     return null;
 }
 
+function encryptUbuntuDisk() {
+    return !hostBridge.isMac && document.getElementById('os-type').value === 'ubuntu2604lts' &&
+        document.getElementById('encrypt-disk').checked;
+}
+
+function resetDiskEncryption() {
+    document.getElementById('encrypt-disk').checked = false;
+    document.getElementById('disk-pass').value = '';
+    document.getElementById('disk-confirm').value = '';
+    document.getElementById('disk-credentials').hidden = true;
+    document.getElementById('disk-pass-warn').textContent = '';
+}
+
+function diskPassphraseError() {
+    if (!encryptUbuntuDisk()) return '';
+    var pass = document.getElementById('disk-pass').value;
+    if (!/^[ -~]{12,127}$/.test(pass) || !pass.trim())
+        return 'Enter a disk passphrase using 12–127 printable ASCII characters.';
+    if (pass !== document.getElementById('disk-confirm').value)
+        return 'Disk passphrases do not match.';
+    return '';
+}
+
+document.getElementById('encrypt-disk').addEventListener('change', function() {
+    if (!this.checked) resetDiskEncryption();
+    else document.getElementById('disk-credentials').hidden = false;
+});
+
 function updateCreateButtons() {
+    document.getElementById('disk-pass-warn').textContent = diskPassphraseError();
     document.getElementById('btn-create').disabled = !!createValidationError(false);
     document.getElementById('btn-create-template').disabled = !!createValidationError(true);
 }
@@ -838,7 +873,9 @@ function onCreateVm() {
     var error = createValidationError(false);
     if (error) { sendCmd('log', { message: error }); updateCreateButtons(); return; }
     var cfg = gatherConfig();
-    sendCmd('createVm', cfg);
+    var encrypted = encryptUbuntuDisk();
+    if (encrypted) cfg.diskPassphrase = document.getElementById('disk-pass').value;
+    sendCmd(encrypted ? 'createEncryptedVm' : 'createVm', cfg);
     clearCreateForm();
     closeCreateModal();
 }
@@ -895,6 +932,7 @@ function openCreateModal() {
 }
 
 function closeCreateModal() {
+    resetDiskEncryption();
     closeDiskLocationModal(false);
     document.getElementById('create-vm-overlay').classList.remove('active');
     clearTimeout(diskSpaceTimer);
@@ -1075,7 +1113,7 @@ function buildRowCells(vm, i, statusTd) {
 
     var cells = [
         makeCell(vm.name),
-        makeCell(vm.osName || vm.osType),
+        makeCell(vm.osName || vm.osType, vm.encryptedRoot ? 'LUKS2 encrypted root filesystem' : ''),
         statusTd,
         agentTd,
         makeCell(vm.cpuCores, 'Number of virtual CPU cores assigned to this VM'),
@@ -1092,7 +1130,7 @@ function buildRowCells(vm, i, statusTd) {
     if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i));
     cells.push(
         makeIconCell('start', 'Start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
-        makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
+        makeIconCell('connect-idd', 'Connect', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', vm.encryptedRoot && !vm.agentOnline ? 'Open the Ubuntu console to unlock the disk' : 'Open the VM display window (IDD virtual monitor)'),
         sshCell,
         makeIconCell('shutdown', 'Shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
         makeIconCell('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
