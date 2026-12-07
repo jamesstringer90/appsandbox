@@ -201,6 +201,9 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
   <ItemGroup>
     <ClCompile Include="src\app_win\main.c" />
     <ClCompile Include="src\app_win\ui.c" />
+    <ClCompile Include="src\app_win\wifi_recovery.c" />
+    <ClInclude Include="src\app_win\wifi_recovery.h" />
+    <None Include="src\app_win\wifi_recovery.ps1" />
     <ClCompile Include="src\backend_win\vm_display.c" />
     <ClCompile Include="src\backend_win\vm_display_idd.c" />
     <ClCompile Include="src\backend_win\agent_overlay.c" />

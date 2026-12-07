@@ -395,6 +395,13 @@ int do_prefetch_repo(const wchar_t *tag, const wchar_t *mesa_tag,
             swprintf_s(dst, MAX_PATH, L"%s\\%s", out_agent, files[i]);
             if (u_cp_file(s, dst) != 0) goto failed;
         }
+        /* Older source archives predate the embedded DHCP migration. */
+        wchar_t dhcp_src[MAX_PATH];
+        swprintf_s(dhcp_src, MAX_PATH, L"%s\\restore-dhcp.sh", agent_src);
+        if (GetFileAttributesW(dhcp_src) != INVALID_FILE_ATTRIBUTES) {
+            swprintf_s(dst, MAX_PATH, L"%s\\restore-dhcp.sh", out_agent);
+            if (u_cp_file(dhcp_src, dst) != 0) goto failed;
+        }
         wchar_t gpu_src[MAX_PATH];
         swprintf_s(gpu_src, MAX_PATH, L"%s\\display-gpu.c", agent_src);
         if (GetFileAttributesW(gpu_src) != INVALID_FILE_ATTRIBUTES) {

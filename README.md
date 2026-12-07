@@ -5,6 +5,8 @@
 
 App Sandbox is a virtual machine app for Windows and macOS that's focused on performance and ease of use.
 
+For a separate LAN address over Wi-Fi on Windows, see [External networking over Wi-Fi](tools/wifi.md).
+
 [![All-time downloads](https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?style=for-the-badge&label=All-time%20downloads)](https://github.com/jamesstringer90/appsandbox/releases) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/gzKH2C3yzD)
 
 Windows features:
@@ -54,12 +56,11 @@ image, and App Sandbox provisions the disk, runs an unattended install, and boot
 guest. You supply a Windows or Ubuntu ISO; macOS guests download their restore image
 automatically. It runs on a Windows 11 (x64) PC or an Apple Silicon Mac, including laptops.
 
-**Runs on Windows 11 Home, without Hyper-V.** On Windows, App Sandbox does not use Hyper-V
-or Hyper-V Manager; it creates and runs VMs through the Windows Host Compute System (HCS)
-and Host Compute Network (HCN) APIs, which require only the *Virtual Machine Platform*
-feature. Hyper-V is limited to Windows 11 Pro and Enterprise, while Virtual Machine
-Platform is available on Windows 11 Home, so a Windows 11 Pro license is not required.
-Virtual Machine Platform is the same Windows feature WSL2 uses.
+**Runs on Windows 11 Home with Virtual Machine Platform.** App Sandbox creates
+and runs VMs through the Windows Host Compute System (HCS) and Host Compute
+Network (HCN) APIs. Standard use requires only Virtual Machine Platform, the
+same Windows feature WSL2 uses. On supported editions, the optional Wi-Fi
+recovery dialog can enable Hyper-V components to create a shared switch.
 
 **What you can use it for:**
 - A full Windows or Ubuntu **desktop** VM — a complete graphical OS with GPU acceleration

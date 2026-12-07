@@ -79,6 +79,9 @@ typedef struct CoreVmInfo {
 #define CORE_VM_EVENT_LIST_CHANGED    6   /* entire VM list changed */
 #define CORE_VM_EVENT_AGENT_STATUS    7   /* int_value: 1=online, 0=offline */
 #define CORE_VM_EVENT_DIAG            8
+#ifdef _WIN32
+#define CORE_VM_EVENT_WIFI_BIND_FAILED 9 /* str_value is the resolved adapter, int_value indicates Auto */
+#endif
 
 typedef struct CoreVmEvent {
     uint64_t    vm_id;

@@ -43,7 +43,8 @@ const char *hcn_nat_subnet_base(void);
 /* Create an internal (host-only) network. Returns S_OK on success. */
 HRESULT hcn_create_internal_network(GUID *network_id);
 
-HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_name);
+HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_name,
+                                     wchar_t failed_wifi[256]);
 
 /* Create an endpoint on a network.
    network_id: the network to attach to.

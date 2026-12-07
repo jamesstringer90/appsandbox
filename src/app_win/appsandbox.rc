@@ -1,3 +1,4 @@
 #include "resource.h"
 
 IDI_APPSANDBOX ICON "appsandbox.ico"
+IDR_WIFI_RECOVERY RCDATA "wifi_recovery.ps1"

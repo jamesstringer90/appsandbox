@@ -11,8 +11,7 @@
  * the main thread. On client disconnect, join heartbeat thread and accept
  * the next connection.
  *
- * Build:    gcc -O2 -Wall -Wextra -pthread -D_GNU_SOURCE \
- *               -o appsandbox-agent appsandbox-agent.c
+ * Build:    make appsandbox-agent
  * Install:  /usr/local/bin/appsandbox-agent
  * Run as:   systemd system service (root).
  */
@@ -27,6 +26,9 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +59,7 @@
 static volatile sig_atomic_t g_stop      = 0;
 static volatile int          g_client_fd = -1;
 static pthread_mutex_t       g_send_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int report_external_ip;
 
 /* ---- Logging (timestamped, goes to stderr → systemd journal) ---- */
 
@@ -451,10 +454,29 @@ static void send_reply(int fd, const char *tag, const char *msg)
 
 /* ---- Heartbeat thread ---- */
 
+/* Match the Ethernet interface pattern used by our Netplan profile.
+ * Report the observed address only. Static configurations are possible. */
+static void external_ipv4(char address[INET_ADDRSTRLEN])
+{
+    struct ifaddrs *list;
+    address[0] = '\0';
+    if (getifaddrs(&list) != 0) return;
+    for (struct ifaddrs *p = list; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || p->ifa_name[0] != 'e') continue;
+        struct in_addr ip = ((struct sockaddr_in *)p->ifa_addr)->sin_addr;
+        if (!ip.s_addr || (ntohl(ip.s_addr) >> 16) == 0xa9fe) continue;
+        if (inet_ntop(AF_INET, &ip, address, INET_ADDRSTRLEN)) break;
+    }
+    freeifaddrs(list);
+}
+
 static void *heartbeat_thread(void *arg)
 {
     (void)arg;
     int idd_last = 0;   /* last reported display-driver readiness (so we only send on change) */
+    char last_ip[INET_ADDRSTRLEN] = "";
+    int missing_seconds = 0;
+    int warned_missing = 0;
     while (!g_stop) {
         /* Sleep first so the very first heartbeat is at +5s, after hello. */
         for (int s = 0; s < HEARTBEAT_INTERVAL_SEC && !g_stop; s++)
@@ -465,6 +487,22 @@ static void *heartbeat_thread(void *arg)
         if (send_line(fd, "heartbeat") < 0) {
             agent_log("heartbeat: send failed, exiting thread");
             break;
+        }
+        if (atomic_load(&report_external_ip)) {
+            char ip[INET_ADDRSTRLEN], line[64];
+            external_ipv4(ip);
+            if (ip[0]) {
+                missing_seconds = 0;
+                warned_missing = 0;
+            } else if (!warned_missing) {
+                missing_seconds += HEARTBEAT_INTERVAL_SEC;
+            }
+            if (strcmp(ip, last_ip) || (!warned_missing && missing_seconds >= 30)) {
+                snprintf(line, sizeof(line), "external_ipv4:%s", ip[0] ? ip : "pending");
+                send_line(fd, line);
+                strcpy(last_ip, ip);
+                warned_missing = !ip[0];
+            }
         }
         /* Report display readiness to the host (the same idd_status the Windows
          * agent sends). The display is serveable once the user session is up --
@@ -601,6 +639,18 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
     rc = run_sync(cmd);
     agent_log("set_ip: %s/%s via %s → rc=%d", ip, prefix, gw, rc);
     send_reply(fd, tag, rc == 0 ? "ok" : "error:netplan_failed");
+}
+
+/* NAT persists across boots. Only replace the exact profile written by
+ * handle_set_ip, including older agents' unmarked files. Leave custom
+ * profiles and fresh DHCP installations alone. */
+static void handle_restore_dhcp(int fd, const char *tag)
+{
+    int rc = run_sync(
+#include "restore-dhcp.inc"
+    );
+    send_reply(fd, tag, rc == 0 ? "DHCP enabled" :
+               rc == 3 ? "no managed static NAT profile, unchanged" : "error:netplan_failed");
 }
 
 /* ---- SSH proxy: AF_VSOCK :7 ↔ localhost:22 ----
@@ -1071,6 +1121,7 @@ static void handle_client(int fd)
     char      line[LINE_BUF_MAX];
 
     g_client_fd = fd;
+    atomic_store(&report_external_ip, 0);
     agent_log("client connected (fd=%d)", fd);
 
     if (send_line(fd, "hello") < 0 ||
@@ -1129,6 +1180,10 @@ static void handle_client(int fd)
         }
         else if (strncmp(cmd, "set_ip:", 7) == 0) {
             handle_set_ip(fd, tag, cmd + 7);
+        }
+        else if (strcmp(cmd, "restore_dhcp") == 0) {
+            handle_restore_dhcp(fd, tag);
+            atomic_store(&report_external_ip, 1);
         }
         else if (strcmp(cmd, "ssh_enable") == 0) {
             handle_ssh_enable(fd, tag);

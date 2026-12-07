@@ -153,6 +153,13 @@ window.onHostMessage = function(msg) {
         case 'forceStopCheck': onForceStopCheck(msg); break;
         case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
         case 'adapters':      populateAdapters(msg); break;
+        case 'createWithNat':
+            if (!hostBridge.isWebView2) break;
+            if (!document.getElementById('create-vm-overlay').classList.contains('active')) openCreateModal();
+            document.getElementById('net-mode').value = '1';
+            onNetModeChange();
+            updateCreateButtons();
+            break;
         case 'templates':     populateTemplates(msg.templates); break;
         case 'alert':
             if (pendingConfirm && pendingConfirm.working) appendLog(msg.message);
@@ -338,7 +345,8 @@ function populateAdapters(msg) {
     });
     var defaultIndex = options[msg.defaultAdapter] ? msg.defaultAdapter : 0;
     (msg.externalSwitches || []).forEach(function(sw) {
-        options.push(new Option(sw.name, sw.netAdapter));
+        var label = hostBridge.isWebView2 ? sw.name + ' (external switch)' : sw.name;
+        options.push(new Option(label, sw.netAdapter));
     });
     sel.replaceChildren(...options);
     sel.selectedIndex = defaultIndex;
@@ -353,6 +361,10 @@ function setEditAdapter(target) {
     });
     sel.replaceChildren(...options);
     sel.value = target || '';
+    if (sel.selectedIndex < 0 && hostBridge.isWebView2) {
+        sel.add(new Option(target + ' (unavailable)', target));
+        sel.value = target;
+    }
     if (sel.selectedIndex < 0) sel.value = '';
 }
 
