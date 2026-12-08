@@ -10,6 +10,7 @@
 #include <aclapi.h>
 #include "../../tools/transport/asb_automation.h"
 #include "../../tools/transport/asb_files.h"
+#include "../../tools/transport/asb_transport.h"
 
 /* ---- HCS function pointer types ---- */
 
@@ -1163,7 +1164,10 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
        bind(AF_VSOCK, port=N) ends up registered as the corresponding
        <N>-FACB-... GUID on the host side. Same security descriptors
        for both. Ports 1–6 cover agent + frame + input + audio + the
-       two clipboard channels. */
+       two clipboard channels; 7 is SSH and 10 the gamepad passthrough
+       channel (both Windows guests only -- their agents are Windows exes,
+       so nothing would ever bind them in a Linux guest); 8 screenshot,
+       9 file transfer. */
 
     {
         wchar_t entry[256];
@@ -1171,9 +1175,10 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         unsigned port;
         service_table[0] = L'\0';
         BOOL windows_guest=_wcsicmp(config->os_type,L"Windows")==0;
-        unsigned last_port=ASB_CH_FILES;
-        for (port = 1; port <= last_port; port++) {
-            if (!windows_guest && port==7) continue;
+        unsigned first_port = ASB_CH_AGENT;
+        unsigned last_port=ASB_CH_GAMEPAD;
+        for (port = first_port; port <= last_port; port++) {
+            if (!windows_guest && (port == ASB_CH_SSH || port == ASB_CH_GAMEPAD)) continue;
             hcs_service_guid_str(config->os_type, port, guid_str, 64);
             swprintf_s(entry, 256,
                 L"%s\"%s\":{"

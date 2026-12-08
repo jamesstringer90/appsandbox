@@ -106,6 +106,7 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
 /* Ensure OpenSSH MSI is cached locally (downloads if needed).
    Returns TRUE if the MSI is available at the returned path. */
 BOOL ensure_ssh_msi_cached(wchar_t *msi_path_out, int max_chars);
+BOOL ensure_vigem_setup_cached(wchar_t *exe_path_out, int max_chars);
 
 /* Stage the Linux agent ELFs + kernel modules + DKMS sources + systemd
    units + modprobe.d/modules-load.d + wsl-mesa + wsl-deps under

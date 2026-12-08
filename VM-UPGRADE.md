@@ -48,7 +48,8 @@ For Windows:
 - Stop AppSandboxAgent and its helpers. Replace these resources/ files in
   %SystemRoot%\AppSandbox\: appsandbox-agent.exe, appsandbox-input.exe,
   appsandbox-displays.exe, appsandbox-clipboard.exe,
-  appsandbox-clipboard-reader.exe and appsandbox-audio.exe.
+  appsandbox-clipboard-reader.exe, appsandbox-audio.exe and
+  appsandbox-gamepad.exe.
 - Preserve the automatic LocalSystem service and verify its executable path.
 - Use the package's bundled drivers\devcon.exe with
   update <full-INF-path> <exact-hardware-ID> to update AppSandboxVDD.inf for
@@ -59,6 +60,13 @@ For Windows:
   repeating it creates duplicate devices.
 - Leave GPU/vendor driver provisioning to the updated host and agent. Preserve
   unrelated drivers and working networking.
+- For Xbox controller passthrough the guest needs the ViGEmBus virtual gamepad
+  driver. If it is not already installed, download
+  ViGEmBus_1.22.0_x64_x86_arm64.exe from
+  https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0 and install it
+  silently: "/s /v\"/qn REBOOT=ReallySuppress\"". Skip this on macOS-hosted
+  VMs (gamepad passthrough is Windows-host only); appsandbox-gamepad.exe then
+  simply stays idle.
 
 For macOS:
 

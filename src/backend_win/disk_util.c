@@ -33,6 +33,14 @@
 #  define SSH_MSI_NAME_A   "OpenSSH-Win64-v10.0.0.0.msi"
 #endif
 
+/* ViGEmBus setup — the virtual gamepad driver installed inside the guest so
+ * host Xbox controllers can appear as virtual Xbox 360 pads (see
+ * tools/agent/appsandbox-gamepad.c). Multi-arch self-contained installer;
+ * downloaded once and cached next to the exe, same pattern as the OpenSSH
+ * MSI above. Not redistributed in-repo (see THIRD-PARTY-NOTICES.md). */
+#define VIGEM_SETUP_URL   L"https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"
+#define VIGEM_SETUP_NAME  L"ViGEmBus_1.22.0_x64_x86_arm64.exe"
+
 static const GUID VHDX_VENDOR_MS = {
     0xec984aec, 0xa0f9, 0x47e9,
     { 0x90, 0x1f, 0x71, 0x41, 0x5a, 0x66, 0x34, 0x5b }
@@ -974,6 +982,32 @@ BOOL ensure_ssh_msi_cached(wchar_t *msi_path_out, int max_chars)
     return FALSE;
 }
 
+/* ---- ViGEmBus setup download / cache (guest virtual gamepad driver) ---- */
+
+BOOL ensure_vigem_setup_cached(wchar_t *exe_path_out, int max_chars)
+{
+    wchar_t exe_dir[MAX_PATH], *slash;
+
+    GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+    slash = wcsrchr(exe_dir, L'\\');
+    if (slash) *slash = L'\0';
+
+    swprintf_s(exe_path_out, max_chars, L"%s\\%s", exe_dir, VIGEM_SETUP_NAME);
+
+    /* Already cached? */
+    if (GetFileAttributesW(exe_path_out) != INVALID_FILE_ATTRIBUTES)
+        return TRUE;
+
+    ui_log(L"Downloading ViGEmBus setup (guest virtual gamepad driver)...");
+    if (URLDownloadToFileW(NULL, VIGEM_SETUP_URL, exe_path_out, 0, NULL) == S_OK) {
+        ui_log(L"ViGEmBus setup downloaded.");
+        return TRUE;
+    }
+
+    ui_log(L"Failed to download ViGEmBus setup; controller passthrough will be unavailable until it is installed manually in the guest.");
+    return FALSE;
+}
+
 HRESULT iso_create_resources(const wchar_t *iso_path,
                               const wchar_t *vm_name,
                               const wchar_t *admin_user,
@@ -1199,6 +1233,26 @@ static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir
                 ui_log(L"Warning: appsandbox-audio.exe not found at %s", audio_src);
             }
         }
+
+        /* appsandbox-gamepad.exe — same directory as agent */
+        {
+            wchar_t gp_src[MAX_PATH], gp_dst[MAX_PATH];
+            wcscpy_s(gp_src, MAX_PATH, input_src);
+            {
+                wchar_t *s = wcsrchr(gp_src, L'\\');
+                if (s) *(s + 1) = L'\0';
+            }
+            wcscat_s(gp_src, MAX_PATH, L"appsandbox-gamepad.exe");
+            swprintf_s(gp_dst, MAX_PATH, L"%s\\appsandbox-gamepad.exe", staging);
+            if (GetFileAttributesW(gp_src) != INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileW(gp_src, gp_dst, FALSE))
+                    ui_log(L"Warning: failed to copy appsandbox-gamepad.exe (error %lu)", GetLastError());
+                else
+                    ui_log(L"Staged appsandbox-gamepad.exe for ISO.");
+            } else {
+                ui_log(L"Warning: appsandbox-gamepad.exe not found at %s", gp_src);
+            }
+        }
     } else {
         ui_log(L"Warning: appsandbox-agent.exe not found");
     }
@@ -1313,6 +1367,20 @@ static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir
                 ui_log(L"Warning: failed to copy SSH MSI (error %lu)", GetLastError());
             else
                 ui_log(L"Staged %s for ISO.", SSH_MSI_NAME);
+        }
+    }
+
+    /* ViGEmBus setup — always stage (guest virtual gamepad driver). Best
+       effort: if the download fails, provisioning skips it and the guest
+       gamepad agent stays idle until ViGEmBus is installed manually. */
+    {
+        wchar_t vigem_path[MAX_PATH];
+        if (ensure_vigem_setup_cached(vigem_path, MAX_PATH)) {
+            swprintf_s(file_path, MAX_PATH, L"%s\\%s", staging, VIGEM_SETUP_NAME);
+            if (!CopyFileW(vigem_path, file_path, FALSE))
+                ui_log(L"Warning: failed to copy ViGEmBus setup (error %lu)", GetLastError());
+            else
+                ui_log(L"Staged %s for ISO.", VIGEM_SETUP_NAME);
         }
     }
 
@@ -1599,7 +1667,7 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
 
     /* 2. Agent + input helper executables */
     {
-        const wchar_t *bins[] = { L"appsandbox-agent.exe", L"appsandbox-input.exe", L"appsandbox-displays.exe", L"appsandbox-clipboard.exe", L"appsandbox-clipboard-reader.exe", L"appsandbox-audio.exe" };
+        const wchar_t *bins[] = { L"appsandbox-agent.exe", L"appsandbox-input.exe", L"appsandbox-displays.exe", L"appsandbox-clipboard.exe", L"appsandbox-clipboard-reader.exe", L"appsandbox-audio.exe", L"appsandbox-gamepad.exe" };
         int bi;
         for (bi = 0; bi < (int)(sizeof(bins) / sizeof(bins[0])); bi++) {
             BOOL found = FALSE;
@@ -1792,6 +1860,16 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
         wchar_t msi_path[MAX_PATH];
         if (ensure_ssh_msi_cached(msi_path, MAX_PATH)) {
             fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", msi_path, SSH_MSI_NAME);
+            count++;
+        }
+    }
+
+    /* 3b-i. ViGEmBus setup (guest virtual gamepad driver) — always, best
+       effort; existence-gated on the host-side download cache. */
+    {
+        wchar_t vigem_path[MAX_PATH];
+        if (ensure_vigem_setup_cached(vigem_path, MAX_PATH)) {
+            fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", vigem_path, VIGEM_SETUP_NAME);
             count++;
         }
     }

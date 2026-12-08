@@ -29,6 +29,16 @@ extern "C" {
 #define ASB_CH_CLIPBOARD        5
 #define ASB_CH_CLIPBOARD_READER 6
 #define ASB_CH_SSH              7
+/* Channels 8 (screenshot) and 9 (files) are defined in asb_automation.h /
+ * asb_files.h. Channel 10 is the gamepad passthrough: the host polls XInput
+ * and streams GamepadPacket state (src/core/protocol.h); the guest agent
+ * applies it to a ViGEmBus virtual Xbox 360 controller. The socket is
+ * bidirectional: the guest agent sends GAMEPAD_RUMBLE packets back when a
+ * game in the VM rumbles the virtual pad, and the host applies them to the
+ * physical controller with XInputSetState.
+ * PC (AF_HYPERV) only -- the ivshmem (macOS host) layout has no gamepad
+ * region, so asb_listen() returns NULL there and the guest agent retries. */
+#define ASB_CH_GAMEPAD          10
 #define ASB_CH_9P               50001
 
 /* ================================================================================
