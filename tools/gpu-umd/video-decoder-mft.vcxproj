@@ -28,7 +28,6 @@
     <OutDir Condition="'$(Platform)'=='ARM64'">$(IntDir)</OutDir>
     <OutDir Condition="'$(Platform)'=='ARM64EC'">$(AsbRepoRoot)bin\$(Configuration)-ARM64\resources\gpu\</OutDir>
     <TargetName>asb_video_decoder</TargetName>
-    <AsbWdkIncludeRoot Condition="'$(AsbWdkIncludeRoot)'==''">$(WindowsSdkDir)Include\10.0.28000.0</AsbWdkIncludeRoot>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -64,8 +63,4 @@
     <ClInclude Include="..\transport\video-protocol.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Target Name="ValidateGpuBuildInputs" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(AsbWdkIncludeRoot)\um\d3d12umddi.h')"
-           Text="The App Sandbox Metal GPU UMD needs Windows D3D12 DDI 0118 headers. Install WDK 10.0.28000.0 or set AsbWdkIncludeRoot to its include directory." />
-  </Target>
 </Project>

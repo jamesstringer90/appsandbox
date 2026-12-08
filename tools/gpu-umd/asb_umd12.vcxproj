@@ -28,8 +28,6 @@
     <OutDir Condition="'$(Platform)'=='ARM64'">$(IntDir)</OutDir>
     <OutDir Condition="'$(Platform)'=='ARM64EC'">$(AsbRepoRoot)bin\$(Configuration)-ARM64\resources\gpu\</OutDir>
     <TargetName>asb_umd12</TargetName>
-    <AsbWdkIncludeRoot Condition="'$(AsbWdkIncludeRoot)'==''">$(WindowsSdkDir)Include\10.0.28000.0</AsbWdkIncludeRoot>
-    <AsbDxcBinRoot Condition="'$(AsbDxcBinRoot)'==''">$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)</AsbDxcBinRoot>
     <AsbDxcArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)'=='ARM64'">arm64</AsbDxcArchitecture>
     <AsbDxcArchitecture Condition="'$(AsbDxcArchitecture)'==''">x64</AsbDxcArchitecture>
   </PropertyGroup>
@@ -96,10 +94,6 @@
     <ClInclude Include="format-ddi-policy.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Target Name="ValidateGpuBuildInputs" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(AsbWdkIncludeRoot)\um\d3d12umddi.h')"
-           Text="The App Sandbox Metal GPU UMD needs Windows D3D12 DDI 0118 headers. Install WDK 10.0.28000.0 or set AsbWdkIncludeRoot to its include directory." />
-  </Target>
   <Target Name="CompileGDeflateShader" BeforeTargets="ClCompile"
           Inputs="$(MSBuildThisFileFullPath);$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl;$(AsbRepoRoot)vendor\microsoft-gdeflate\tilestream.hlsl;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe"
           Outputs="$(IntDir)gdeflate-shader.h">
