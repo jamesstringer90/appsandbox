@@ -626,6 +626,62 @@ static BOOL nvidia_ngx_junction(const wchar_t *sys, const wchar_t *package)
     return result;
 }
 
+static BOOL nvidia_ngx_registry_value(const wchar_t *subkey, const wchar_t *name,
+                                      DWORD type, const void *data, DWORD size)
+{
+    HKEY key;
+    BOOL done;
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, NULL, 0, KEY_SET_VALUE,
+                        NULL, &key, NULL) != ERROR_SUCCESS)
+        return FALSE;
+    done = RegSetValueExW(key, name, 0, type, (const BYTE *)data, size) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return done;
+}
+
+/* The junction above makes the host-style DriverStore path resolve in the guest,
+   but NGX consumers (NVIDIA's own loader) locate _nvngx.dll through the NGXCore
+   registry keys. The NVIDIA installer writes those keys on the host and they
+   never reach the guest's fresh registry, so mirror the host layout here:
+   point every key the loaders read at the junction path. */
+static BOOL nvidia_ngx_registry(const wchar_t *sys, const wchar_t *folder)
+{
+    wchar_t host_prefix[MAX_PATH], driver_prefix[MAX_PATH], link[MAX_PATH];
+    const wchar_t *leaf;
+    DWORD installed = 1, path_size;
+
+    if (swprintf_s(host_prefix, MAX_PATH, L"%s\\HostDriverStore\\FileRepository\\", sys) < 0 ||
+        swprintf_s(driver_prefix, MAX_PATH, L"%s\\DriverStore\\FileRepository\\", sys) < 0)
+        return FALSE;
+    if (!_wcsnicmp(folder, host_prefix, wcslen(host_prefix)))
+        leaf = folder + wcslen(host_prefix);
+    else if (!_wcsnicmp(folder, driver_prefix, wcslen(driver_prefix)))
+        leaf = folder + wcslen(driver_prefix);
+    else return FALSE;
+    if (!leaf[0] || swprintf_s(link, MAX_PATH, L"%s%s", driver_prefix, leaf) < 0)
+        return FALSE;
+    path_size = (DWORD)((wcslen(link) + 1) * sizeof(wchar_t));
+    if (!nvidia_ngx_registry_value(L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+                                   L"FullPath", REG_SZ, link, path_size) ||
+        !nvidia_ngx_registry_value(L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+                                   L"Installed", REG_DWORD, &installed, sizeof(installed)) ||
+        !nvidia_ngx_registry_value(L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore",
+                                   L"NGXPath", REG_SZ, link, path_size) ||
+        !nvidia_ngx_registry_value(L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore",
+                                   L"NGXPath", REG_SZ, link, path_size))
+        return FALSE;
+    /* 32-bit NGX consumers are redirected to the WOW6432Node view, which a
+       fresh guest registry lacks as well; mirror the SOFTWARE values there so
+       they resolve the junction path too. The SYSTEM hive keys above are
+       shared between both views and need no mirror. */
+    if (!nvidia_ngx_registry_value(L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\NGXCore",
+                                   L"FullPath", REG_SZ, link, path_size))
+        return FALSE;
+    return nvidia_ngx_registry_value(L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\NGXCore",
+                                     L"Installed", REG_DWORD, &installed, sizeof(installed));
+}
+
 static BOOL provision_nvapi(const wchar_t *native_dir, const wchar_t *sys,
                             wchar_t sources[32][MAX_PATH], UINT count)
 {
@@ -1077,7 +1133,7 @@ BOOL nvidia_runtime_provision(const wchar_t *native_dir)
 #if defined(_M_X64)
     wchar_t sys[MAX_PATH], payload[MAX_PATH], packages[32][MAX_PATH];
     UINT count, i, length;
-    BOOL result = TRUE;
+    BOOL result = TRUE, ngx_registered = FALSE;
 
     length = GetSystemDirectoryW(sys, MAX_PATH);
     if (!length || length >= MAX_PATH) return FALSE;
@@ -1096,7 +1152,14 @@ BOOL nvidia_runtime_provision(const wchar_t *native_dir)
         wchar_t *slash = wcsrchr(packages[i], L'\\');
         if (!slash) return FALSE;
         *slash = 0;
-        if (!nvidia_ngx_junction(sys, packages[i])) result = FALSE;
+        if (!nvidia_ngx_junction(sys, packages[i])) {
+            result = FALSE;
+        } else if (!ngx_registered) {
+            /* Point the NGXCore registry keys (read by NVIDIA's loader) at
+               the junction path so _nvngx.dll is discoverable. */
+            ngx_registered = nvidia_ngx_registry(sys, packages[i]);
+            if (!ngx_registered) result = FALSE;
+        }
     }
     return result;
 #else
