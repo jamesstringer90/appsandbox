@@ -797,6 +797,10 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"TestMode=1\n");
         if (VM_AT(i).admin_user[0])
             fwprintf(f, L"AdminUser=%s\n", VM_AT(i).admin_user);
+        for (int j = 0; j < ASB_USB_SLOTS; ++j) {
+            PhysicalSelection *s = &VM_AT(i).physical[j];
+            if (s->automatic && physical_valid_id(s->id)) fwprintf(f, L"UsbDisk=%s rw %s\n", s->id, s->label);
+        }
         if (VM_AT(i).ssh_enabled)
             fwprintf(f, L"SshEnabled=1\n");
         if (VM_AT(i).ssh_port)
@@ -987,7 +991,20 @@ static void load_vm_list(void)
             vm->test_mode = (_wtoi(line + 9) != 0);
         else if (wcsncmp(line, L"AdminUser=", 10) == 0)
             wcscpy_s(vm->admin_user, 128, line + 10);
-        else if (wcsncmp(line, L"SshEnabled=", 11) == 0)
+        else if (!wcsncmp(line, L"UsbDisk=", 8) && len > 76 && line[72] == L' ' &&
+                 !wcsncmp(line + 73, L"rw ", 3)) {
+            line[72] = 0;
+            if (!physical_valid_id(line + 8)) continue;
+            for (int j = 0; j < ASB_USB_SLOTS; ++j) {
+                PhysicalSelection *s = &vm->physical[j];
+                if (!wcscmp(s->id, line + 8)) break;
+                if (*s->id) continue;
+                wcscpy_s(s->id, 65, line + 8);
+                wcsncpy_s(s->label, 160, line + 76, _TRUNCATE);
+                s->automatic = TRUE;
+                break;
+            }
+        } else if (wcsncmp(line, L"SshEnabled=", 11) == 0)
             vm->ssh_enabled = (_wtoi(line + 11) != 0);
         else if (wcsncmp(line, L"SshPort=", 8) == 0)
             vm->ssh_port = (DWORD)_wtoi(line + 8);
@@ -1437,6 +1454,115 @@ typedef struct {
     GUID       endpoint_id;
 } StartVmArgs;
 
+typedef struct {
+    wchar_t name[256];
+    GUID runtime;
+    PhysicalSelection disk;
+} PhysicalJob;
+
+static DWORD WINAPI attach_physical_thread(void *arg)
+{
+    PhysicalJob *job = arg;
+    HRESULT hr = physical_launch(job->name, &job->runtime, &job->disk);
+    if (FAILED(hr)) {
+        const wchar_t *reason =
+            L"Check that Windows can take the disk offline and that HCS supports this device.";
+        if (hr == HRESULT_FROM_WIN32(ERROR_BUSY))
+            reason = L"Close open files and check whether another VM owns the disk.";
+        if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+            reason = L"Reconnect the selected disk and check that the VM is running.";
+        if (hr == HRESULT_FROM_WIN32(ERROR_NOT_READY)) reason = L"The disk is already offline.";
+        if (hr == HRESULT_FROM_WIN32(ERROR_DUP_NAME)) reason = L"Multiple disks have the same identity.";
+        wchar_t message[768];
+        swprintf_s(message, ARRAYSIZE(message),
+                   L"Could not attach %s to %s (0x%08X). %s The VM can run without this disk.",
+                   job->disk.label, job->name, hr, reason);
+        asb_log(L"%s", message);
+        asb_alert(message);
+    } else {
+        asb_log(L"Attached %s to %s. Disconnect it from the USB dialog or shut down the VM to return it to "
+                L"Windows.",
+                job->disk.label, job->name);
+    }
+    free(job);
+    asb_events_changed();
+    return 0;
+}
+
+static HRESULT queue_physical(VmInstance *vm, const PhysicalSelection *s)
+{
+    PhysicalJob *job = calloc(1, sizeof(*job));
+    if (!job) return E_OUTOFMEMORY;
+    wcscpy_s(job->name, ARRAYSIZE(job->name), vm->name);
+    job->runtime = vm->runtime_id;
+    job->disk = *s;
+    HANDLE thread = CreateThread(NULL, 0, attach_physical_thread, job, 0, NULL);
+    if (!thread) {
+        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        free(job);
+        return hr;
+    }
+    CloseHandle(thread);
+    return S_OK;
+}
+
+static void attach_selected_disks(VmInstance *vm)
+{
+    if (!vm->install_complete || vm->is_template) return;
+    for (int i = 0; i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection *s = &vm->physical[i];
+        if (!*s->id) continue;
+        if (FAILED(queue_physical(vm, s)))
+            asb_alert(L"Could not start the USB disk worker.");
+        else if (!s->automatic)
+            ZeroMemory(s, sizeof(*s));
+    }
+}
+
+HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL automatic, BOOL running)
+{
+    VmInstance *vm = asb_find_vm_by_id(vm_id);
+    if (!vm || !vm->install_complete || !physical_valid_id(id) || vm->is_template || vm->starting ||
+        vm->building_vhdx || vm->shutdown_requested || !!vm->running != !!running)
+        return E_INVALIDARG;
+    PhysicalSelection *slot = NULL, next = {0};
+    for (int i = 0; i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection *s = &vm->physical[i];
+        if (!wcscmp(s->id, id)) {
+            slot = s;
+            break;
+        }
+        if (!slot && !*s->id) slot = s;
+    }
+    if (!slot) return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
+    if (!remove) {
+        PhysicalDisk disks[ASB_USB_LIMIT];
+        int count, matches = 0;
+        HRESULT hr = physical_list(disks, ASB_USB_LIMIT, &count);
+        if (FAILED(hr)) return hr;
+        for (int i = 0; i < count; ++i) {
+            if (wcscmp(disks[i].selection.id, id)) continue;
+            if (disks[i].offline || disks[i].busy || disks[i].protected_media)
+                return HRESULT_FROM_WIN32(ERROR_BUSY);
+            next = disks[i].selection;
+            ++matches;
+        }
+        if (matches != 1) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        next.automatic = automatic;
+    }
+    PhysicalSelection old = *slot;
+    if (remove || automatic || !running)
+        *slot = next;
+    else
+        ZeroMemory(slot, sizeof(*slot));
+    if ((old.automatic || slot->automatic) && !save_vm_list()) {
+        *slot = old;
+        return E_FAIL;
+    }
+    if (running && !remove) return queue_physical(vm, &next);
+    return S_OK;
+}
+
 static DWORD WINAPI start_vm_thread(LPVOID param)
 {
     StartVmArgs *args = (StartVmArgs *)param;
@@ -1486,6 +1612,7 @@ static DWORD WINAPI start_vm_thread(LPVOID param)
             asb_alert(L"The host doesn't have enough resources to start this VM.");
     } else {
         asb_log(L"VM \"%s\" started.", vm->name);
+        attach_selected_disks(vm);
         /* Agent + IDD probe run for any OS: hcs_service_guid() resolves
            per-OS to the correct HV-socket service GUID, and the in-VM
            agent listens on AF_HYPERV (Windows) or AF_VSOCK (Linux). */
@@ -4109,6 +4236,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
             return hr;
         }
         asb_log(L"VM \"%s\" started.", inst->name);
+        attach_selected_disks(inst);
         vm_agent_start(inst);
         idd_probe_start(inst);
         hcs_start_monitor(inst);

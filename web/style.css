@@ -557,3 +557,12 @@ th.icon-col, td.icon-col {
     color: #888;
     text-align: center;
 }
+
+
+.icon-btn.usb { font-size: 11px; font-weight: 600; width: auto; }
+#usb-overlay p { line-height: 1.5; margin: 8px 0; }
+#usb-list section { margin: 12px 0; padding: 14px; border: 1px solid #555; border-radius: 6px; }
+#usb-list strong { display: block; overflow-wrap: anywhere; }
+#usb-list label { display: block; margin: 10px 0; }
+#usb-list button { margin-right: 8px; }
+#usb-status { color: var(--text-dim); }

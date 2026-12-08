@@ -19,6 +19,7 @@ Windows features:
 - HDR (Windows and Ubuntu 26.04 Guests)
 - SSH via Hyper-V socket proxy (no network required)
 - File Transfer
+- [Attach USB storage to a VM](#usb-storage-on-windows)
 - Snapshots
 - Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
 - Host to client hot-key support
@@ -114,6 +115,29 @@ When your VM is running and open, right clicking its title bar will show several
 [Windows] Need a high performance remote desktop to remotely access your VM? [Phaze](https://phaze.app) works well  
 
 [Windows] You can check if the GPU-PV driver setup is working by running gpu-test.exe inside your App Sandbox Windows VM, gpu-test.exe will show a box with 6 rotating cubes, each using a different rendering engine (D3D9, D3D10, D3D11, D3D12, OpenGL and Vulkan).  If one or more fail, they will not correctly show a rotating cube for that rendering API.  [gpu-test.zip](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.2/gpu-test.zip). Note: The rendering API succeeding means that the GPU-PV worked, but sometimes games or apps are coded in such a way that they will not detect the GPU-PV system correctly and still show an error.
+
+## USB storage on Windows
+
+After installing the guest, select **USB** in its row. Close any files on the
+host, select the disk and confirm **Allow writes**. Attach it while the VM is
+running, queue it for the next start in this app session, or opt in to automatic
+attachment at every start. No additional driver or Windows feature is required.
+
+The guest gets exclusive write access to the **whole physical disk**, including
+hidden partitions. It appears as a SCSI disk and may have a different drive
+letter. Only use trusted guests. VM snapshots cannot undo changes to this disk.
+
+To return the disk, shut down the guest. To keep the VM running, first take the
+disk offline in Windows Disk Management or unmount all its volumes in Linux.
+Then select **USB → Disconnect**. Wait until the disk is back on the host before
+unplugging it. **Remove assignment** only cancels future attachments.
+
+Up to four USB storage disks can be attached per VM. Windows must support
+taking the device offline. Boot, system, clustered and write-protected disks
+are excluded from attachment. Other USB devices such as cameras are unsupported.
+If attachment fails, check the log and close any open files. If the disk helper
+was forcibly terminated, stop the VM before reconnecting the disk or restarting
+the host.
 
 ## How to support the project
 
