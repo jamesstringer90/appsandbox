@@ -103,6 +103,27 @@ corresponding source files.
   text and a `source.json` provenance record; the license text is staged alongside
   the driver in the guest.
 
+## vendor/vigem-client/ — ViGEmClient virtual gamepad client library
+
+- **License:** MIT License. A verbatim copy ships with the submodule at
+  [`vendor/vigem-client/vigem-client/LICENSE`](vendor/vigem-client/vigem-client/LICENSE).
+- **Copyright:** Copyright (c) 2017-2023 Nefarius Software Solutions e.U. and
+  Contributors.
+- **Source:** [nefarius/ViGEmClient](https://github.com/nefarius/ViGEmClient)
+  (pinned to commit `b66d02d5`, `v1.21.222.0-38`; archived upstream). Included
+  as a git submodule at `vendor/vigem-client/vigem-client` and compiled as a static
+  library into the guest's `appsandbox-gamepad.exe`; it talks to the ViGEmBus
+  kernel driver over DeviceIoControl. Provenance and build notes:
+  [`vendor/vigem-client/VENDOR-NOTE.md`](vendor/vigem-client/VENDOR-NOTE.md).
+- The **ViGEmBus kernel driver itself is not bundled**: guest provisioning
+  downloads the production-signed multi-arch installer
+  ([nefarius/ViGEmBus v1.22.0](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0),
+  BSD-3-Clause) from its releases page at provision time, the same way the
+  OpenSSH MSI is fetched (`ensure_vigem_setup_cached` in
+  `src/backend_win/disk_util.c`). ViGEmBus has reached end of life; it is used
+  because it is free and its Xbox 360 emulation is what XInput-based games
+  expect — the same backend Sunshine uses for its ViGEmBus gamepad mode.
+
 ---
 
 ## AppSandbox's own Linux kernel module (not third-party)

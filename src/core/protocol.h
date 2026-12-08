@@ -98,4 +98,51 @@ typedef struct {
 } DisplayGpuPacket;
 #pragma pack(pop)
 
+/* ---- Gamepad passthrough (ASB_CH_GAMEPAD, service port 10) ----
+ * The host polls physical XInput controllers and streams their state to the
+ * guest; the guest agent (appsandbox-gamepad.exe) applies it to a virtual
+ * Xbox 360 controller (ViGEmBus) so games in the VM see a real gamepad.
+ * HCS has no USB passthrough (same layer as WSL2/Windows Sandbox), so this
+ * is a paravirtual channel, not device forwarding.
+ * After the GRDY greeting both sides exchange fixed 36-byte GamepadPackets.
+ * STATE carries the full state of one controller; UNPLUG tells the guest to
+ * drop the virtual device for that slot. buttons uses the XUSB_GAMEPAD_*
+ * flags (numerically identical to XInput's wButtons); triggers are 0-255;
+ * sticks are signed 16-bit. seq is a per-slot monotonic counter used only
+ * for diagnostics.
+ * RUMBLE travels guest->host over the same socket: when a game in the VM
+ * rumbles the virtual pad (XInputSetState), ViGEmBus notifies the guest
+ * agent, which forwards the motor values back; the host applies them to the
+ * physical controller with XInputSetState. For RUMBLE packets the buttons
+ * field is reinterpreted as the left motor in the low 16 bits and the right
+ * motor in the high 16 bits (0-65535, XInput's native range). The struct
+ * size is deliberately fixed at 36 bytes so old and new peers stay
+ * wire-compatible: older guests ignore unknown packet types, and older
+ * hosts never send RUMBLE.
+ */
+#define GAMEPAD_MAGIC        0x58504741u /* AGPX, little-endian */
+#define GAMEPAD_READY_MAGIC  0x59445247u /* GRDY */
+#define GAMEPAD_VERSION      1
+#define GAMEPAD_SLOTS        4
+#define GAMEPAD_STATE        1
+#define GAMEPAD_UNPLUG       2
+#define GAMEPAD_RUMBLE       3
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;          /* GAMEPAD_MAGIC */
+    uint32_t type;           /* GAMEPAD_STATE | GAMEPAD_UNPLUG | GAMEPAD_RUMBLE */
+    uint32_t slot;           /* XInput user index, 0..GAMEPAD_SLOTS-1 */
+    uint32_t buttons;        /* XUSB_GAMEPAD_* flags (STATE); packed L/R motors 0-65535 (RUMBLE) */
+    uint16_t trigger_left;   /* 0-255 */
+    uint16_t trigger_right;  /* 0-255 */
+    int16_t  thumb_lx;       /* -32768..32767 */
+    int16_t  thumb_ly;
+    int16_t  thumb_rx;
+    int16_t  thumb_ry;
+    uint32_t seq;            /* per-slot monotonic counter (diagnostics) */
+    uint32_t version;        /* GAMEPAD_VERSION */
+} GamepadPacket;             /* 36 bytes */
+#pragma pack(pop)
+
 #endif

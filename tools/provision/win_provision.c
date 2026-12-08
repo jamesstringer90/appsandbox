@@ -370,6 +370,8 @@ int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media) {
             "    if exist \"%~dp0appsandbox-clipboard.exe\" copy /Y \"%~dp0appsandbox-clipboard.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
             "    if exist \"%~dp0appsandbox-clipboard-reader.exe\" copy /Y \"%~dp0appsandbox-clipboard-reader.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
             "    if exist \"%~dp0appsandbox-audio.exe\" copy /Y \"%~dp0appsandbox-audio.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
+            "    if exist \"%~dp0appsandbox-gamepad.exe\" copy /Y \"%~dp0appsandbox-gamepad.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
+            "    if exist \"%~dp0ViGEmBus_1.22.0_x64_x86_arm64.exe\" copy /Y \"%~dp0ViGEmBus_1.22.0_x64_x86_arm64.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
             "    \"%SystemRoot%\\AppSandbox\\appsandbox-agent.exe\" --install >> \"%LOG%\" 2>&1\r\n"
             ")\r\n", f);
     } else {
@@ -378,6 +380,21 @@ int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media) {
             "\"%SystemRoot%\\AppSandbox\\appsandbox-agent.exe\" --install >> \"%LOG%\" 2>&1\r\n",
             f);
     }
+    /* ViGEmBus (virtual gamepad driver for Xbox controller passthrough).
+       Best effort: existence-gated, logged, never fails setup. The ViGEmBus
+       setup is an Advanced Installer bootstrapper: /s is its silent switch,
+       with a quiet MSI pass-through (REBOOT suppressed) for good measure. */
+    fputs(
+        "REM ---- ViGEmBus (virtual gamepad driver) ----\r\n"
+        "if exist \"%~dp0ViGEmBus_1.22.0_x64_x86_arm64.exe\" set \"VIGEM_EXE=%~dp0ViGEmBus_1.22.0_x64_x86_arm64.exe\"\r\n"
+        "if not defined VIGEM_EXE if exist \"%SystemRoot%\\AppSandbox\\ViGEmBus_1.22.0_x64_x86_arm64.exe\" set \"VIGEM_EXE=%SystemRoot%\\AppSandbox\\ViGEmBus_1.22.0_x64_x86_arm64.exe\"\r\n"
+        "if defined VIGEM_EXE (\r\n"
+        "    echo [VIGEM] Installing ViGEmBus (virtual gamepad)... >> \"%LOG%\"\r\n"
+        "    \"%VIGEM_EXE%\" /s /v\"/qn REBOOT=ReallySuppress\" >> \"%LOG%\" 2>&1\r\n"
+        "    echo [VIGEM] installer exit code: %errorlevel% >> \"%LOG%\"\r\n"
+        ")\r\n"
+        "\r\n",
+        f);
     if (nat_network && asb_provision_nat_setup(f) != 0) return -1;
     fputs(
         "echo === setup.cmd finished === >> \"%LOG%\"\r\n",
@@ -478,6 +495,16 @@ int asb_provision_setupcomplete(FILE *f, const char *ssh_msi_name, int from_medi
 
     fputs(
         ":done\r\n"
+        "REM ---- ViGEmBus (virtual gamepad driver) ----\r\n"
+        "REM Placed after the :done label so it also runs when the goto above\r\n"
+        "REM skipped the driver-install section (no VDD INF found on the media).\r\n"
+        "if exist \"%SystemRoot%\\AppSandbox\\ViGEmBus_1.22.0_x64_x86_arm64.exe\" set \"VIGEM_EXE=%SystemRoot%\\AppSandbox\\ViGEmBus_1.22.0_x64_x86_arm64.exe\"\r\n"
+        "if not defined VIGEM_EXE if defined ISODRV if exist \"%ISODRV%\\ViGEmBus_1.22.0_x64_x86_arm64.exe\" set \"VIGEM_EXE=%ISODRV%\\ViGEmBus_1.22.0_x64_x86_arm64.exe\"\r\n"
+        "if defined VIGEM_EXE (\r\n"
+        "    echo [VIGEM] Installing ViGEmBus (virtual gamepad)... >> \"%LOG%\"\r\n"
+        "    \"%VIGEM_EXE%\" /s /v\"/qn REBOOT=ReallySuppress\" >> \"%LOG%\" 2>&1\r\n"
+        "    echo [VIGEM] installer exit code: %errorlevel% >> \"%LOG%\"\r\n"
+        ")\r\n"
         "echo === SetupComplete.cmd finished === >> \"%LOG%\"\r\n",
         f);
     return 0;

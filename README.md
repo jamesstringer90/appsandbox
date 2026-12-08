@@ -13,6 +13,7 @@ Windows features:
 - Zero touch install
 - Copy and Paste
 - 2 Channel Audio
+- Xbox controller support — host gamepads appear inside Windows VMs as virtual Xbox 360 controllers (ViGEmBus)
 - GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12, 11, 10, 9 (Windows only), OpenGL, Vulkan, CUDA, OpenCL
 - When an NVIDIA GPU is shared, DLSS and CUDA is supported
 - GPU Hardware Video Decoder/Encoder support

@@ -24,6 +24,7 @@
 #include "snapshot.h"
 #include "vmms_cert.h"
 #include "vm_agent.h"
+#include "vm_gamepad.h"
 #include "vm_ssh_proxy.h"
 #include "prereq.h"
 #include "ui.h"
@@ -1191,6 +1192,7 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
             vm_ssh_proxy_stop(instance);
             vm_agent_stop(instance);
             idd_probe_stop(instance);
+            vm_gamepad_stop(instance);
             asb_log(L"VM \"%s\" exited (event=0x%08X).", instance->name, event);
 
             asb_vm_cleanup_network(instance);
@@ -1491,6 +1493,7 @@ static DWORD WINAPI start_vm_thread(LPVOID param)
            agent listens on AF_HYPERV (Windows) or AF_VSOCK (Linux). */
         vm_agent_start(vm);
         idd_probe_start(vm);
+        vm_gamepad_start(vm);
         hcs_start_monitor(vm);
     }
 
@@ -1890,6 +1893,7 @@ done:
                 } else {
                     vm_agent_start(inst);
                     idd_probe_start(inst);
+                    vm_gamepad_start(inst);
                     asb_log(L"VM \"%s\" created and started.", inst->name);
                 }
                 save_vm_list();
@@ -2998,6 +3002,7 @@ done:
                 hcs_start_monitor(inst);
                 vm_agent_start(inst);
                 idd_probe_start(inst);
+                vm_gamepad_start(inst);
                 asb_log(L"VM \"%s\" created and started.", inst->name);
                 save_vm_list();
             } else if (args->vhdx_created) {
@@ -3138,6 +3143,7 @@ ASB_API void asb_cleanup(void)
         vm_ssh_proxy_stop(&VM_AT(i));
         vm_agent_stop(&VM_AT(i));
         idd_probe_stop(&VM_AT(i));
+        vm_gamepad_stop(&VM_AT(i));
         if (VM_AT(i).running) {
             hcs_terminate_vm(&VM_AT(i));
             stopped_running_vm = TRUE;
@@ -3178,6 +3184,7 @@ ASB_API void asb_detach(void)
         vm_ssh_proxy_stop(&VM_AT(i));
         vm_agent_stop(&VM_AT(i));
         idd_probe_stop(&VM_AT(i));
+        vm_gamepad_stop(&VM_AT(i));
         hcs_unregister_vm_callback(&VM_AT(i));
         VM_AT(i).handle = NULL;  /* abandon handle - OS will close it */
     }
@@ -3981,6 +3988,7 @@ build_failed:
         hcs_start_monitor(inst);
         vm_agent_start(inst);
         idd_probe_start(inst);
+        vm_gamepad_start(inst);
         asb_log(L"VM \"%s\" %s.", cfg.name, is_template_create ? L"started (template)" : L"created and started");
     } else {
         asb_log(L"VM \"%s\" created but failed to start (0x%08X).", cfg.name, hr);
@@ -4111,6 +4119,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         asb_log(L"VM \"%s\" started.", inst->name);
         vm_agent_start(inst);
         idd_probe_start(inst);
+        vm_gamepad_start(inst);
         hcs_start_monitor(inst);
         notify_state(vm, TRUE, g_state_ud);
     }
@@ -4174,6 +4183,7 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
     vm_ssh_proxy_stop(inst);
     vm_agent_stop(inst);
     idd_probe_stop(inst);
+    vm_gamepad_stop(inst);
 
     asb_log(L"Force stopping VM \"%s\"...", inst->name);
     hr = hcs_terminate_vm(inst);
@@ -4236,6 +4246,7 @@ static HRESULT delete_instance(AsbVm vm,BOOL template_resource)
     vm_ssh_proxy_stop(inst);
     vm_agent_stop(inst);
     idd_probe_stop(inst);
+    vm_gamepad_stop(inst);
 
     if (inst->running)
         hcs_terminate_vm(inst);
@@ -4936,6 +4947,7 @@ ASB_API void asb_reconnect_running(void)
             hcs_start_monitor(&VM_AT(i));
             vm_agent_start(&VM_AT(i));
             idd_probe_start(&VM_AT(i));
+            vm_gamepad_start(&VM_AT(i));
         } else if (hcs_is_running_by_enum(VM_AT(i).name)) {
             /* HCS open failed (stale handle from dead process) but enumeration
                confirms the VM is running.  Mark it so queries return the right

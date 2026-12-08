@@ -976,6 +976,156 @@ static void stop_input_monitor(void)
     }
 }
 
+/* ---- Gamepad helper process (same pattern as input helper) ---- */
+
+static HANDLE g_gamepad_process = NULL;
+static SRWLOCK g_gamepad_process_lock = SRWLOCK_INIT;
+static DWORD  g_gamepad_session = 0xFFFFFFFF;  /* session the helper was spawned into */
+static volatile BOOL g_gamepad_monitor_running = FALSE;
+static HANDLE g_gamepad_monitor_thread = NULL;
+
+static void kill_gamepad_helper(void)
+{
+    if (g_gamepad_process) {
+        TerminateProcess(g_gamepad_process, 0);
+        WaitForSingleObject(g_gamepad_process, 3000);
+        CloseHandle(g_gamepad_process);
+        g_gamepad_process = NULL;
+        g_gamepad_session = 0xFFFFFFFF;
+    }
+}
+
+/* Spawn appsandbox-gamepad.exe as SYSTEM in the given session.
+   Duplicates our own token, sets the session ID, then CreateProcessAsUser.
+   The ViGEmBus virtual gamepads are system-wide kernel devices, so the
+   session does not functionally matter here; the pattern is kept for
+   parity with the other helpers (and respawn-on-session-change). */
+static BOOL spawn_gamepad_in_session(DWORD session_id)
+{
+    HANDLE cur_token = NULL, dup_token = NULL;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    wchar_t exe_path[MAX_PATH];
+    wchar_t *slash;
+
+    /* Build path to appsandbox-gamepad.exe (same directory as agent) */
+    GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    slash = wcsrchr(exe_path, L'\\');
+    if (slash) *(slash + 1) = L'\0';
+    wcscat_s(exe_path, MAX_PATH, L"appsandbox-gamepad.exe");
+
+    if (GetFileAttributesW(exe_path) == INVALID_FILE_ATTRIBUTES) {
+        agent_log("Gamepad helper: %ls not found.", exe_path);
+        return FALSE;
+    }
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &cur_token)) {
+        agent_log("Gamepad helper: OpenProcessToken failed (%lu).", GetLastError());
+        return FALSE;
+    }
+
+    if (!DuplicateTokenEx(cur_token, TOKEN_ALL_ACCESS, NULL,
+                           SecurityImpersonation, TokenPrimary, &dup_token)) {
+        agent_log("Gamepad helper: DuplicateTokenEx failed (%lu).", GetLastError());
+        CloseHandle(cur_token);
+        return FALSE;
+    }
+    CloseHandle(cur_token);
+
+    if (!SetTokenInformation(dup_token, TokenSessionId,
+                              &session_id, sizeof(session_id))) {
+        agent_log("Gamepad helper: SetTokenInformation(session=%lu) failed (%lu).",
+                   session_id, GetLastError());
+        CloseHandle(dup_token);
+        return FALSE;
+    }
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.lpDesktop = L"WinSta0\\Default";
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessAsUserW(dup_token, exe_path, NULL, NULL, NULL,
+                               FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        agent_log("Gamepad helper: CreateProcessAsUserW failed (%lu).", GetLastError());
+        CloseHandle(dup_token);
+        return FALSE;
+    }
+
+    agent_log("Gamepad helper: spawned PID %lu in session %lu.", pi.dwProcessId, session_id);
+    g_gamepad_process = pi.hProcess;
+    g_gamepad_session = session_id;
+    CloseHandle(pi.hThread);
+    CloseHandle(dup_token);
+    return TRUE;
+}
+
+/* Monitor thread: every 3 seconds, check if the console session changed
+   or if the helper process died.  Respawn as needed. */
+static DWORD WINAPI gamepad_monitor_thread(LPVOID param)
+{
+    (void)param;
+    agent_log("Gamepad monitor: started.");
+
+    while (g_gamepad_monitor_running) {
+        DWORD cur_session = WTSGetActiveConsoleSessionId();
+
+        if (cur_session != 0xFFFFFFFF) {
+            AcquireSRWLockExclusive(&g_gamepad_process_lock);
+            BOOL helper_alive = g_gamepad_process &&
+                WaitForSingleObject(g_gamepad_process, 0) != WAIT_OBJECT_0;
+
+            if (cur_session != g_gamepad_session) {
+                /* Console session changed — kill old helper and respawn */
+                if (helper_alive) {
+                    agent_log("Gamepad monitor: console session changed %lu -> %lu, respawning.",
+                               g_gamepad_session, cur_session);
+                    kill_gamepad_helper();
+                }
+                spawn_gamepad_in_session(cur_session);
+            } else if (!helper_alive) {
+                /* Same session but helper died — respawn */
+                if (g_gamepad_process) {
+                    CloseHandle(g_gamepad_process);
+                    g_gamepad_process = NULL;
+                }
+                agent_log("Gamepad monitor: helper died, respawning in session %lu.", cur_session);
+                spawn_gamepad_in_session(cur_session);
+            }
+            ReleaseSRWLockExclusive(&g_gamepad_process_lock);
+        }
+
+        /* Sleep 3 seconds, but check stop flag every 500ms */
+        {
+            int i;
+            for (i = 0; i < 6 && g_gamepad_monitor_running; i++)
+                Sleep(500);
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_gamepad_process_lock);
+    kill_gamepad_helper();
+    ReleaseSRWLockExclusive(&g_gamepad_process_lock);
+    agent_log("Gamepad monitor: stopped.");
+    return 0;
+}
+
+static void start_gamepad_monitor(void)
+{
+    g_gamepad_monitor_running = TRUE;
+    g_gamepad_monitor_thread = CreateThread(NULL, 0, gamepad_monitor_thread, NULL, 0, NULL);
+}
+
+static void stop_gamepad_monitor(void)
+{
+    g_gamepad_monitor_running = FALSE;
+    if (g_gamepad_monitor_thread) {
+        WaitForSingleObject(g_gamepad_monitor_thread, 5000);
+        CloseHandle(g_gamepad_monitor_thread);
+        g_gamepad_monitor_thread = NULL;
+    }
+}
+
 /* ---- Clipboard helper process (same pattern as input helper) ---- */
 
 /* Protects the clipboard helper/reader process globals below.  Both the SCM
@@ -2024,6 +2174,7 @@ static void handle_client(AsbConn *client)
             REPLY("ok");
             agent_log("Initiating shutdown... killing input helper first.");
             stop_input_monitor();
+            stop_gamepad_monitor();
             agent_log("Input monitor stopped, calling InitiateSystemShutdownExW...");
             if (!enable_privilege(SE_SHUTDOWN_NAME))
                 agent_log("Warning: could not enable SeShutdownPrivilege (%lu)", GetLastError());
@@ -2036,6 +2187,7 @@ static void handle_client(AsbConn *client)
             REPLY("ok");
             agent_log("Initiating restart...");
             stop_input_monitor();
+            stop_gamepad_monitor();
             if (!enable_privilege(SE_SHUTDOWN_NAME))
                 agent_log("Warning: could not enable SeShutdownPrivilege (%lu)", GetLastError());
             if (!InitiateSystemShutdownExW(NULL, L"AppSandbox restart", 0, TRUE, TRUE,
@@ -2714,6 +2866,9 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     /* Start input helper monitor (spawns/respawns in console session as SYSTEM) */
     start_input_monitor();
 
+    /* Start gamepad helper monitor (virtual Xbox controller applier) */
+    start_gamepad_monitor();
+
     /* Start clipboard helper monitor (SYSTEM, :0005) */
     start_clipboard_monitor();
 
@@ -2754,6 +2909,9 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     agent_log("Stopping input monitor...");
     stop_input_monitor();
     agent_log("Input monitor stopped.");
+    agent_log("Stopping gamepad monitor...");
+    stop_gamepad_monitor();
+    agent_log("Gamepad monitor stopped.");
     /* The control listener is owned by listener_thread (asb_close_listener); its accept loop
        polls g_stop_event every 1s and exits on its own. Nothing socket-level to close here. */
     if (thread) {

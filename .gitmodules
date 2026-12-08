@@ -1,0 +1,3 @@
+[submodule "vendor/vigem-client/vigem-client"]
+	path = vendor/vigem-client/vigem-client
+	url = https://github.com/nefarius/ViGEmClient.git
