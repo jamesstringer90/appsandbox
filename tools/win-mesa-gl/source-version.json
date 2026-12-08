@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/jamesstringer90/asb-mesa.git",
+  "revision": "a0826191678c62200915f421bc752305467b7c63",
+  "upstreamTag": "mesa-26.2.6",
+  "buildRevisions": {
+    "arm64": "a0826191678c62200915f421bc752305467b7c63",
+    "arm64-x64": "a0826191678c62200915f421bc752305467b7c63",
+    "x64": "a0826191678c62200915f421bc752305467b7c63"
+  },
+  "branch": "asb-metal-gpu-clean"
+}

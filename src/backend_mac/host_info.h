@@ -8,6 +8,10 @@
 
 #import <Foundation/Foundation.h>
 
+typedef struct {
+    uint32_t vendorId, deviceId, subVendorId, subSystemId, revisionId, busType;
+} HostGpuIdentity;
+
 @interface HostInfo : NSObject
 
 + (int)hostCores;
@@ -23,5 +27,9 @@
 
 /* Host GPU name (e.g. "Apple M3 Pro"). VM guests implicitly share this GPU. */
 + (NSString *)hostGpuName;
+
++ (BOOL)metalGpuIdentity:(HostGpuIdentity *)identity;
+
++ (int)metalWorkingSetMb;
 
 @end

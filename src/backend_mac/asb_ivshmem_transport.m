@@ -145,6 +145,7 @@ typedef struct {
         return nil;
     }
     _fd = fd;
+    _backingPath = [path copy];
     _bar = (uint8_t *)bar;
     _barSize = ASB_SHM_BAR_SIZE;
     _layoutRegionCount = layoutRegionCount;
@@ -169,6 +170,13 @@ typedef struct {
      * two-writer clobber and no hardware atomic is needed (atomics fault on the ivshmem BAR / QEMU+HVF). */
     pthread_mutex_lock(&_lock);
     if (_closed || !_bar || _layoutRegionCount == 0) { pthread_mutex_unlock(&_lock); return -1; }
+    if (!_closed) {
+        for (int i = 0; i < _pumpCount; ) {
+            AsbPump *q = _pumps[i];
+            if (q && q->done) { pthread_join(q->thread, NULL); free(q); _pumps[i] = _pumps[--_pumpCount]; _pumps[_pumpCount] = NULL; }
+            else i++;
+        }
+    }
     if (_pumpCount >= MAX_PUMPS) { pthread_mutex_unlock(&_lock); return -1; }
     const AsbShmRegionLayout *layout = [self regionForChannel:channel];
     if (!layout) { pthread_mutex_unlock(&_lock); return -1; }
@@ -235,7 +243,7 @@ typedef struct {
         if (ack == tok) break;
         if (waited >= timeoutMs) {
             pthread_mutex_lock(&_lock);
-            if (!_closed && _bar) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; }
+            if (!_closed && _bar && *htok == tok) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; }
             pthread_mutex_unlock(&_lock);
             return -1;
         }
@@ -244,7 +252,7 @@ typedef struct {
 
     /* Release the slot host-sole (host_token + guest_ack = 0 THEN state=FREE), BAR-guarded. */
     #define ASB_RELEASE_SLOT() do { pthread_mutex_lock(&_lock); \
-        if (!_closed && _bar) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; } \
+        if (!_closed && _bar && *htok == tok) { __sync_synchronize(); *htok = 0; *gack = 0; __sync_synchronize(); *state = ASB_SLOT_FREE; } \
         pthread_mutex_unlock(&_lock); } while (0)
 
     /* Publish ESTABLISHED (host-sole) + capture the guest's identity, under _lock. */
@@ -291,24 +299,16 @@ typedef struct {
     /* Register the pump AND start its thread under one _lock with a final _closed recheck. */
     extern void *asb_ivshmem_pump_main(void *);
     pthread_mutex_lock(&_lock);
-    /* Reap pumps that self-exited (channel retired / peer disconnected): join + free + compact, so
-     * _pumpCount counts only live pumps. Without this the array fills with dead entries and reconnects
-     * eventually hit MAX_PUMPS and fail. Skip while -close tears down (it joins every pump itself). */
-    if (!_closed) {
-        for (int i = 0; i < _pumpCount; ) {
-            AsbPump *q = _pumps[i];
-            if (q && q->done) { pthread_join(q->thread, NULL); free(q); _pumps[i] = _pumps[--_pumpCount]; _pumps[_pumpCount] = NULL; }
-            else i++;
-        }
-    }
     if (_closed || !_bar || _pumpCount >= MAX_PUMPS) {
         pthread_mutex_unlock(&_lock);
         close(sp[0]); close(sp[1]); free(p);
+        ASB_RELEASE_SLOT();
         return -1;
     }
     if (pthread_create(&p->thread, NULL, asb_ivshmem_pump_main, p) != 0) {
         pthread_mutex_unlock(&_lock);
         close(sp[0]); close(sp[1]); free(p);
+        ASB_RELEASE_SLOT();
         return -1;
     }
     _pumps[_pumpCount++] = p;

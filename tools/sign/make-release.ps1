@@ -230,6 +230,22 @@ function Test-OurEvSigned([string]$path, [string]$thumb) {
     return ($null -ne $sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint -eq $thumb)
 }
 
+function Get-PeMachine([string]$path) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($path))
+    try {
+        $stream = $reader.BaseStream
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { throw "Not a PE binary: $path" }
+        $stream.Position = 60
+        $offset = $reader.ReadUInt32()
+        if ($offset -gt $stream.Length - 6) { throw "Invalid PE header: $path" }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE signature: $path" }
+        return $reader.ReadUInt16()
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 # True if a driver folder holds a Microsoft-signed catalog AT the given version (both must match).
 function Test-DriverSigned([string]$dir, [string]$name, [string]$wantVer) {
     $cat = Join-Path $dir "$name.cat"
@@ -274,6 +290,49 @@ if (-not $ev) {
 Write-Host ("EV YubiKey present: {0} [{1}]" -f $ev.Subject, $ev.Thumbprint)
 $signtool = Find-SignTool
 
+$gpuDriverFiles = @('asb_umd12.dll', 'asb_video_decoder.dll', 'asb-dxcompiler-arm64.dll', 'asb-dxcompiler-x64.dll')
+$gpuLayerFiles = @(
+    'appsandbox-mesa-opengl32.dll', 'gallium_wgl.dll', 'opengl32.dll', 'z-1.dll',
+    'dxil.dll', 'vulkan_dzn.dll', 'dzn_icd.json', 'opengl32-mesa-arm64x.dll',
+    'appsandbox-mesa-opengl32-x64.dll', 'gallium_wgl_x64.dll',
+    'appsandbox-mesa-dxil-x64.dll', 'vulkan_dzn-x64.dll', 'dzn_icd-x64.json'
+)
+$gpuResources = @($gpuDriverFiles | ForEach-Object { "gpu/$_" }) +
+                @($gpuLayerFiles | ForEach-Object { "win-mesa-gl/$_" })
+$unchangedMicrosoft = @{}
+$mesaMicrosoft = @('dxil.dll')
+if ($Platform -eq 'ARM64') { $mesaMicrosoft += 'appsandbox-mesa-dxil-x64.dll' }
+foreach ($name in $mesaMicrosoft) {
+    $path = Join-Path $bin "resources\win-mesa-gl\$name"
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Microsoft DXIL runtime: $name" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $path
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+        throw "The DXIL runtime is not signed by Microsoft: $path"
+    }
+    $unchangedMicrosoft[$path] = (Get-FileHash -LiteralPath $path).Hash
+}
+if ($Platform -eq 'ARM64') {
+    $resources = Join-Path $bin 'resources'
+    foreach ($file in $gpuResources) {
+        if (!(Test-Path -LiteralPath (Join-Path $resources $file) -PathType Leaf)) {
+            throw "Missing ARM64 GPU payload file: $file"
+        }
+    }
+    foreach ($arch in 'arm64', 'x64') {
+        $dxc = Join-Path $resources "gpu\asb-dxcompiler-$arch.dll"
+        $sig = Get-AuthenticodeSignature -LiteralPath $dxc
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            throw "The $arch DXC runtime is not signed by Microsoft: $dxc"
+        }
+        $expectedMachine = if ($arch -eq 'arm64') { 0xaa64 } else { 0x8664 }
+        if ((Get-PeMachine $dxc) -ne $expectedMachine) { throw "Wrong DXC runtime architecture: $dxc" }
+        if ((Get-Item -LiteralPath $dxc).VersionInfo.ProductVersion -notmatch '^1\.10\.2605\.37( |$)') {
+            throw "Use the qualified Microsoft DXC runtime 1.10.2605.37 for $arch (AsbDxcBinRoot)."
+        }
+        $unchangedMicrosoft[$dxc] = (Get-FileHash -LiteralPath $dxc).Hash
+    }
+}
+
 # --------------------------------------- 3. EV-sign ALL binaries: app + drivers (1 PIN)
 # ONE signtool call over every PE we build - app .exe/.dll AND the driver .sys/.dll in
 # bin\Release\drivers - so binaries cost a single PIN. Idempotent: files already signed by our
@@ -284,6 +343,7 @@ $signtool = Find-SignTool
 $msBinaries = @('WebView2Loader.dll', 'devcon.exe')
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
     ($_.Name -notin $msBinaries) -and
+    (-not $unchangedMicrosoft.ContainsKey($_.FullName)) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
     (-not $_.FullName.StartsWith("$bin\cuda\", [StringComparison]::OrdinalIgnoreCase)) -and
     (-not (Test-OurEvSigned $_.FullName $ev.Thumbprint))
@@ -375,9 +435,41 @@ foreach ($b in $rootBins) {
 foreach ($sub in @('resources', 'drivers', 'web')) {
     $srcSub = Join-Path $bin $sub
     if (-not (Test-Path $srcSub)) { throw "Missing required folder $sub under $bin." }
-    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer | Out-Null
+    $excludedDirs = @()
+    if ($sub -eq 'resources' -and $Platform -eq 'ARM64') {
+        $excludedDirs = @('/XD', (Join-Path $srcSub 'gpu'), (Join-Path $srcSub 'gpu-candidate'))
+    }
+    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer @excludedDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy $sub failed (exit $LASTEXITCODE)." }
     $global:LASTEXITCODE = 0   # robocopy 0..7 = success
+}
+
+if ($Platform -eq 'ARM64') {
+    $stageResources = Join-Path $stage 'resources'
+    $stageGpu = Join-Path $stageResources 'gpu'
+    New-Item -ItemType Directory -Path $stageGpu | Out-Null
+    foreach ($name in $gpuDriverFiles) {
+        Copy-Item -LiteralPath (Join-Path $resources "gpu\$name") -Destination $stageGpu
+    }
+    foreach ($name in 'asb_umd12.dll', 'asb_video_decoder.dll') {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $stageGpu $name)
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $ev.Thumbprint) {
+            throw "The staged ARM64X GPU binary lacks a valid App Sandbox EV signature: $name"
+        }
+    }
+    foreach ($arch in 'arm64', 'x64') {
+        $name = "gpu/asb-dxcompiler-$arch.dll"
+        $hash = (Get-FileHash -LiteralPath (Join-Path $stageResources $name)).Hash
+        if ($hash -ne $unchangedMicrosoft[(Join-Path $resources "gpu\asb-dxcompiler-$arch.dll")]) {
+            throw "The Microsoft DXC runtime changed during staging: $name"
+        }
+    }
+    $hashes = [ordered]@{}
+    foreach ($file in $gpuResources) {
+        $hashes[$file] = (Get-FileHash -LiteralPath (Join-Path $stageResources $file)).Hash.ToLowerInvariant()
+    }
+    [IO.File]::WriteAllText((Join-Path $stageGpu 'sha256.json'), ($hashes | ConvertTo-Json -Compress) + "`n",
+                           [Text.UTF8Encoding]::new($false))
 }
 
 # Ship the headless-api SDK as a sibling folder at the zip root: the Python SDK +
@@ -442,6 +534,9 @@ if ($Platform -eq 'x64') {
     $required += 'resources\nvidia\appsandbox-nvidia-vk-gl-shim.dll', 'resources\nvidia\appsandbox-nvidia-vk-gl-shim32.dll'
     $required += 'resources\nvidia\appsandbox-nvidia-dlss-shim.dll'
     $required += 'resources\nvidia\appsandbox-nvidia-cuda-shim.dll', 'resources\nvidia\appsandbox-nvidia-opencl-shim.dll'
+} else {
+    $required += @($gpuResources | ForEach-Object { "resources\" + $_.Replace('/','\') })
+    $required += 'resources\gpu\sha256.json'
 }
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $stage $_)) })
 if ($missing.Count) { throw "Refusing to package - missing expected artifacts: $($missing -join ', ')" }

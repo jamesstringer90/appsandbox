@@ -1,68 +1,65 @@
 @echo off
-REM ======================================================================
-REM build-mesa.cmd -- build Mesa's standalone OpenGL stack (the "opengl32
-REM trio") for AppSandbox Windows GPU-PV guests. Windows/D3D12 counterpart
-REM of tools/linux/wsl-mesa/build/build-mesa.sh.
-REM
-REM Produces three self-contained DLLs (static CRT, no VCRUNTIME/MSVCP):
-REM     opengl32.dll      Mesa drop-in OpenGL (full gl*/wgl*)
-REM     gallium_wgl.dll   gallium d3d12 WGL driver it imports
-REM     z-1.dll           zlib (Mesa subproject)
-REM These replace Microsoft's opengl32 system-wide so GL apps get hardware
-REM OpenGL 4.6 via D3D12 (WARP software 4.6 when no GPU).
-REM
-REM Tracks a STABLE Mesa release branch (like build-mesa.sh), recording the
-REM resulting version in BUILDINFO -- not a -devel snapshot or commit pin.
-REM
-REM Usage:    build-mesa.cmd [x64^|arm64]
-REM     x64    native build on an x64 host (default)
-REM     arm64  cross build from an x64 host (x64_arm64 toolset + cross file)
-REM Run ONCE PER ARCH in a FRESH shell (vcvarsall x64 and x64_arm64 must not
-REM share an environment).
-REM
-REM Prereqs: VS 2022 Build Tools with the x64 AND ARM64
-REM C++ toolsets + Win11 SDK; Python 3 with meson, mako, packaging, pyyaml,
-REM setuptools; Ninja; win_flex/win_bison; internet (meson fetches the
-REM DirectX-Headers + zlib wraps). Output lands in ..\prebuilt\<arch>\.
-REM
-REM Overridable via environment:
-REM     MESA_SRC     Mesa checkout    (default %USERPROFILE%\source\repos\mesa)
-REM     MESA_BRANCH  stable branch    (default below)
-REM     MESON        meson launcher   (auto-detected)
-REM ======================================================================
 setlocal EnableExtensions EnableDelayedExpansion
-
-REM ---- pinned to a STABLE release branch (matches the wsl-mesa pattern).
-REM      26.1 is the latest stable and the closest to the 26.2.0-devel Mesa
-REM      that Microsoft's OpenGLOn12 ships. Bump deliberately + re-verify
-REM      before re-vendoring. ----
-if not defined MESA_BRANCH set "MESA_BRANCH=26.1"
 
 REM ---- target arch ----
 set "ARCH=%~1"
+set "GALLIUM_NAME=gallium_wgl"
+set "ZLIB_OPT="
+set "EMULATED_GUEST="
+set "BUILD_ARCH="
+
 if "%ARCH%"=="" set "ARCH=x64"
 if /I "%ARCH%"=="x64"   ( set "VCARG=x64"       & set "CROSS=" )            else ^
-if /I "%ARCH%"=="arm64" ( set "VCARG=x64_arm64" & set "CROSS=--cross-file ""%~dp0aarch64-cross.txt""" ) else (
-    echo [build-mesa] ERROR: arch must be x64 or arm64 ^(got "%ARCH%"^)
+if /I "%ARCH%"=="arm64" ( set "VCARG=x64_arm64" & set "CROSS=--cross-file ""%~dp0aarch64-cross.txt""" ) else ^
+if /I "%ARCH%"=="arm64-x64" (
+    set "VCARG=x64"
+    set "CROSS=--cross-file ""%~dp0x86_64-cross.txt"""
+    set "GALLIUM_NAME=gallium_wgl_x64"
+    set "ZLIB_OPT=-Dzlib:default_library=static"
+    set "EMULATED_GUEST=1"
+    set "BUILD_ARCH=arm64-x64"
+    set "ARCH=arm64"
+) else (
+    echo [build-mesa] ERROR: arch must be x64, arm64, or arm64-x64 ^(got "%ARCH%"^)
     exit /b 2
 )
 
-set "SCRIPT_DIR=%~dp0"
-set "OUT_DIR=%SCRIPT_DIR%..\prebuilt\%ARCH%"
-if not defined MESA_SRC set "MESA_SRC=%USERPROFILE%\source\repos\mesa"
-
-echo [build-mesa] arch=%ARCH%  mesa=%MESA_SRC%  branch=%MESA_BRANCH%
-
-REM ---- get the Mesa source on the stable branch ----
-if not exist "%MESA_SRC%\meson.build" (
-    echo [build-mesa] cloning Mesa %MESA_BRANCH% to "%MESA_SRC%" ...
-    git clone --depth 1 -b "%MESA_BRANCH%" https://gitlab.freedesktop.org/mesa/mesa.git "%MESA_SRC%" || exit /b 1
-) else (
-    echo [build-mesa] updating existing checkout to %MESA_BRANCH% ...
-    git -C "%MESA_SRC%" fetch --depth 1 origin "%MESA_BRANCH%" || exit /b 1
-    git -C "%MESA_SRC%" checkout -B "%MESA_BRANCH%" FETCH_HEAD || exit /b 1
+if /I "%ARCH%"=="x64" (
+    if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "CROSS=--cross-file ""%~dp0x86_64-cross.txt"""
+    if /I "%PROCESSOR_ARCHITEW6432%"=="ARM64" set "CROSS=--cross-file ""%~dp0x86_64-cross.txt"""
 )
+
+if not defined BUILD_ARCH set "BUILD_ARCH=%ARCH%"
+set "SCRIPT_DIR=%~dp0"
+set "SYSTEM_RUNTIME_ARG="
+if defined MESA_SYSTEM_RUNTIME set SYSTEM_RUNTIME_ARG=-SystemRuntime "!MESA_SYSTEM_RUNTIME!"
+set "BUILD_JOBS="
+if defined ASB_BUILD_JOBS set "BUILD_JOBS=-j!ASB_BUILD_JOBS!"
+set "OUT_DIR=%SCRIPT_DIR%..\prebuilt\%ARCH%"
+set "MANIFEST=%SCRIPT_DIR%..\source-version.json"
+set "MESA_REPOSITORY="
+set "MESA_BRANCH="
+set "MESA_REVISION="
+for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).repository"') do set "MESA_REPOSITORY=%%i"
+for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).branch"') do set "MESA_BRANCH=%%i"
+for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).revision"') do set "MESA_REVISION=%%i"
+if not defined MESA_REPOSITORY exit /b 1
+if not defined MESA_BRANCH exit /b 1
+if not defined MESA_REVISION exit /b 1
+if not defined MESA_SRC set "MESA_SRC=%USERPROFILE%\source\repos\asb-mesa"
+if not exist "%MESA_SRC%\.git" (
+    git clone --depth 1 --branch "%MESA_BRANCH%" "%MESA_REPOSITORY%" "%MESA_SRC%" || exit /b 1
+)
+for /f "delims=" %%i in ('git -C "%MESA_SRC%" status --porcelain --untracked-files=no') do (
+    echo [build-mesa] ERROR: Mesa source tree has local changes.
+    exit /b 1
+)
+git -C "%MESA_SRC%" cat-file -e "%MESA_REVISION%^{commit}" 2>nul
+if errorlevel 1 git -C "%MESA_SRC%" fetch --depth 1 "%MESA_REPOSITORY%" "%MESA_REVISION%" || exit /b 1
+git -C "%MESA_SRC%" switch --detach "%MESA_REVISION%" || exit /b 1
+echo [build-mesa] arch=%ARCH%  mesa=%MESA_SRC%  revision=%MESA_REVISION%
 for /f "usebackq delims=" %%v in ("%MESA_SRC%\VERSION") do set "MVER=%%v"
+for /f "delims=" %%c in ('git -C "%MESA_SRC%" rev-parse HEAD') do set "MESA_COMMIT=%%c"
 echo [build-mesa] Mesa version: !MVER!
 
 REM ---- MSVC environment for the target arch (vcvarsall located via vswhere) ----
@@ -100,12 +97,14 @@ REM      matching Microsoft's shipping build + wsl-mesa. /wd4189 neutralises
 REM      the MSVC "unreferenced local" warning the video encoder promotes to
 REM      an error; if a warning-as-error still breaks the build, add a (void)
 REM      cast on the variable the failure names and re-run. ----
-set "BUILD=%MESA_SRC%\build-%ARCH%"
+set "BUILD=%MESA_SRC%\build\windows-%BUILD_ARCH%"
 %MESON% setup "%BUILD%" "%MESA_SRC%" --reconfigure ^
   -Dbuildtype=release ^
   -Dgallium-drivers=d3d12 ^
-  -Dvulkan-drivers= ^
-  -Dgallium-wgl-dll-name=gallium_wgl ^
+  -Dvulkan-drivers=microsoft-experimental ^
+  -Dvulkan-manifest-per-architecture=false ^
+  -Dgallium-wgl-dll-name=%GALLIUM_NAME% ^
+  %ZLIB_OPT% ^
   -Dllvm=disabled ^
   -Dshared-glapi=enabled ^
   -Dopengl=true ^
@@ -120,11 +119,11 @@ set "BUILD=%MESA_SRC%\build-%ARCH%"
 if errorlevel 1 ( echo [build-mesa] meson setup failed. & exit /b 1 )
 
 REM ---- build (win_flex can intermittently collide on a temp file; one retry) ----
-%MESON% compile -C "%BUILD%"
+%MESON% compile -C "%BUILD%" %BUILD_JOBS%
 if errorlevel 1 (
     echo [build-mesa] first build pass failed; clearing win_flex temp files and retrying once...
     del "%TEMP%\~flex_out*" 2>nul
-    %MESON% compile -C "%BUILD%"
+    %MESON% compile -C "%BUILD%" %BUILD_JOBS%
     if errorlevel 1 (
         echo [build-mesa] build failed. If it stopped on a C4189 warning-as-error in
         echo [build-mesa] d3d12_video_enc.cpp, add "(void) bUsedAsReference;" after its
@@ -135,19 +134,44 @@ if errorlevel 1 (
 
 REM ---- collect the trio ----
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
+if defined EMULATED_GUEST (
+    copy /Y "%BUILD%\src\gallium\targets\libgl-gdi\opengl32.dll" "%OUT_DIR%\appsandbox-mesa-opengl32-x64.dll" || exit /b 1
+    copy /Y "%BUILD%\src\gallium\targets\wgl\gallium_wgl_x64.dll" "%OUT_DIR%\" || exit /b 1
+    copy /Y "%BUILD%\src\microsoft\vulkan\vulkan_dzn.dll" "%OUT_DIR%\vulkan_dzn-x64.dll" || exit /b 1
+    copy /Y "%WindowsSdkDir%Redist\D3D\x64\dxil.dll" "%OUT_DIR%\appsandbox-mesa-dxil-x64.dll" || exit /b 1
+    powershell.exe -NoLogo -NoProfile -Command "$m=Get-Content -Raw '%BUILD%\src\microsoft\vulkan\dzn_icd.json'|ConvertFrom-Json;$m.ICD.library_path='.\vulkan_dzn-x64.dll';$m|ConvertTo-Json -Depth 4|Set-Content -Encoding ASCII '%OUT_DIR%\dzn_icd-x64.json'"
+    if errorlevel 1 exit /b 1
+    set "BUILDINFO=BUILDINFO-x64"
+    goto provenance
+)
 copy /Y "%BUILD%\src\gallium\targets\libgl-gdi\opengl32.dll" "%OUT_DIR%\"     || exit /b 1
 copy /Y "%BUILD%\src\gallium\targets\wgl\gallium_wgl.dll"    "%OUT_DIR%\"     || exit /b 1
 set "ZFOUND="
 for /r "%BUILD%\subprojects" %%f in (z-1.dll) do ( copy /Y "%%f" "%OUT_DIR%\" >nul && set "ZFOUND=1" )
 if not defined ZFOUND ( echo [build-mesa] ERROR: z-1.dll not found under %BUILD%\subprojects & exit /b 1 )
+copy /Y "%BUILD%\src\microsoft\vulkan\vulkan_dzn.dll" "%OUT_DIR%\" || exit /b 1
+powershell.exe -NoLogo -NoProfile -Command "$m=Get-Content -Raw '%BUILD%\src\microsoft\vulkan\dzn_icd.json'|ConvertFrom-Json;$m.ICD.library_path='.\vulkan_dzn.dll';$m|ConvertTo-Json -Depth 4|Set-Content -Encoding ASCII '%OUT_DIR%\dzn_icd.json'"
+if errorlevel 1 exit /b 1
+copy /Y "%WindowsSdkDir%Redist\D3D\%ARCH%\dxil.dll" "%OUT_DIR%\" || exit /b 1
+if /I "%ARCH%"=="arm64" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%build-arm64x.ps1" -MesaRuntime "%BUILD%\src\gallium\targets\libgl-gdi\opengl32.dll" -OutputDirectory "%OUT_DIR%" !SYSTEM_RUNTIME_ARG!
+    if errorlevel 1 exit /b 1
+    if exist "%OUT_DIR%\appsandbox-mesa-opengl32-x64.dll" (
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%build-arm64x.ps1" -MesaRuntime "%BUILD%\src\gallium\targets\libgl-gdi\opengl32.dll" -OutputDirectory "%OUT_DIR%" !SYSTEM_RUNTIME_ARG! -MesaRuntimeX64 "%OUT_DIR%\appsandbox-mesa-opengl32-x64.dll" -OutputRuntimeName opengl32-mesa-arm64x.dll
+        if errorlevel 1 exit /b 1
+    )
+)
 
-REM ---- record provenance (mirrors wsl-mesa BUILDINFO) ----
-> "%OUT_DIR%\BUILDINFO" echo mesa-version : !MVER!
->>"%OUT_DIR%\BUILDINFO" echo mesa-branch  : %MESA_BRANCH%
->>"%OUT_DIR%\BUILDINFO" echo arch         : %ARCH%
->>"%OUT_DIR%\BUILDINFO" echo built-on     : %DATE% %TIME%
->>"%OUT_DIR%\BUILDINFO" echo toolchain    : %VCVARS% %VCARG%
->>"%OUT_DIR%\BUILDINFO" echo gallium      : d3d12  (video-codecs=all, llvm=disabled, b_vscrt=mt)
+set "BUILDINFO=BUILDINFO"
+:provenance
+> "%OUT_DIR%\%BUILDINFO%" echo mesa-version : !MVER!
+>>"%OUT_DIR%\%BUILDINFO%" echo mesa-repository : %MESA_REPOSITORY%
+>>"%OUT_DIR%\%BUILDINFO%" echo mesa-commit  : !MESA_COMMIT!
+>>"%OUT_DIR%\%BUILDINFO%" echo arch         : %BUILD_ARCH%
+>>"%OUT_DIR%\%BUILDINFO%" echo built-on     : %DATE% %TIME%
+>>"%OUT_DIR%\%BUILDINFO%" echo toolchain    : %VCVARS% %VCARG%
+>>"%OUT_DIR%\%BUILDINFO%" echo gallium      : d3d12  (video-codecs=all, llvm=disabled, b_vscrt=mt)
+>>"%OUT_DIR%\%BUILDINFO%" echo vulkan       : dzn
 
 echo.
 echo [build-mesa] DONE (Mesa !MVER!, %ARCH%). Trio in: %OUT_DIR%

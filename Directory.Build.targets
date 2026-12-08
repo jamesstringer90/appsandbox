@@ -41,4 +41,25 @@
       <PreprocessorDefinitions>ASB_VERSION_SHORT=$(AsbVersionShort);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
+
+  <Target Name="GenerateGpuShaderCacheIdentity" BeforeTargets="ClCompile"
+          Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+    <PropertyGroup>
+      <AsbShaderDxcBinRoot Condition="'$(AsbDxcBinRoot)' != ''">$(AsbDxcBinRoot)</AsbShaderDxcBinRoot>
+      <AsbShaderDxcBinRoot Condition="'$(AsbShaderDxcBinRoot)' == ''">$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)</AsbShaderDxcBinRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <AsbShaderCacheInput Include="$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.h;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.h;$(MSBuildThisFileDirectory)tools\transport\device-protocol.h;$(AsbShaderDxcBinRoot)\arm64\dxcompiler.dll;$(AsbShaderDxcBinRoot)\x64\dxcompiler.dll" />
+    </ItemGroup>
+    <GetFileHash Files="@(AsbShaderCacheInput)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="AsbShaderCacheHashes" />
+    </GetFileHash>
+    <PropertyGroup>
+      <AsbShaderCacheIdentity>@(AsbShaderCacheHashes->'%(FileHash)','')</AsbShaderCacheIdentity>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntDir)" />
+    <WriteLinesToFile File="$(IntDir)shader-cache-identity.h"
+                      Lines="#define ASB_SHADER_CACHE_IDENTITY &quot;$(AsbShaderCacheIdentity)&quot;"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
 </Project>

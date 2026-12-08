@@ -83,6 +83,10 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxPackage", "tools\
 		{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1} = {CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "asb_umd12", "tools\gpu-umd\asb_umd12.vcxproj", "{DF409253-8CDB-4637-95D8-05342B68C616}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "asb_video_decoder", "tools\gpu-umd\video-decoder-mft.vcxproj", "{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|ARM64 = Debug|ARM64
@@ -265,6 +269,18 @@ Global
 			{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}.Release|ARM64.Build.0 = Release|ARM64
 			{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}.Release|x64.ActiveCfg = Release|x64
 			{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}.Release|x64.Build.0 = Release|x64
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Debug|ARM64.ActiveCfg = Debug|ARM64EC
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Debug|ARM64.Build.0 = Debug|ARM64EC
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Debug|x64.ActiveCfg = Debug|ARM64
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Release|ARM64.ActiveCfg = Release|ARM64EC
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Release|ARM64.Build.0 = Release|ARM64EC
+		{DF409253-8CDB-4637-95D8-05342B68C616}.Release|x64.ActiveCfg = Release|ARM64
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Debug|ARM64.ActiveCfg = Debug|ARM64EC
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Debug|ARM64.Build.0 = Debug|ARM64EC
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Debug|x64.ActiveCfg = Debug|ARM64
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Release|ARM64.ActiveCfg = Release|ARM64EC
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Release|ARM64.Build.0 = Release|ARM64EC
+		{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}.Release|x64.ActiveCfg = Release|ARM64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

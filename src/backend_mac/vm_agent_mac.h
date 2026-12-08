@@ -68,6 +68,8 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, nullable)     dispatch_block_t onDiskResizeSupported;
 @property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
 
+@property (nonatomic, copy, nullable) NSString *gpuPayloadDirectory;
+
 /* VZ path (macOS guest): reach the agent over a VZVirtioSocketDevice. */
 - (instancetype)initWithName:(NSString *)vmName
                 socketDevice:(VZVirtioSocketDevice *)device;

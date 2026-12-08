@@ -8,6 +8,10 @@ uint32_t asb_mac_capture(const AsbMacHeadlessTarget *target,unsigned timeout,Asb
     memset(reply,0,sizeof(*reply));*pixels=NULL;
     if (!timeout || timeout>10000) return ASB_INVALID;
     if (asb_mac_channel_display(target->channel)) return asb_mac_native_capture(target,timeout,reply,pixels);
+    if (target->gpu_pv) {
+        uint32_t error=asb_mac_native_capture(target,timeout,reply,pixels);
+        if (error!=ASB_NOT_SUPPORTED) return error;
+    }
     int fd=asb_mac_channel_connect(target,ASB_CH_SCREENSHOT,2000);
     if (fd<0) return ASB_NOT_READY;
     AsbScreenshotRequest request={ASB_SCREENSHOT_REQUEST_MAGIC,ASB_SCREENSHOT_VERSION,asb_mac_milliseconds(),timeout,0};

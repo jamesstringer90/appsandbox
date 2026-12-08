@@ -2,6 +2,7 @@
 #include "agent_version.h"
 #include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
+#import "vm_plan9_mac.h"
 
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -20,6 +21,7 @@
     NSString                   *_cmdPending;
     NSString                   *_cmdResponse;
     BOOL                        _cmdReady;
+    VmPlan9Mac                 *_gpuServer;
 }
 @property (nonatomic, strong) VZVirtioSocketDevice *socketDevice;
 @property (nonatomic, strong) AsbIvshmemTransport *ivshmemTransport;   /* set => Windows/ivshmem path */
@@ -79,6 +81,7 @@
 - (void)stop {
     self.stopRequested = YES;
     [self closeSocket];
+    [self stopGpuServer];
     [_cmdCond lock];
     _cmdReady = YES;
     [_cmdCond broadcast];
@@ -202,6 +205,7 @@
 
         [self logFmt:@"Agent offline for \"%@\".", self.vmName];
         [self closeSocket];
+        [self stopGpuServer];
         [self setOnlineOnMain:NO];
         [self deliverResponse:nil];
     }
@@ -257,6 +261,103 @@
 
 #pragma mark - Protocol
 
+- (void)stopGpuServer {
+    VmPlan9Mac *server;
+    @synchronized (self) {
+        server = _gpuServer;
+        _gpuServer = nil;
+    }
+    [server stop];
+}
+
+- (void)sendGpuShares {
+    int fd, original;
+    @synchronized (self) {
+        original = _sock;
+        fd = original >= 0 ? dup(original) : -1;
+    }
+    if (fd < 0) return;
+    @try {
+        NSString *directory = self.gpuPayloadDirectory;
+        if (!directory.length || !self.ivshmemTransport) {
+            [self sendLine:fd string:@"gpu_none"];
+            return;
+        }
+
+        NSString *driver = [directory stringByAppendingPathComponent:@"gpu"];
+        NSString *layers = [directory stringByAppendingPathComponent:@"win-mesa-gl"];
+        NSData *manifestData = [NSData dataWithContentsOfFile:[driver stringByAppendingPathComponent:@"sha256.json"]];
+        id manifest = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil] : nil;
+        NSMutableDictionary *driverHashes = [NSMutableDictionary dictionary];
+        NSMutableDictionary *layerHashes = [NSMutableDictionary dictionary];
+        NSDictionary *groups = @{@"gpu": driverHashes, @"win-mesa-gl": layerHashes};
+        BOOL valid = [manifest isKindOfClass:NSDictionary.class];
+        NSCharacterSet *invalidHash = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+        for (id entry in valid ? manifest : @{}) {
+            NSArray<NSString *> *parts = [entry isKindOfClass:NSString.class]
+                ? [entry componentsSeparatedByString:@"/"] : nil;
+            id hash = manifest[entry];
+            NSMutableDictionary *hashes = parts.count == 2 ? groups[parts.firstObject] : nil;
+            if (!hashes || !parts.lastObject.length || ![hash isKindOfClass:NSString.class] ||
+                [hash length] != 64 || [hash rangeOfCharacterFromSet:invalidHash].location != NSNotFound) {
+                valid = NO;
+                break;
+            }
+            hashes[parts.lastObject] = hash;
+        }
+        if (!valid || !driverHashes.count || !layerHashes.count) {
+            [self logFmt:@"[%@] Current GPU payload manifest is missing or invalid.", self.vmName];
+            shutdown(fd, SHUT_RDWR);
+            return;
+        }
+        NSMutableDictionary *shares = [@{@"AppSandbox.Drv.Metal": driver, @"AppSandbox.GlLayers": layers} mutableCopy];
+        NSMutableDictionary *expected = [@{@"AppSandbox.Drv.Metal": driverHashes, @"AppSandbox.GlLayers": layerHashes} mutableCopy];
+        NSString *codecHash = driverHashes[@"asb_video_decoder.dll"];
+        if (codecHash) {
+            [driverHashes removeObjectForKey:@"asb_video_decoder.dll"];
+            shares[@"AppSandbox.VideoCodecs"] = driver;
+            expected[@"AppSandbox.VideoCodecs"] = @{@"asb_video_decoder.dll": codecHash};
+        }
+        NSArray *driverFiles = [driverHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSArray *runtimeFiles = [layerHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
+
+        [self stopGpuServer];
+        VmPlan9Mac *server = [[VmPlan9Mac alloc] initWithTransport:self.ivshmemTransport shares:shares];
+        server.expectedHashes = expected;
+        NSError *error = nil;
+        if (![server start:&error]) {
+            [self logFmt:@"[%@] Cannot share current GPU payload: %@", self.vmName, error.localizedDescription];
+            shutdown(fd, SHUT_RDWR);
+            return;
+        }
+        BOOL registered = NO;
+        @synchronized (self) {
+            if (!self.stopRequested && _sock == original) {
+                _gpuServer = server;
+                registered = YES;
+            }
+        }
+        if (!registered) {
+            [server stop];
+            return;
+        }
+        if ([self sendLine:fd string:[NSString stringWithFormat:@"gpu_query_response:%lu", (unsigned long)shares.count]] <= 0 ||
+            [self sendLine:fd string:[NSString stringWithFormat:
+                @"AppSandbox.Drv.Metal|C:\\Windows\\System32\\HostDriverStore\\FileRepository\\asbmetal.inf_arm64_development|%@",
+                [driverFiles componentsJoinedByString:@";"]]] <= 0 ||
+            [self sendLine:fd string:[NSString stringWithFormat:
+                @"AppSandbox.GlLayers|C:\\Windows\\AppSandbox\\d3dlayers|%@",
+                [runtimeFiles componentsJoinedByString:@";"]]] <= 0 ||
+            (codecHash && [self sendLine:fd string:@"AppSandbox.VideoCodecs|C:\\Windows\\AppSandbox\\video|asb_video_decoder.dll"] <= 0)) {
+            shutdown(fd, SHUT_RDWR);
+            return;
+        }
+        [self logFmt:@"[%@] Shared current GPU driver and runtimes over 9P.", self.vmName];
+    } @finally {
+        close(fd);
+    }
+}
+
 - (NSString *)readTaggedResponse:(int)fd prefix:(NSString *)prefix {
     const char *pfx = prefix.UTF8String;
     size_t pfxLen = strlen(pfx);
@@ -310,6 +411,14 @@
         uint32_t version = asb_agent_version_parse(line + sizeof("agent_version:") - 1);
         VmAgentVersionChange cb = self.onVersionChange;
         if (version && cb) dispatch_async(dispatch_get_main_queue(), ^{ cb(version); });
+        return;
+    }
+    if (strcmp(line, "gpu_query") == 0) {
+        [self sendGpuShares];
+        return;
+    }
+    if (strncmp(line, "gpu_copy_", 9) == 0 || strncmp(line, "gpu_device_", 11) == 0) {
+        [self logFmt:@"[%@] %s", self.vmName, line];
         return;
     }
     if (strcmp(line, "disk_resize:supported") == 0) {
@@ -416,10 +525,19 @@
 
 - (int)sendLine:(int)fd string:(NSString *)s {
     const char *c = s.UTF8String;
-    size_t len = strlen(c);
-    ssize_t n = send(fd, c, len, 0);
-    if (n <= 0) return (int)n;
-    return (int)send(fd, "\n", 1, 0);
+    if (!c) return -1;
+    for (int part = 0; part < 2; part++) {
+        const char *bytes = part ? "\n" : c;
+        size_t remaining = part ? 1 : strlen(c);
+        while (remaining) {
+            ssize_t n = send(fd, bytes, remaining, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -1;
+            bytes += n;
+            remaining -= (size_t)n;
+        }
+    }
+    return 1;
 }
 
 - (int)recvLine:(int)fd into:(char *)buf size:(int)size {

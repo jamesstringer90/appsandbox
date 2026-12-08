@@ -455,3 +455,7 @@ src/app_mac/xcconfig/LocalUser.xcconfig
 !/vendor/qemu-ivshmem/dist/bin/
 !/vendor/qemu-ivshmem/dist/bin/*
 mac-gpu/
+/.build/
+
+/tools/gpu-worker-mac/build/
+/tools/gpu-umd/build/

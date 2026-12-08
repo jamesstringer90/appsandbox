@@ -16,39 +16,6 @@ typedef struct {
     ULONGLONG deadline;
 } ScreenshotClient;
 
-static INIT_ONCE scrgb_lut_once = INIT_ONCE_STATIC_INIT;
-static BYTE scrgb_lut[65536];
-
-static BOOL CALLBACK init_scrgb_lut(PINIT_ONCE once,PVOID argument,PVOID *context)
-{
-    (void)once;
-    (void)argument;
-    (void)context;
-    for (UINT i = 1; i <= 0x7c00; ++i) {
-        UINT exponent = i >> 10, fraction = i & 1023;
-        if (i >= 0x3c00) scrgb_lut[i] = 255;
-        else {
-            float linear = ldexpf((float)(exponent ? 1024 + fraction : fraction),
-                                  exponent ? (int)exponent - 25 : -24);
-            float srgb = linear <= 0.0031308f ? 12.92f * linear :
-                         1.055f * powf(linear, 1.0f / 2.4f) - 0.055f;
-            scrgb_lut[i] = (BYTE)(255 * srgb + 0.5f);
-        }
-    }
-    return TRUE;
-}
-
-static void scrgb_to_bgra(BYTE *target,const void *pixels,UINT width)
-{
-    const UINT16 *source = pixels;
-    for (UINT x = 0; x < width; ++x, source += 4, target += 4) {
-        target[0] = scrgb_lut[source[2]];
-        target[1] = scrgb_lut[source[1]];
-        target[2] = scrgb_lut[source[0]];
-        target[3] = 255;
-    }
-}
-
 static int receive_bytes(void *context,void *connection,void *buffer,size_t size)
 {
     ScreenshotClient *client=context;
@@ -299,16 +266,8 @@ static DWORD capture(AsbVddScreenshot *s,DWORD timeout,AsbScreenshotReply *reply
             error=ERROR_INVALID_DATA;
             break;
         }
-        if (hdr) {
-            *pixels = malloc(frame.data_size);
-            error = *pixels ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
-            if (*pixels) {
-                InitOnceExecuteOnce(&scrgb_lut_once,init_scrgb_lut,NULL,NULL);
-                for (UINT row = 0; row < frame.height; ++row)
-                    scrgb_to_bgra(*pixels + row * frame.stride,
-                        (const BYTE*)mapped.pData + row * mapped.RowPitch,frame.width);
-            }
-        } else error=asb_capture_pack(mapped.pData,mapped.RowPitch,&frame,pixels);
+        if (hdr) error=asb_capture_pack_scrgb(mapped.pData,mapped.RowPitch,&frame,pixels);
+        else error=asb_capture_pack(mapped.pData,mapped.RowPitch,&frame,pixels);
         ID3D11DeviceContext_Unmap(s->readerContext,(ID3D11Resource *)s->readback,0);
         if (!error) *reply=frame;
         break;

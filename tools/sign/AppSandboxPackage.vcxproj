@@ -58,5 +58,17 @@
     <Message Importance="high" Text="==== AppSandbox: make-release.ps1 -NoBuild -Platform $(Platform) (sign + package) ====" />
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\sign\make-release.ps1&quot; -NoBuild -Platform $(Platform)" />
   </Target>
+  <ItemGroup Condition="'$(Platform)'=='ARM64'">
+    <ProjectReference Include="..\gpu-umd\asb_umd12.vcxproj">
+      <Project>{DF409253-8CDB-4637-95D8-05342B68C616}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <SetPlatform>Platform=ARM64EC</SetPlatform>
+    </ProjectReference>
+    <ProjectReference Include="..\gpu-umd\video-decoder-mft.vcxproj">
+      <Project>{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <SetPlatform>Platform=ARM64EC</SetPlatform>
+    </ProjectReference>
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
-  "branch": "asb-ivshmem-11.1.3",
+  "branch": "asb-metal-gpu-clean",
   "upstreamTag": "v11.1.3",
-  "revision": "957b14e47f3e30484fb2fbfcfc93a0bbc4fc4adb",
+  "revision": "95bb2501a7c688d8d81d1f3899f9bdbe98b1dff1",
   "dependencies": {
     "glib": "2.90.1",
     "gettext": "1.0",

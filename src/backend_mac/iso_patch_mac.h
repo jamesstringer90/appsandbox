@@ -74,6 +74,10 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
  * there is no bundled fallback). Blocking; call off-main. */
 + (nullable NSString *)ensureSignedWinPayloadZipCached;
 
++ (nullable NSTask *)stageWindowsGpuPayloadAtURL:(NSURL *)directory
+                                          releaseZip:(NSString *)zip
+                                           completion:(IsoPatchCompletion)completion;
+
 /* Ensure the vendored NetKVM (virtio-net) zip is cached locally. Mirrors ensureSignedWinPayloadZipCached:
  * downloads the small BSD-3 zip from the public repo on first use (single atomic write) and returns the
  * cached PATH. build-windows extracts it into the guest's drivers. Returns nil on failure (the VM then

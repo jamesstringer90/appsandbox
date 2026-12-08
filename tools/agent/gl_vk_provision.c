@@ -102,7 +102,7 @@ done:
     return equal;
 }
 
-static BOOL replace_file(const wchar_t *src, const wchar_t *dst)
+BOOL gpu_replace_file(const wchar_t *src, const wchar_t *dst)
 {
     wchar_t folder[MAX_PATH], staged[MAX_PATH], previous[MAX_PATH], *slash;
     BOOL had_previous = FALSE, result = FALSE;
@@ -137,7 +137,7 @@ done:
     return result;
 }
 
-static BOOL verify_microsoft_signature(WINTRUST_DATA *trust)
+static BOOL verify_authenticode(WINTRUST_DATA *trust, BOOL microsoft_only)
 {
     static const GUID verify_policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     CRYPT_PROVIDER_DATA *provider;
@@ -150,17 +150,31 @@ static BOOL verify_microsoft_signature(WINTRUST_DATA *trust)
     trust->dwStateAction = WTD_STATEACTION_VERIFY;
     trust->dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
     if (WinVerifyTrust(NULL, (GUID *)&verify_policy, trust) == ERROR_SUCCESS) {
-        provider = WTHelperProvDataFromStateData(trust->hWVTStateData);
-        signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : NULL;
-        if (signer && signer->csCertChain &&
-            CertGetNameStringW(signer->pasCertChain[0].pCert,
-                               CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, 256))
-            result = !_wcsicmp(name, L"Microsoft Windows") ||
-                     !_wcsicmp(name, L"Microsoft Corporation");
+        if (!microsoft_only) result = TRUE;
+        else {
+            provider = WTHelperProvDataFromStateData(trust->hWVTStateData);
+            signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : NULL;
+            if (signer && signer->csCertChain &&
+                CertGetNameStringW(signer->pasCertChain[0].pCert,
+                                   CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, 256))
+                result = !_wcsicmp(name, L"Microsoft Windows") ||
+                         !_wcsicmp(name, L"Microsoft Corporation");
+        }
     }
     trust->dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(NULL, (GUID *)&verify_policy, trust);
     return result;
+}
+
+BOOL gpu_verify_signed_file(const wchar_t *path, HANDLE input)
+{
+    WINTRUST_FILE_INFO file = { sizeof(file) };
+    WINTRUST_DATA trust = { sizeof(trust) };
+    file.pcwszFilePath = path;
+    file.hFile = input;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.pFile = &file;
+    return verify_authenticode(&trust, FALSE);
 }
 
 static BOOL is_microsoft_opengl(const wchar_t *path)
@@ -195,7 +209,7 @@ static BOOL is_microsoft_opengl(const wchar_t *path)
     file.pcwszFilePath = path;
     trust.dwUnionChoice = WTD_CHOICE_FILE;
     trust.pFile = &file;
-    if (verify_microsoft_signature(&trust)) return TRUE;
+    if (verify_authenticode(&trust, TRUE)) return TRUE;
     {
         const wchar_t *algorithms[] = { L"SHA256", L"SHA1" };
         HANDLE input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -232,7 +246,7 @@ static BOOL is_microsoft_opengl(const wchar_t *path)
                     trust.cbStruct = sizeof(trust);
                     trust.dwUnionChoice = WTD_CHOICE_CATALOG;
                     trust.pCatalog = &member;
-                    if (verify_microsoft_signature(&trust)) {
+                    if (verify_authenticode(&trust, TRUE)) {
                         result = TRUE;
                         CryptCATAdminReleaseCatalogContext(admin, catalog, 0);
                         break;
@@ -291,12 +305,11 @@ static BOOL grant_system_file_control(const wchar_t *path)
     return result == ERROR_SUCCESS;
 }
 
-#if defined(_M_X64)
 static BOOL install_system_file(const wchar_t *source, const wchar_t *runtime)
 {
     return files_equal(source, runtime) ||
         ((GetFileAttributesW(runtime) == INVALID_FILE_ATTRIBUTES || grant_system_file_control(runtime)) &&
-         replace_file(source, runtime));
+         gpu_replace_file(source, runtime));
 }
 
 static BOOL dll_image_exports(HMODULE module, WORD machine, BYTE **image,
@@ -311,7 +324,7 @@ static BOOL dll_image_exports(HMODULE module, WORD machine, BYTE **image,
     base = (BYTE *)((ULONG_PTR)module & ~(ULONG_PTR)3);
     nt = (IMAGE_NT_HEADERS64 *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
     if (nt->FileHeader.Machine != machine) return FALSE;
-    if (machine == IMAGE_FILE_MACHINE_AMD64 &&
+    if ((machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64) &&
         nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
         size = nt->OptionalHeader.SizeOfImage;
         directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
@@ -328,19 +341,29 @@ static BOOL dll_image_exports(HMODULE module, WORD machine, BYTE **image,
         directory.VirtualAddress > size - sizeof(**exports)) return FALSE;
     *exports = (IMAGE_EXPORT_DIRECTORY *)(base + directory.VirtualAddress);
     return (*exports)->NumberOfNames <= size / sizeof(DWORD) &&
-        (*exports)->AddressOfNames <= size - (*exports)->NumberOfNames * sizeof(DWORD);
+        (*exports)->AddressOfNames <= size - (*exports)->NumberOfNames * sizeof(DWORD) &&
+        (*exports)->AddressOfNameOrdinals <= size - (*exports)->NumberOfNames * sizeof(WORD) &&
+        (*exports)->NumberOfFunctions <= size / sizeof(DWORD) &&
+        (*exports)->AddressOfFunctions <= size - (*exports)->NumberOfFunctions * sizeof(DWORD);
 }
 
 static BOOL dll_image_has_export(BYTE *base, DWORD size, IMAGE_EXPORT_DIRECTORY *exports,
-                                 const char *required_export)
+                                 const char *required_export, DWORD *ordinal)
 {
     DWORD *names, i;
+    WORD *ordinals = (WORD *)(base + exports->AddressOfNameOrdinals);
+    DWORD *functions = (DWORD *)(base + exports->AddressOfFunctions);
     size_t export_length = strlen(required_export) + 1;
 
     names = (DWORD *)(base + exports->AddressOfNames);
     for (i = 0; i < exports->NumberOfNames; i++) {
         if (export_length <= size && names[i] <= size - export_length &&
-            !memcmp(base + names[i], required_export, export_length)) return TRUE;
+            !memcmp(base + names[i], required_export, export_length)) {
+            if (ordinals[i] >= exports->NumberOfFunctions || !functions[ordinals[i]])
+                return FALSE;
+            if (ordinal) *ordinal = exports->Base + ordinals[i];
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -355,19 +378,13 @@ static BOOL validate_dll_export(const wchar_t *path, WORD machine, const char *r
 
     if (!module) return FALSE;
     found = dll_image_exports(module, machine, &base, &size, required_export ? &exports : NULL);
-    if (found && required_export) found = dll_image_has_export(base, size, exports, required_export);
+    if (found && required_export) found = dll_image_has_export(base, size, exports, required_export, NULL);
     FreeLibrary(module);
     return found;
 }
 
-static BOOL validate_nvidia_opencl_dll(const wchar_t *path, BOOL shim)
-{
-    return validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "clGetExtensionFunctionAddress") &&
-        validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "clGetPlatformInfo") &&
-        validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "appsandbox_opencl") == shim;
-}
-
-static BOOL dll_exports_covered(const wchar_t *source, const wchar_t *replacement, WORD machine)
+static BOOL dll_exports_covered(const wchar_t *source, const wchar_t *replacement, WORD machine,
+                                BOOL preserve_ordinals)
 {
     HMODULE original = LoadLibraryExW(source, NULL, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
     HMODULE proxy = LoadLibraryExW(replacement, NULL, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
@@ -381,15 +398,27 @@ static BOOL dll_exports_covered(const wchar_t *source, const wchar_t *replacemen
                            &replacement_exports)) goto done;
     names = (DWORD *)(base + exports->AddressOfNames);
     for (i = 0; i < exports->NumberOfNames; i++) {
+        DWORD ordinal, replacement_ordinal;
         if (names[i] >= size || !memchr(base + names[i], 0, size - names[i]) ||
             !dll_image_has_export(replacement_base, replacement_size, replacement_exports,
-                                  (char *)base + names[i])) goto done;
+                                  (char *)base + names[i], &replacement_ordinal)) goto done;
+        if (preserve_ordinals &&
+            (!dll_image_has_export(base, size, exports, (char *)base + names[i], &ordinal) ||
+             ordinal != replacement_ordinal)) goto done;
     }
     result = TRUE;
 done:
     if (proxy) FreeLibrary(proxy);
     if (original) FreeLibrary(original);
     return result;
+}
+
+#if defined(_M_X64)
+static BOOL validate_nvidia_opencl_dll(const wchar_t *path, BOOL shim)
+{
+    return validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "clGetExtensionFunctionAddress") &&
+        validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "clGetPlatformInfo") &&
+        validate_dll_export(path, IMAGE_FILE_MACHINE_AMD64, "appsandbox_opencl") == shim;
 }
 
 static BOOL validate_opengl_dll(const wchar_t *path, WORD machine, BOOL native)
@@ -642,7 +671,7 @@ static BOOL provision_nvapi(const wchar_t *native_dir, const wchar_t *sys,
         validate_dll_export(sources[0], IMAGE_FILE_MACHINE_AMD64, "appsandbox_nvapi")) return FALSE;
     for (i = 1; i < count; i++)
         if (!files_equal(sources[0], sources[i])) return FALSE;
-    return replace_file(sources[0], backup) && install_system_file(payload, runtime);
+    return gpu_replace_file(sources[0], backup) && install_system_file(payload, runtime);
 }
 
 static BOOL provision_nvidia_library(const wchar_t *sys, const wchar_t *filename,
@@ -682,12 +711,12 @@ static BOOL provision_cuda(const wchar_t *native_dir, const wchar_t *sys)
         swprintf_s(backup, MAX_PATH, L"%s\\appsandbox-nvcuda.dll", sys) < 0) return FALSE;
     for (i = 1; i < count; i++)
         if (!files_equal(sources[0], sources[i])) return FALSE;
-    if (!dll_exports_covered(sources[0], payload, IMAGE_FILE_MACHINE_AMD64)) {
+    if (!dll_exports_covered(sources[0], payload, IMAGE_FILE_MACHINE_AMD64, FALSE)) {
         if (validate_dll_export(runtime, IMAGE_FILE_MACHINE_AMD64, "appsandbox_cuda"))
             install_system_file(sources[0], runtime);
         return FALSE;
     }
-    return replace_file(sources[0], backup) && install_system_file(payload, runtime);
+    return gpu_replace_file(sources[0], backup) && install_system_file(payload, runtime);
 }
 
 static BOOL provision_nvidia_opencl(const wchar_t *native_dir, const wchar_t *sys)
@@ -716,12 +745,12 @@ static BOOL provision_nvidia_opencl(const wchar_t *native_dir, const wchar_t *sy
             result = FALSE;
             continue;
         }
-        if (!dll_exports_covered(original, payload, IMAGE_FILE_MACHINE_AMD64)) {
+        if (!dll_exports_covered(original, payload, IMAGE_FILE_MACHINE_AMD64, FALSE)) {
             if (installed) install_system_file(backup, runtimes[i]);
             result = FALSE;
             continue;
         }
-        if ((!installed && !replace_file(runtimes[i], backup)) ||
+        if ((!installed && !gpu_replace_file(runtimes[i], backup)) ||
             !install_system_file(payload, runtimes[i]))
             result = FALSE;
     }
@@ -889,13 +918,13 @@ static BOOL update_vulkan_icd_path(const wchar_t *path, const wchar_t *runtime, 
         if (original) {
             BOOL valid = (size_t)(old_end - old_library) != n ||
                          memcmp(old_library, escaped, n);
-            if (valid) result = !restore || replace_file(backup, path);
+            if (valid) result = !restore || gpu_replace_file(backup, path);
             free(original);
         }
         free(text);
         return result;
     }
-    if (!replace_file(path, backup)) { free(text); return FALSE; }
+    if (!gpu_replace_file(path, backup)) { free(text); return FALSE; }
     wcscpy_s(folder, MAX_PATH, path);
     slash = wcsrchr(folder, L'\\');
     if (!slash) { free(text); return FALSE; }
@@ -907,7 +936,7 @@ static BOOL update_vulkan_icd_path(const wchar_t *path, const wchar_t *runtime, 
                  fwrite(escaped, 1, n, file) == n &&
                  fwrite(end, 1, suffix, file) == suffix;
         if (fclose(file)) result = FALSE;
-        if (result) result = replace_file(temporary, path);
+        if (result) result = gpu_replace_file(temporary, path);
     }
     DeleteFileW(temporary);
     free(text);
@@ -952,6 +981,19 @@ static BOOL restore_nvidia_vulkan_manifests(const wchar_t *sys, const wchar_t *r
 }
 #endif
 
+#if defined(_M_ARM64)
+static ULONG dll_machine_flags(const wchar_t *path)
+{
+    typedef NTSTATUS (NTAPI *GetImageMachinesFn)(PCWSTR, ULONG *);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    GetImageMachinesFn machines = ntdll ?
+        (GetImageMachinesFn)GetProcAddress(ntdll, "RtlGetImageFileMachines") : NULL;
+    ULONG flags = 0;
+
+    return machines && machines(path, &flags) >= 0 ? flags : 0;
+}
+#endif
+
 static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_dir,
                                const wchar_t *sys, const wchar_t *driver_sys,
                                WORD machine, BOOL system_runtime, BOOL *native_runtime)
@@ -963,10 +1005,87 @@ static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_d
     swprintf_s(runtime, MAX_PATH, L"%s\\opengl32.dll", sys);
     swprintf_s(backup, MAX_PATH, L"%s\\opengl32.dll.msbak", sys);
     microsoft = is_microsoft_opengl(runtime);
+#if defined(_M_ARM64)
+    {
+        wchar_t backend[MAX_PATH], selected[MAX_PATH];
+        DWORD error;
+
+        (void)native_dir;
+        (void)driver_sys;
+        (void)machine;
+        (void)system_runtime;
+        if (microsoft && !gpu_replace_file(runtime, backup)) return FALSE;
+        if (!is_microsoft_opengl(backup)) {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        if (!dir || !dir[0]) return microsoft || install_system_file(backup, runtime);
+        swprintf_s(selected, MAX_PATH, L"%s\\opengl32-mesa-arm64x.dll", dir);
+        if (GetFileAttributesW(selected) == INVALID_FILE_ATTRIBUTES)
+            swprintf_s(selected, MAX_PATH, L"%s\\opengl32.dll", dir);
+        if ((dll_machine_flags(selected) & 24) != 24 || (dll_machine_flags(backup) & 24) != 24 ||
+            !dll_exports_covered(backup, selected, IMAGE_FILE_MACHINE_ARM64, TRUE)) {
+            if (!microsoft && !install_system_file(backup, runtime)) return FALSE;
+            SetLastError(ERROR_BAD_EXE_FORMAT);
+            return FALSE;
+        }
+        swprintf_s(src, MAX_PATH, L"%s\\appsandbox-mesa-opengl32.dll", dir);
+        if (dll_machine_flags(src) != 8 ||
+            !validate_dll_export(src, IMAGE_FILE_MACHINE_ARM64, "wglCreateContext") ||
+            !validate_dll_export(src, IMAGE_FILE_MACHINE_ARM64, "glGetString")) goto invalid_backend;
+        swprintf_s(src, MAX_PATH, L"%s\\gallium_wgl.dll", dir);
+        if (dll_machine_flags(src) != 8 ||
+            !validate_dll_export(src, IMAGE_FILE_MACHINE_ARM64, "DrvCreateContext")) goto invalid_backend;
+        swprintf_s(src, MAX_PATH, L"%s\\z-1.dll", dir);
+        if (dll_machine_flags(src) != 8 ||
+            !validate_dll_export(src, IMAGE_FILE_MACHINE_ARM64, "zlibVersion")) {
+invalid_backend:
+            if (!microsoft && !install_system_file(backup, runtime)) return FALSE;
+            SetLastError(ERROR_BAD_EXE_FORMAT);
+            return FALSE;
+        }
+        {
+            const wchar_t *names[] = { L"appsandbox-mesa-opengl32-x64.dll",
+                L"gallium_wgl_x64.dll", L"appsandbox-mesa-dxil-x64.dll" };
+            const char *exports[] = { "wglCreateContext", "DrvCreateContext", "DxcCreateInstance" };
+            wchar_t hybrid[MAX_PATH];
+            UINT i;
+            swprintf_s(hybrid, MAX_PATH, L"%s\\opengl32-mesa-arm64x.dll", dir);
+            if (!_wcsicmp(selected, hybrid)) {
+                for (i = 0; i < ARRAYSIZE(names); i++) {
+                    swprintf_s(src, MAX_PATH, L"%s\\%s", dir, names[i]);
+                    if (!validate_dll_export(src, IMAGE_FILE_MACHINE_AMD64, exports[i])) goto invalid_backend;
+                }
+                for (i = 0; i < ARRAYSIZE(names); i++) {
+                    swprintf_s(src, MAX_PATH, L"%s\\%s", dir, names[i]);
+                    swprintf_s(dst, MAX_PATH, L"%s\\%s", sys, names[i]);
+                    if (!gpu_replace_file(src, dst)) goto failed;
+                }
+            }
+        }
+        swprintf_s(backend, MAX_PATH, L"%s\\appsandbox-opengl32.dll", sys);
+        if (!gpu_replace_file(backup, backend)) goto failed;
+        swprintf_s(src, MAX_PATH, L"%s\\appsandbox-mesa-opengl32.dll", dir);
+        swprintf_s(dst, MAX_PATH, L"%s\\appsandbox-mesa-opengl32.dll", sys);
+        if (!gpu_replace_file(src, dst)) goto failed;
+        swprintf_s(src, MAX_PATH, L"%s\\gallium_wgl.dll", dir);
+        swprintf_s(dst, MAX_PATH, L"%s\\gallium_wgl.dll", sys);
+        if (!gpu_replace_file(src, dst)) goto failed;
+        swprintf_s(src, MAX_PATH, L"%s\\z-1.dll", dir);
+        swprintf_s(dst, MAX_PATH, L"%s\\z-1.dll", sys);
+        if (!gpu_replace_file(src, dst)) goto failed;
+        if (install_system_file(selected, runtime)) return TRUE;
+failed:
+        error = GetLastError();
+        if (!microsoft && !install_system_file(backup, runtime)) return FALSE;
+        SetLastError(error);
+        return FALSE;
+    }
+#else
 #if defined(_M_X64)
     if (microsoft && !validate_opengl_dll(runtime, machine, FALSE)) return FALSE;
 #endif
-    if (microsoft && !replace_file(runtime, backup)) return FALSE;
+    if (microsoft && !gpu_replace_file(runtime, backup)) return FALSE;
 #if defined(_M_X64)
     {
         wchar_t manifests[32][MAX_PATH], backend[MAX_PATH], previous[MAX_PATH];
@@ -982,12 +1101,12 @@ static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_d
             (count = find_nvidia_driver_files(manifests, driver_sys, manifest)) != 0 &&
             is_microsoft_opengl(backup) && validate_opengl_dll(backup, machine, FALSE)) {
             swprintf_s(backend, MAX_PATH, L"%s\\appsandbox-opengl32.dll", sys);
-            if (replace_file(backup, backend) &&
+            if (gpu_replace_file(backup, backend) &&
                 GetTempFileNameW(sys, L"asb", 0, previous)) {
                 BOOL saved = CopyFileW(runtime, previous, FALSE);
                 BOOL installed = saved &&
                     (files_equal(src, runtime) || grant_system_file_control(runtime)) &&
-                    replace_file(src, runtime);
+                    gpu_replace_file(src, runtime);
                 if (installed) {
                     for (i = 0; i < count; i++)
                         if (!update_vulkan_icd_path(manifests[i], runtime, FALSE)) break;
@@ -998,7 +1117,7 @@ static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_d
                     }
                     {
                         BOOL manifests_restored = restore_nvidia_vulkan_manifests(driver_sys, runtime, manifest);
-                        BOOL runtime_restored = replace_file(previous, runtime);
+                        BOOL runtime_restored = gpu_replace_file(previous, runtime);
                         if (!runtime_restored) return FALSE;
                         if (!manifests_restored) {
                             DeleteFileW(previous);
@@ -1014,14 +1133,14 @@ static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_d
             BOOL installed = microsoft ||
                 (is_microsoft_opengl(backup) && validate_opengl_dll(backup, machine, FALSE) &&
                  (GetFileAttributesW(runtime) == INVALID_FILE_ATTRIBUTES ||
-                  grant_system_file_control(runtime)) && replace_file(backup, runtime));
+                  grant_system_file_control(runtime)) && gpu_replace_file(backup, runtime));
             if (native_runtime) *native_runtime = installed;
             return installed;
         }
         if ((!dir || !dir[0]) && validate_opengl_dll(runtime, machine, TRUE)) {
             if (!is_microsoft_opengl(backup) || !validate_opengl_dll(backup, machine, FALSE) ||
                 !grant_system_file_control(runtime) ||
-                !replace_file(backup, runtime)) return FALSE;
+                !gpu_replace_file(backup, runtime)) return FALSE;
         }
     }
 #else
@@ -1033,25 +1152,43 @@ static BOOL provision_gl_vk_for_arch(const wchar_t *dir, const wchar_t *native_d
     if (!dir || !dir[0]) return machine == IMAGE_FILE_MACHINE_I386 && is_microsoft_opengl(runtime);
     swprintf_s(src, MAX_PATH, L"%s\\gallium_wgl.dll", dir);
     swprintf_s(dst, MAX_PATH, L"%s\\gallium_wgl.dll", sys);
-    if (!replace_file(src, dst)) return FALSE;
+    if (!gpu_replace_file(src, dst)) return FALSE;
     swprintf_s(src, MAX_PATH, L"%s\\z-1.dll", dir);
     swprintf_s(dst, MAX_PATH, L"%s\\z-1.dll", sys);
-    if (!replace_file(src, dst)) return FALSE;
+    if (!gpu_replace_file(src, dst)) return FALSE;
     swprintf_s(src, MAX_PATH, L"%s\\opengl32.dll", dir);
     if (files_equal(src, runtime)) return TRUE;
     if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES && !microsoft) return FALSE;
     return (GetFileAttributesW(runtime) == INVALID_FILE_ATTRIBUTES ||
-            grant_system_file_control(runtime)) && replace_file(src, runtime);
+            grant_system_file_control(runtime)) && gpu_replace_file(src, runtime);
+#endif
 }
 
 BOOL gl_vk_provision_runtime(const wchar_t *dir, const wchar_t *native_dir,
                              const wchar_t *sys, BOOL *native_runtime)
 {
+    wchar_t source[MAX_PATH], target[MAX_PATH];
+    BOOL result = TRUE;
+    if (dir && dir[0]) {
+        DWORD attributes;
+        if (swprintf_s(source, MAX_PATH, L"%s\\dxil.dll", dir) < 0 ||
+            swprintf_s(target, MAX_PATH, L"%s\\dxil.dll", sys) < 0)
+            return FALSE;
+        attributes = GetFileAttributesW(source);
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            if (!gpu_replace_file(source, target)) result = FALSE;
+        } else {
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                result = FALSE;
+        }
+    }
 #if defined(_M_X64)
     wchar_t wow[MAX_PATH], payload[MAX_PATH], runtime[MAX_PATH];
     BOOL system_runtime = gpu_prefers_system_opengl();
-    BOOL result = provision_gl_vk_for_arch(dir, native_dir, sys, sys, IMAGE_FILE_MACHINE_AMD64,
-                                    system_runtime, native_runtime);
+    if (!provision_gl_vk_for_arch(dir, native_dir, sys, sys, IMAGE_FILE_MACHINE_AMD64,
+                                  system_runtime, native_runtime))
+        result = FALSE;
     if (GetSystemWow64DirectoryW(wow, MAX_PATH)) {
         payload[0] = 0;
         if (native_dir && native_dir[0])
@@ -1067,8 +1204,10 @@ BOOL gl_vk_provision_runtime(const wchar_t *dir, const wchar_t *native_dir,
     }
     return result;
 #else
-    return provision_gl_vk_for_arch(dir, native_dir, sys, sys, IMAGE_FILE_MACHINE_ARM64, FALSE,
-                              native_runtime);
+    if (!provision_gl_vk_for_arch(dir, native_dir, sys, sys, IMAGE_FILE_MACHINE_ARM64, FALSE,
+                                 native_runtime))
+        result = FALSE;
+    return result;
 #endif
 }
 
@@ -1125,7 +1264,7 @@ BOOL nvidia_opencl_copy_target(const wchar_t *path, wchar_t target[MAX_PATH])
 BOOL nvidia_opencl_commit_copy(const wchar_t *source, const wchar_t *target)
 {
 #if defined(_M_X64)
-    return validate_nvidia_opencl_dll(source, FALSE) && replace_file(source, target);
+    return validate_nvidia_opencl_dll(source, FALSE) && gpu_replace_file(source, target);
 #else
     (void)source;
     (void)target;
