@@ -426,28 +426,33 @@ bool NativeBlitBatch::finish()
 }
 
 SubmissionStatus encodeWholeTextureCopy(id<MTLCommandBuffer> submission,
-    id<MTLTexture> source, id<MTLTexture> destination, id<MTLFence> fence, bool wait)
+    id<MTLTexture> source, id<MTLTexture> destination, id<MTLFence> fence, bool wait,
+    id<MTL4ComputeCommandEncoder> modern)
 {
     if (!source || !destination || source.width != destination.width || source.height != destination.height ||
         source.depth != destination.depth || source.arrayLength != destination.arrayLength ||
         source.mipmapLevelCount != destination.mipmapLevelCount || source.sampleCount != destination.sampleCount ||
         source.pixelFormat != destination.pixelFormat)
         return SubmissionStatus::UnsupportedCommand;
-    auto encoder = beginBlit(submission, fence, wait);
-    if (!encoder) return SubmissionStatus::MetalFailure;
+    id encoder=modern?static_cast<id>(modern):beginBlit(submission,fence,wait);
+    if(!encoder)return SubmissionStatus::MetalFailure;
     [encoder copyFromTexture:source toTexture:destination];
-    endBlit(encoder, fence);
+    if(!modern)endBlit(encoder,fence);
     return SubmissionStatus::Submitted;
 }
 
 SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
     const CopyTextureCommand &command, const BufferTable &buffers, const TextureTable &textures,
     id<MTLFence> fence, bool wait, IndirectOperations *indirect, id<MTLBuffer> predicate,NativeBlitBatch *batch,
-    ResolvePipelines *resolver,NativeTransientStorage *storage,NativeUtilityEncoding *utility)
+    ResolvePipelines *resolver,NativeTransientStorage *storage,NativeUtilityEncoding *utility,const TextureBlitEncoder *native)
 {
     Selection src, dst;
     if (!select(command.source, buffers, textures, src) || !select(command.destination, buffers, textures, dst))
         return SubmissionStatus::InvalidResource;
+    if(native&&(predicate||!src.texture||!dst.texture||src.option!=MTLBlitOptionNone||dst.option!=MTLBlitOptionNone||
+        src.texture.pixelFormat!=dst.texture.pixelFormat||emulatedDepth24(src)!=emulatedDepth24(dst)||
+        emulatedRgb96(src)!=emulatedRgb96(dst)||src.packed4444!=dst.packed4444))
+        return SubmissionStatus::UnsupportedCommand;
     MTLOrigin so = MTLOriginMake(0,0,0), dest = MTLOriginMake(command.x, command.y, command.z);
     MTLSize size = src.size;
     if (dst.videoPair) {
@@ -588,11 +593,11 @@ SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
             [temporary release];
             return SubmissionStatus::Submitted;
         }
-        auto encoder = batch?batch->acquire(wait):beginBlit(submission, fence, wait);
+        id encoder = native?static_cast<id>((*native)(src.texture,dst.texture)):batch?batch->acquire(wait):beginBlit(submission, fence, wait);
         if (!encoder) return SubmissionStatus::MetalFailure;
         [encoder copyFromTexture:src.texture sourceSlice:src.slice sourceLevel:src.level sourceOrigin:so
             sourceSize:size toTexture:dst.texture destinationSlice:dst.slice destinationLevel:dst.level destinationOrigin:dest];
-        if(!batch)endBlit(encoder, fence);
+        if(!batch&&!native)endBlit(encoder, fence);
         return SubmissionStatus::Submitted;
     }
     const auto &buffer = src.buffer ? src : dst;

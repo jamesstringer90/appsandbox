@@ -7,6 +7,7 @@
 namespace asb {
 class IndirectOperations;
 class ResolvePipelines;
+using TextureBlitEncoder=std::function<id<MTL4ComputeCommandEncoder>(id<MTLTexture>,id<MTLTexture>)>;
 class NativeBlitBatch {
 public:
     NativeBlitBatch(id<MTLCommandBuffer> &submission,id<MTLFence> fence)
@@ -25,11 +26,12 @@ SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
     const CopyTextureCommand &command, const BufferTable &buffers, const TextureTable &textures,
     id<MTLFence> fence, bool wait, IndirectOperations *indirect = nullptr, id<MTLBuffer> predicate = nil,
     NativeBlitBatch *batch = nullptr, ResolvePipelines *resolver = nullptr,
-    NativeTransientStorage *storage = nullptr, NativeUtilityEncoding *utility = nullptr);
+    NativeTransientStorage *storage = nullptr, NativeUtilityEncoding *utility = nullptr, const TextureBlitEncoder *native = nullptr);
 bool encodeMappedTexture(id<MTLCommandBuffer>,const MappedTexture &,bool upload,id<MTLFence>,bool wait);
 bool encodeTextureViewSync(id<MTLCommandBuffer>,const TextureViewBacking &,bool toOrdinary,id<MTLFence>,bool wait);
 SubmissionStatus encodeWholeTextureCopy(id<MTLCommandBuffer> submission,
-    id<MTLTexture> source, id<MTLTexture> destination, id<MTLFence> fence, bool wait);
+    id<MTLTexture> source, id<MTLTexture> destination, id<MTLFence> fence, bool wait,
+    id<MTL4ComputeCommandEncoder> modern=nil);
 SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer>,const CopyTilesCommand &,const SparseTileLayout &,
     const BufferTable &,const TextureTable &,id<MTLFence>,bool,IndirectOperations *,id<MTLBuffer>);
 SubmissionStatus encodeMultisampleResolve(id<MTLCommandBuffer> submission,

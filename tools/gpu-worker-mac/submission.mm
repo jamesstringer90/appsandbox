@@ -2747,7 +2747,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     struct NativeBlitEncoding {
         id<MTL4ComputeCommandEncoder> receiver=nil;
         std::array<IMP,11> methods{};
-        bool copied=false;
+        bool copied=false,textureCopy=false;
 
         void initialize()
         {
@@ -2776,14 +2776,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         }
 
         void copy(id<MTLBuffer> source,NSUInteger sourceOffset,id<MTLBuffer> destination,NSUInteger destinationOffset,
-            NSUInteger bytes,bool needsBarrier)
+            NSUInteger bytes)
         {
-            if(debugOptions()[4]||needsBarrier){
-                using Barrier=void(*)(id,SEL,MTLStages,MTLStages,MTL4VisibilityOptions);
-                reinterpret_cast<Barrier>(methods[6])(receiver,
-                    @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
-                    MTLStageBlit,MTLStageBlit,MTL4VisibilityOptionDevice);
-            }
             using Copy=void(*)(id,SEL,id<MTLBuffer>,NSUInteger,id<MTLBuffer>,NSUInteger,NSUInteger);
             reinterpret_cast<Copy>(methods[0])(receiver,@selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:),
                 source,sourceOffset,destination,destinationOffset,bytes);
@@ -2794,8 +2788,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     auto closeModernBlit=[&]{
         auto &receiver=nativeBlit.receiver;
         if(!receiver)return;
-        [receiver barrierAfterStages:MTLStageBlit beforeQueueStages:modernBlitQueueStages visibilityOptions:resourceVisibility];
-        [receiver endEncoding];receiver=nil;nativeBlit.copied=false;
+        [receiver barrierAfterStages:MTLStageBlit beforeQueueStages:modernBlitQueueStages
+            visibilityOptions:nativeBlit.textureCopy?MTL4VisibilityOptionResourceAlias:resourceVisibility];
+        [receiver endEncoding];receiver=nil;nativeBlit.copied=false;nativeBlit.textureCopy=false;
         priorGPU=true;waitNext=false;
     };
     auto finishModernRecording=[&](bool directRecording=false){
@@ -3697,25 +3692,38 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             return SubmissionStatus::InvalidRecording;
         return flushViewBackings()?SubmissionStatus::Submitted:SubmissionStatus::MetalFailure;
     };
+    auto acquireModernBlit=[&](bool textureCopy) -> id<MTL4ComputeCommandEncoder> {
+        auto &blit=nativeBlit;
+        if(!blit.receiver){
+            blit.receiver=[modernOperation->command computeCommandEncoder];
+            if(!blit.receiver)return nil;
+            blit.receiver.label=@"D3D12 Metal4 copy";
+            if(!blit.methods[0])blit.initialize();
+            if(!sparse.empty())[blit.receiver barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit visibilityOptions:resourceVisibility];
+        }
+        if(textureCopy&&!blit.textureCopy)
+            [blit.receiver barrierAfterQueueStages:modernBlitQueueStages beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionResourceAlias];
+        blit.textureCopy|=textureCopy;
+        if(blit.copied||blit.debugOptions()[4])
+            [blit.receiver barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit
+                visibilityOptions:blit.textureCopy?MTL4VisibilityOptionResourceAlias:resourceVisibility];
+        blit.copied=true;modernWork=true;
+        return blit.receiver;
+    };
+    const TextureBlitEncoder textureBlit=[&](id<MTLTexture> source,id<MTLTexture> destination){
+        auto encoder=acquireModernBlit(true);
+        if(encoder){modernResource(source);modernResource(destination);}
+        return encoder;
+    };
     auto copyBytes = [&](id<MTLBuffer> source, NSUInteger sourceOffset,
         id<MTLBuffer> destination, NSUInteger destinationOffset, NSUInteger bytes, bool batchCopy=false) {
         if(modern){
             if(!source||!destination||sourceOffset>source.length||bytes>source.length-sourceOffset||
                 destinationOffset>destination.length||bytes>destination.length-destinationOffset)return false;
             if(!bytes)return true;
-            auto &blit=nativeBlit;
-            if(!blit.receiver){
-                blit.receiver=[modernOperation->command computeCommandEncoder];
-                if(!blit.receiver)return false;
-                blit.receiver.label=@"D3D12 Metal4 buffer copy";
-                if(!blit.methods[0])blit.initialize();
-                if(!sparse.empty())[blit.receiver barrierAfterQueueStages:MTLStageResourceState beforeStages:MTLStageBlit visibilityOptions:resourceVisibility];
-            }
-            if(nativeBlit.copied&&!sparse.empty())
-                [blit.receiver barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:resourceVisibility];
+            if(!acquireModernBlit(false))return false;
             modernResource(source);modernResource(destination);
-            blit.copy(source,sourceOffset,destination,destinationOffset,bytes,blit.copied&&sparse.empty());
-            nativeBlit.copied=true;modernWork=true;
+            nativeBlit.copy(source,sourceOffset,destination,destinationOffset,bytes);
             return true;
         }
         if (capturedPredicate.buffer) {
@@ -3920,13 +3928,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 case CommandOpcode::DrawInstanced:case CommandOpcode::DrawIndexedInstanced:case CommandOpcode::Dispatch:
                     break;
                 case CommandOpcode::ExecuteIndirect:compatible=nativeIndirectDispatch;break;
-                case CommandOpcode::CopyResource:{
-                    CopyResourceCommand command{};
-                    if(extent!=sizeof(command))return {SubmissionStatus::InvalidRecording,0};
-                    std::memcpy(&command,cursor,sizeof(command));
-                    compatible=buffers.count(command.source)&&buffers.count(command.destination);
-                    break;
-                }
+                case CommandOpcode::CopyResource:case CommandOpcode::CopyTextureRegion:break;
                 case CommandOpcode::EndQuery:{
                     QueryCommand command{};
                     if(extent!=sizeof(command))return {SubmissionStatus::InvalidRecording,0};
@@ -4007,7 +4009,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 break;
             default:closeDirectRender();break;
             }
-            if(opcode!=CommandOpcode::CopyBufferRegion&&opcode!=CommandOpcode::CopyResource)closeModernBlit();
+            if(opcode!=CommandOpcode::CopyBufferRegion&&opcode!=CommandOpcode::CopyResource&&
+                opcode!=CommandOpcode::CopyTextureRegion)closeModernBlit();
             if(opcode!=CommandOpcode::CopyTextureRegion&&opcode!=CommandOpcode::CopyBufferRegion&&
                 opcode!=CommandOpcode::CopyResource&&opcode!=CommandOpcode::ResourceBarrier&&directBlit.finish())
                 waitNext=true;
@@ -4721,6 +4724,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         break;
                     if (capturedPredicate.buffer||source.pixelFormat!=destination.pixelFormat||
                         st->second.packed4444!=dt->second.packed4444) {
+                        if(modern)finishModernRecording();
                         if(command.sourceFormat>=192||command.destinationFormat>=192)
                             return {SubmissionStatus::InvalidRecording,0};
                         const auto sourceFormat=st->second.feedback.format?UINT(DXGI_FORMAT_R32_UINT):st->second.format;
@@ -4762,11 +4766,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             }
                         }
                     } else {
-                        const auto status=encodeWholeTextureCopy(submission,source,destination,lifetime->orderingFence,waitNext);
+                        const auto copyTexture=[&](id<MTLTexture> from,id<MTLTexture> to,bool wait){
+                            id<MTL4ComputeCommandEncoder> encoder=nil;
+                            if(modern){
+                                encoder=textureBlit(from,to);
+                                if(!encoder)return SubmissionStatus::MetalFailure;
+                            }
+                            return encodeWholeTextureCopy(submission,from,to,lifetime->orderingFence,wait,encoder);
+                        };
+                        const auto status=copyTexture(source,destination,waitNext);
                         if(status!=SubmissionStatus::Submitted)return {status,0};
                         if(planar){
-                            const auto chromaStatus=encodeWholeTextureCopy(submission,st->second.chroma,dt->second.chroma,
-                                lifetime->orderingFence,true);
+                            const auto chromaStatus=copyTexture(st->second.chroma,dt->second.chroma,true);
                             if(chromaStatus!=SubmissionStatus::Submitted)return {chromaStatus,0};
                         }
                     }
@@ -4783,18 +4794,26 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 break;
             }
             case CommandOpcode::CopyTextureRegion: {
-                if(modern)finishModernRecording();
                 if (extent != sizeof(CopyTextureCommand)) return {SubmissionStatus::InvalidRecording, 0};
                 CopyTextureCommand command{};
                 std::memcpy(&command, cursor, sizeof(command));
                 auto *batch=(!capturedPredicate.buffer&&!mappedTextures.count(command.source.resource)&&
                     !mappedTextures.count(command.destination.resource))?&directBlit:nullptr;
+                if(modern&&(!batch||command.source.layout!=0x40||command.destination.layout!=0x40))
+                    finishModernRecording();
                 if(!batch&&directBlit.finish())waitNext=true;
                 if(!prepareMapped(command.source.resource,false)||!prepareMapped(command.destination.resource,true))
                     return {SubmissionStatus::MetalFailure,0};
-                const auto status = encodeTextureRegion(submission, command, buffers, textures,
-                    lifetime->orderingFence, capturedPredicate.buffer ? priorGPU : waitNext,indirect_.get(),capturedPredicate.buffer,batch,
-                    resolves_.get(),&lifetime->transientStorage,&utilityBatch);
+                const auto encodeRegion=[&]{
+                    return encodeTextureRegion(submission,command,buffers,textures,lifetime->orderingFence,
+                        capturedPredicate.buffer?priorGPU:waitNext,indirect_.get(),capturedPredicate.buffer,batch,
+                        resolves_.get(),&lifetime->transientStorage,&utilityBatch,modern?&textureBlit:nullptr);
+                };
+                auto status=encodeRegion();
+                if(modern&&status==SubmissionStatus::UnsupportedCommand){
+                    finishModernRecording();
+                    status=encodeRegion();
+                }
                 if (status != SubmissionStatus::Submitted) {
                     std::fprintf(stderr,"Native CopyTextureRegion rejected: status=%u src=%llu fmt=%u layout=%u offset=%llu dst=%llu fmt=%u layout=%u offset=%llu box=%u xyz=%u,%u,%u\n",
                         static_cast<unsigned>(status),static_cast<unsigned long long>(command.source.resource),command.source.format,command.source.layout,
