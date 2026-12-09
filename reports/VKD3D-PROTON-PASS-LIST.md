@@ -1,21 +1,12 @@
-# vkd3d-proton — complete cleanup-branch qualification results
+# vkd3d-proton results for App Sandbox Metal GPU
 
-- Date: 2026-12-07. Apple M5 Max host; freshly installed Windows 11 ARM64 VM (16 GiB RAM, 8 GiB dedicated GPU memory, 2 CPU cores, 400 GB disk). The final test-signed Windows payload was deployed through the normal VM-start agent path.
-- Tested AppSandbox source tree fingerprint (SHA256 of Git tree entries excluding reports): 73ad7652c045925d02901909d54988f350ba46d637164d68f39761e8ad797571
-- QEMU revision: 901ca4493749bf08d7c6698394b41d8bf3219814
-- Mesa revision: a0826191678c62200915f421bc752305467b7c63
-- UMD SHA256: 124DBFF22CC9921AD989E33E4D31B13F8F137E4BB252FE43AAE6384094393BC5
-- Host Metal core SHA256: aba840db9b7b09c9b70600303fcd4b80994f6d5d95f11d5a86e5fc7bb58b91d0
-- QEMU staged SHA256: d6713fedff4d1a673f8d1fabc593b90c31d2b238e6254b4ad1a1326406833ce5
-- Development package SHA256: e3e02f88157f3fbc7a12d2969ae9aadb670ae94f27dbb0d5d2be6f5ff8e949af
-- Stock test executable SHA256: 88BDD6384E5C38573041B29C7523F88A9CA4F6AEAC0F8DFEB0B1109598CB8BAC
-- Stock test inventory SHA256: 6E6A499919A5C5AD44BB7F5A3364DFAC009A04E0820748BA3BD7E366666F6DA8
-- Installed virtual display driver SHA256: BC34048FC80F785C0FB1EFC21426BAD95EA03C1873E3407A7A9B388857391822 (from the original fresh-VM development package; unchanged display-driver source).
-- Full run: 504/590 verified strict passes. All 504 previously verified passes retained, all 25 existing stock failures unchanged, and no new failures. No targeted recheck was necessary.
-- 57,157,910 assertions in the verified strict-pass cases; 583/590 exact kernel image matches, 583/590 corresponding native RPC identities. All 1181 PnP checks healthy, zero native queue retirement failures, no persistent native memory exhaustion.
-- These results are for the M5 Max configuration above and do not assert identical conformance on other Apple GPU families.
+## December 7, 2026
 
-## Final results
+The Apple M5 Max host ran a Windows 11 ARM64 guest with 2 CPU cores, 16 GiB of RAM and 8 GiB of GPU memory. Of 590 cases, 504 passed with all assertions satisfied and the tested GPU driver verified in both the guest and the host. The passing cases executed 57,157,910 assertions. Cases without verified driver identity are listed separately.
+
+Tested graphics driver (SHA-256) `124DBFF22CC9921AD989E33E4D31B13F8F137E4BB252FE43AAE6384094393BC5`.
+
+### Results
 
 | Classification | Cases |
 |---|---:|
@@ -627,19 +618,11 @@
 5. `test_root_signature_byte_code`
 6. `test_root_signature_byte_code2`
 
-## Video-property integration regression run — 2026-12-08
+## December 8, 2026 · Video integration
 
-- Apple M5 Max; Windows 11 ARM64, 10 CPU cores, 16 GiB system RAM, 8 GiB dedicated GPU memory. Normal VM-start deployment.
-- Tested source tree fingerprint excluding reports: 98e652f36e6ebadc02beb3f9ce305d65c21c0ed2620a4aa7a8922f2e3b9c23f0
-- QEMU revision: 95bb2501a7c688d8d81d1f3899f9bdbe98b1dff1
-- Mesa revision: a0826191678c62200915f421bc752305467b7c63
-- UMD SHA256: 9964BC88335B60B7E94E754DD5B602351336AC3F24F59E525109F0CA7EAB5BCD
-- Host Metal core SHA256: 9de3ab3cd0969518ff97e6c5b078ee1d3da5e837966f596ccbc5937a36090f62
-- QEMU staged SHA256: bd7a6b0b4e32955ec2f79d9f13019b48f94b4237471ef1321532d2e22c58194c
-- Development package SHA256: 2a57f8aa131d4ca978c480e5d391984954ba8dddb931c96debd0c4fc767a0f36
-- Stock executable and inventory SHA256 unchanged from the preceding qualification.
-- All 590 cases completed, 583 exact kernel-image/native RPC matches, 1181 healthy PnP checks, zero native queue retirement failures and no persistent native memory exhaustion.
-- 57,114,793 assertions in strict-pass cases; 501/590 strict passes. All 499 prior strict passes retained; recovered `test_cpu_signal_fence` and `test_large_heap`.
+The Apple M5 Max host ran a Windows 11 ARM64 guest with 10 CPU cores, 16 GiB of RAM and 8 GiB of GPU memory. All 590 cases completed. The 501 verified passes included 57,114,793 assertions.
+
+Tested graphics driver (SHA-256) `9964BC88335B60B7E94E754DD5B602351336AC3F24F59E525109F0CA7EAB5BCD`.
 
 | Classification | Cases |
 |---|---:|
@@ -651,15 +634,15 @@
 
 ### Historical 504-pass comparison
 
-The three historically passing cases that no longer pass are listed below. The old driver and old Metal worker were deployed together to the same Windows installation after the full run, with the exact stock runner and adapter identity checks. The older worker hash is aba840db9b7b09c9b70600303fcd4b80994f6d5d95f11d5a86e5fc7bb58b91d0; the re-signed old UMD hash is 6FE7C0C43067CD080140320F0AFB4E1BB17964110B17D443615A5AC3B864C079. All four comparison processes loaded that UMD and opened native GPU RPC connections. Device creation passed. All three disputed cases reproduced the same assertions with the old pair. These are runtime-environment differences relative to the historical run, not new video-work regressions. They remain actual failures in the current count.
+Three cases that passed on December 7 failed on this Windows installation. Each reproduced the same assertion failures with the earlier guest driver and host worker installed together. All three are counted as failures in the December 8 results.
 
-| Case | Current failure | Old pair failure |
+| Case | December 8 driver | Earlier driver and worker |
 |---|---|---|
 | `test_device_factory` | 1 / 19 assertions; tools interface E_NOINTERFACE | 1 / 19; same assertion |
 | `test_map_resource` | 2 / 22 assertions; resource map HRESULT and pointer | 2 / 22; same assertions |
 | `test_map_texture_validation` | 4 / 55 assertions; tests 11, 12, 13, 15 | 4 / 55; same assertions |
 
-### Complete current results
+### December 8 case results
 
 | Case | Result |
 |---|---|

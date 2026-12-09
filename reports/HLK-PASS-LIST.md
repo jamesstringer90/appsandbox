@@ -1,21 +1,14 @@
-# HLK D3D12 core — complete cleanup-branch qualification results
+# Windows HLK results for App Sandbox Metal GPU
 
-- Date: 2026-12-07. Apple M5 Max host; Windows 11 ARM64 VM freshly created for qualification (16 GiB RAM, 8 GiB dedicated GPU memory, 2 CPU cores, 400 GB disk). Windows payload deployed through the normal VM-start agent path.
-- Tested AppSandbox source tree fingerprint (SHA256 of Git tree entries excluding reports): 73ad7652c045925d02901909d54988f350ba46d637164d68f39761e8ad797571
-- QEMU revision: 901ca4493749bf08d7c6698394b41d8bf3219814
-- Mesa revision: a0826191678c62200915f421bc752305467b7c63
-- UMD SHA256: 124DBFF22CC9921AD989E33E4D31B13F8F137E4BB252FE43AAE6384094393BC5
-- Host Metal core SHA256: aba840db9b7b09c9b70600303fcd4b80994f6d5d95f11d5a86e5fc7bb58b91d0
-- QEMU staged SHA256: d6713fedff4d1a673f8d1fabc593b90c31d2b238e6254b4ad1a1326406833ce5
-- Development package SHA256: e3e02f88157f3fbc7a12d2969ae9aadb670ae94f27dbb0d5d2be6f5ff8e949af
-- Microsoft D3D12 core test DLL SHA256: 82FA3448BFFE2A8598C08C212DC0518D231D80F084466A00CA33C67BF5BCF0E5
-- Microsoft TAEF runner SHA256: 7EC2CF72276BF069A484BFBF9AE3B1894D334A58C3DD776A81EA879FCBEFB215
-- Full selected suite (1396 core and 2 BAR1 cases): 1141/1398 verified positive cases; 1126 verified GPU execution passes, 15 device-only passes, 85 GPU test failures, 5 native GPU faults, 167 skipped.
-- After the full run, `DxilConfTest::AtomicsShared64Test` passed in isolation with exact UMD and native queue identity. Its full-run native fault remains recorded in the raw receipt.
-- Unique verified pass cases after recheck: 1142/1398. All 1,141 previously verified positive cases retained. The additional positive case is `D3DConf_12_UnrestrictedVertexAlignment::UnalignedVertexBuffer`.
-- All 92 previously regressed graphics resource-binding cases passed in this full run. Four pre-existing native faults remain. This is the selected D3D12 core suite, not all HLK certification tests, and does not establish equivalent conformance on every Apple GPU family.
+## D3D12 graphics · December 7, 2026
 
-## Final reconciled results
+The selected suite included 1,396 D3D12 Core cases and two BAR1 cases. The host was an Apple M5 Max. The Windows 11 ARM64 guest had 2 CPU cores, 16 GiB of RAM and 8 GiB of GPU memory.
+
+Tested graphics driver (SHA-256) `124DBFF22CC9921AD989E33E4D31B13F8F137E4BB252FE43AAE6384094393BC5`.
+
+In the full run, 1,141 cases passed, 85 failed, 5 encountered native GPU faults and 167 were skipped. One of the five faulting cases, `DxilConfTest::AtomicsShared64Test`, passed when run individually on the same driver. The table includes that retest. A device-only pass verifies a case that opened the GPU device without submitting GPU work.
+
+### Graphics results
 
 | Classification | Cases |
 |---|---:|
@@ -1439,17 +1432,11 @@
 166. `D3DConf_12_0_VariableShadingRate::LargeScreenspaceImage`
 167. `D3DConf_12_0_MeshShaders3::VariableRateShading`
 
-## Video-property and native video qualification — 2026-12-08
+## Video · December 8, 2026
 
-- Apple M5 Max; Windows 11 ARM64, 10 CPU cores, 16 GiB system RAM, 8 GiB dedicated GPU memory. Actual hardware adapter and Media Foundation transforms; normal VM-start GPU deployment.
-- Source tree fingerprint excluding reports: 98e652f36e6ebadc02beb3f9ce305d65c21c0ed2620a4aa7a8922f2e3b9c23f0
-- QEMU revision: 95bb2501a7c688d8d81d1f3899f9bdbe98b1dff1
-- Mesa revision: a0826191678c62200915f421bc752305467b7c63
-- Host Metal core SHA256: 9de3ab3cd0969518ff97e6c5b078ee1d3da5e837966f596ccbc5937a36090f62
-- UMD SHA256: 9964BC88335B60B7E94E754DD5B602351336AC3F24F59E525109F0CA7EAB5BCD
-- Media Foundation transform SHA256: B44A85FFEE70323D8F4C07ECC4972912A084E1527167329624E99355649071A5
-- Development package SHA256: 2a57f8aa131d4ca978c480e5d391984954ba8dddb931c96debd0c4fc767a0f36
-- Microsoft test DLL SHA256: MFTDVisVal_Taef.dll 6B44EBC613CC3C2BAC45E0A50B64485C320F11692D2FE30A3ACEE5B9DFA5661A; D3DConf_12_Video.dll 101EBF3D76A821839B9D644EB9B29479AFE3C51AD14C0C4117DC93EDFD9547ED.
+These tests exercised the native D3D12 video driver and the H.264 and HEVC Media Foundation hardware encoders. The Apple M5 Max host ran a Windows 11 ARM64 guest with 10 CPU cores, 16 GiB of RAM and 8 GiB of GPU memory.
+
+Tested graphics driver (SHA-256) `9964BC88335B60B7E94E754DD5B602351336AC3F24F59E525109F0CA7EAB5BCD`. Tested encoder (SHA-256) `B44A85FFEE70323D8F4C07ECC4972912A084E1527167329624E99355649071A5`.
 
 | Selected tests | Passed | Failed | Skipped | Total |
 |---|---:|---:|---:|---:|
@@ -1594,19 +1581,19 @@ The native D3D12 list counts principal named cases, not TAEF leak-test and setup
 
 ### Additional quality tests
 
-The quality batch is distinct from the property-focused cases. The final build rechecked the two failing H.264 cases: 1502 returned 0x80004001; 1503 crashed in the Microsoft test host with 0xC0000005 in ucrtbase.dll. These are recorded as failures, not assumed to be external to the driver. Other quality results are from the immediately preceding QP-bounds build (MFT SHA256 3917425483A24FF97D76B4B83BCBAC9A0D1EBD0E806831EC83D1BF18BB64C397).
+The two H.264 failures reproduced on a second encoder build. Case 1502 returned `0x80004001`. In case 1503, the Microsoft test process exited with `0xC0000005` in `ucrtbase.dll`. The other eight cases ran on the first encoder build only.
 
-| Microsoft test | Result | Build |
+| Microsoft test | Result | Run |
 |---|---|---|
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1505` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1506` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1507` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1508` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1513` | Skipped | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1500` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1501` | Passed | QP-bounds build |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1502` | Failed | Final recheck |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1503` | Failed | Final recheck |
-| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1504` | Skipped | QP-bounds build |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1505` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1506` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1507` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1508` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1513` | Skipped | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1500` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1501` | Passed | Initial run |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1502` | Failed | Retest |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1503` | Failed | Retest |
+| `CMFTDiagVisValTAEF::VisValEncoderWinBlueTest1504` | Skipped | Initial run |
 
 The three remaining native-video failures are the interlaced H.264 decode case and two video marker observation cases. The selected tests do not validate all codec properties for AV1, VP9 or the ProRes profiles; the shared native query path only advertises controls supported by the codec session.
