@@ -15,6 +15,7 @@ FW_DIR="$HERE/firmware"                                   # vendored gzipped EDK
 DIST="$HERE/dist"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
 BRANCH="$(plutil -extract branch raw -o - "$HERE/source-version.json")"
+TAG="$(plutil -extract tag raw -o - "$HERE/source-version.json")"
 UPSTREAM="$(plutil -extract upstreamTag raw -o - "$HERE/source-version.json")"
 BUILT_REVISION="$(cat "$HERE/qemu-build/qemu/SOURCE_REVISION" 2>/dev/null || true)"
 [ "$BUILT_REVISION" = "$REVISION" ] || { echo "ERROR: rebuild QEMU at the pinned source revision before staging" >&2; exit 1; }
@@ -107,7 +108,7 @@ Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 
 $QEMU_V
   GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/$REVISION
-  branch: $BRANCH; upstream: $UPSTREAM; ivshmem and GPU-PV changes
+  branch: $BRANCH; tag: $TAG; upstream: $UPSTREAM; ivshmem and GPU-PV changes
 vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     $GLIB_V   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  $GETTEXT_V   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)
