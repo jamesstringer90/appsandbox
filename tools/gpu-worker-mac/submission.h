@@ -82,8 +82,12 @@ public:
     explicit BufferAddressIndex(const BufferTable &buffers):buffers_(buffers){}
     BufferAddressIndex(const BufferAddressIndex &)=delete;
     BufferAddressIndex &operator=(const BufferAddressIndex &)=delete;
+    struct ResolvedPoint {
+        std::uint64_t begin=0,end=0;
+        const BufferResource *resource=nullptr;
+    };
     const BufferResource *resolve(std::uint64_t address,std::uint64_t bytes,NSUInteger &offset,
-        std::uint32_t requiredFlags=0);
+        std::uint32_t requiredFlags=0,ResolvedPoint *point=nullptr);
     void invalidate() noexcept;
     void invalidateReferences() noexcept { references_.reset(); }
     void prepare();

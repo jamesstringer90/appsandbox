@@ -115,8 +115,9 @@ std::shared_ptr<const BufferAddressIndex::References> BufferAddressIndex::refere
 }
 
 const BufferResource *BufferAddressIndex::resolve(std::uint64_t address,std::uint64_t bytes,NSUInteger &offset,
-    std::uint32_t requiredFlags)
+    std::uint32_t requiredFlags,ResolvedPoint *point)
 {
+    if(point)*point={};
     if(!address||bytes>UINT64_MAX-address)return nullptr;
     if(!built_)build();
     const Entry *found=nullptr;
@@ -130,7 +131,11 @@ const BufferResource *BufferAddressIndex::resolve(std::uint64_t address,std::uin
             auto it=std::upper_bound(points_.begin(),points_.end(),address,
                 [](std::uint64_t value,const PointRange &range){return value<range.base;});
             if(it!=points_.begin()){
-                --it;if(address<it->end)found=it->entry;
+                --it;
+                if(address<it->end){
+                    found=it->entry;
+                    if(point)*point={it->base,it->end,found->resource};
+                }
             }
         }
     }
@@ -3022,6 +3027,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     };
     using ShaderViewRange=std::tuple<std::uint32_t,std::uint32_t,std::uint32_t>;
     std::map<const BufferResource*,std::map<ShaderViewRange,ShaderRangeBinding>> shaderViewRanges;
+    std::array<BufferAddressIndex::ResolvedPoint,4> constantBufferSpans{};
+    std::size_t nextConstantBufferSpan=0;
     std::uint64_t shaderRangeGeneration=0;
     auto scanShaderRange=[&](const BufferResource &heap,std::uint32_t first,std::uint32_t count,
         std::uint32_t type,ShaderRangeBinding &binding){
@@ -3046,13 +3053,39 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         };
         const auto &sparseTable=heap.descriptorSparseTable;
         if(sparseTable)add(sparseTable->native,false);
+        if(type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV){
+            id<MTLResource> previous=nil;
+            for(std::uint32_t i=0;i<count;++i){
+                std::uint64_t address=0;
+                std::memcpy(&address,base+std::uint64_t(i)*24,sizeof(address));
+                if(!address)continue;
+                const BufferResource *resource=nullptr;
+                for(const auto &span:constantBufferSpans){
+                    if(address>=span.begin&&address<span.end){resource=span.resource;break;}
+                }
+                if(!resource){
+                    NSUInteger offset=0;
+                    BufferAddressIndex::ResolvedPoint span{};
+                    resource=addresses.resolve(address,1,offset,0,&span);
+                    if(span.resource){
+                        constantBufferSpans[nextConstantBufferSpan]=span;
+                        nextConstantBufferSpan=(nextConstantBufferSpan+1)%constantBufferSpans.size();
+                    }
+                }
+                if(resource&&resource->native!=previous){
+                    previous=resource->native;
+                    add(previous,false);
+                }
+            }
+            return true;
+        }
         const auto *sparseRecords=sparseTable&&sparseTable->writable?sparseTable->records():nullptr;
         std::uint64_t previous[3]{};
         bool hasPrevious=false;
         std::uint64_t previousSparseAddress=0;
         for(std::uint32_t i=0;i<count;++i){
             std::uint64_t record[3];std::memcpy(record,base+std::uint64_t(i)*24,sizeof(record));
-            if(sparseRecords&&!sparseResidencyAddresses.empty()&&type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV){
+            if(sparseRecords&&!sparseResidencyAddresses.empty()){
                 const auto *companion=sparseRecords+std::uint64_t(first+i)*24;
                 std::uint64_t address=0;std::memcpy(&address,companion,sizeof(address));
                 if(address&&address!=previousSparseAddress){
@@ -3078,7 +3111,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             const auto applyBuffer=[&](const BufferResource *resource,bool writes){
                 if(!resource)return;
                 add(resource->native,writes);
-                binding.bufferAliases|=record[1]!=0&&type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                binding.bufferAliases|=record[1]!=0;
             };
             if(cached&&cached->generation==context.descriptorGeneration&&cached->type==type&&
                 !std::memcmp(cached->record.data(),record,sizeof(record))){
@@ -3088,7 +3121,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             }
             if(cached){cached->generation=0;cached->count=0;}
             bool matched=false,matchedWrites=false,cacheable=cached!=nullptr;
-            if(type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV&&record[1]){
+            if(record[1]){
                 const auto candidates=trackedShaderViews.find(record[1]);
                 if(candidates!=trackedShaderViews.end())for(const auto *view:candidates->second){
                     const bool writes=view->description.kind==ViewKind::UnorderedAccess;
