@@ -19,6 +19,7 @@ struct DescriptorHeap {
     // publication, preserving typed/raw/structured view descriptions through copies.
     std::unique_ptr<ViewDescription[]> typedViews{};
     std::set<UINT> pendingTypedSlots;
+    std::shared_mutex access;
     std::byte *cpu() const noexcept
     {
         return storage ? storage.get() : static_cast<std::byte *>(mapped.allocation.cpu);

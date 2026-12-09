@@ -114,7 +114,7 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
             device, desc->Type, desc->NumDescriptors, stride, std::move(storage), mapped,metadataStride,packedBorder,packedBorder&&device->transport.packedBorderGateSupported(),pointReduction,unclampedViews,compactSparse,deferredMetadata};
         const auto address = reinterpret_cast<std::uintptr_t>(heap->cpu());
         try {
-            std::lock_guard<std::mutex> guard(device->descriptorMutex);
+            std::lock_guard guard(device->descriptorMutex);
             device->descriptorHeaps.emplace(address, heap);
         } catch (...) {
             if (shaderVisible)
@@ -162,7 +162,7 @@ void APIENTRY destroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDESCRIPTO
     auto *heap = static_cast<DescriptorHeap *>(heapHandle.pDrvPrivate);
     if (device && heap && heap->device == device) {
         {
-            std::lock_guard<std::mutex> guard(device->descriptorMutex);
+            std::lock_guard guard(device->descriptorMutex);
             device->descriptorHeaps.erase(reinterpret_cast<std::uintptr_t>(heap->cpu()));
         }
         if (heap->mapped.object)
@@ -193,13 +193,14 @@ void APIENTRY createCBV(D3D12DDI_HDEVICE handle, const D3D12DDI_CONSTANT_BUFFER_
     auto *device = static_cast<Device *>(handle.pDrvPrivate);
     if (!device)
         return;
-    std::lock_guard<std::mutex> guard(device->descriptorMutex);
+    std::shared_lock registryLock(device->descriptorMutex);
     DescriptorHeap *heap=nullptr;UINT slot=0;
     auto *record = lookup(*device, destination, D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,&heap,&slot);
     if (!record) {
         device->error(E_INVALIDARG);
         return;
     }
+    std::unique_lock heapLock(heap->access);
     // Read the source before writing any of the three 64-bit words.
     UINT64 address = 0, size = 0;
     if (desc) {
@@ -223,7 +224,7 @@ static void createSamplerImpl(D3D12DDI_HDEVICE handle,const D3D12DDI_SAMPLER_DES
     auto *device = static_cast<Device *>(handle.pDrvPrivate);
     if (!device)
         return;
-    std::lock_guard<std::mutex> guard(device->descriptorMutex);
+    std::lock_guard guard(device->descriptorMutex);
     DescriptorHeap *heap=nullptr;UINT slot=0;
     auto *record = lookup(*device, destination, D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1,&heap,&slot);
     if (!record || !desc) {
@@ -333,7 +334,7 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
     const auto type = view.kind == ViewKind::RenderTarget ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV
         : view.kind == ViewKind::DepthStencil ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_DSV
         : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    std::lock_guard<std::mutex> guard(device.descriptorMutex);
+    std::lock_guard guard(device.descriptorMutex);
     DescriptorHeap *heap=nullptr;UINT slot=0;
     auto *record = lookup(device, destination, type, 1,&heap,&slot);
     if (!record || !resourceIdentity(device, resource, view.resource) ||
@@ -481,7 +482,7 @@ template<class T> void arraySRV(ViewDescription &view, const T &source)
 bool readResourceDescriptor(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle,
                             std::uint64_t (&out)[3])
 {
-    std::lock_guard<std::mutex> guard(device.descriptorMutex);
+    std::lock_guard guard(device.descriptorMutex);
     DescriptorHeap *heap=nullptr;UINT slot=0;
     const auto *record = lookup(device, handle, D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,&heap,&slot);
     if (!record) return false;
@@ -499,7 +500,7 @@ bool readResourceDescriptor(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handl
 void forgetResourceViewRecords(Device &device, ObjectId resource)
 {
     if (!resource) return;
-    std::lock_guard<std::mutex> guard(device.descriptorMutex);
+    std::lock_guard guard(device.descriptorMutex);
     device.liveTypedViewResources.erase(resource);
     for (auto it = device.viewRecords.begin(); it != device.viewRecords.end();) {
         ViewDescription view{};
@@ -513,7 +514,7 @@ void forgetResourceViewRecords(Device &device, ObjectId resource)
 
 HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &identities)
 {
-    std::lock_guard<std::mutex> guard(device.descriptorMutex);
+    std::lock_guard guard(device.descriptorMutex);
     const bool batched=device.transport.typedViewRangesSupported();
     std::vector<std::byte> payload;
     struct PendingRange {
@@ -574,7 +575,7 @@ HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &ide
 bool readAttachment(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle,
                     D3D12DDI_DESCRIPTOR_HEAP_TYPE type, AttachmentDescriptor &out)
 {
-    std::lock_guard<std::mutex> guard(device.descriptorMutex);
+    std::lock_guard guard(device.descriptorMutex);
     const auto *record = lookup(device, handle, type, 1);
     if (!record || (type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_DSV))
         return false;
@@ -727,6 +728,17 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
     auto *dst=lookup(device,destination,type,count,&dstHeap,&dstSlot);
     const auto *src=lookup(device,source,type,count,&srcHeap,&srcSlot);
     if(!dst||!src)return E_INVALIDARG;
+    std::unique_lock destinationLock(dstHeap->access,std::defer_lock);
+    std::shared_lock sourceLock(srcHeap->access,std::defer_lock);
+    if(dstHeap==srcHeap){
+        destinationLock.lock();
+    }else if(std::less<DescriptorHeap *>{}(srcHeap,dstHeap)){
+        sourceLock.lock();
+        destinationLock.lock();
+    }else{
+        destinationLock.lock();
+        sourceLock.lock();
+    }
     if(dstHeap->compactSparse&&!dstHeap->sparseBacking.object&&srcHeap->metadataStride==sizeof(DescriptorSparseViewMetadata)){
         for(UINT i=0;i<count;++i){
             if(!(sparseDescriptorFlags(*srcHeap,srcSlot+i)&(SparseViewResidentMap|SparseViewPendingMap)))continue;
@@ -824,7 +836,7 @@ void APIENTRY copyDescriptorsSimple(D3D12DDI_HDEVICE handle, UINT count,
     auto *device = static_cast<Device *>(handle.pDrvPrivate);
     if (!device || !count)
         return;
-    std::lock_guard<std::mutex> guard(device->descriptorMutex);
+    std::shared_lock registryLock(device->descriptorMutex);
     const auto status=copyDescriptorRange(*device,destination,source,type,count);
     if(FAILED(status))device->error(status);
 }
@@ -846,7 +858,7 @@ void APIENTRY copyDescriptors(D3D12DDI_HDEVICE handle, UINT dstRanges,
         device->error(E_INVALIDARG);
         return;
     }
-    std::lock_guard<std::mutex> guard(device->descriptorMutex);
+    std::shared_lock registryLock(device->descriptorMutex);
     for (UINT i = 0; i < dstRanges; ++i) {
         const UINT count = dstSizes ? dstSizes[i] : 1;
         if (count && !lookup(*device, destinations[i], type, count)) {

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <unordered_set>
 #include <array>
@@ -56,7 +57,7 @@ struct Device {
     std::mutex formatMutex;
     std::array<FormatInfo,192> formatCache{};
     std::bitset<192> cachedFormats{};
-    std::mutex descriptorMutex;
+    std::shared_mutex descriptorMutex;
     std::map<std::uintptr_t, DescriptorHeap *> descriptorHeaps;
     using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
     std::map<ViewKey,NativeViewRecord> viewRecords;
