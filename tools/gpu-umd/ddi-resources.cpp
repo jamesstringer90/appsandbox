@@ -386,8 +386,9 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     surface={};
     if(!writeWatch)return device.transport.createMappedBuffer(state.bytes,state.mapped,true,externalHeap,writeCombine);
     if(allocationBytes>SIZE_MAX)return E_OUTOFMEMORY;
-    state.systemMemory=VirtualAlloc(nullptr,static_cast<SIZE_T>(allocationBytes),
-        MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE|(writeCombine?PAGE_WRITECOMBINE:0));
+    const DWORD protection=PAGE_READWRITE|(writeCombine?PAGE_WRITECOMBINE:0);
+    state.systemMemory=VirtualAlloc2(GetCurrentProcess(),nullptr,static_cast<SIZE_T>(allocationBytes),
+        MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH|MEM_64K_PAGES,protection,nullptr,0);
     if(!state.systemMemory)return HRESULT_FROM_WIN32(GetLastError());
     status=allocate(state.systemMemory);
     if(FAILED(status))return status;

@@ -46,7 +46,7 @@
     </ClCompile>
     <Link>
       <ModuleDefinitionFile>$(ProjectDir)adapter.def</ModuleDefinitionFile>
-      <AdditionalDependencies>cfgmgr32.lib;advapi32.lib;bcrypt.lib;gdi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>onecore.lib;cfgmgr32.lib;advapi32.lib;bcrypt.lib;gdi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
