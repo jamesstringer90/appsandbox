@@ -236,17 +236,19 @@ struct NativeMetal4Operation {
     bool begun=false,ended=false;
     std::vector<id<MTLBuffer>> retainedBuffers;
     std::uint32_t first=0,count=0;
-    bool acquire(const std::shared_ptr<MetalDevice> &device,bool needsResidency=true){
+    enum class Residency { Unused, Reusable, Fresh };
+    bool acquire(const std::shared_ptr<MetalDevice> &device,Residency mode=Residency::Reusable){
         const auto pair=device->acquireCommandPair();
         if(!pair.command)return false;
         pairOwner=device;command=pair.command;allocator=pair.allocator;residency=pair.residency;
-        if(needsResidency&&!residency){
+        if(mode==Residency::Fresh){[residency release];residency=nil;}
+        if(mode!=Residency::Unused&&!residency){
             auto descriptor=[MTLResidencySetDescriptor new];
             descriptor.label=@"D3D12 Metal4 command residency";
             residency=[device->native() newResidencySetWithDescriptor:descriptor error:nullptr];
             [descriptor release];
         }
-        return !needsResidency||residency;
+        return mode==Residency::Unused||residency;
     }
     ~NativeMetal4Operation(){
         if(begun&&!ended)[command endCommandBuffer];
@@ -2505,7 +2507,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         if(!ensureNativeBatch())return {};
         auto operation=std::make_shared<NativeMetal4Operation>();operation->kind=kind;
         operation->inputs=work.inputs;
-        if(!operation->acquire(work.inputs->device))return {};
+        if(!operation->acquire(work.inputs->device,sparse.empty()?NativeMetal4Operation::Residency::Reusable:
+            NativeMetal4Operation::Residency::Fresh))return {};
         operation->command.label=kind==NativeMetal4Operation::Kind::Recording?@"D3D12 Metal4 recording submission":@"D3D12 Metal4 compute submission";
         [operation->command beginCommandBufferWithAllocator:operation->allocator];operation->begun=true;
         return operation;
@@ -2837,7 +2840,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             const auto part=static_cast<std::uint32_t>(std::min<std::uint64_t>(count,nativeHeap.count-local));
             auto operation=std::make_shared<NativeMetal4Operation>();
             operation->heap=heap;operation->first=first;operation->count=part;
-            if(!operation->acquire(work.inputs->device,destination!=nil))return false;
+            if(!operation->acquire(work.inputs->device,destination?NativeMetal4Operation::Residency::Reusable:
+                NativeMetal4Operation::Residency::Unused))return false;
             const auto bytes=std::uint64_t(part)*sizeof(MTL4TimestampHeapEntry);
             if(destination){
                 if(bytes>device.maxBufferLength)return false;
