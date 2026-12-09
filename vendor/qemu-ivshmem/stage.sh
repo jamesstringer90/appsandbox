@@ -73,11 +73,22 @@ for lib in "$DIST"/lib/*.dylib; do
   done < <(otool -L "$lib" | tail -n +2 | awk '{print $1}')
 done
 
+cp "$WORKER" "$DIST/bin/vmnet-io"
+for executable in "$DIST/bin/qemu-system-aarch64" "$DIST/bin/vmnet-io"; do
+  while IFS= read -r path; do
+    install_name_tool -delete_rpath "$path" "$executable"
+  done < <(otool -l "$executable" | awk '
+    $1 == "cmd" { rpath = ($2 == "LC_RPATH") }
+    rpath && $1 == "path" && $2 ~ /^\// {
+      sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print
+    }')
+  strip -S "$executable"
+done
+
 # install_name_tool invalidates code signatures -> re-sign ad-hoc.
 # The qemu binary MUST carry com.apple.security.hypervisor or HVF (hv_vm_create) is denied.
 codesign --force --sign - "$DIST"/lib/*.dylib
 codesign --force --sign - --entitlements "$HERE/qemu.entitlements" "$DIST/bin/qemu-system-aarch64"
-cp "$WORKER" "$DIST/bin/vmnet-io"
 codesign --force --sign - "$DIST/bin/vmnet-io"
 
 # Firmware: copy the in-repo gzipped EDK2 blobs into dist (decompressed at VM-create by the app).

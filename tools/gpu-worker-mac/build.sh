@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
-out="${1:-$root/build}"
+out="${1:-$root/../../bin/Intermediates.noindex/metal-gpu}"
 mkdir -p "$out"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 headers="$root/../../vendor"

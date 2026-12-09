@@ -454,8 +454,3 @@ src/app_mac/xcconfig/LocalUser.xcconfig
 # The vendored qemu binary lives in a bin/ dir; exempt it from the generic **/[Bb]in/* ignore above.
 !/vendor/qemu-ivshmem/dist/bin/
 !/vendor/qemu-ivshmem/dist/bin/*
-mac-gpu/
-/.build/
-
-/tools/gpu-worker-mac/build/
-/tools/gpu-umd/build/
