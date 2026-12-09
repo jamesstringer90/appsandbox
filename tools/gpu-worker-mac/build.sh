@@ -14,7 +14,7 @@ fi
 /usr/bin/codesign --verify --strict -R '=anchor apple and identifier "com.apple.libmetalirconverter"' "$converter_library"
 xcrun lipo -verify_arch arm64 "$converter_library"
 set -- -arch arm64 -std=c++17 -O2 -isysroot "$sdk" -fno-objc-arc \
-    -Wall -Wextra -Werror -fno-builtin-memcpy \
+    -Wall -Wextra -Werror \
     -isystem "$headers/microsoft-DirectX-Headers/include/wsl/stubs" \
     -isystem "$headers/microsoft-DirectX-Headers/include/directx" \
     -isystem "$headers/xxhash-v0.8.1" \
