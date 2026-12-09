@@ -1,8 +1,9 @@
 mesa-version : 26.2.6
 mesa-repository : https://github.com/jamesstringer90/asb-mesa.git
 mesa-commit  : a0826191678c62200915f421bc752305467b7c63
+source-tag   : 2026-12-08
 arch         : x64
-built-on     : Mon 12/07/2026  6:39:33.20
+built-on     : Tue 12/08/2026 21:41:12.70
 toolchain    : C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat x64
 gallium      : d3d12  (video-codecs=all, llvm=disabled, b_vscrt=mt)
 vulkan       : dzn

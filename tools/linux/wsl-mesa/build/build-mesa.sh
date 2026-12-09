@@ -17,4 +17,5 @@ fi
 git -C "$MESA_SRC" rev-parse --verify "refs/tags/$SOURCE_TAG" >/dev/null 2>&1 || \
     git -C "$MESA_SRC" fetch --depth 1 origin "refs/tags/$SOURCE_TAG:refs/tags/$SOURCE_TAG"
 git -C "$MESA_SRC" switch --detach "refs/tags/$SOURCE_TAG"
+export LLVM_CONFIG="${LLVM_CONFIG:-/usr/bin/llvm-config-21}"
 exec bash "$MESA_SRC/build-appsandbox.sh"

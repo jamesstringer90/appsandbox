@@ -38,25 +38,26 @@ if defined ASB_BUILD_JOBS set "BUILD_JOBS=-j!ASB_BUILD_JOBS!"
 set "OUT_DIR=%SCRIPT_DIR%..\prebuilt\%ARCH%"
 set "MANIFEST=%SCRIPT_DIR%..\source-version.json"
 set "MESA_REPOSITORY="
-set "MESA_BRANCH="
+set "MESA_TAG="
 set "MESA_REVISION="
 for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).repository"') do set "MESA_REPOSITORY=%%i"
-for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).branch"') do set "MESA_BRANCH=%%i"
+for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).tag"') do set "MESA_TAG=%%i"
 for /f "delims=" %%i in ('powershell.exe -NoProfile -NonInteractive -Command "(ConvertFrom-Json -InputObject (Get-Content -LiteralPath '%MANIFEST%' -Raw)).revision"') do set "MESA_REVISION=%%i"
 if not defined MESA_REPOSITORY exit /b 1
-if not defined MESA_BRANCH exit /b 1
+if not defined MESA_TAG exit /b 1
 if not defined MESA_REVISION exit /b 1
 if not defined MESA_SRC set "MESA_SRC=%USERPROFILE%\source\repos\asb-mesa"
 if not exist "%MESA_SRC%\.git" (
-    git clone --depth 1 --branch "%MESA_BRANCH%" "%MESA_REPOSITORY%" "%MESA_SRC%" || exit /b 1
+    git clone --depth 1 --branch "%MESA_TAG%" "%MESA_REPOSITORY%" "%MESA_SRC%" || exit /b 1
 )
 for /f "delims=" %%i in ('git -C "%MESA_SRC%" status --porcelain --untracked-files=no') do (
     echo [build-mesa] ERROR: Mesa source tree has local changes.
     exit /b 1
 )
-git -C "%MESA_SRC%" cat-file -e "%MESA_REVISION%^{commit}" 2>nul
-if errorlevel 1 git -C "%MESA_SRC%" fetch --depth 1 "%MESA_REPOSITORY%" "%MESA_REVISION%" || exit /b 1
-git -C "%MESA_SRC%" switch --detach "%MESA_REVISION%" || exit /b 1
+git -C "%MESA_SRC%" show-ref --verify --quiet "refs/tags/%MESA_TAG%"
+if errorlevel 1 git -C "%MESA_SRC%" fetch --depth 1 "%MESA_REPOSITORY%" "refs/tags/%MESA_TAG%:refs/tags/%MESA_TAG%" || exit /b 1
+git -C "%MESA_SRC%" switch --detach "refs/tags/%MESA_TAG%" || exit /b 1
+for /f "delims=" %%i in ('git -C "%MESA_SRC%" rev-parse HEAD') do if /I not "%%i"=="%MESA_REVISION%" exit /b 1
 echo [build-mesa] arch=%ARCH%  mesa=%MESA_SRC%  revision=%MESA_REVISION%
 for /f "usebackq delims=" %%v in ("%MESA_SRC%\VERSION") do set "MVER=%%v"
 for /f "delims=" %%c in ('git -C "%MESA_SRC%" rev-parse HEAD') do set "MESA_COMMIT=%%c"
@@ -167,6 +168,7 @@ set "BUILDINFO=BUILDINFO"
 > "%OUT_DIR%\%BUILDINFO%" echo mesa-version : !MVER!
 >>"%OUT_DIR%\%BUILDINFO%" echo mesa-repository : %MESA_REPOSITORY%
 >>"%OUT_DIR%\%BUILDINFO%" echo mesa-commit  : !MESA_COMMIT!
+>>"%OUT_DIR%\%BUILDINFO%" echo source-tag   : %MESA_TAG%
 >>"%OUT_DIR%\%BUILDINFO%" echo arch         : %BUILD_ARCH%
 >>"%OUT_DIR%\%BUILDINFO%" echo built-on     : %DATE% %TIME%
 >>"%OUT_DIR%\%BUILDINFO%" echo toolchain    : %VCVARS% %VCARG%
