@@ -236,15 +236,22 @@ struct NativeMetal4Operation {
     bool begun=false,ended=false;
     std::vector<id<MTLBuffer>> retainedBuffers;
     std::uint32_t first=0,count=0;
-    bool acquire(const std::shared_ptr<MetalDevice> &device){
+    bool acquire(const std::shared_ptr<MetalDevice> &device,bool needsResidency=true){
         const auto pair=device->acquireCommandPair();
         if(!pair.command)return false;
-        pairOwner=device;command=pair.command;allocator=pair.allocator;return true;
+        pairOwner=device;command=pair.command;allocator=pair.allocator;residency=pair.residency;
+        if(needsResidency&&!residency){
+            auto descriptor=[MTLResidencySetDescriptor new];
+            descriptor.label=@"D3D12 Metal4 command residency";
+            residency=[device->native() newResidencySetWithDescriptor:descriptor error:nullptr];
+            [descriptor release];
+        }
+        return !needsResidency||residency;
     }
     ~NativeMetal4Operation(){
         if(begun&&!ended)[command endCommandBuffer];
-        if(pairOwner)pairOwner->returnCommandPair({allocator,command});
-        [resolved release];[residency release];for(auto buffer:retainedBuffers)[buffer release];
+        if(pairOwner)pairOwner->returnCommandPair({allocator,command,residency});
+        [resolved release];for(auto buffer:retainedBuffers)[buffer release];
     }
 };
 struct NativeMetal4Batch {
@@ -918,11 +925,6 @@ SubmissionResult SubmissionQueue::submitSparseMappingsNow(const std::function<vo
         }
         auto operation=std::make_shared<NativeMetal4Operation>();operation->kind=NativeMetal4Operation::Kind::Compute;
         if(!operation->acquire(device))return {SubmissionStatus::MetalFailure,0};
-        auto *description=[MTLResidencySetDescriptor new];
-        description.label=@"D3D12 sparse residency metadata";
-        NSError *error=nil;
-        operation->residency=[queue_.device newResidencySetWithDescriptor:description error:&error];[description release];
-        if(!operation->residency)return {SubmissionStatus::MetalFailure,0};
         for(const auto &entry:occupancy){
             [operation->residency addAllocation:entry.destination];
             if(entry.source)[operation->residency addAllocation:entry.source];
@@ -2504,11 +2506,6 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         auto operation=std::make_shared<NativeMetal4Operation>();operation->kind=kind;
         operation->inputs=work.inputs;
         if(!operation->acquire(work.inputs->device))return {};
-        auto descriptor=[MTLResidencySetDescriptor new];
-        descriptor.label=kind==NativeMetal4Operation::Kind::Recording?@"D3D12 Metal4 recording residency":@"D3D12 Metal4 compute residency";
-        NSError *error=nil;
-        operation->residency=[queue_.device newResidencySetWithDescriptor:descriptor error:&error];[descriptor release];
-        if(!operation->command||!operation->residency)return {};
         operation->command.label=kind==NativeMetal4Operation::Kind::Recording?@"D3D12 Metal4 recording submission":@"D3D12 Metal4 compute submission";
         [operation->command beginCommandBufferWithAllocator:operation->allocator];operation->begun=true;
         return operation;
@@ -2840,7 +2837,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             const auto part=static_cast<std::uint32_t>(std::min<std::uint64_t>(count,nativeHeap.count-local));
             auto operation=std::make_shared<NativeMetal4Operation>();
             operation->heap=heap;operation->first=first;operation->count=part;
-            if(!operation->acquire(work.inputs->device))return false;
+            if(!operation->acquire(work.inputs->device,destination!=nil))return false;
             const auto bytes=std::uint64_t(part)*sizeof(MTL4TimestampHeapEntry);
             if(destination){
                 if(bytes>device.maxBufferLength)return false;
@@ -2849,11 +2846,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 // native buffer blit supports all D3D 8-byte destination offsets.
                 operation->resolved=[device newBufferWithLength:bytes options:
                     MTLResourceStorageModePrivate];
-                auto *description=[MTLResidencySetDescriptor new];description.initialCapacity=1;
-                NSError *error=nil;
-                operation->residency=[device newResidencySetWithDescriptor:description error:&error];
-                [description release];
-                if(!operation->resolved||!operation->residency)return false;
+                if(!operation->resolved)return false;
                 [operation->residency addAllocation:operation->resolved];[operation->residency commit];
             }
             [operation->command beginCommandBufferWithAllocator:operation->allocator];operation->begun=true;

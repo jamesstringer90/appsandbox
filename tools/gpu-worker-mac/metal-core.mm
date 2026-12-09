@@ -281,6 +281,7 @@ void MetalDevice::CommandPairPool::clear() noexcept
     for(const auto &slot:slots){
         [slot.pair.allocator release];
         [slot.pair.command release];
+        [slot.pair.residency release];
     }
     slots.clear();
 }
@@ -299,6 +300,10 @@ NativeMetal4CommandPair MetalDevice::CommandPairPool::acquire(id<MTLDevice> devi
 void MetalDevice::CommandPairPool::put(NativeMetal4CommandPair pair)
 {
     [pair.allocator reset];
+    if(pair.residency.allocationCount){
+        [pair.residency removeAllAllocations];
+        [pair.residency commit];
+    }
     std::lock_guard<CommandPairPool> lock(*this);
     slots.push_back({pair,++age});
     if(age%300||slots.size()<=4)return;
@@ -307,6 +312,7 @@ void MetalDevice::CommandPairPool::put(NativeMetal4CommandPair pair)
     while(first!=end&&first->age+300<age){
         [first->pair.allocator release];
         [first->pair.command release];
+        [first->pair.residency release];
         ++first;
     }
     if(first!=slots.begin())slots.erase(slots.begin(),first);
@@ -327,7 +333,7 @@ NativeMetal4CommandPair MetalDevice::acquireCommandPair() const
     if(![device_ respondsToSelector:@selector(newCommandAllocator)])return {};
     auto pair=commandPairs_.acquire(device_);
     if(!pair.allocator||!pair.command){
-        [pair.allocator release];[pair.command release];
+        [pair.allocator release];[pair.command release];[pair.residency release];
         return {};
     }
     return pair;
@@ -339,7 +345,7 @@ void MetalDevice::returnCommandPair(NativeMetal4CommandPair pair) const noexcept
         try{commandPairs_.put(pair);return;}
         catch(const std::bad_alloc &){}catch(const std::length_error &){}
     }
-    [pair.allocator release];[pair.command release];
+    [pair.allocator release];[pair.command release];[pair.residency release];
 }
 
 MetalDevice::~MetalDevice()

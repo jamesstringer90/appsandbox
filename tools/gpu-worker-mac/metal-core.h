@@ -55,6 +55,7 @@ using NativeMemoryLeases=std::vector<NativeMemoryLease>;
 struct NativeMetal4CommandPair {
     id<MTL4CommandAllocator> allocator;
     id<MTL4CommandBuffer> command;
+    id<MTLResidencySet> residency=nil;
 };
 
 class NativeTransientStorage {
