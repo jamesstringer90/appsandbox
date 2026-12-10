@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64EC"><Configuration>Debug</Configuration><Platform>ARM64EC</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64EC"><Configuration>Release</Configuration><Platform>ARM64EC</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{C02C0E82-3BA7-4FB3-B2F5-68643B03DF61}</ProjectGuid>
+    <RootNamespace>asb_video_decoder</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <BuildAsX Condition="'$(Platform)'=='ARM64EC'">true</BuildAsX>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <AsbRepoRoot>$(MSBuildThisFileDirectory)..\..\</AsbRepoRoot>
+    <IntDir>$(AsbRepoRoot)obj\gpu-video\$(Configuration)-$(Platform)\</IntDir>
+    <OutDir Condition="'$(Platform)'=='ARM64'">$(IntDir)</OutDir>
+    <OutDir Condition="'$(Platform)'=='ARM64EC'">$(AsbRepoRoot)bin\$(Configuration)-ARM64\resources\gpu\</OutDir>
+    <TargetName>asb_video_decoder</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <Optimization Condition="'$(Configuration)'=='Debug'">Disabled</Optimization>
+      <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(IntDir);$(ProjectDir);$(AsbWdkIncludeRoot)\um;$(AsbWdkIncludeRoot)\shared;$(ProjectDir)..\transport;$(ProjectDir)..\ivshmem;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <ModuleDefinitionFile>$(ProjectDir)video-decoder-mft.def</ModuleDefinitionFile>
+      <AdditionalDependencies>cfgmgr32.lib;advapi32.lib;bcrypt.lib;gdi32.lib;ole32.lib;dxgi.lib;d3d11.lib;d3d12.lib;mfplat.lib;mfuuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="backend.cpp" />
+    <ClCompile Include="..\transport\command-stream.cpp" />
+    <ClCompile Include="gpupv-transport.cpp" />
+    <ClCompile Include="shader-ingress.cpp" />
+    <ClCompile Include="dxil-query-instrumentation.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="video-codec-surface.cpp" />
+    <ClCompile Include="video-decoder-mft.cpp" />
+    <ClInclude Include="video-codec-surface.h" />
+    <ClInclude Include="video-decoder-mft.h" />
+    <ClInclude Include="..\transport\video-protocol.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -62,6 +62,7 @@
 		2024000000000000000000BB /* vz_display.m in Sources */ = {isa = PBXBuildFile; fileRef = 1010000000000000000000AA /* vz_display.m */; };
 		2026000000000000000000BB /* vz_network.m in Sources */ = {isa = PBXBuildFile; fileRef = 1014000000000000000000AA /* vz_network.m */; };
 		2027000000000000000000BB /* vz_vm.m in Sources */ = {isa = PBXBuildFile; fileRef = 1016000000000000000000AA /* vz_vm.m */; };
+		20F9000000000000000000BB = {isa = PBXBuildFile; fileRef = 10F9000000000000000000AA; };
 		2029000000000000000000BB /* vm_agent_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 101C000000000000000000AA /* vm_agent_mac.m */; };
 		2030000000000000000000BB /* iso_patch_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 101E000000000000000000AA /* iso_patch_mac.m */; };
 		2031000000000000000000BB /* vm_ssh_proxy_mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 1020000000000000000000AA /* vm_ssh_proxy_mac.m */; };
@@ -107,6 +108,7 @@
 		4016000000000000000000BB /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3016000000000000000000BB /* Carbon.framework */; };
 		4012000000000000000000BB /* Virtualization.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3003000000000000000000AA /* Virtualization.framework */; };
 		4013000000000000000000BB /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3004000000000000000000AA /* Metal.framework */; };
+		4017000000000000000000BB /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB /* IOKit.framework */; };
 		4014000000000000000000BB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
 		/* Framework target — Headers (public) */
@@ -114,6 +116,7 @@
 		A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */ = {isa = PBXBuildFile; fileRef = A90F00000000000000000001 /* appsandbox-upgrade.m */; };
 		A90F00000000000000000004 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA /* Cocoa.framework */; };
 		A90F00000000000000000005 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
+		2065000000000000000000BB /* asb_gpu_display.m in Sources */ = {isa = PBXBuildFile; fileRef = 1066000000000000000000AA /* asb_gpu_display.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -256,6 +259,8 @@
 		1014000000000000000000AA /* vz_network.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vz_network.m; sourceTree = "<group>"; };
 		1015000000000000000000AA /* vz_vm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vz_vm.h; sourceTree = "<group>"; };
 		1016000000000000000000AA /* vz_vm.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vz_vm.m; sourceTree = "<group>"; };
+		10F8000000000000000000AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vm_plan9_mac.h; sourceTree = "<group>"; };
+		10F9000000000000000000AA = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vm_plan9_mac.m; sourceTree = "<group>"; };
 		101B000000000000000000AA /* vm_agent_mac.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = vm_agent_mac.h; sourceTree = "<group>"; };
 		101C000000000000000000AA /* vm_agent_mac.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = vm_agent_mac.m; sourceTree = "<group>"; };
 		101D000000000000000000AA /* iso_patch_mac.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = iso_patch_mac.h; sourceTree = "<group>"; };
@@ -281,6 +286,7 @@
 		3002000000000000000000AA /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		3003000000000000000000AA /* Virtualization.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Virtualization.framework; path = System/Library/Frameworks/Virtualization.framework; sourceTree = SDKROOT; };
 		3004000000000000000000AA /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		3017000000000000000000BB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		3005000000000000000000AA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3006000000000000000000AA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		3007000000000000000000AA /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -315,6 +321,8 @@
 		C002000000000000000000BB /* AppSandboxCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AppSandboxCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		A90F00000000000000000001 /* appsandbox-upgrade.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-upgrade.m"; sourceTree = "<group>"; };
 		A90F00000000000000000002 /* appsandbox-upgrade */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "appsandbox-upgrade"; sourceTree = BUILT_PRODUCTS_DIR; };
+		1066000000000000000000AA /* asb_gpu_display.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = asb_gpu_display.m; sourceTree = "<group>"; };
+		1067000000000000000000AA /* asb_gpu_display.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = asb_gpu_display.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -345,6 +353,7 @@
 				4012000000000000000000BB /* Virtualization.framework in Frameworks */,
                 A5B100000000000000000004  ,
 				4013000000000000000000BB /* Metal.framework in Frameworks */,
+				4017000000000000000000BB /* IOKit.framework in Frameworks */,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
 				4015000000000000000000BB /* AudioToolbox.framework in Frameworks */,
 			);
@@ -550,6 +559,8 @@
                 A5B100000000000000000003  ,
 				1015000000000000000000AA /* vz_vm.h */,
 				1016000000000000000000AA /* vz_vm.m */,
+				10F8000000000000000000AA,
+				10F9000000000000000000AA,
 				101B000000000000000000AA /* vm_agent_mac.h */,
 				101C000000000000000000AA /* vm_agent_mac.m */,
 				101D000000000000000000AA /* iso_patch_mac.h */,
@@ -564,6 +575,8 @@
 				1062000000000000000000AA /* qemu_vm.m */,
 				1065000000000000000000AA /* idd_display.h */,
 				1064000000000000000000AA /* idd_display.m */,
+				1066000000000000000000AA /* asb_gpu_display.m */,
+				1067000000000000000000AA /* asb_gpu_display.h */,
 			);
 			name = backend_mac;
 			path = src/backend_mac;
@@ -582,6 +595,7 @@
 				3003000000000000000000AA /* Virtualization.framework */,
                 A5B100000000000000000005  ,
 				3004000000000000000000AA /* Metal.framework */,
+				3017000000000000000000BB /* IOKit.framework */,
 				3005000000000000000000AA /* Security.framework */,
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
@@ -825,7 +839,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "bash $SRCROOT/vendor/qemu-ivshmem/embed-into-bundle.sh\n";
+			shellScript = "set -e\nbash \"$SRCROOT/vendor/qemu-ivshmem/embed-into-bundle.sh\"\nbash \"$SRCROOT/tools/gpu-worker-mac/embed-into-bundle.sh\"\n";
 		};
 		A013000000000000000000BB /* Stamp version */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -931,6 +945,7 @@
 				2026000000000000000000BB /* vz_network.m in Sources */,
                 A5B100000000000000000001  ,
 				2027000000000000000000BB /* vz_vm.m in Sources */,
+				20F9000000000000000000BB,
 				2029000000000000000000BB /* vm_agent_mac.m in Sources */,
 				2030000000000000000000BB /* iso_patch_mac.m in Sources */,
 				20E1000000000000000000C2 /* win_provision.c in Sources */,
@@ -939,6 +954,7 @@
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
 				2061000000000000000000BB /* qemu_vm.m in Sources */,
 				2064000000000000000000BB /* idd_display.m in Sources */,
+				2065000000000000000000BB /* asb_gpu_display.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

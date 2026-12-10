@@ -22,6 +22,9 @@ typedef struct {
     const char *refresh_filter;
     BOOL (*resolve_target)(const wchar_t *path, wchar_t target[MAX_PATH]);
     BOOL (*commit_file)(const wchar_t *source, const wchar_t *target);
+    BOOL (*commit_default)(const wchar_t *source, const wchar_t *target);
+    BOOL (*cancelled)(void *context);
+    void *cancel_context;
 } P9CopyOptions;
 
 /* Copy a single Plan9 share to a local directory via HvSocket.
@@ -29,14 +32,12 @@ typedef struct {
    and recursively copies all files to local_dir.
    If filter is non-NULL/non-empty, only copies the named files (semicolon-separated)
    from the share root.
-   Skips files that already exist with matching size.
    Returns P9_OK on success, or a P9_ERR_* code.
    files_copied receives the count of files actually written (may be NULL). */
 int p9_copy_share(UINT32 port, const char *share_name,
                   const wchar_t *local_dir, const char *filter,
                   int *files_copied);
 
-/* NULL options uses size-based skipping. */
 int p9_copy_share_ex(UINT32 port, const char *share_name,
                      const wchar_t *local_dir, const char *filter,
                      const P9CopyOptions *options, int *files_copied);

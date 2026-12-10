@@ -151,7 +151,9 @@ static DWORD WINAPI hb_thread_proc(LPVOID arg) {
         EnterCriticalSection(&g_hb_cs);
         for (i = 0; i < g_hb_count; i++) {
             struct AsbConn *c = g_hb_conns[i];
-            if (c && c->guest_hb) (*c->guest_hb)++;
+            if (c && c->guest_hb && *c->owner_id == c->my_owner_id &&
+                *c->host_token == c->my_host_token && *c->state == ASB_SLOT_ESTABLISHED)
+                (*c->guest_hb)++;
         }
         MemoryBarrier();
         LeaveCriticalSection(&g_hb_cs);
@@ -341,9 +343,15 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
                         uint32_t st2; uint64_t tok2;
                         MemoryBarrier();
                         st2 = *tmp.state; tok2 = *tmp.host_token;
+                        if (*tmp.owner_id != oid) break;
                         if (st2 == ASB_SLOT_ESTABLISHED && tok2 == tok) {
                             AsbConn *c = (AsbConn *)calloc(1, sizeof(*c));
-                            if (!c) return NULL;              /* host token still live -> it times out -> FREE */
+                            if (!c) {
+                                if (*tmp.owner_id == oid && *tmp.host_token == tok) {
+                                    *tmp.owner_id = next_owner_id(); MemoryBarrier();
+                                }
+                                return NULL;
+                            }
                             *c = tmp; c->channel = l->channel; c->is_ivshmem = 1;
                             c->my_owner_id = oid; c->my_host_token = tok;
                             MemoryBarrier();
@@ -377,30 +385,12 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
 AsbConn *asb_connect(int channel) {   /* guest connects out (9P) */
     if (g_is_ivshmem) {
         if (channel == ASB_CH_FILES) return NULL;
-        AsbShmRegionDesc *r = find_region(channel); uint32_t s;
-        if (!r) return NULL;
-        for (s = 0; s < r->n_slots; s++) {
-            AsbConn tmp;
-            memset(&tmp, 0, sizeof(tmp));
-            bind_slot(&tmp, r, s, NULL);
-            MemoryBarrier();
-            if (*tmp.state == ASB_SLOT_FREE) {
-                ULONGLONG started = GetTickCount64();
-                *tmp.owner_id = next_owner_id(); MemoryBarrier();   /* keep owner_id valid (9P guest-connect-out; transient) */
-                *tmp.state = ASB_SLOT_CONNECTING; MemoryBarrier();
-                while (*(volatile uint32_t *)tmp.state != ASB_SLOT_ESTABLISHED) {
-                    if (GetTickCount64() - started >= 5000) { *tmp.state = ASB_SLOT_FREE; return NULL; }
-                    Sleep(1); MemoryBarrier();
-                }
-                { AsbConn *c = (AsbConn *)calloc(1, sizeof(*c)); if (!c) { *tmp.state = ASB_SLOT_FREE; return NULL; }
-                  *c = tmp; c->channel = channel; c->is_ivshmem = 1;
-                  c->my_host_token = 0;             /* 9P connector: host_token unused -> the C4 host_token check is skipped */
-                  c->my_owner_id   = *tmp.owner_id;
-                  hb_register(c);                   /* beat this slot too (harmless on 9P) */
-                  return c; }
-            }
-        }
-        return NULL;   /* no free slot */
+        AsbListener *listener = asb_listen(channel);
+        AsbConn *connection;
+        if (!listener) return NULL;
+        connection = asb_accept(listener, 5000);
+        asb_close_listener(listener);
+        return connection;
     }
     {   /* PC: socket + connect (VmId=parent for guest->host) — 9P template TODO from p9copy.c */
         return NULL;
@@ -422,11 +412,8 @@ int asb_send(AsbConn *c, const void *buf, int len) {
             if (c->send_timeout_ms && GetTickCount64() - progress >= c->send_timeout_ms)
                 return off ? off : -1;
             MemoryBarrier();
-            /* Disconnect if the host left ESTABLISHED, OR (ch1-7) re-armed the slot with a NEW
-               host_token — the latter means a fresh arm superseded ours, so we must stop producing
-               into the old arm's ring BEFORE the host zeroes/reuses it (C4). my_host_token==0 on the
-               9P connector path, where this token check is skipped (9P keys on state only). */
             if (*c->state != ASB_SLOT_ESTABLISHED ||
+                *c->owner_id != c->my_owner_id ||
                 (c->my_host_token != 0 && *c->host_token != c->my_host_token)) return off ? off : -1;
             n = ring_write(c->g2h, c->g2h_data, c->g2h_cap, (const uint8_t *)buf + off, len - off);
             if (n < 0) return off ? off : -1;
@@ -458,13 +445,16 @@ int asb_recv(AsbConn *c, void *buf, int len) {
     if (c->is_ivshmem) {
         int spins = 0;
         for (;;) {
-            int n = ring_read(c->h2g, c->h2g_data, c->h2g_cap, buf, len);
+            int n;
+            MemoryBarrier();
+            if (*c->owner_id != c->my_owner_id ||
+                (c->my_host_token != 0 && *c->host_token != c->my_host_token)) return 0;
+            n = ring_read(c->h2g, c->h2g_data, c->h2g_cap, buf, len);
             if (n < 0) return -1;
             if (n > 0) return n;             /* drain any buffered data before reporting EOF */
             MemoryBarrier();
             /* Connector closed or re-armed the slot (left ESTABLISHED, or new host_token) -> EOF (C4). */
-            if (*c->state != ASB_SLOT_ESTABLISHED ||
-                (c->my_host_token != 0 && *c->host_token != c->my_host_token)) return 0;
+            if (*c->state != ASB_SLOT_ESTABLISHED) return 0;
             /* Empty ring: spin-yield briefly so an actively-streaming producer keeps full
                throughput / low latency, then fall back to Sleep(1) once the ring stays
                empty — so an idle receiver (e.g. input/clipboard blocking while the host
@@ -484,9 +474,10 @@ int asb_poll(AsbConn *c, int timeout_ms) {
         ULONGLONG started = GetTickCount64();
         for (;;) {
             MemoryBarrier();
+            if (*c->owner_id != c->my_owner_id ||
+                *c->host_token != c->my_host_token) return -1;
             if (c->h2g->tail != c->h2g->head) return 1;       /* inbound bytes available */
-            if (*c->state != ASB_SLOT_ESTABLISHED ||
-                (c->my_host_token != 0 && *c->host_token != c->my_host_token)) return -1; /* closed/re-armed (C4) */
+            if (*c->state != ASB_SLOT_ESTABLISHED) return -1;
             if (timeout_ms >= 0 && GetTickCount64() - started >= (ULONGLONG)timeout_ms) return 0;
             Sleep(1);
         }
@@ -514,19 +505,9 @@ void asb_close(AsbConn *c) {
     hb_unregister(c);   /* stop beating before we tear the slot down (no-op if never registered) */
     if (c->is_ivshmem) {
         MemoryBarrier();
-        if (c->channel == ASB_CH_9P) {
-            /* 9P: the guest is the CONNECTOR and owns `state` on this region. Signal close by writing
-               CLOSING if we still hold it (don't clobber a re-armed slot). Baseline behavior. */
-            if (c->state && *c->state == ASB_SLOT_ESTABLISHED) { *c->state = ASB_SLOT_CLOSING; MemoryBarrier(); }
-        } else {
-            /* ch1-7: the HOST owns `state`; the guest must NEVER write it. Signal close by bumping our
-               owner_id (guest-sole) so the host pump's owner_id guard fails and its done: writes FREE.
-               C5 self-check: only bump if WE still own THIS acceptance, so a stale wrapper (its
-               acceptance long superseded on a reused single slot) can't bump a stranger's owner_id. */
-            if (c->owner_id && c->state && *c->state == ASB_SLOT_ESTABLISHED
-                && *c->owner_id == c->my_owner_id) {
-                *c->owner_id = next_owner_id(); MemoryBarrier();
-            }
+        if (c->owner_id && c->state && *c->state == ASB_SLOT_ESTABLISHED &&
+            *c->owner_id == c->my_owner_id && *c->host_token == c->my_host_token) {
+            *c->owner_id = next_owner_id(); MemoryBarrier();
         }
     }
     else if (c->sock != INVALID_SOCKET) closesocket(c->sock);

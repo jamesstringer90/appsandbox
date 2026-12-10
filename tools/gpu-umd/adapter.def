@@ -1,0 +1,3 @@
+LIBRARY asb_umd12
+EXPORTS
+    OpenAdapter12

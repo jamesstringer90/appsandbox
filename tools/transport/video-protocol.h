@@ -1,0 +1,290 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace asb {
+
+constexpr std::uint32_t videoFourcc(char a, char b, char c, char d)
+{
+    return (std::uint32_t(a) << 24) | (std::uint32_t(b) << 16) | (std::uint32_t(c) << 8) | std::uint32_t(d);
+}
+
+enum class VideoDirection : std::uint32_t { Decode, Encode };
+enum class VideoPacketMode : std::uint64_t { Sample, DxvaAvc, DxvaVp9, SamplePresentation, DxvaHevc, DxvaAv1 };
+constexpr bool nativeVideoPacket(VideoPacketMode mode) noexcept
+{
+    return mode == VideoPacketMode::DxvaAvc || mode == VideoPacketMode::DxvaVp9 ||
+        mode == VideoPacketMode::DxvaHevc || mode == VideoPacketMode::DxvaAv1;
+}
+constexpr std::uint64_t VideoCodecNativeDecodeStatistics = 1ull << 0;
+constexpr std::uint64_t VideoCodecNativeVp9 = 1ull << 1;
+constexpr std::uint64_t VideoCodecRgbProcessing = 1ull << 2;
+constexpr std::uint64_t VideoCodecPresentationOrder = 1ull << 3;
+constexpr std::uint64_t VideoCodecNativeHevc = 1ull << 4;
+constexpr std::uint64_t VideoCodecNativeHevcExtendedReferences = 1ull << 5;
+constexpr std::uint64_t VideoCodecNativeHevcRangeExtensions = 1ull << 6;
+constexpr std::uint64_t VideoCodecMftEncode = 1ull << 7;
+constexpr std::uint64_t VideoCodecAvcPresentationOrder = 1ull << 8;
+constexpr std::uint64_t VideoCodecConfigurationQuery = 1ull << 9;
+constexpr std::uint64_t VideoCodecNativeAv1 = 1ull << 10;
+constexpr std::uint64_t VideoCodecMftEncodeConfiguration = 1ull << 11;
+constexpr std::uint64_t VideoCodecMftProperties = 1ull << 12;
+enum VideoDecodeSessionOption : std::uint64_t {
+    VideoDecodeRealtimeSpecified = 1ull << 0,
+    VideoDecodeRealtime = 1ull << 1,
+};
+enum VideoCodecProperty : std::uint64_t {
+    VideoPropertyRateAverage = 1ull << 0,
+    VideoPropertyRateConstant = 1ull << 1,
+    VideoPropertyRateQuality = 1ull << 2,
+    VideoPropertyRatePeak = 1ull << 3,
+    VideoPropertyQuality = 1ull << 4,
+    VideoPropertyGop = 1ull << 5,
+    VideoPropertySpeed = 1ull << 6,
+    VideoPropertyCabac = 1ull << 7,
+    VideoPropertyBFrames = 1ull << 8,
+    VideoPropertyBuffer = 1ull << 9,
+    VideoPropertyMaxBitRate = 1ull << 10,
+    VideoPropertyQp = 1ull << 11,
+    VideoPropertyLowLatency = 1ull << 12,
+    VideoPropertyForceKeyFrame = 1ull << 13,
+    VideoPropertyMinQp = 1ull << 14,
+    VideoPropertyMaxQp = 1ull << 15,
+};
+constexpr unsigned VideoSampleCapacity = 8, VideoPresentationCapacity = 17;
+constexpr std::uint32_t VideoDecodeStatisticsHeap = 4;
+constexpr std::uint32_t VideoDecodeStatisticsQuery = 8;
+enum class VideoDecodeStatus : std::uint64_t { Ok = 0, SkipDisplay = 2, Restart = 3 };
+
+struct VideoDecodeStatistics {
+    VideoDecodeStatus status;
+    std::uint64_t macroblocksAffected;
+    std::uint32_t frameRateNumerator, frameRateDenominator, bitRate, reserved;
+};
+static_assert(sizeof(VideoDecodeStatistics) == 32);
+constexpr std::uint32_t VideoNV12Full = videoFourcc('4', '2', '0', 'f');
+constexpr std::uint32_t VideoP210 = videoFourcc('P', '2', '1', '0');
+constexpr std::uint32_t VideoP410 = videoFourcc('P', '4', '1', '0');
+
+struct VideoCodecDescription {
+    VideoDirection direction;
+    std::uint32_t codec, format, width, height;
+    std::uint32_t frameRateNumerator, frameRateDenominator, bitRate;
+};
+static_assert(sizeof(VideoCodecDescription) == 32);
+
+enum class VideoAvcProfile : std::uint32_t { Default = 0, Baseline = 66, Main = 77, High = 100, ConstrainedBaseline = 256, ConstrainedHigh = 257 };
+enum class VideoRateControl : std::uint32_t { Default, ConstantBitRate, AverageBitRate, Quality, PeakConstrainedVbr };
+enum VideoEncoderOption : std::uint32_t {
+    VideoEncoderQuality = 1u << 0,
+    VideoEncoderKeyInterval = 1u << 1,
+    VideoEncoderCabac = 1u << 2,
+    VideoEncoderSpeed = 1u << 3,
+    VideoEncoderBufferSize = 1u << 4,
+    VideoEncoderLowLatency = 1u << 5,
+    VideoEncoderMaxBitRate = 1u << 6,
+    VideoEncoderFixedQp = 1u << 7,
+    VideoEncoderMinQp = 1u << 8,
+    VideoEncoderMaxQp = 1u << 9,
+    VideoEncoderAspectRatio = 1u << 10,
+};
+struct VideoEncoderConfiguration {
+    VideoAvcProfile avcProfile = VideoAvcProfile::Default;
+    VideoRateControl rateControl = VideoRateControl::Default;
+    std::uint32_t options = 0, quality = 0, keyFrameInterval = 0, cabac = 0, qualityVsSpeed = 0, bufferBytes = 0, lowLatency = 0, maxBitRate = 0, fixedQp = 0;
+    std::uint32_t minQp = 0, maxQp = 51;
+    std::uint32_t aspectWidth = 1, aspectHeight = 1;
+
+    static constexpr std::size_t legacyBytes = 44;
+    std::size_t wireBytes() const noexcept {
+        return options & VideoEncoderAspectRatio ? sizeof(*this) :
+            options & (VideoEncoderMinQp | VideoEncoderMaxQp) ? offsetof(VideoEncoderConfiguration, aspectWidth) : legacyBytes;
+    }
+
+    bool customized() const noexcept {
+        return avcProfile != VideoAvcProfile::Default || rateControl != VideoRateControl::Default || options;
+    }
+};
+static_assert(offsetof(VideoEncoderConfiguration, minQp) == VideoEncoderConfiguration::legacyBytes);
+static_assert(offsetof(VideoEncoderConfiguration, aspectWidth) == 52);
+static_assert(sizeof(VideoEncoderConfiguration) == 60);
+
+enum VideoCodecFlag : std::uint32_t {
+    VideoForceKeyFrame = 1u << 0,
+    VideoKeyFrame = 1u << 1,
+    VideoAnnexB = 1u << 2,
+};
+
+struct VideoCodecPacket {
+    std::uint64_t buffer, offset, bytes, texture;
+    std::int64_t time, duration;
+    std::uint32_t slice, flags;
+};
+static_assert(sizeof(VideoCodecPacket) == 56);
+
+struct VideoCodecReceipt {
+    std::uint64_t bytes, configurationBytes;
+    std::int64_t time, duration;
+    std::uint32_t flags, nativeStatus;
+};
+static_assert(sizeof(VideoCodecReceipt) == 40);
+
+enum DxvaAvcFlag : std::uint16_t {
+    DxvaAvcCabac = 1u << 0,
+    DxvaAvcBottomFieldOrder = 1u << 1,
+    DxvaAvcDirect8x8 = 1u << 2,
+    DxvaAvcTransform8x8 = 1u << 3,
+    DxvaAvcWeightedPrediction = 1u << 4,
+    DxvaAvcDeblockingControl = 1u << 5,
+    DxvaAvcConstrainedIntra = 1u << 6,
+    DxvaAvcRedundantPicture = 1u << 7,
+};
+
+struct DxvaAvcPicture {
+    std::uint16_t macroblockWidth, macroblockHeight;
+    std::uint8_t referenceFrames, frameNumberBits, orderCountType, orderCountBits;
+    std::uint8_t defaultReferencesL0, defaultReferencesL1, weightedBipred, reserved;
+    std::int8_t initialQp, initialQs, chromaQpOffset, secondChromaQpOffset;
+    std::uint16_t flags, reserved2;
+    std::uint8_t scaling4x4[6][16], scaling8x8[2][64];
+};
+static_assert(sizeof(DxvaAvcPicture) == 244);
+
+struct DxvaSliceRange {
+    std::uint32_t offset, bytes;
+};
+static_assert(sizeof(DxvaSliceRange) == 8);
+
+struct DxvaAvcReference {
+    std::uint64_t texture;
+    std::int32_t topOrder, bottomOrder;
+    std::uint32_t slice;
+    std::uint16_t frameNumber;
+    std::uint8_t longTerm, reserved;
+};
+static_assert(sizeof(DxvaAvcReference) == 24);
+
+struct DxvaVp9Reference {
+    std::uint64_t texture;
+    std::uint32_t slice, reserved;
+};
+static_assert(sizeof(DxvaVp9Reference) == 16);
+
+struct DxvaAv1Motion {
+    std::uint32_t width, height;
+    std::int32_t matrix[6];
+    std::uint8_t flags, index;
+    std::uint16_t reserved;
+};
+static_assert(sizeof(DxvaAv1Motion) == 36);
+
+struct DxvaAv1LoopFilter {
+    std::uint8_t levels[4], sharpness, flags;
+    std::int8_t referenceDeltas[8], modeDeltas[2];
+    std::uint8_t deltaResolution, restorationTypes[3];
+    std::uint16_t restorationSizes[3], reserved;
+};
+static_assert(sizeof(DxvaAv1LoopFilter) == 28);
+
+struct DxvaAv1Quantization {
+    std::uint8_t flags, base;
+    std::int8_t yDc, uDc, vDc, uAc, vAc;
+    std::uint8_t matrixY, matrixU, matrixV;
+    std::uint16_t reserved;
+};
+static_assert(sizeof(DxvaAv1Quantization) == 12);
+
+struct DxvaAv1Segmentation {
+    std::uint8_t flags, reserved[3], masks[8];
+    std::int16_t values[8][8];
+};
+static_assert(sizeof(DxvaAv1Segmentation) == 140);
+
+struct DxvaAv1Grain {
+    std::uint16_t flags, seed;
+    std::uint8_t y[14][2], yCount, cb[10][2], cbCount, cr[10][2], crCount;
+    std::uint8_t yCoeff[24], cbCoeff[25], crCoeff[25];
+    std::uint8_t cbMult, cbLumaMult, crMult, crLumaMult, reserved;
+    std::int16_t cbOffset, crOffset;
+};
+static_assert(sizeof(DxvaAv1Grain) == 158);
+
+struct DxvaAv1Picture {
+    std::uint32_t width, height, maxWidth, maxHeight, coding;
+    std::uint8_t superresDenominator, bitDepth, profile, format;
+    std::uint8_t primaryReference, orderHint, orderHintBits, interpolation;
+    std::uint8_t tileColumns, tileRows;
+    std::uint16_t contextUpdateTile;
+    std::uint16_t tileWidths[64], tileHeights[64];
+    DxvaAv1Motion motion[7];
+    DxvaAv1LoopFilter loop;
+    DxvaAv1Quantization quantization;
+    std::uint8_t cdef, cdefY[8], cdefUV[8], reserved[3];
+    DxvaAv1Segmentation segmentation;
+    DxvaAv1Grain grain;
+    std::uint16_t reserved2;
+};
+static_assert(sizeof(DxvaAv1Picture) == 900);
+
+struct DxvaHevcPicture {
+    std::uint32_t codingTools, pictureTools;
+    std::uint16_t minBlockColumns, minBlockRows;
+    std::uint8_t depthMinus8, pocLsbMinus4, maxBufferMinus1, minBlockLog2Minus3, largerBlockLog2;
+    std::uint8_t minTransformLog2Minus2, largerTransformLog2, transformDepthInter, transformDepthIntra;
+    std::uint8_t shortTermSets, longTermSets, defaultL0Minus1, defaultL1Minus1, columnsMinus1, rowsMinus1;
+    std::uint8_t qpDeltaDepth, parallelMergeMinus2, noReordering;
+    std::int8_t initialQp, cbQp, crQp, beta, tc;
+    std::uint8_t predictionDeltaPocs;
+    std::uint16_t columnWidthsMinus1[19], rowHeightsMinus1[21];
+    std::uint8_t scaling4x4[6][16], scaling8x8[6][64], scaling16x16[6][64], scaling32x32[2][64];
+    std::uint8_t scalingDc16x16[6], scalingDc32x32[2];
+};
+static_assert(sizeof(DxvaHevcPicture) == 1116);
+
+struct DxvaHevcRangeExtension {
+    std::uint16_t flags;
+    std::uint8_t chromaQpDepth, saoLumaScale, saoChromaScale, transformSkipLog2Minus2;
+    std::int8_t cbQpOffset[6], crQpOffset[6];
+    std::uint8_t chromaQpListLengthMinus1, reserved;
+};
+static_assert(sizeof(DxvaHevcRangeExtension) == 20);
+constexpr std::size_t DxvaHevcRangeExtensionBytes = (sizeof(DxvaHevcRangeExtension) + 7u) & ~std::size_t{7};
+
+constexpr unsigned hevcSurfaceChroma(std::uint32_t format)
+{
+    return format == 107 || format == 108 ? 2u : format == 100 || format == 101 ? 3u : 1u;
+}
+
+constexpr unsigned hevcSurfaceDepth(std::uint32_t format)
+{
+    return format == 101 || format == 104 || format == 108 ? 2u : 0u;
+}
+
+constexpr unsigned DxvaHevcMaxReferences = 15;
+constexpr std::uint32_t DxvaHevcReferenceMask = (1u << DxvaHevcMaxReferences) - 1;
+
+struct DxvaHevcReference {
+    std::uint64_t texture;
+    std::int32_t poc;
+    std::uint32_t slice;
+};
+static_assert(sizeof(DxvaHevcReference) == 16);
+
+enum DxvaVp9Flag : std::uint8_t { DxvaVp9Inter = 1u, DxvaVp9ShowFrame = 2u, DxvaVp9IntraOnly = 4u };
+
+enum class VideoRgbConversion : std::uint32_t {
+    None, Bt709Limited, Bt709Full, Pq2020Left, Pq2020TopLeft, PqScRgbLeft, PqScRgbTopLeft,
+};
+
+struct ProcessVideoRgbCommand {
+    std::uint64_t header, source, destination;
+    std::uint32_t sourceSlice, destinationSlice;
+    VideoRgbConversion conversion;
+    std::uint32_t preserveAlpha;
+    std::int32_t sourceRect[4], destinationRect[4], targetRect[4];
+    float background[4];
+};
+static_assert(sizeof(ProcessVideoRgbCommand) == 104);
+
+}

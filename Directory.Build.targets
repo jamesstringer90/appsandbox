@@ -41,4 +41,32 @@
       <PreprocessorDefinitions>ASB_VERSION_SHORT=$(AsbVersionShort);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
+
+  <Target Name="RestoreGpuBuildInputs"
+          Condition="('$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft') And ('$(AsbRestoreGpuHeaders)' != '' Or '$(AsbRestoreGpuDxc)' != '')">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\gpu-umd\restore-build-inputs.ps1&quot; -CacheRoot &quot;$(AsbGpuInputsRoot)&quot; $(AsbRestoreGpuHeaders) $(AsbRestoreGpuDxc)" />
+  </Target>
+
+  <Target Name="ValidateGpuBuildInputs" BeforeTargets="PrepareForBuild" DependsOnTargets="RestoreGpuBuildInputs"
+          Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+    <Error Condition="!Exists('$(AsbWdkIncludeRoot)\um\d3d12umddi.h')"
+           Text="The App Sandbox Metal GPU UMD needs Windows D3D12 DDI 0118 headers. Check the restored headers or the AsbWdkIncludeRoot override." />
+  </Target>
+
+  <Target Name="GenerateGpuShaderCacheIdentity" BeforeTargets="ClCompile" DependsOnTargets="RestoreGpuBuildInputs"
+          Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+    <ItemGroup>
+      <AsbShaderCacheInput Include="$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.h;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.h;$(MSBuildThisFileDirectory)tools\transport\device-protocol.h;$(AsbDxcBinRoot)\arm64\dxcompiler.dll;$(AsbDxcBinRoot)\x64\dxcompiler.dll" />
+    </ItemGroup>
+    <GetFileHash Files="@(AsbShaderCacheInput)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="AsbShaderCacheHashes" />
+    </GetFileHash>
+    <PropertyGroup>
+      <AsbShaderCacheIdentity>@(AsbShaderCacheHashes->'%(FileHash)','')</AsbShaderCacheIdentity>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntDir)" />
+    <WriteLinesToFile File="$(IntDir)shader-cache-identity.h"
+                      Lines="#define ASB_SHADER_CACHE_IDENTITY &quot;$(AsbShaderCacheIdentity)&quot;"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
 </Project>

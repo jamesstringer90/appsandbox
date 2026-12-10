@@ -2,10 +2,14 @@
 #import "vm_dir.h"
 #import "asb_ivshmem_transport.h"
 #import "asb_network_mac.h"
+#import "iso_patch_mac.h"
+#import "host_info.h"
 
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -13,7 +17,18 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+#include "../../tools/transport/standard-surface.h"
+#include "../../tools/transport/asb-gpu-host-readiness.h"
 #include "../../tools/transport/asb_shm_layout.h"   /* asb_shm_publish + region sizing */
+
+static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots) {
+    uint32_t count, data;
+    if (!asb_surface_pool_capacity(dedicated, ram, &count, &data) ||
+        dedicated > UINT64_MAX - data)
+        return 0;
+    if (slots) *slots = count;
+    return dedicated + data;
+}
 
 @interface QemuVm ()
 @property (nonatomic, copy)   NSString *name;
@@ -22,9 +37,14 @@
 @property (nonatomic, assign) int cpuCores;
 @property (nonatomic, copy) NSString *macAddress;
 @property (nonatomic, assign) QemuStorageController storageController;
+@property (nonatomic, assign, readwrite) int metalMemoryMb;
+@property (nonatomic, copy, nullable) NSString *metalPoolPath;
+@property (nonatomic, assign) uint64_t metalEpoch;
 @property (nonatomic, assign) BOOL testMode;
 @property (nonatomic, assign, readwrite) QemuVmState state;
 @property (nonatomic, strong, readwrite) AsbIvshmemTransport *transport;
+@property (nonatomic, copy, readwrite, nullable) NSString *gpuPayloadDirectory;
+@property (nonatomic, strong, nullable) NSTask *gpuPayloadTask;
 @property (nonatomic, strong) NSTask *task;          /* set only on the root NSTask path */
 @property (nonatomic, strong) AsbNatPort *networkPort;
 @property (nonatomic, assign) int monitorPort;       /* loopback HMP monitor (TCP) */
@@ -38,6 +58,7 @@
                     cpuCores:(int)cpuCores
                   macAddress:(NSString *)macAddress
            storageController:(QemuStorageController)storageController
+              metalMemoryMb:(int)metalMemoryMb
                     testMode:(BOOL)testMode {
     if ((self = [super init])) {
         _name = [name copy];
@@ -46,10 +67,24 @@
         _cpuCores = cpuCores > 0 ? cpuCores : 4;
         _macAddress = [macAddress copy];
         _storageController = storageController;
+        _metalMemoryMb = metalMemoryMb;
         _testMode = testMode;
         _state = QemuVmStateStopped;
     }
     return self;
+}
+
++ (int)maximumMetalMemoryMb {
+    const uint64_t poolWithExternalHeapWindow = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
+    const uint64_t ram = NSProcessInfo.processInfo.physicalMemory & ~UINT64_C(65535);
+    unsigned low = 0, high = (unsigned)(poolWithExternalHeapWindow >> 20);
+    while (low < high) {
+        unsigned mid = low + (high - low + 1) / 2;
+        uint64_t bytes = metalPoolBytes((uint64_t)mid << 20, ram, NULL);
+        if (bytes && bytes <= poolWithExternalHeapWindow) low = mid;
+        else high = mid - 1;
+    }
+    return (int)low;
 }
 
 #pragma mark - Vendored QEMU + firmware resolution
@@ -143,14 +178,124 @@
     return YES;
 }
 
+static uint64_t gpuPoolEpoch(NSString *path) {
+    return asb_gpu_pool_epoch(path.fileSystemRepresentation);
+}
+
+- (BOOL)prepareGpuBacking:(NSString *)path owner:(uid_t)owner group:(gid_t)group error:(NSError **)err {
+    int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0) { if (err) *err = [self posixError:@"open GPU backing"]; return NO; }
+    struct stat info;
+    NSError *error = nil;
+    if (fstat(fd, &info) != 0)
+        error = [self posixError:@"inspect GPU backing"];
+    else if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || (info.st_uid != 0 && info.st_uid != owner))
+        error = [self err:@"Invalid GPU backing file"];
+    else if ((info.st_mode & 07777) != 0600 && fchmod(fd, 0600) != 0)
+        error = [self posixError:@"set GPU backing permissions"];
+    else if ((info.st_uid != owner || info.st_gid != group) && fchown(fd, owner, group) != 0)
+        error = [self posixError:@"set GPU backing owner"];
+    close(fd);
+    if (err) *err = error;
+    return error == nil;
+}
+
+- (nullable NSString *)matchedGpuLauncherForQemu:(NSString *)qemu {
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSString *bundledQemu = [bundle.resourcePath stringByAppendingPathComponent:@"qemu/bin/qemu-system-aarch64"];
+    NSString *launcher = [bundle.bundlePath stringByAppendingPathComponent:@"Contents/Helpers/asb-gpu-launch"];
+    if (![qemu isEqualToString:bundledQemu] ||
+        ![[NSFileManager defaultManager] isExecutableFileAtPath:launcher])
+        return nil;
+    NSTask *probe = [[NSTask alloc] init];
+    probe.executableURL = [NSURL fileURLWithPath:launcher];
+    probe.arguments = @[@"--probe"];
+    probe.environment = @{ @"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LANG": @"en_US.UTF-8" };
+    probe.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    probe.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    probe.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![probe launchAndReturnError:NULL])
+        return nil;
+    [probe waitUntilExit];
+    return probe.terminationReason == NSTaskTerminationReasonExit && probe.terminationStatus == 0 ? launcher : nil;
+}
+
 - (void)startWithCompletion:(void (^)(NSError *_Nullable))completion {
     void (^done)(NSError *) = ^(NSError *e) {
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(e); });
     };
 
     NSString *qemu = [self qemuBinary];
+    BOOL gpuPv = self.metalMemoryMb > 0;
     if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
-    NSString *worker = [[qemu stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"vmnet-io"];
+    NSString *launcher = gpuPv ? [self matchedGpuLauncherForQemu:qemu] : nil;
+    if (gpuPv && !launcher) {
+        [self logFmt:@"[%@] App Sandbox Metal GPU is unavailable; starting with Software (WARP).", self.name];
+    }
+    if (!launcher) {
+        [self launchQemu:qemu metalLauncher:nil completion:done];
+        return;
+    }
+    char temporary[] = "/private/tmp/asb-windows-gpu.XXXXXXXX";
+    if (!mkdtemp(temporary)) {
+        [self logFmt:@"[%@] %@; starting with Software (WARP).", self.name,
+            [self posixError:@"create GPU staging directory"].localizedDescription];
+        [self launchQemu:qemu metalLauncher:nil completion:done];
+        return;
+    }
+    NSString *directory = [NSFileManager.defaultManager stringWithFileSystemRepresentation:temporary length:strlen(temporary)];
+    [self setStateOnMain:QemuVmStateStarting];
+    void (^payloadReady)(NSError *) = ^(NSError *error) {
+            self.gpuPayloadTask = nil;
+            if (self.state != QemuVmStateStarting) {
+                [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
+                done([self err:@"VM start cancelled"]);
+                return;
+            }
+            NSString *launchWithGpu = launcher;
+            if (!error && chmod(directory.fileSystemRepresentation, 0711) != 0)
+                error = [self posixError:@"prepare GPU payload for QEMU"];
+            if (error) {
+                [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
+                [self logFmt:@"[%@] App Sandbox Metal GPU: %@; starting with Software (WARP).",
+                    self.name, error.localizedDescription];
+                launchWithGpu = nil;
+            } else {
+                self.gpuPayloadDirectory = directory;
+            }
+            [self launchQemu:qemu metalLauncher:launchWithGpu completion:done];
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *zip = [IsoPatchMac ensureSignedWinPayloadZipCached];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.state != QemuVmStateStarting || !zip.length) {
+                payloadReady([self err:@"Windows ARM64 release archive unavailable"]);
+                return;
+            }
+            self.gpuPayloadTask = [IsoPatchMac stageWindowsGpuPayloadAtURL:[NSURL fileURLWithPath:directory isDirectory:YES]
+                releaseZip:zip completion:payloadReady];
+        });
+    });
+}
+
+- (void)launchQemu:(NSString *)qemu
+     metalLauncher:(nullable NSString *)launcher
+        completion:(void (^)(NSError *))completion {
+    void (^done)(NSError *) = ^(NSError *error) {
+        if (error && self.state == QemuVmStateStarting && !self.task)
+            [self setStateOnMain:QemuVmStateStopped];
+        completion(error);
+    };
+    BOOL gpuPv = launcher != nil;
+    if (!gpuPv) self.metalMemoryMb = 0;
+    uint32_t gpuPoolSlots = 0;
+    uint64_t gpuPoolBytes = gpuPv ? metalPoolBytes((uint64_t)self.metalMemoryMb << 20,
+        (uint64_t)self.ramMb << 20, &gpuPoolSlots) : 0;
+    if (gpuPv && (!gpuPoolBytes || gpuPoolBytes > ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES)) {
+        done([self err:@"App Sandbox Metal GPU backing does not fit the GPU aperture"]); return;
+    }
+    NSString *worker = [[[[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"qemu"]
+        stringByAppendingPathComponent:@"bin"] stringByAppendingPathComponent:@"vmnet-io"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:worker]) {
         done([self err:@"Bundled vmnet-io worker not found or not executable"]); return;
     }
@@ -178,6 +323,8 @@
         }
     }
 
+    NSString *gpuSurfacePath = [self.vmDir URLByAppendingPathComponent:@"gpupv-primary-surfaces.bin"].path;
+    uint64_t priorGpuEpoch = gpuPv ? gpuPoolEpoch(gpuSurfacePath) : 0;
     NSString *diskPath = [VmDir diskImageURLFor:self.name].path;
     NSString *ivsPath  = [self.vmDir URLByAppendingPathComponent:@"ivshmem.bin"].path;
     NSString *varsPath = [self.vmDir URLByAppendingPathComponent:@"vars.fd"].path;
@@ -203,17 +350,21 @@
     self.monitorPort = [self allocLoopbackPort];
     if (self.monitorPort <= 0) { done([self err:@"could not allocate a monitor port"]); return; }
 
-    [self setStateOnMain:QemuVmStateStarting];
+    if (self.state != QemuVmStateStarting) [self setStateOnMain:QemuVmStateStarting];
 
     if (geteuid() != 0) {
         [self setStateOnMain:QemuVmStateStopped];
         done([self err:@"The AppSandbox core must start with administrator privileges."]);
         return;
     }
-    NSError *networkError = nil;
-    AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
     uid_t owner = [VmDir ownerUID];
     gid_t group = [VmDir ownerGID];
+    NSError *gpuError = nil;
+    if (gpuPv && ![self prepareGpuBacking:gpuSurfacePath owner:owner group:group error:&gpuError]) {
+        done(gpuError); return;
+    }
+    NSError *networkError = nil;
+    AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
     AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network name:self.name
         workerURL:[NSURL fileURLWithPath:worker] ownerUID:owner ownerGID:group error:&networkError] : nil;
     if (!port) {
@@ -261,6 +412,39 @@
             @"-rtc", @"base=localtime",
             @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
         ] mutableCopy];
+        if (gpuPv) {
+            HostGpuIdentity identity;
+            BOOL vpci = [HostInfo metalGpuIdentity:&identity];
+            NSString *gpuMachine = @"x-asb-vmbus-probe=on,x-asb-hyperv-probe=on,x-asb-hyperv-arm64-init-probe=on,x-asb-hyperv-synic-probe=on,x-asb-hyperv-native-hal-probe=on,x-asb-gpupv-channels=on";
+            if (vpci) {
+                gpuMachine = [gpuMachine stringByAppendingString:@",x-asb-gpupv-vpci=on"];
+            } else {
+                [launchArgs addObjectsFromArray:@[@"-device", @"asb-vrd-probe,id=gpupv"]];
+            }
+            [launchArgs addObjectsFromArray:@[
+                @"-S",
+                @"-machine", gpuMachine,
+                @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-file=%@",
+                    [gpuSurfacePath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
+                @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-size=%llu",
+                    (unsigned long long)gpuPoolBytes],
+                @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-slots=%u", gpuPoolSlots],
+                @"-global", @"asb-gpupv-global.x-dedicated-limit=on",
+                @"-global", @"asb-gpupv-adapter.x-driver-package=on",
+                @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-umd-file=%@",
+                    [self.gpuPayloadDirectory stringByAppendingPathComponent:@"gpu/asb_umd12.dll"]]]];
+            if (vpci) {
+                [launchArgs addObjectsFromArray:@[
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-vendor-id=%u", identity.vendorId],
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-device-id=%u", identity.deviceId],
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-subvendor-id=%u", identity.subVendorId],
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-subsystem-id=%u", identity.subSystemId],
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-revision-id=%u", identity.revisionId],
+                    @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-bus-type=%u", identity.busType]
+                ]];
+            }
+        }
+
         if (self.storageController == QemuStorageVirtioScsi) {
             [launchArgs addObjectsFromArray:@[
                 @"-object", @"iothread,id=diskio",
@@ -277,9 +461,19 @@
             (unsigned)owner, (unsigned)group];
         [launchArgs addObjectsFromArray:@[@"-run-with", runWith]];
         NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:qemu];
-        task.arguments = launchArgs;
+        task.executableURL = [NSURL fileURLWithPath:launcher ?: qemu];
+        if (launcher) {
+            NSArray<NSString *> *prefix = @[@"--run",
+                [NSString stringWithFormat:@"%u", (unsigned)owner],
+                [NSString stringWithFormat:@"%u", (unsigned)group],
+                [NSString stringWithFormat:@"%llu", (unsigned long long)priorGpuEpoch],
+                ivsPath, gpuSurfacePath, @"--"];
+            task.arguments = [prefix arrayByAddingObjectsFromArray:launchArgs];
+        } else {
+            task.arguments = launchArgs;
+        }
         task.environment = @{ @"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LANG": @"en_US.UTF-8" };
+        __block BOOL startupComplete = NO;
         __weak QemuVm *weakSelf = self;
         task.terminationHandler = ^(NSTask *t) {
             [port stop];
@@ -293,7 +487,14 @@
                 s.task = nil;
                 s->_exitedCleanly = t.terminationStatus == 0;
                 [s logFmt:@"[%@] QEMU exited (status %d)", s.name, t.terminationStatus];
+                if (launcher && s.state == QemuVmStateStarting) {
+                    [s discardGpuPayload];
+                    [s logFmt:@"[%@] App Sandbox Metal GPU did not initialize; starting with Software (WARP).", s.name];
+                    [s launchQemu:qemu metalLauncher:nil completion:completion];
+                    return;
+                }
                 [s setStateOnMain:QemuVmStateStopped];
+                if (launcher && !startupComplete) completion([s err:@"VM start cancelled"]);
             });
         };
         __weak AsbNatPort *weakPort = port;
@@ -309,20 +510,67 @@
             self.task = nil;
             [port stop];
             self.networkPort = nil;
+            if (launcher) {
+                [self discardGpuPayload];
+                [self logFmt:@"[%@] Could not launch GPU worker: %@; starting with Software (WARP).",
+                    self.name, launchErr.localizedDescription ?: @"unknown error"];
+                [self launchQemu:qemu metalLauncher:nil completion:completion];
+                return;
+            }
             [self setStateOnMain:QemuVmStateStopped];
             done(launchErr ?: [self err:@"qemu launch failed"]);
             return;
         }
-        [self logFmt:@"[%@] QEMU launched by core (pid %d, guest execution uid %u)",
-                      self.name, task.processIdentifier, (unsigned)owner];
+        [self logFmt:@"[%@] %@ launched by core (pid %d, guest execution uid %u)",
+                      self.name, launcher ? @"GPU-PV coordinator" : @"QEMU", task.processIdentifier, (unsigned)owner];
 
         /* Map the published backing as the transport the channel helpers use. */
         self.transport = [[AsbIvshmemTransport alloc] initWithBackingPath:ivsPath];
         if (!self.transport) { [self logFmt:@"[%@] WARN: transport map failed", self.name]; }
 
-        [self setStateOnMain:QemuVmStateRunning];
-        done(nil);
+        if (launcher) {
+            [self awaitGpuStartup:task pool:gpuSurfacePath previousEpoch:priorGpuEpoch bytes:gpuPoolBytes
+                         deadline:NSProcessInfo.processInfo.systemUptime + 40.0 ready:^{
+                startupComplete = YES;
+                [self setStateOnMain:QemuVmStateRunning];
+                done(nil);
+            }];
+        } else {
+            startupComplete = YES;
+            [self setStateOnMain:QemuVmStateRunning];
+            done(nil);
+        }
     }];
+}
+
+- (BOOL)metalWorkerReady {
+    if (!self.task.isRunning || !self.metalEpoch || !self.metalPoolPath || self.metalMemoryMb <= 0)
+        return NO;
+    uint64_t bytes = metalPoolBytes((uint64_t)self.metalMemoryMb << 20,
+        (uint64_t)self.ramMb << 20, NULL);
+    return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes) == self.metalEpoch;
+}
+
+- (void)awaitGpuStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
+               deadline:(NSTimeInterval)deadline ready:(dispatch_block_t)ready {
+    if (self.task != task || !task.isRunning || self.state != QemuVmStateStarting) return;
+    uint64_t readyEpoch = asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes);
+    if (readyEpoch && readyEpoch != epoch && [self sendMonitor:@"cont"]) {
+        self.metalPoolPath = pool;
+        self.metalEpoch = readyEpoch;
+        [self logFmt:@"[%@] App Sandbox Metal GPU accepted by QEMU with %d MiB dedicated capacity.",
+            self.name, self.metalMemoryMb];
+        ready();
+        return;
+    }
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) {
+        [self logFmt:@"[%@] App Sandbox Metal GPU initialization timed out.", self.name];
+        @try { [task terminate]; } @catch (__unused NSException *e) {}
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self awaitGpuStartup:task pool:pool previousEpoch:epoch bytes:bytes deadline:deadline ready:ready];
+    });
 }
 
 /* Bind a loopback TCP socket to port 0, read the kernel-assigned port, release it, and hand that
@@ -370,18 +618,29 @@
 
 - (void)stop {
     if (self.state == QemuVmStateStarting && !self.task) {
+        if (self.gpuPayloadTask.isRunning) [self.gpuPayloadTask terminate];
         [self.networkPort stop];
         self.networkPort = nil;
         [self setStateOnMain:QemuVmStateStopped];
         return;
     }
+    if (self.state == QemuVmStateStarting) [self setStateOnMain:QemuVmStateStopping];
     [self logFmt:@"[%@] force stop (monitor quit)", self.name];
     if (![self sendMonitor:@"quit"]) {
         @try { [self.task terminate]; } @catch (__unused NSException *e) {}
     }
 }
 
-- (void)dealloc { [_networkPort stop]; }
+- (void)discardGpuPayload {
+    if (_gpuPayloadDirectory)
+        [NSFileManager.defaultManager removeItemAtPath:_gpuPayloadDirectory error:nil];
+    _gpuPayloadDirectory = nil;
+}
+
+- (void)dealloc {
+    [_networkPort stop];
+    [self discardGpuPayload];
+}
 
 #pragma mark - Errors
 

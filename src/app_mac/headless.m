@@ -710,6 +710,7 @@ static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
     NSArray *fields=[NSJSONSerialization JSONObjectWithData:[@(asb_api_vm_fields_json()) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for (NSString *field in fields) result[field]=snapshot[field] ?: @"";
+    for (NSString *field in @[@"gpuMemoryMb", @"gpuAcceptedMemoryMb", @"gpuWorkerReady"]) result[field] = snapshot[field];
     if (![result[@"agentVersion"] length]) result[@"agentVersion"] = @"unknown";
     return result;
 }
@@ -915,13 +916,30 @@ static void service_error(int fd,uint32_t error,int input_operation)
     send_err(fd,response.status,"Operation Failed",@(response.code),@(response.message));
 }
 
+static NSString *vm_edit_gpu_id(const AsbVmMac *vm, NSDictionary *body, int *mode, int *memory)
+{
+    NSString *gpuId = body[@"gpuId"];
+    *mode = body[@"gpuMode"] ? [body[@"gpuMode"] intValue] : gpuId.length ? 1 : vm->gpu_mode;
+    if (!gpuId) gpuId = *mode == 1 && vm->windows_gpu_pv ? ASB_MAC_METAL_GPU_ID : @"";
+    *memory = body[@"gpuMemoryMb"] ? [body[@"gpuMemoryMb"] intValue] :
+        gpuId.length && vm->windows_gpu_pv ? vm->gpu_memory_mb : 0;
+    return gpuId;
+}
+
 static int apply_vm_settings(AsbVmId vm_id, NSDictionary *body)
 {
-    for (NSString *field in @[@"ramMb", @"cpuCores", @"gpuMode", @"networkMode"]) {
+    for (NSString *field in @[@"ramMb", @"cpuCores", @"networkMode"]) {
         if (!body[field]) continue;
         NSString *value = [NSString stringWithFormat:@"%d", [body[field] intValue]];
         int result = asb_mac_vm_edit(vm_id, field.UTF8String, value.UTF8String);
         if (result != BACKEND_OK) return result;
+    }
+    if (body[@"gpuMode"] || body[@"gpuId"] || body[@"gpuMemoryMb"]) {
+        AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+        if (!vm) return BACKEND_ERR_NOT_FOUND;
+        int mode, memory;
+        NSString *gpuId = vm_edit_gpu_id(vm, body, &mode, &memory);
+        return asb_mac_vm_set_gpu(vm_id, mode, gpuId, memory);
     }
     return BACKEND_OK;
 }
@@ -1017,10 +1035,16 @@ static int handle_request(int fd, HttpReq *r) {
 
     /* /v1/version is open; everything else requires the token. */
     if (isGET && [path isEqualToString:@"/v1/version"]) {
+        NSMutableDictionary *capabilities = [NSJSONSerialization JSONObjectWithData:
+            [@(asb_api_capabilities_json(0)) dataUsingEncoding:NSUTF8StringEncoding]
+            options:NSJSONReadingMutableContainers error:nil];
+        BOOL metal = asb_mac_gpu_choices().count != 0;
+        capabilities[@"gpuSelection"] = @(metal);
+        capabilities[@"metalGpuMemory"] = @(metal);
         send_json(fd, 200, "OK", json_str(@{
             @"product": @"AppSandbox", @"version": product_version(),
             @"apiVersion": @ASB_API_VERSION, @"hostOs": @"macOS",
-            @"capabilities": [NSJSONSerialization JSONObjectWithData:[@(asb_api_capabilities_json(0)) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] }));
+            @"capabilities": capabilities }));
         return 0;
     }
     if (!auth_ok(r)) {
@@ -1062,7 +1086,7 @@ static int handle_request(int fd, HttpReq *r) {
                       @"freeGb":    @([HostInfo freeGb]),
                       @"defaultDiskDirectory": [VmDir vmsRootDirectory].path,
                       @"vmCores":   @(vmCores), @"vmRamMb": @(vmRamMb),
-                      @"vmHddGb":   @(vmHddGb),@"gpus":@[] };
+                      @"vmHddGb":   @(vmHddGb),@"gpus":asb_mac_gpu_choices() };
         });
         send_json(fd, 200, "OK", json_str(info));
         return 0;
@@ -1135,6 +1159,9 @@ static int handle_request(int fd, HttpReq *r) {
             NSString *pass = b[@"adminPass"];
             int ram = [b[@"ramMb"] intValue], hdd = [b[@"hddGb"] intValue];
             int cpu = [b[@"cpuCores"] intValue], gpu = [b[@"gpuMode"] intValue];
+            NSString *gpuId = b[@"gpuId"] ?: @"";
+            if (gpuId.length && !b[@"gpuMode"]) gpu = 1;
+            int gpuMemory = [b[@"gpuMemoryMb"] intValue];
             int net = b[@"networkMode"] ? [b[@"networkMode"] intValue] : ASB_API_DEFAULT_NETWORK_MODE;
             BOOL sshEnabled = [b[@"sshEnabled"] boolValue];
             BOOL sshDeploy  = [b[@"sshDeployKey"] boolValue];
@@ -1146,8 +1173,8 @@ static int handle_request(int fd, HttpReq *r) {
             if (b[@"networkMode"] && (net<0 || net>3)) {
                 send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");return 0;
             }
-            if (net!=1 || [b[@"gpuId"] length] || [b[@"netAdapter"] length]) {
-                send_501(fd,@"Selected GPU or network mode");return 0;
+            if (net!=1 || [b[@"netAdapter"] length]) {
+                send_501(fd,@"Selected network mode");return 0;
             }
             NSString *templateName = [b[@"templateName"] isKindOfClass:[NSString class]] ? b[@"templateName"] : @"";
             NSString *templateId = [b[@"templateId"] isKindOfClass:[NSString class]] ? b[@"templateId"] : @"";
@@ -1166,6 +1193,8 @@ static int handle_request(int fd, HttpReq *r) {
             on_main(^{
                 verr = validate_create_mac(name, os, user, pass,
                                            ram, hdd, cpu, gpu, net, diskDirectory,isTemplate);
+                if (!verr) verr = asb_mac_validate_gpu_selection(os, gpu, gpuId, gpuMemory, ram,
+                    isTemplate);
             });
             if (verr) {
                 send_err(fd, 400, "Bad Request", @"invalid_arg", verr);
@@ -1182,7 +1211,7 @@ static int handle_request(int fd, HttpReq *r) {
             on_main(^{
                 if (g_stop_all) return;
                 rc = asb_mac_vm_create(name.UTF8String, os.UTF8String,
-                                       ram, hdd, cpu, gpu, net,
+                                       ram, hdd, cpu, gpu, gpuId.UTF8String, gpuMemory, net,
                                        img.length ? img.UTF8String : NULL,
                                        diskDirectory.UTF8String,
                                        user.UTF8String, pass.UTF8String,
@@ -1261,7 +1290,6 @@ static int handle_request(int fd, HttpReq *r) {
             }
             if (isPUT) {   /* edit -- VM must be stopped (and not installing) */
                 NSDictionary *b = requestBody;
-                if ([b[@"gpuId"] length]) { send_501(fd,@"GPU selection");return 0; }
                 if (b[@"netAdapter"]) { send_501(fd,@"Network adapter selection");return 0; }
                 __block int conflict = 0;
                 on_main(^{
@@ -1319,6 +1347,21 @@ static int handle_request(int fd, HttpReq *r) {
                     if (iv != 1) {
                         if (iv<0 || iv>3) send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");
                         else send_501(fd,@"Selected network mode");
+                        return 0;
+                    }
+                }
+                if (b[@"gpuMode"] || b[@"gpuId"] || b[@"gpuMemoryMb"]) {
+                    __block NSString *memoryError = nil;
+                    on_main(^{
+                        const AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+                        if (!vm) return;
+                        int mode, memory;
+                        NSString *gpuId = vm_edit_gpu_id(vm, b, &mode, &memory);
+                        memoryError = asb_mac_validate_gpu_selection(@(vm->os_type), mode, gpuId, memory,
+                            b[@"ramMb"] ? [b[@"ramMb"] intValue] : vm->ram_mb, vm->is_template);
+                    });
+                    if (memoryError) {
+                        send_err(fd, 400, "Bad Request", @"invalid_arg", memoryError);
                         return 0;
                     }
                 }

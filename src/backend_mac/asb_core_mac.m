@@ -73,6 +73,67 @@ static id g_clipboard_refs[ASB_MAX_VMS];
 /* Windows-guest backend: QemuVm (the VzVm peer) + its ivshmem transport, per VM. */
 static id g_qemu_refs[ASB_MAX_VMS];
 static id g_transport_refs[ASB_MAX_VMS];
+static const int minimumMetalMemoryMb = 2048;
+static const int defaultMetalMemoryMb = 2048;
+
+static int metal_memory_ceiling_mb(void) {
+    NSString *helper = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Helpers/asb-gpu-launch"];
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:helper]) return 0;
+    return MIN([HostInfo metalWorkingSetMb], [QemuVm maximumMetalMemoryMb]);
+}
+
+static int available_metal_memory_mb(int ram_mb, AsbVmId exclude) {
+    int64_t remaining = MIN([HostInfo hostRamMb], [HostInfo metalWorkingSetMb]);
+    remaining -= ram_mb;
+    for (int i = 0; i < g_vm_count; ++i) {
+        if (g_vms[i].unique_id == exclude || (!g_vms[i].starting && !g_vms[i].running)) continue;
+        remaining -= g_vms[i].ram_mb;
+        remaining -= [(QemuVm *)g_qemu_refs[i] metalMemoryMb];
+    }
+    return (int)MAX((int64_t)0, MIN(remaining, metal_memory_ceiling_mb()));
+}
+
+NSArray<NSDictionary *> *asb_mac_gpu_choices(void) {
+    int ceiling = metal_memory_ceiling_mb();
+    return ceiling >= minimumMetalMemoryMb ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
+        @"minMemoryMb": @(minimumMetalMemoryMb), @"maxMemoryMb": @(ceiling),
+        @"defaultMemoryMb": @(defaultMetalMemoryMb)}] : @[];
+}
+
+static int configured_metal_memory_mb(int memory_mb) {
+    return memory_mb ? memory_mb : defaultMetalMemoryMb;
+}
+
+static NSString *validate_metal_memory(int memory_mb, int ram_mb, AsbVmId exclude) {
+    memory_mb = configured_metal_memory_mb(memory_mb);
+    if (memory_mb < minimumMetalMemoryMb)
+        return @"Dedicated GPU memory must be at least 2 GB (2048 MiB).";
+    int available = available_metal_memory_mb(ram_mb, exclude);
+    if (available < minimumMetalMemoryMb)
+        return @"The 2 GB minimum for App Sandbox Metal GPU is not available. Free host memory or use Software (WARP).";
+    if (memory_mb > available)
+        return [NSString stringWithFormat:@"Only %d MiB of GPU memory is available. Choose a lower GPU memory value.", available];
+    return nil;
+}
+
+NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_id,
+                                          int memory_mb, int ram_mb, BOOL is_template) {
+    if (mode < 0 || mode > 1) return @"gpuMode must be 0 (None) or 1 (Default).";
+    if (!gpu_id.length) return memory_mb ? @"Dedicated GPU memory requires App Sandbox Metal GPU." : nil;
+    if (![gpu_id isEqualToString:ASB_MAC_METAL_GPU_ID] || mode != 1)
+        return @"Invalid GPU selection on macOS.";
+    if ([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame || is_template)
+        return @"App Sandbox Metal GPU requires a Windows VM, not a template build.";
+    if (!metal_memory_ceiling_mb()) return @"App Sandbox Metal GPU is unavailable on this host.";
+    if (!ram_mb) ram_mb = (int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
+    return validate_metal_memory(memory_mb, ram_mb, 0);
+}
+
+NSString *asb_mac_validate_gpu_memory_edit(const AsbVmMac *vm, int memory_mb) {
+    if (!vm || !vm->windows_gpu_pv || vm->gpu_mode != 1 || vm->is_template)
+        return @"Dedicated GPU memory requires an existing App Sandbox Metal GPU VM.";
+    return validate_metal_memory(memory_mb, vm->ram_mb, vm->unique_id);
+}
 
 /* A Windows guest is launched via QEMU+ivshmem; macOS (and future Linux) use VZ. */
 static BOOL vm_is_windows_idx(int idx) {
@@ -349,6 +410,9 @@ static BOOL save_vm_list(void) {
         if (vm_is_windows_idx(i))
             fprintf(f, "WindowsStorageController=%d\n", g_vms[i].windows_storage_controller);
         fprintf(f, "GpuMode=%d\n", g_vms[i].gpu_mode);
+        fprintf(f, "WindowsGpuPv=%d\n", g_vms[i].windows_gpu_pv);
+        if (g_vms[i].windows_gpu_pv)
+            fprintf(f, "GpuMemoryMB=%d\n", g_vms[i].gpu_memory_mb);
         fprintf(f, "NetworkMode=%d\n", g_vms[i].network_mode);
         if (g_vms[i].mac_address[0])
             fprintf(f, "MacAddress=%s\n", g_vms[i].mac_address);
@@ -496,6 +560,13 @@ static void load_vm_list(void) {
             vm->windows_storage_controller = end != line + 25 && !*end &&
                 (controller == QemuStorageNvme || controller == QemuStorageVirtioScsi)
                 ? (int)controller : -1;
+        }
+        else if (strncmp(line, "WindowsGpuPv=", 13) == 0)
+            vm->windows_gpu_pv = atoi(line + 13) != 0;
+        else if (strncmp(line, "GpuMemoryMB=", 12) == 0) {
+            char *end = NULL;
+            long amount = strtol(line + 12, &end, 10);
+            vm->gpu_memory_mb = end != line + 12 && !*end && amount >= 0 && amount <= INT_MAX ? (int)amount : -1;
         }
         else if (strncmp(line, "GpuMode=", 8) == 0) {
             vm->gpu_mode = atoi(line + 8);
@@ -665,6 +736,7 @@ int asb_mac_target(uint64_t identity,AsbMacHeadlessTarget *target)
     if (!memory && !device && !display) return 0;
     memset(target,0,sizeof(*target));target->id=identity;target->run_id=vm->run_id;
     target->channel=asb_mac_channel_create(memory,device,display);target->ssh_port=(unsigned)vm->ssh_port;
+    target->gpu_pv=[(QemuVm *)g_qemu_refs[index] gpuPayloadDirectory] != nil;
     strlcpy(target->name,vm->name,sizeof(target->name));strlcpy(target->os_type,vm->os_type,sizeof(target->os_type));
     strlcpy(target->user,vm->admin_user[0]?vm->admin_user:"user",sizeof(target->user));
     NSString *key=asb_mac_ssh_key_path();
@@ -818,7 +890,8 @@ static void open_idd_display_for(int idx) {
     AsbIvshmemTransport *t = g_transport_refs[idx];
     if (!t) return;
     NSString *nsName = [NSString stringWithUTF8String:g_vms[idx].name];
-    IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t vmId:g_vms[idx].unique_id];
+    IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t
+        vmId:g_vms[idx].unique_id metalGpu:[(QemuVm *)g_qemu_refs[idx] metalMemoryMb] > 0];
     g_display_refs[idx] = display;
     g_vms[idx].display = (VzDisplayWindow *)display;   /* API-compatible surface (window/userClosed/showDisplay) */
     [display showDisplay];
@@ -838,6 +911,7 @@ static void start_agent_for(int idx) {
         AsbIvshmemTransport *t = g_transport_refs[idx];
         if (!t) { post_log("[%s] No ivshmem transport; agent not started", g_vms[idx].name); return; }
         agent = [[VmAgentMac alloc] initWithName:nsName ivshmemTransport:t];
+        agent.gpuPayloadDirectory = [(QemuVm *)g_qemu_refs[idx] gpuPayloadDirectory];
         agent.onIddStatusChange = ^(BOOL ready) {
             int i = vm_index_of(vm_id);
             if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
@@ -1611,7 +1685,7 @@ NSString *asb_mac_validate_password(NSString *os_type, id password) {
 
 int asb_mac_vm_create(const char *name, const char *os_type,
                        int ram_mb, int hdd_gb, int cpu_cores,
-                       int gpu_mode, int network_mode,
+                       int gpu_mode, const char *gpu_id, int gpu_memory_mb, int network_mode,
                        const char *image_path,
                        const char *disk_directory,
                        const char *admin_user,
@@ -1689,6 +1763,12 @@ int asb_mac_vm_create(const char *name, const char *os_type,
         ? [NSString stringWithUTF8String:image_path] : nil;
 
     BOOL isWindows = (os_type && strcasecmp(os_type, "Windows") == 0);
+    NSString *gpuError = asb_mac_validate_gpu_selection(@(os_type), gpu_mode, gpu_id ? @(gpu_id) : @"",
+        gpu_memory_mb, ram_mb, is_template);
+    if (gpuError) {
+        post_alert(0, "%s", gpuError.UTF8String);
+        return BACKEND_ERR_INVALID_ARG;
+    }
     if (!isWindows) {
         NSError *error = nil;
         if (!mac_start_options(username, password, &error)) {
@@ -1714,6 +1794,8 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     vm->windows_storage_controller = source ? source->windows_storage_controller
         : isWindows ? QemuStorageVirtioScsi : QemuStorageNvme;
     vm->gpu_mode = gpu_mode;
+    vm->windows_gpu_pv = gpu_id && [@(gpu_id) isEqualToString:ASB_MAC_METAL_GPU_ID];
+    vm->gpu_memory_mb = vm->windows_gpu_pv ? configured_metal_memory_mb(gpu_memory_mb) : 0;
     vm->network_mode = network_mode;
     vm_mac_address(vm);
     vm->test_mode = test_mode;   /* honored at start (Windows guest); not forced */
@@ -1850,6 +1932,15 @@ int asb_mac_vm_start(AsbVmId vm_id) {
        test-signed, so a VM created with testMode off won't load them, but the user owns that call. ---- */
     if (vm_is_windows_idx(idx)) {
         if (g_vms[idx].running || g_qemu_refs[idx]) return BACKEND_ERR_ALREADY_RUNNING;
+        int metalMemoryMb = 0;
+        if (g_vms[idx].windows_gpu_pv && g_vms[idx].gpu_mode == 1) {
+            NSString *memoryError = validate_metal_memory(g_vms[idx].gpu_memory_mb, g_vms[idx].ram_mb, vm_id);
+            if (memoryError) {
+                post_alert(vm_id, "%s", memoryError.UTF8String);
+                return BACKEND_ERR_INVALID_ARG;
+            }
+            metalMemoryMb = configured_metal_memory_mb(g_vms[idx].gpu_memory_mb);
+        }
         g_vms[idx].display_suppressed = NO;
         uint64_t runId = g_vms[idx].run_id = ++g_next_run_id;
         NSString *nsName = [NSString stringWithUTF8String:name];
@@ -1860,6 +1951,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
                                           cpuCores:g_vms[idx].cpu_cores
                                         macAddress:macAddress.string
                                  storageController:g_vms[idx].windows_storage_controller
+                                     metalMemoryMb:metalMemoryMb
                                           testMode:g_vms[idx].test_mode];
         g_qemu_refs[idx] = qvm;
         g_vms[idx].starting = YES;
@@ -2096,7 +2188,8 @@ int asb_mac_open_display(AsbVmId vm_id) {
             return BACKEND_OK;
         }
         NSString *nsName = [NSString stringWithUTF8String:name];
-        IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t vmId:g_vms[idx].unique_id];
+        IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t
+            vmId:g_vms[idx].unique_id metalGpu:[(QemuVm *)g_qemu_refs[idx] metalMemoryMb] > 0];
         g_display_refs[idx] = display;
         g_vms[idx].display  = (VzDisplayWindow *)display;
         [display showDisplay];
@@ -2358,6 +2451,30 @@ static int vm_config_edit_status(const AsbVmMac *vm) {
     return BACKEND_OK;
 }
 
+int asb_mac_vm_set_gpu(AsbVmId vm_id, int mode, NSString *gpu_id, int memory_mb) {
+    int idx = vm_index_of(vm_id);
+    if (idx < 0) return BACKEND_ERR_NOT_FOUND;
+    AsbVmMac *vm = &g_vms[idx];
+    int status = vm_config_edit_status(vm);
+    if (status != BACKEND_OK) return status;
+    if (asb_mac_validate_gpu_selection(@(vm->os_type), mode, gpu_id, memory_mb, vm->ram_mb, vm->is_template))
+        return BACKEND_ERR_INVALID_ARG;
+    int previousMode = vm->gpu_mode, previousMemory = vm->gpu_memory_mb;
+    BOOL previousMetal = vm->windows_gpu_pv;
+    vm->gpu_mode = mode;
+    vm->windows_gpu_pv = [gpu_id isEqualToString:ASB_MAC_METAL_GPU_ID];
+    vm->gpu_memory_mb = vm->windows_gpu_pv ? configured_metal_memory_mb(memory_mb) : 0;
+    if (!save_vm_list()) {
+        vm->gpu_mode = previousMode;
+        vm->windows_gpu_pv = previousMetal;
+        vm->gpu_memory_mb = previousMemory;
+        return BACKEND_ERR_FAILED;
+    }
+    post_event(CORE_VM_EVENT_STATE_CHANGED, vm_id, 0, NULL);
+    post_list_changed();
+    return BACKEND_OK;
+}
+
 int asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value) {
     if (!vm_id || !field || !value) return BACKEND_ERR_INVALID_ARG;
     int idx = vm_index_of(vm_id);
@@ -2375,7 +2492,17 @@ int asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value) {
         setting = &g_vms[idx].cpu_cores;
     } else if (strcmp(field, "gpuMode") == 0) {
         if (number < 0 || number > 1) return BACKEND_ERR_INVALID_ARG;
-        setting = &g_vms[idx].gpu_mode;
+        BOOL metal = number == 1 && g_vms[idx].windows_gpu_pv;
+        return asb_mac_vm_set_gpu(vm_id, number, metal ? ASB_MAC_METAL_GPU_ID : @"",
+            metal ? g_vms[idx].gpu_memory_mb : 0);
+    } else if (strcmp(field, "gpuMemoryMb") == 0) {
+        char *end = NULL;
+        long amount = strtol(value, &end, 10);
+        if (*value < '0' || *value > '9' || *end || amount < 0 || amount > INT_MAX)
+            return BACKEND_ERR_INVALID_ARG;
+        number = configured_metal_memory_mb((int)amount);
+        if (asb_mac_validate_gpu_memory_edit(&g_vms[idx], number)) return BACKEND_ERR_INVALID_ARG;
+        return asb_mac_vm_set_gpu(vm_id, g_vms[idx].gpu_mode, ASB_MAC_METAL_GPU_ID, number);
     } else if (strcmp(field, "networkMode") == 0) {
         if (number != 1) return BACKEND_ERR_INVALID_ARG;
         setting = &g_vms[idx].network_mode;
@@ -2472,6 +2599,19 @@ const char *asb_mac_vm_state(const AsbVmMac *vm) {
 
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
     BOOL isWindows = strcasecmp(vm->os_type, "Windows") == 0;
+    BOOL metalSelected = isWindows && vm->windows_gpu_pv && vm->gpu_mode == 1;
+    int index = vm_index_of(vm->unique_id);
+    QemuVm *qemu = index >= 0 ? g_qemu_refs[index] : nil;
+    BOOL metalStarted = isWindows && vm->running && qemu.metalMemoryMb > 0;
+    BOOL metalWorkerReady = metalStarted && qemu.metalWorkerReady;
+    NSString *gpuName;
+    if (isWindows) {
+        if (metalStarted && !metalWorkerReady) gpuName = @"App Sandbox Metal GPU (disconnected)";
+        else if (metalWorkerReady || (!vm->running && metalSelected)) gpuName = ASB_MAC_METAL_GPU_NAME;
+        else gpuName = @"Software (WARP)";
+    } else {
+        gpuName = [HostInfo hostGpuName];
+    }
     char version[ASB_AGENT_VERSION_TEXT_SIZE];
     asb_agent_version_format(vm->agent_version, version);
     char id[ASB_TEMPLATE_ID_TEXT_SIZE];
@@ -2502,7 +2642,11 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"cpuCores":        @(vm->cpu_cores),
         @"nestedVirtualization": @NO,
         @"gpuMode":         @(vm->gpu_mode),
-        @"gpuName":         isWindows ? @"Software (WARP)" : [HostInfo hostGpuName],
+        @"gpuId":           metalSelected ? ASB_MAC_METAL_GPU_ID : @"",
+        @"gpuName":         gpuName,
+        @"gpuMemoryMb":     @(metalSelected ? configured_metal_memory_mb(vm->gpu_memory_mb) : 0),
+        @"gpuAcceptedMemoryMb": @(metalWorkerReady ? qemu.metalMemoryMb : 0),
+        @"gpuWorkerReady":  @(metalWorkerReady),
         @"networkMode":     @(vm->network_mode),
         @"netAdapter":      @"",
         @"isTemplate":      @(vm->is_template),

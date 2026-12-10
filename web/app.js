@@ -37,6 +37,7 @@ function toggleSection(id) {
 })();
 
 const netNames = ['None', 'NAT', 'External', 'Internal'];
+const metalGpuId = 'appsandbox-metal';
 
 /* ---- Message bridge ----
  *
@@ -121,6 +122,7 @@ function applyOsTypeUI() {
     revalidateVmName();
     revalidateUsername();
     revalidatePassword();
+    updateMacCreateGpu();
     updateCreateButtons();
 }
 
@@ -215,10 +217,11 @@ function onVmStateChanged(msg) {
 function updateHostInfo(info) {
     if (!info) return;
     var previousDefault = lastHostInfo && lastHostInfo.defaultDiskDirectory;
-    if (!hostBridge.isMac && Array.isArray(info.gpus) &&
+    if (Array.isArray(info.gpus) &&
         JSON.stringify(info.gpus) !== JSON.stringify(lastHostInfo && lastHostInfo.gpus))
         populateGpus(info.gpus);
     lastHostInfo = info;
+    updateMacCreateGpu();
     var diskDirectory = document.getElementById('disk-directory');
     if (diskDirectoryBeforeEdit === null && info.defaultDiskDirectory &&
         (!diskDirectory.value || diskDirectory.value === previousDefault))
@@ -280,6 +283,58 @@ function populateGpus(gpus) {
 ['gpu-mode', 'edit-gpu-mode'].forEach(function(id) {
     document.getElementById(id).addEventListener('change', function() { updateGpuTitle(this); });
 });
+
+function setMetalMemoryVisibility(prefix, visible) {
+    var choice = lastHostInfo && (lastHostInfo.gpus || []).find(function(gpu) { return gpu.id === metalGpuId; });
+    document.getElementById(prefix + 'gpu-memory-row').style.display = visible ? '' : 'none';
+    document.getElementById(prefix + 'gpu-memory-label').style.display = visible ? '' : 'none';
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    input.disabled = !visible;
+    if (choice) {
+        input.min = choice.minMemoryMb;
+        input.max = choice.maxMemoryMb;
+        input.placeholder = String(choice.defaultMemoryMb);
+        if (visible && input.value === '') input.value = choice.defaultMemoryMb;
+        var defaultGb = choice.defaultMemoryMb / 1024;
+        var minimumGb = choice.minMemoryMb / 1024;
+        document.getElementById(prefix + 'gpu-memory-hint').textContent = defaultGb === minimumGb
+            ? 'Default and minimum: ' + defaultGb + ' GB'
+            : 'Default: ' + defaultGb + ' GB | Minimum: ' + minimumGb + ' GB';
+    } else {
+        input.removeAttribute('max');
+        input.removeAttribute('placeholder');
+        document.getElementById(prefix + 'gpu-memory-hint').textContent = '';
+    }
+}
+
+function updateMacCreateGpu() {
+    if (!hostBridge.isMac) return;
+    var isWindows = document.getElementById('os-type').value === 'windows11';
+    var select = document.getElementById('gpu-mode');
+    select.options[0].hidden = isWindows;
+    select.options[0].disabled = isWindows;
+    select.options[1].textContent = isWindows ? 'Software (WARP)' : 'Default GPU';
+    var metal = select.querySelector('option[value="gpu:' + metalGpuId + '"]');
+    if (metal) metal.disabled = metal.hidden = !isWindows;
+    if ((isWindows && select.value === '0') || (metal && metal.disabled && select.value === metal.value))
+        select.value = '1';
+    updateGpuTitle(select);
+    setMetalMemoryVisibility('', selectedGpu('gpu-mode').gpuId === metalGpuId);
+}
+
+function metalMemoryValue(prefix) {
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    return input.valueAsNumber;
+}
+
+function metalMemoryError(prefix) {
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    if (input.validity.rangeUnderflow)
+        return 'Dedicated GPU memory must be at least ' + (Number(input.min) / 1024) + ' GB.';
+    return input.value && input.validity.valid ? null : 'Choose a whole number of MiB within the supported limit.';
+}
+
+document.getElementById('gpu-mode').addEventListener('change', updateMacCreateGpu);
 
 function selectedDiskDirectory() {
     return document.getElementById('disk-directory').value.trim() ||
@@ -434,6 +489,7 @@ function selectTemplate(value, label) {
     var template = currentTemplates.find(function(t) { return t.name === value; });
     selectedTemplateId = template ? template.id || null : null;
     updateDiskMinimum();
+    updateMacCreateGpu();
     updateCreateButtons();
 }
 
@@ -554,6 +610,11 @@ document.getElementById('disk-location-overlay').addEventListener('click', funct
 
 function createValidationError(isTemplate) {
     var osType = document.getElementById('os-type').value;
+    if (hostBridge.isMac && selectedGpu('gpu-mode').gpuId === metalGpuId) {
+        if (isTemplate) return 'Select Software (WARP) to build a template.';
+        var memoryError = metalMemoryError('');
+        if (memoryError) return memoryError;
+    }
     if (isTemplate && osType !== 'windows11' && osType !== 'macos27')
         return 'Templates require a Windows or macOS guest.';
     if (isTemplate && document.getElementById('template-select').value)
@@ -697,6 +758,7 @@ function gatherConfig() {
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
         gpuId:       gpu.gpuId,
+        gpuMemoryMb: hostBridge.isMac && gpu.gpuId === metalGpuId ? metalMemoryValue('') : undefined,
         networkMode: hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value),
         netAdapter:  hostBridge.isMac ? '' : document.getElementById('net-adapter').value,
         adminUser:   document.getElementById('admin-user').value.trim(),
@@ -865,6 +927,7 @@ function openCreateModal() {
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
+    document.getElementById('gpu-memory-size').value = '';
     document.getElementById('net-mode').value = '1';
     document.getElementById('admin-user').value = 'user';
     document.getElementById('admin-pass').value = 'test123';
@@ -1307,7 +1370,17 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
+    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11';
+    document.getElementById('edit-gpu-label').style.display = gpuEditable ? '' : 'none';
+    document.getElementById('edit-gpu-row').style.display = gpuEditable ? '' : 'none';
+    if (hostBridge.isMac) {
+        var gpuSelect = document.getElementById('edit-gpu-mode');
+        gpuSelect.options[0].hidden = gpuSelect.options[0].disabled = true;
+        gpuSelect.options[1].textContent = 'Software (WARP)';
+    }
     setGpuSelection('edit-gpu-mode', vm);
+    document.getElementById('edit-gpu-memory-size').value = vm.gpuMemoryMb || '';
+    setMetalMemoryVisibility('edit-', hostBridge.isMac && vm.gpuId === metalGpuId);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
     onNetModeChange('edit-');
@@ -1343,6 +1416,9 @@ function editVmValues() {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
+    } else if (editVmState.initial.osType === 'windows11') {
+        Object.assign(values, selectedGpu('edit-gpu-mode'));
+        if (values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
     }
     return values;
 }
@@ -1356,6 +1432,7 @@ function editVmValidationError(values) {
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    if (values.gpuMemoryMb !== undefined) return metalMemoryError('edit-') || '';
     return '';
 }
 
@@ -1364,6 +1441,7 @@ function updateEditVmModal() {
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
+    setMetalMemoryVisibility('edit-', hostBridge.isMac && editVmState.initial.osType === 'windows11' && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
     var values = editVmValues();
     var conflict = false;
     var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };
@@ -1389,7 +1467,7 @@ function updateEditVmModal() {
         editVmState.initial[field] = vm[field];
     });
     updateNetworkSelector('edit-');
-    if (!hostBridge.isMac && gpuSelectionValue(vm) !== gpuSelectionValue(editVmState.initial)) {
+    if (values.gpuMode !== undefined && gpuSelectionValue(vm) !== gpuSelectionValue(editVmState.initial)) {
         if (gpuSelectionValue(values) !== gpuSelectionValue(editVmState.initial) &&
             gpuSelectionValue(values) !== gpuSelectionValue(vm)) conflict = true;
         else {
@@ -1412,8 +1490,8 @@ function updateEditVmModal() {
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }
 
-function submitVmEdit(vmId, edit) {
-    if (edit.field !== 'hddGb') {
+function submitVmEdit(vmId, edit, awaitResult) {
+    if (edit.field !== 'hddGb' && !awaitResult) {
         sendCmd('editVm', Object.assign({ vmId: vmId }, edit));
         return;
     }
@@ -1447,9 +1525,12 @@ async function saveEditVm() {
         if (values[field] !== draft.initial[field] && values[field] !== vm[field])
             edits.push({ field: field, value: String(values[field]) });
     });
-    if (!hostBridge.isMac && gpuSelectionValue(values) !== gpuSelectionValue(draft.initial) &&
-        gpuSelectionValue(values) !== gpuSelectionValue(vm)) {
-        edits.push({ field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId });
+    var gpuChanged = values.gpuMode !== undefined && gpuSelectionValue(values) !== gpuSelectionValue(draft.initial) &&
+        gpuSelectionValue(values) !== gpuSelectionValue(vm);
+    var memoryChanged = values.gpuMemoryMb !== undefined && values.gpuMemoryMb !== vm.gpuMemoryMb;
+    if (gpuChanged || memoryChanged) {
+        edits.push({ field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId,
+            gpuMemoryMb: values.gpuMemoryMb });
     }
 
     if (values.hddGb > vm.hddGb) {
@@ -1474,8 +1555,20 @@ async function saveEditVm() {
             return;
         }
     }
-    closeEditVmModal();
-    for (const edit of edits) submitVmEdit(draft.id, edit);
+    if (memoryChanged) {
+        for (const edit of edits) {
+            var saved = await submitVmEdit(draft.id, edit, true);
+            if (typeof saved === 'string') {
+                showModal('Error', saved, 'OK');
+                return;
+            }
+            if (editVmState !== draft) return;
+        }
+        closeEditVmModal();
+    } else {
+        closeEditVmModal();
+        for (const edit of edits) submitVmEdit(draft.id, edit);
+    }
 }
 
 document.getElementById('edit-vm-overlay').addEventListener('input', updateEditVmModal);

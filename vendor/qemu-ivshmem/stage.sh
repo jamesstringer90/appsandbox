@@ -15,6 +15,7 @@ FW_DIR="$HERE/firmware"                                   # vendored gzipped EDK
 DIST="$HERE/dist"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
 BRANCH="$(plutil -extract branch raw -o - "$HERE/source-version.json")"
+TAG="$(plutil -extract tag raw -o - "$HERE/source-version.json")"
 UPSTREAM="$(plutil -extract upstreamTag raw -o - "$HERE/source-version.json")"
 BUILT_REVISION="$(cat "$HERE/qemu-build/qemu/SOURCE_REVISION" 2>/dev/null || true)"
 [ "$BUILT_REVISION" = "$REVISION" ] || { echo "ERROR: rebuild QEMU at the pinned source revision before staging" >&2; exit 1; }
@@ -22,7 +23,7 @@ BUILT_REVISION="$(cat "$HERE/qemu-build/qemu/SOURCE_REVISION" 2>/dev/null || tru
 # Refuse to silently bundle different dependencies than the corresponding source/notice pins.
 for dependency in glib gettext pcre2; do
   expected="$(plutil -extract "dependencies.$dependency" raw -o - "$HERE/source-version.json")"
-  actual="$(python3 -c 'import os,sys; print(os.path.basename(os.path.realpath(sys.argv[1])))' "/opt/homebrew/opt/$dependency")"
+  actual="$(basename "$(realpath "/opt/homebrew/opt/$dependency")")"
   [ "$actual" = "$expected" ] || { echo "ERROR: $dependency version $actual differs from pinned $expected" >&2; exit 1; }
 done
 
@@ -38,8 +39,6 @@ done
 rm -rf "$DIST"; mkdir -p "$DIST/bin" "$DIST/lib" "$DIST/share/qemu"
 cp "$QEMU_BIN" "$DIST/bin/qemu-system-aarch64"; chmod u+w "$DIST/bin/qemu-system-aarch64"
 
-realpath_py() { python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$1"; }
-
 # Recursively copy every non-system (Homebrew/local) dylib into dist/lib.
 collect() {
   local obj="$1" dep base real
@@ -48,7 +47,7 @@ collect() {
       /opt/homebrew/*|/usr/local/*)
         base="$(basename "$dep")"
         if [ ! -f "$DIST/lib/$base" ]; then
-          real="$(realpath_py "$dep")"
+          real="$(realpath "$dep")"
           cp "$real" "$DIST/lib/$base"; chmod u+w "$DIST/lib/$base"
           collect "$DIST/lib/$base"
         fi ;;
@@ -75,30 +74,41 @@ for lib in "$DIST"/lib/*.dylib; do
   done < <(otool -L "$lib" | tail -n +2 | awk '{print $1}')
 done
 
+cp "$WORKER" "$DIST/bin/vmnet-io"
+for executable in "$DIST/bin/qemu-system-aarch64" "$DIST/bin/vmnet-io"; do
+  while IFS= read -r path; do
+    install_name_tool -delete_rpath "$path" "$executable"
+  done < <(otool -l "$executable" | awk '
+    $1 == "cmd" { rpath = ($2 == "LC_RPATH") }
+    rpath && $1 == "path" && $2 ~ /^\// {
+      sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print
+    }')
+  strip -S "$executable"
+done
+
 # install_name_tool invalidates code signatures -> re-sign ad-hoc.
 # The qemu binary MUST carry com.apple.security.hypervisor or HVF (hv_vm_create) is denied.
 codesign --force --sign - "$DIST"/lib/*.dylib
 codesign --force --sign - --entitlements "$HERE/qemu.entitlements" "$DIST/bin/qemu-system-aarch64"
-cp "$WORKER" "$DIST/bin/vmnet-io"
 codesign --force --sign - "$DIST/bin/vmnet-io"
 
 # Firmware: copy the in-repo gzipped EDK2 blobs into dist (decompressed at VM-create by the app).
 cp "$FW_DIR/edk2-aarch64-code.fd.gz" "$DIST/share/qemu/edk2-aarch64-code.fd.gz"
 cp "$FW_DIR/edk2-arm-vars.fd.gz"     "$DIST/share/qemu/edk2-arm-vars.fd.gz"
 
-# Record exact shipped versions for license/source traceability (../source-mirror + ../LICENSES).
+# Record exact shipped versions for license/source traceability.
 GLIB_V="$(plutil -extract dependencies.glib raw -o - "$HERE/source-version.json")"
 GETTEXT_V="$(plutil -extract dependencies.gettext raw -o - "$HERE/source-version.json")"
 PCRE2_V="$(plutil -extract dependencies.pcre2 raw -o - "$HERE/source-version.json")"
 QEMU_V="$("$DIST/bin/qemu-system-aarch64" --version 2>/dev/null | head -1)"
 cat > "$DIST/VERSIONS.txt" <<EOF
 AppSandbox bundled QEMU + dependencies — exact versions shipped in this dist/.
-Corresponding source: ../source-mirror/ (run fetch-sources.sh) and the asb-qemu fork.
+Corresponding source: https://github.com/jamesstringer90/asb-qemu/tree/$REVISION/contrib/appsandbox/source-mirror
 Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 
 $QEMU_V
   GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/$REVISION
-  branch: $BRANCH; upstream: $UPSTREAM; four ivshmem changes retained
+  branch: $BRANCH; tag: $TAG; upstream: $UPSTREAM; ivshmem and GPU-PV changes
 vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     $GLIB_V   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  $GETTEXT_V   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)

@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64EC"><Configuration>Debug</Configuration><Platform>ARM64EC</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64EC"><Configuration>Release</Configuration><Platform>ARM64EC</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{DF409253-8CDB-4637-95D8-05342B68C616}</ProjectGuid>
+    <RootNamespace>asb_umd12</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <BuildAsX Condition="'$(Platform)'=='ARM64EC'">true</BuildAsX>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <AsbRepoRoot>$(MSBuildThisFileDirectory)..\..\</AsbRepoRoot>
+    <IntDir>$(AsbRepoRoot)obj\gpu-umd\$(Configuration)-$(Platform)\</IntDir>
+    <OutDir Condition="'$(Platform)'=='ARM64'">$(IntDir)</OutDir>
+    <OutDir Condition="'$(Platform)'=='ARM64EC'">$(AsbRepoRoot)bin\$(Configuration)-ARM64\resources\gpu\</OutDir>
+    <TargetName>asb_umd12</TargetName>
+    <AsbDxcArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)'=='ARM64'">arm64</AsbDxcArchitecture>
+    <AsbDxcArchitecture Condition="'$(AsbDxcArchitecture)'==''">x64</AsbDxcArchitecture>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <Optimization Condition="'$(Configuration)'=='Debug'">Disabled</Optimization>
+      <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(IntDir);$(ProjectDir);$(AsbWdkIncludeRoot)\um;$(AsbWdkIncludeRoot)\shared;$(ProjectDir)..\transport;$(ProjectDir)..\ivshmem;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <ModuleDefinitionFile>$(ProjectDir)adapter.def</ModuleDefinitionFile>
+      <AdditionalDependencies>onecore.lib;cfgmgr32.lib;advapi32.lib;bcrypt.lib;gdi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="backend.cpp" />
+    <ClInclude Include="backend.h" />
+    <ClInclude Include="umd-timing.h" />
+    <ClCompile Include="..\transport\command-stream.cpp" />
+    <ClInclude Include="..\transport\command-stream.h" />
+    <ClCompile Include="gpupv-transport.cpp" />
+    <ClInclude Include="gpupv-transport.h" />
+    <ClCompile Include="ddi-recording.cpp" />
+    <ClInclude Include="ddi-recording.h" />
+    <ClCompile Include="ddi-descriptors.cpp" />
+    <ClInclude Include="ddi-descriptors.h" />
+    <ClCompile Include="ddi-resources.cpp" />
+    <ClInclude Include="ddi-resources.h" />
+    <ClCompile Include="ddi-fences.cpp" />
+    <ClInclude Include="ddi-fences.h" />
+    <ClCompile Include="ddi-shaders.cpp" />
+    <ClCompile Include="ddi-state-object.cpp" />
+    <ClCompile Include="ddi-meta-command.cpp" />
+    <ClInclude Include="ddi-meta-command.h" />
+    <None Include="$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl" />
+    <None Include="$(AsbRepoRoot)vendor\microsoft-gdeflate\tilestream.hlsl" />
+    <None Include="$(AsbRepoRoot)vendor\microsoft-gdeflate\LICENSE" />
+    <ClCompile Include="ddi-queries.cpp" />
+    <ClCompile Include="ddi-video.cpp" />
+    <ClInclude Include="ddi-video.h" />
+    <ClCompile Include="ddi-indirect.cpp" />
+    <ClInclude Include="ddi-indirect.h" />
+    <ClInclude Include="ddi-queries.h" />
+    <ClInclude Include="ddi-shaders.h" />
+    <ClCompile Include="shader-ingress.cpp" />
+    <ClCompile Include="dxil-query-instrumentation.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClInclude Include="shader-ingress.h" />
+    <ClCompile Include="ddi-barriers.cpp" />
+    <ClInclude Include="ddi-barriers.h" />
+    <ClCompile Include="ddi-adapter.cpp">
+      <PreprocessorDefinitions>ASB_REQUIRE_WDK_DDI_0118;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClInclude Include="ddi-tables.inc" />
+    <ClInclude Include="format-ddi-policy.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CompileGDeflateShader" BeforeTargets="ClCompile"
+          Inputs="$(MSBuildThisFileFullPath);$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl;$(AsbRepoRoot)vendor\microsoft-gdeflate\tilestream.hlsl;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe"
+          Outputs="$(IntDir)gdeflate-shader.h">
+    <MakeDir Directories="$(IntDir)" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe&quot; -T cs_6_0 -E CSMain -O3 -WX -DUSE_WAVE_INTRINSICS -DSIMD_WIDTH=32 -Fh &quot;$(IntDir)gdeflate-shader.h&quot; -Vn asbGDeflateShader -Fo &quot;$(IntDir)gdeflate.dxil&quot; &quot;$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl&quot;" />
+  </Target>
+  <Target Name="StageGpuPayload" AfterTargets="Build" Condition="'$(Platform)'=='ARM64EC' And '$(BuildAsX)'=='true'">
+    <Copy SourceFiles="$(AsbDxcBinRoot)\arm64\dxcompiler.dll;$(AsbDxcBinRoot)\x64\dxcompiler.dll"
+          DestinationFiles="$(OutDir)asb-dxcompiler-arm64.dll;$(OutDir)asb-dxcompiler-x64.dll" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

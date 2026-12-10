@@ -15,6 +15,7 @@ SRC="$BUILD/qemu-src"
 OUT="$BUILD/qemu"
 FORK="$(plutil -extract repository raw -o - "$HERE/source-version.json")"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
+TAG="$(plutil -extract tag raw -o - "$HERE/source-version.json")"
 JOBS="${ASB_QEMU_BUILD_JOBS:-2}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "ASB_QEMU_BUILD_JOBS must be a positive integer" >&2; exit 1; }
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -37,9 +38,10 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "Refusing to overwrite changes in the QEMU source tree" >&2
   exit 1
 fi
-git cat-file -e "$REVISION^{commit}" 2>/dev/null || git fetch --depth 1 "$FORK" "$REVISION"
+git rev-parse --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1 || git fetch --depth 1 "$FORK" "refs/tags/$TAG:refs/tags/$TAG"
+[ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$REVISION" ] || { echo "QEMU source tag differs from the pinned revision" >&2; exit 1; }
 if [ "$(git rev-parse HEAD 2>/dev/null || true)" != "$REVISION" ]; then
-  git switch --detach "$REVISION"
+  git switch --detach "refs/tags/$TAG"
 fi
 
 # Minimal configure: raw hypervisor + vmnet NAT + ivshmem only. No GUI/display

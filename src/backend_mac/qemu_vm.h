@@ -47,6 +47,7 @@ typedef NS_ENUM(int, QemuStorageController) {
                     cpuCores:(int)cpuCores
                   macAddress:(NSString *)macAddress
            storageController:(QemuStorageController)storageController
+              metalMemoryMb:(int)metalMemoryMb
                     testMode:(BOOL)testMode;
 
 @property (nonatomic, copy, readonly)   NSString *name;
@@ -56,6 +57,11 @@ typedef NS_ENUM(int, QemuStorageController) {
 /* The shared-memory transport, available once the VM is Running. The core hands this to
  * VmAgentMac / VmSshProxyMac / VmClipboardMac (the ivshmem path). nil before start / after stop. */
 @property (nonatomic, strong, readonly, nullable) AsbIvshmemTransport *transport;
+@property (nonatomic, copy, readonly, nullable) NSString *gpuPayloadDirectory;
+@property (nonatomic, assign, readonly) int metalMemoryMb;
+@property (nonatomic, readonly) BOOL metalWorkerReady;
+
++ (int)maximumMetalMemoryMb;
 
 @property (nonatomic, copy, nullable) QemuVmStateChange onStateChange;   /* fires on main queue */
 @property (nonatomic, copy, nullable) QemuVmLog onLog;

@@ -128,6 +128,7 @@ static NSDictionary *buildHostInfoDict(void) {
         @"freeGb":    @([HostInfo freeGb]),
         @"defaultDiskDirectory": [VmDir vmsRootDirectory].path,
         @"vmHddGb":   @(vmHddGb),
+        @"gpus":      asb_mac_gpu_choices(),
     };
 }
 
@@ -282,6 +283,13 @@ static void handleCreateVm(NSDictionary *msg) {
     int cpuCores        = [msg[@"cpuCores"] intValue];
     int gpuMode         = [msg[@"gpuMode"] intValue];
     int networkMode     = 1;
+    id gpuId = msg[@"gpuId"] ?: @"";
+    id gpuMemory = msg[@"gpuMemoryMb"] ?: @0;
+    if (![gpuId isKindOfClass:[NSString class]] || ![gpuMemory isKindOfClass:[NSNumber class]] ||
+        [gpuMemory doubleValue] != [gpuMemory intValue] || [gpuMemory intValue] < 0) {
+        sendAlert(@"Invalid GPU selection or dedicated GPU memory.");
+        return;
+    }
 
     NSString *usernameError = asb_mac_validate_username(osType, adminUser, [msg[@"isTemplate"] boolValue]?nil:name);
     if (usernameError) {
@@ -297,7 +305,7 @@ static void handleCreateVm(NSDictionary *msg) {
     const char *imagePath = (image.length > 0) ? [image UTF8String] : NULL;
     int rc = asb_mac_vm_create([name UTF8String], [osType UTF8String],
                                 ramMb, hddGb, cpuCores,
-                                gpuMode, networkMode, imagePath,
+                                gpuMode, [gpuId UTF8String], [gpuMemory intValue], networkMode, imagePath,
                                 diskDirectory.UTF8String,
                                 [adminUser UTF8String], [adminPass UTF8String],
                                 sshEnabled, sshDeployKey, testMode, [msg[@"isTemplate"] boolValue],
@@ -382,8 +390,25 @@ static void handleEditVm(NSDictionary *msg) {
     AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
     if (vm && (vm->running || (!vm->disk_built && vm->install_progress >= 0)))
         updateError = @"VM settings can only be changed when the VM is stopped and its disk build has finished.";
-    else if (vm && asb_mac_vm_edit(vm_id, field.UTF8String, value.UTF8String) == BACKEND_OK)
-        updateError = nil;
+    else if (vm) {
+        if ([field isEqualToString:@"gpuMode"] && msg[@"gpuId"]) {
+            id gpuId = msg[@"gpuId"], memory = msg[@"gpuMemoryMb"] ?: @0;
+            if ([gpuId isKindOfClass:NSString.class] && [memory isKindOfClass:NSNumber.class] &&
+                [memory doubleValue] == [memory intValue] && [memory intValue] >= 0) {
+                updateError = asb_mac_validate_gpu_selection(@(vm->os_type), value.intValue, gpuId,
+                    [memory intValue], vm->ram_mb, vm->is_template);
+                if (!updateError && asb_mac_vm_set_gpu(vm_id, value.intValue, gpuId, [memory intValue]) != BACKEND_OK)
+                    updateError = @"VM GPU configuration could not be updated.";
+            }
+            sendVmEditResult(requestId, updateError);
+            return;
+        }
+        NSString *gpuError = [field isEqualToString:@"gpuMemoryMb"] ?
+            asb_mac_validate_gpu_memory_edit(vm, value.intValue) : nil;
+        if (gpuError) updateError = gpuError;
+        else if (asb_mac_vm_edit(vm_id, field.UTF8String, value.UTF8String) == BACKEND_OK)
+            updateError = nil;
+    }
     sendVmEditResult(requestId, updateError);
 }
 

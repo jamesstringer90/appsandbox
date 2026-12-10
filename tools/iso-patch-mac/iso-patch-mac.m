@@ -65,8 +65,8 @@ static void emit_error(NSString *msg)    { emit(@"ERROR",    msg); }
 
 /* ---- Subprocess runner ---- */
 
-static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
-                    NSString **stdoutStr, NSString **stderrStr) {
+static int run_tool_to_fd(NSString *launchPath, NSArray<NSString *> *args, int outputFD,
+                          NSString **stdoutStr, NSString **stderrStr) {
     check_cancelled();
     char **argv = calloc(args.count + 2, sizeof(char *));
     if (!argv) {
@@ -75,7 +75,7 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     }
     argv[0] = (char *)launchPath.fileSystemRepresentation;
     for (NSUInteger i = 0; i < args.count; ++i) argv[i + 1] = (char *)args[i].UTF8String;
-    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *outPipe = outputFD < 0 ? [NSPipe pipe] : nil;
     NSPipe *errPipe = [NSPipe pipe];
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
@@ -94,10 +94,13 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     }
     rc = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, outPipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions,
+        outPipe ? outPipe.fileHandleForWriting.fileDescriptor : outputFD, STDOUT_FILENO);
     if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, errPipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO);
-    for (NSFileHandle *handle in @[outPipe.fileHandleForReading, outPipe.fileHandleForWriting,
-                                   errPipe.fileHandleForReading, errPipe.fileHandleForWriting]) {
+    NSArray<NSFileHandle *> *handles = @[errPipe.fileHandleForReading, errPipe.fileHandleForWriting];
+    if (outPipe) handles = [handles arrayByAddingObjectsFromArray:
+        @[outPipe.fileHandleForReading, outPipe.fileHandleForWriting]];
+    for (NSFileHandle *handle in handles) {
         if (!rc) rc = posix_spawn_file_actions_addclose(&actions, handle.fileDescriptor);
     }
     pid_t pid = -1;
@@ -126,6 +129,11 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     if (stderrStr)
         *stderrStr = [[NSString alloc] initWithData:errD encoding:NSUTF8StringEncoding];
     return waited < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
+                    NSString **stdoutStr, NSString **stderrStr) {
+    return run_tool_to_fd(launchPath, args, -1, stdoutStr, stderrStr);
 }
 
 /* ---- Mount lifecycle ---- */
@@ -1159,6 +1167,16 @@ static int bw_manifest_add(FILE *mf, NSString *src, const char *dest) {
     return 1;
 }
 
+static NSString *bw_sha256_file(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data.length || data.length > UINT32_MAX) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (size_t i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
 /* ---- ISO mount lifecycle ---- */
 typedef struct { NSString *diskDev; NSString *mountPt; NSString *shadowPath; } IsoMount;
 static IsoMount g_iso_mount;
@@ -1230,6 +1248,112 @@ static void bw_progress(int pct, const char *msg) {
     emit_progress(pct, msg ? [NSString stringWithUTF8String:msg] : @"");
 }
 
+static NSArray<NSString *> *bw_gpu_driver_files(void) {
+    return @[@"asb_umd12.dll", @"asb-dxcompiler-arm64.dll", @"asb-dxcompiler-x64.dll"];
+}
+
+static NSArray<NSString *> *bw_gpu_mesa_files(void) {
+    return @[@"appsandbox-mesa-opengl32.dll", @"gallium_wgl.dll", @"opengl32.dll", @"z-1.dll",
+             @"dxil.dll", @"vulkan_dzn.dll", @"dzn_icd.json", @"opengl32-mesa-arm64x.dll",
+             @"appsandbox-mesa-opengl32-x64.dll", @"gallium_wgl_x64.dll",
+             @"appsandbox-mesa-dxil-x64.dll", @"vulkan_dzn-x64.dll", @"dzn_icd-x64.json"];
+}
+
+static NSDictionary<NSString *, NSArray<NSString *> *> *bw_gpu_payload_files(void) {
+    return @{@"gpu": bw_gpu_driver_files(), @"win-mesa-gl": bw_gpu_mesa_files()};
+}
+
+static NSDictionary *bw_gpu_hashes(NSString *resources) {
+    NSData *data = [NSData dataWithContentsOfFile:[resources stringByAppendingPathComponent:@"gpu/sha256.json"]];
+    id hashes = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [hashes isKindOfClass:NSDictionary.class] ? hashes : nil;
+}
+
+static BOOL bw_validate_gpu_payload(NSString *resources) {
+    NSDictionary *hashes = bw_gpu_hashes(resources);
+    if (![hashes isKindOfClass:NSDictionary.class]) {
+        emit_error(@"The cached Windows ARM64 release does not contain a GPU payload manifest");
+        return NO;
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *files = bw_gpu_payload_files();
+    for (NSString *directory in files) {
+        for (NSString *file in files[directory]) {
+            NSString *entry = [NSString stringWithFormat:@"%@/%@", directory, file];
+            id expected = hashes[entry];
+            NSString *actual = bw_sha256_file([resources stringByAppendingPathComponent:entry]);
+            if (![expected isKindOfClass:NSString.class] || !actual || ![actual isEqualToString:expected]) {
+                emit_error([NSString stringWithFormat:@"The cached Windows ARM64 GPU payload failed validation: %@", entry]);
+                return NO;
+            }
+        }
+    }
+    NSString *codecEntry = @"gpu/asb_video_decoder.dll";
+    id codecHash = hashes[codecEntry];
+    if (codecHash && (![codecHash isKindOfClass:NSString.class] ||
+        ![bw_sha256_file([resources stringByAppendingPathComponent:codecEntry]) isEqualToString:codecHash])) {
+        emit_error(@"The cached Windows ARM64 video codec payload failed validation");
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL bw_extract_gpu_entry(NSString *zip, NSString *directory, NSString *entry) {
+    NSString *destination = [directory stringByAppendingPathComponent:entry];
+    int fd = open(destination.fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return NO;
+    NSString *member = [@"resources" stringByAppendingPathComponent:entry];
+    int status = run_tool_to_fd(@"/usr/bin/unzip", @[@"-p", zip, member], fd, NULL, NULL);
+    if (status == 11 && ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0) {
+        NSString *windows = [member stringByReplacingOccurrencesOfString:@"/" withString:@"\\\\"];
+        status = run_tool_to_fd(@"/usr/bin/unzip", @[@"-p", zip, windows], fd, NULL, NULL);
+    }
+    struct stat result;
+    BOOL extracted = status == 0 && fstat(fd, &result) == 0 && result.st_size > 0;
+    close(fd);
+    if (!extracted) unlink(destination.fileSystemRepresentation);
+    return extracted;
+}
+
+static int cmd_stage_windows_gpu(NSString *zip, NSString *directory) {
+    struct stat root;
+    if (!zip.isAbsolutePath || !directory.isAbsolutePath ||
+        lstat(directory.fileSystemRepresentation, &root) != 0 ||
+        !S_ISDIR(root.st_mode) || root.st_uid != geteuid() || (root.st_mode & 0777) != 0700) {
+        emit_error(@"Invalid Windows GPU staging directory or archive path");
+        return 2;
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *files = bw_gpu_payload_files();
+    for (NSString *folder in files) {
+        NSString *path = [directory stringByAppendingPathComponent:folder];
+        if (mkdir(path.fileSystemRepresentation, 0755) != 0) {
+            emit_error(@"Cannot create Windows GPU staging folders");
+            return 3;
+        }
+    }
+    if (!bw_extract_gpu_entry(zip, directory, @"gpu/sha256.json")) {
+        emit_error(@"The cached Windows ARM64 release does not contain a GPU payload manifest");
+        return 3;
+    }
+    for (NSString *folder in files) {
+        for (NSString *file in files[folder]) {
+            NSString *entry = [folder stringByAppendingPathComponent:file];
+            if (!bw_extract_gpu_entry(zip, directory, entry)) {
+                emit_error([NSString stringWithFormat:@"The cached Windows ARM64 release is missing %@", entry]);
+                return 3;
+            }
+        }
+    }
+    NSDictionary *hashes = bw_gpu_hashes(directory);
+    if (hashes[@"gpu/asb_video_decoder.dll"] && !bw_extract_gpu_entry(zip, directory, @"gpu/asb_video_decoder.dll")) {
+        emit_error(@"The cached Windows ARM64 release is missing its video codec payload");
+        return 3;
+    }
+    if (!bw_validate_gpu_payload(directory)) return 3;
+    emit_done(directory);
+    return 0;
+}
+
 static int cmd_build_windows(int argc, char **argv) {
     NSString *iso = nil, *out = nil, *sshMsi = nil, *signedZip = nil, *netkvmZip = nil, *vioscsiZip = nil;
     NSString *vmName = @"WIN11-VM", *user = @"user", *pass = @"test123";
@@ -1271,8 +1395,8 @@ static int cmd_build_windows(int argc, char **argv) {
         emit_error([NSString stringWithFormat:@"mkdir staging: %@", mkErr.localizedDescription]); return 3;
     }
 
-    /* The guest payload comes ONLY from the downloaded, signed release zip -- there is no bundled
-     * fallback. Extract the whole zip into this per-build temp (its own tmp, so concurrent creates
+    /* The base guest payload comes from the downloaded, signed release zip. Extract the whole zip
+     * into this per-build temp (its own tmp, so concurrent creates
      * never collide). A full extract (not a path-filtered subset) is required because the Windows-built
      * zip stores entries with backslash separators that forward-slash unzip include-patterns never
      * match (unzip would exit 11 and extract nothing); a full extract makes Info-ZIP rewrite the
@@ -1290,7 +1414,6 @@ static int cmd_build_windows(int argc, char **argv) {
         return 3;
     }
     emit_log(@"using downloaded signed guest payload");
-
     /* NetKVM (virtio-net) ships in its own small vendored zip (BSD-3-Clause), pulled + cached
      * separately because it changes independently of the signed release. Best-effort: a VM without it
      * still comes online over ivshmem (it just has no guest network). The zip is flat -- extract into
@@ -1317,13 +1440,8 @@ static int cmd_build_windows(int argc, char **argv) {
             @"vioscsi.cat": @"8051fd81961af6160b440d2543d30e17c5d9d63507b220e5e735ba5b67a12a61",
         };
         for (NSString *file in hashes) {
-            NSData *data = [NSData dataWithContentsOfFile:[vioscsiDir stringByAppendingPathComponent:file]];
-            if (!data.length || data.length > UINT32_MAX) { result = -1; continue; }
-            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-            NSMutableString *hex = [NSMutableString stringWithCapacity:64];
-            for (size_t i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
-            if (![hex isEqualToString:hashes[file]]) result = -1;
+            NSString *actual = bw_sha256_file([vioscsiDir stringByAppendingPathComponent:file]);
+            if (!actual || ![actual isEqualToString:hashes[file]]) result = -1;
         }
         if (result != 0) {
             [fm removeItemAtPath:tmp error:nil];
@@ -1559,6 +1677,9 @@ static void print_usage(void) {
         "      encoded host-side); without it they are generated here from --user/--pass/--vm-name.\n"
         "      From-scratch Windows VM disk: mount the ISO, apply install.wim with our\n"
         "      own NTFS writer, and stage the answer file + agent + test-signed drivers.\n"
+        "\n"
+        "  stage-windows-gpu <cached-release.zip> <private-output-directory>\n"
+        "      Stage the verified Windows GPU files for one VM run.\n"
         "\n");
 }
 
@@ -1574,7 +1695,8 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         const char *cmd = argv[1];
-        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "build-windows") == 0 || strcmp(cmd, "grow-disk") == 0) {
+        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "build-windows") == 0 || strcmp(cmd, "grow-disk") == 0 ||
+            strcmp(cmd, "stage-windows-gpu") == 0) {
             atexit(cleanup_worker);
             struct sigaction action = {0};
             action.sa_handler = cancel_on_signal;
@@ -1605,6 +1727,9 @@ int main(int argc, char *argv[]) {
         }
         if (strcmp(cmd, "build-windows") == 0) {
             return cmd_build_windows(argc - 2, argv + 2);
+        }
+        if (strcmp(cmd, "stage-windows-gpu") == 0 && argc == 4) {
+            return cmd_stage_windows_gpu(@(argv[2]), @(argv[3]));
         }
         if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
             print_usage();

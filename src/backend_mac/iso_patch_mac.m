@@ -501,6 +501,15 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
     return nil;
 }
 
++ (nullable NSTask *)stageWindowsGpuPayloadAtURL:(NSURL *)directory
+                                          releaseZip:(NSString *)zip
+                                           completion:(IsoPatchCompletion)completion {
+    return [self runWorkerArgs:@[@"stage-windows-gpu", zip, directory.path] progress:nil
+        completion:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        }];
+}
+
 /* See iso_patch_mac.h. Cache the signed Windows release zip. Mirrors ensureOpenSSHMsiCached: a single
  * atomic write to a version-named file under the AppSandbox support dir (sibling of VMs/), shared by
  * the root daemon + GUI. build-windows extracts the needed members into its own per-build temp. */

@@ -132,7 +132,10 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
 static void prepare_gl_layers_share(GpuDriverShareList *shares)
 {
     static const wchar_t *const mesa_trio[] = {
-        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll"
+        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll",
+#if defined(_M_ARM64)
+        L"appsandbox-mesa-opengl32.dll",
+#endif
     };
     wchar_t dir[MAX_PATH], exe[MAX_PATH], res[MAX_PATH];
     wchar_t src[MAX_PATH], dst[MAX_PATH], *slash;

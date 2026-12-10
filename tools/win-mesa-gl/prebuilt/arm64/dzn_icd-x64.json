@@ -1,0 +1,7 @@
+{
+    "ICD":  {
+                "api_version":  "1.1.354",
+                "library_path":  ".\\vulkan_dzn-x64.dll"
+            },
+    "file_format_version":  "1.0.1"
+}
