@@ -1,10 +1,10 @@
 # vkd3d-proton results
 
-Tested December 8, 2026.
+Tested December 9, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [914072f](https://github.com/jamesstringer90/appsandbox/commit/914072f) |
+| App Sandbox driver | [c5307d3](https://github.com/jamesstringer90/appsandbox/commit/c5307d313872e49ebc1f7e2cacab25dc38ebb1fc) |
 | QEMU | [636370d](https://github.com/jamesstringer90/asb-qemu/commit/636370d798b6e6e2f1df893304d0c4ca0054374c) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
@@ -12,7 +12,9 @@ Tested December 8, 2026.
 | VM | 10 vCPUs, 16 GiB RAM, 8 GiB dedicated GPU memory |
 | Adapter | App Sandbox Metal GPU |
 
-**590 cases.** 502 passed, 27 failed, 55 were skipped, marked TODO or empty, and 6 had unverified driver use.
+**590 cases.** 503 (85.25%) passed, 25 (4.24%) failed, 56 (9.49%) were skipped, marked TODO or empty, and 6 (1.02%) had unverified driver use.
+
+The full-run outcome for `test_large_heap` is retained. A separate run on the same build after a cold boot passed all 92 assertions. All previously passing cases from the previous same-VM full run passed again.
 
 | Test | Result |
 |---|---|
@@ -91,7 +93,7 @@ Tested December 8, 2026.
 | `test_texture_resource_barriers` | Passed |
 | `test_device_removed_reason` | Passed |
 | `test_enumerate_meta_commands` | Passed |
-| `test_map_resource` | Failed |
+| `test_map_resource` | Passed |
 | `test_map_placed_resources` | Passed |
 | `test_bundle_state_inheritance` | Passed |
 | `test_shader_instructions` | Failed |
@@ -351,7 +353,7 @@ Tested December 8, 2026.
 | `test_depth_stencil_test_no_dsv` | Passed |
 | `test_depth_stencil_layout_tracking` | Passed |
 | `test_copy_buffer_to_depth_stencil` | Passed |
-| `test_map_texture_validation` | Failed |
+| `test_map_texture_validation` | Passed |
 | `test_read_write_subresource_2d` | Passed |
 | `test_read_subresource_rt` | Passed |
 | `test_integer_blending_pipeline_state` | Passed |
@@ -492,7 +494,7 @@ Tested December 8, 2026.
 | `test_gs_topology_mismatch_dxil` | Passed |
 | `test_sm67_helper_lane_only_wave_ops` | Passed |
 | `test_srgb_unorm_mismatch_usage_aliasing` | Passed |
-| `test_large_heap` | Passed |
+| `test_large_heap` | Skipped, TODO or empty |
 | `test_wmma_matmul` | Skipped, TODO or empty |
 | `test_wmma_fp8_fp32_conversions` | Skipped, TODO or empty |
 | `test_wmma_fp32_fp8_conversions` | Skipped, TODO or empty |

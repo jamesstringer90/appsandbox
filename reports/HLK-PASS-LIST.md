@@ -1,10 +1,10 @@
 # Windows HLK results
 
-Tested December 8, 2026.
+Tested December 9, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [914072f](https://github.com/jamesstringer90/appsandbox/commit/914072f) |
+| App Sandbox driver | [c5307d3](https://github.com/jamesstringer90/appsandbox/commit/c5307d313872e49ebc1f7e2cacab25dc38ebb1fc) |
 | QEMU | [636370d](https://github.com/jamesstringer90/asb-qemu/commit/636370d798b6e6e2f1df893304d0c4ca0054374c) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
@@ -14,7 +14,7 @@ Tested December 8, 2026.
 
 ## D3D12 graphics
 
-**1,398 cases.** 1,143 passed, including 15 device-only cases. 92 failed, including 4 GPU faults, and 163 were skipped.
+**1,398 cases.** 1,144 (81.83%) passed, including 15 device-only cases. 91 (6.51%) failed, including 4 GPU faults, and 163 (11.66%) were skipped.
 
 | Test | Result |
 |---|---|
@@ -430,7 +430,7 @@ Tested December 8, 2026.
 | `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000000000010000020011` | Passed |
 | `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000000010` | Passed |
 | `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000010000` | Passed |
-| `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000010001` | Failed |
+| `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000010001` | Passed |
 | `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000010011` | Passed |
 | `D3DConf_12_0_ResourceBinding::RootConstantComputeTest#0#0431000000010000010000020001` | Failed |
 | `D3DConf_12_0_ResourceBinding::RootCBVTest#0#0411000000000000010000000011` | Passed |
@@ -1419,7 +1419,7 @@ Tested December 8, 2026.
 
 ## Native D3D12 video
 
-**81 cases.** 45 passed, 3 failed and 33 were skipped.
+**81 cases.** 45 (55.56%) passed, 3 (3.70%) failed and 33 (40.74%) were skipped.
 
 | Test | Result |
 |---|---|
@@ -1507,7 +1507,7 @@ Tested December 8, 2026.
 
 ## H.264 and HEVC encoder properties
 
-**39 cases.** 38 passed and 1 failed.
+**39 cases.** 38 (97.44%) passed, 1 (2.56%) failed and 0 (0.00%) were skipped.
 
 | Test | Result |
 |---|---|
