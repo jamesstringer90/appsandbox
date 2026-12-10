@@ -51,8 +51,6 @@ private:
     std::shared_ptr<AsbGpuBudgetPage> budget_;
     std::unordered_map<std::uint64_t,std::weak_ptr<NativeMemoryAccount>> memoryAccounts_;
     std::uint64_t epoch_ = 0;
-    bool backingAccounting_ = false;
-    bool exactRpcProcess_ = false;
     bool nativeAllocation_ = false;
     bool sharedBudget_ = false;
     Notify notify_;

@@ -236,8 +236,6 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     D3D12DDI_HRTRESOURCE runtime, const TextureDescription &description, D3D12DDI_HRESOURCE rh)
 {
     if (!standardSurface(description) ||
-        (description.format == DXGI_FORMAT_R16G16B16A16_FLOAT && !device.transport.sharedFP16Supported()) ||
-        (description.format == DXGI_FORMAT_R10G10B10A2_UNORM && !device.transport.sharedRGB10A2Supported()) ||
         (description.format == DXGI_FORMAT_A8_UNORM && !device.transport.sharedAlpha8Supported()) ||
         !runtime.handle || heap.CreationNodeMask > 1 || heap.VisibleNodeMask > 1 ||
         !device.callbacks.pfnAllocateCb ||
@@ -534,11 +532,8 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
              (heapDescription->CPUPageProperty==D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
               !tiledTexture && standardSurface(description) &&
               (description.format!=DXGI_FORMAT_A8_UNORM || device->transport.sharedAlpha8Supported()) &&
-              (description.format!=DXGI_FORMAT_R10G10B10A2_UNORM ||
-               device->transport.sharedRGB10A2Supported()) &&
               (description.format!=DXGI_FORMAT_R16G16B16A16_FLOAT ||
-               (device->transport.sharedFP16Supported() &&
-                (description.flags&D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))))))
+               (description.flags&D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)))))
             return createSurface(*device, *heapDescription, heapHandle, runtimeResource, description, resourceHandle);
         std::shared_ptr<HeapState> state;
         ObjectId resourceId = 0;
@@ -665,8 +660,7 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
                     state->alignment<=D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT&&
                     (!resourceDescription||(description.dimension==D3D12DDI_RT_BUFFER&&
                      !(description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)));
-                const bool writeCombine=heapDescription->CPUPageProperty==D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE&&
-                    device->transport.writeCombineMappingSupported();
+                const bool writeCombine=heapDescription->CPUPageProperty==D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE;
                 const bool implicitBuffer=implicit&&resourceDescription&&description.dimension==D3D12DDI_RT_BUFFER&&
                     !(description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
                 const bool explicitBuffer=!implicit&&

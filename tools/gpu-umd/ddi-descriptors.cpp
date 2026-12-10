@@ -64,14 +64,12 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
         desc->Type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER)
         return E_INVALIDARG;
     const UINT stride = descriptorSize(handle, desc->Type);
-    const bool border=device->transport.customBorderSupported();
     const bool feedback=device->transport.samplerFeedbackSupported();
     UINT metadataStride=0;
     if(desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         metadataStride=device->transport.viewMetadataStride();
     if(desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&(feedback||device->transport.samplerMetadataSupported()))
-        metadataStride=feedback?sizeof(DescriptorFeedbackSamplerMetadata):
-            border?sizeof(DescriptorBorderMetadata):sizeof(DescriptorSamplerMetadata);
+        metadataStride=feedback?sizeof(DescriptorFeedbackSamplerMetadata):sizeof(DescriptorBorderMetadata);
     const bool companion=desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&samplerBorderMetadataStride(metadataStride);
     const bool packedBorder=companion&&device->transport.packedBorderSupported();
     const bool pointReduction=packedBorder&&feedback&&device->transport.pointMipReductionSupported();
@@ -80,8 +78,7 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
         device->transport.unclampedViewsSupported();
     const bool compactSparse=shaderVisible&&sparseCompanion&&desc->NumDescriptors<=sparseCompanionRange&&
         device->transport.compactSparseDescriptorsSupported();
-    const bool deferredMetadata=shaderVisible&&metadataStride&&desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&
-        device->transport.deferredDescriptorMetadataSupported();
+    const bool deferredMetadata=shaderVisible&&metadataStride&&desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     const bool metadataRecords=shaderVisible&&!deferredMetadata;
     const SIZE_T baseStride=stride+metadataStride+(metadataStride&&metadataRecords?24:0);
     const SIZE_T allocationStride=baseStride+(companion?24:0)+(packedBorder?24:0)+(unclampedViews?24:0)+
@@ -354,7 +351,7 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
         (view.format||(view.flags&1)||view.structureStride==4||
          view.structureStride==8||view.structureStride==16||
          (view.kind==ViewKind::ShaderResource&&view.structureStride&&!(view.structureStride&3u)&&
-            device.transport.structuredSrvViewsSupported()));
+            true));
     if(pooled){
         const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
         const bool sparse=source&&source->sparseTotalTiles&&heap->metadataStride==sizeof(DescriptorSparseViewMetadata);
@@ -515,7 +512,6 @@ void forgetResourceViewRecords(Device &device, ObjectId resource)
 HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &identities)
 {
     std::lock_guard guard(device.descriptorMutex);
-    const bool batched=device.transport.typedViewRangesSupported();
     std::vector<std::byte> payload;
     struct PendingRange {
         DescriptorHeap *heap;
@@ -546,26 +542,19 @@ HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &ide
         auto first=pending.begin();
         while(first!=pending.end()){
             constexpr std::size_t minimum=sizeof(TypedViewRangeWire)+sizeof(ViewDescription);
-            if(batched&&payload.size()>ASB_GPU_RPC_DATA_CAP-minimum){
+            if(payload.size()>ASB_GPU_RPC_DATA_CAP-minimum){
                 const auto status=flush();if(FAILED(status))return status;
             }
-            const auto available=batched?ASB_GPU_RPC_DATA_CAP-payload.size()-sizeof(TypedViewRangeWire):ASB_GPU_RPC_DATA_CAP;
+            const auto available=ASB_GPU_RPC_DATA_CAP-payload.size()-sizeof(TypedViewRangeWire);
             const auto batchLimit=available/sizeof(ViewDescription);
             auto last=std::next(first);UINT count=1;
             while(last!=pending.end()&&count<batchLimit&&*last==*first+count){++count;++last;}
-            if(batched){
-                const TypedViewRangeWire wire{heap.mapped.object,*first,count};
-                const auto offset=payload.size();const auto bytes=std::size_t(count)*sizeof(ViewDescription);
-                payload.resize(offset+sizeof(wire)+bytes);
-                std::memcpy(payload.data()+offset,&wire,sizeof(wire));
-                std::memcpy(payload.data()+offset+sizeof(wire),heap.typedViews.get()+*first,bytes);
-                ranges.push_back({&heap,first,last});
-            }else{
-                const auto status=device.transport.publishTypedBufferViews(heap.mapped.object,*first,
-                    heap.typedViews.get()+*first,count);
-                if(FAILED(status))return status;
-                pending.erase(first,last);
-            }
+            const TypedViewRangeWire wire{heap.mapped.object,*first,count};
+            const auto offset=payload.size();const auto bytes=std::size_t(count)*sizeof(ViewDescription);
+            payload.resize(offset+sizeof(wire)+bytes);
+            std::memcpy(payload.data()+offset,&wire,sizeof(wire));
+            std::memcpy(payload.data()+offset+sizeof(wire),heap.typedViews.get()+*first,bytes);
+            ranges.push_back({&heap,first,last});
             first=last;
         }
     }

@@ -1086,7 +1086,7 @@ static HRESULT createStateObjectImpl(Device *device,const D3D12DDIARG_CREATE_STA
             return S_OK;
         }
         Projection wire;
-        if(device->transport.stateObjectRangesSupported())wire.limit=static_cast<std::size_t>(std::min<std::uint64_t>(UINT_MAX,ASB_D3D_BUFFER_MAX_BYTES));
+        wire.limit=static_cast<std::size_t>(std::min<std::uint64_t>(UINT_MAX,ASB_D3D_BUFFER_MAX_BYTES));
         auto status=projectStateObject(*device,*d,wire,parent);
         if(FAILED(status))return status;
         if(parent){

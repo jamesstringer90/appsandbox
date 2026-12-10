@@ -53,19 +53,13 @@ struct AsbD3DPoolArena {
     static constexpr uint32_t largeUnits = 0x2000000 / 65536;
     std::bitset<largeUnits> used;
     bool empty() const noexcept { return used.none(); }
-    uint32_t claims = 0;
-    bool importsLoading = false, retiring = false;
+    bool retiring = false;
     Type type = Buffer;
-    uint64_t importDevice = 0;
-    std::array<AsbD3DBufferView, 16> views = {};
 };
 struct AsbD3DPoolClient {
     D3DKMT_HANDLE adapter = 0, device = 0;
     static constexpr uint32_t arenaBytes = 1024 * 1024, unitBytes = 65536,
-                              largeArenaBytes = AsbD3DPoolArena::largeUnits * unitBytes,
-                              arenaUnits = arenaBytes / unitBytes;
-    static_assert(arenaUnits == 16 && largeArenaBytes / unitBytes == AsbD3DPoolArena::largeUnits,
-                  "arena bitmap and import cache size");
+                              largeArenaBytes = AsbD3DPoolArena::largeUnits * unitBytes;
     AsbD3DPoolArena *arenas[AsbD3DPoolArena::TypeCount] = {};
     SRWLOCK arenaLock = SRWLOCK_INIT;
     bool pendingType[AsbD3DPoolArena::TypeCount] = {};
@@ -359,8 +353,6 @@ struct AsbD3DPoolClient {
             for (uint32_t j = first; j <= i; ++j)
                 arena->used.set(j);
             *out = arena->backing;
-            if (arena->claims < 2)
-                ++arena->claims;
             out->arena = arena;
             out->arenaOffset = first * unitBytes;
             out->arenaBytes = units * unitBytes;
@@ -459,120 +451,22 @@ struct AsbD3DPoolClient {
         return timing.finish(S_OK);
     }
     HRESULT import_buffer(AsbD3DBackend &backend, uint64_t hostDevice, uint64_t type,
-                          AsbD3DSharedBuffer *allocation, AsbD3DReply *reply, bool batched)
+                          AsbD3DSharedBuffer *allocation, AsbD3DReply *reply)
     {
-        const uint64_t directArgs[8] = {hostDevice, type,
-                                        allocation->dataOffset + allocation->arenaOffset,
-                                        allocation->arenaBytes, allocation->alignedParent};
-        auto direct = [&]() {
-            return backend.call(ASB_D3D_OPEN_SHARED_BUFFER, directArgs, &allocation->surface,
-                                sizeof(allocation->surface), reply);
-        };
-        auto arena = allocation->arena;
-        if (!batched || !arena ||
-            (arena->type != AsbD3DPoolArena::Buffer && arena->type != AsbD3DPoolArena::WriteBack && arena->type != AsbD3DPoolArena::WriteCombine) ||
-            allocation->arenaBytes != unitBytes)
-            return direct();
-        AsbUmdTiming timing("Pool.Import", 0, allocation->arenaBytes);
-        const uint32_t index = allocation->arenaOffset / unitBytes;
-        AsbD3DBufferView cached = {};
-        std::array<AsbD3DBufferRange, arenaUnits> ranges = {};
-        std::array<uint32_t, arenaUnits> indices = {};
-        uint32_t count = 0;
-        AcquireSRWLockExclusive(&arenaLock);
-        if (arena->importDevice == hostDevice && arena->views[index].object) {
-            cached = arena->views[index];
-            arena->views[index] = {};
-        } else if (!arena->importsLoading && arena->claims >= 2) {
-            bool empty = true;
-            for (const auto &view : arena->views)
-                if (view.object) {
-                    empty = false;
-                    break;
-                }
-            if (arena->importDevice == hostDevice || empty) {
-                indices[0] = index;
-                count = 1;
-                for (uint32_t i = 0; i < arenaUnits && count < arenaUnits; ++i)
-                    if (i != index && !arena->used.test(i) && !arena->views[i].object)
-                        indices[count++] = i;
-                if (count > 1) {
-                    arena->importsLoading = true;
-                    arena->importDevice = hostDevice;
-                } else
-                    count = 0;
-            }
-        }
-        ReleaseSRWLockExclusive(&arenaLock);
-        if (cached.object) {
-            HRESULT hr = backend.connection_status();
-            *reply = {};
-            reply->values[0] = cached.object;
-            reply->values[1] = cached.gpu;
-            return timing.finish(hr);
-        }
-        if (!count)
-            return timing.finish(direct());
-        std::array<uint8_t, sizeof(AsbStandardSurface) + sizeof(ranges)> input = {};
-        memcpy(input.data(), &allocation->surface, sizeof(allocation->surface));
-        for (uint32_t i = 0; i < count; ++i)
-            ranges[i] = {allocation->dataOffset + uint64_t(indices[i]) * unitBytes, unitBytes};
-        memcpy(input.data() + sizeof(AsbStandardSurface), ranges.data(), count * sizeof(ranges[0]));
-        const uint64_t args[8] = {hostDevice, type, count, allocation->alignedParent};
-        std::array<AsbD3DBufferView, arenaUnits> results = {};
-        HRESULT hr = backend.call(
-            ASB_D3D_OPEN_SHARED_BUFFER_VIEWS, args, input.data(),
-            static_cast<uint32_t>(sizeof(AsbStandardSurface) + count * sizeof(ranges[0])), reply,
-            results.data(), static_cast<uint32_t>(count * sizeof(results[0])));
-        bool valid = SUCCEEDED(hr) && reply->values[0] == count &&
-                     reply->dataBytes == count * sizeof(results[0]);
-        if (valid)
-            for (uint32_t i = 0; i < count; ++i) {
-                if (!results[i].object || !results[i].gpu)
-                    valid = false;
-                for (uint32_t j = 0; j < i; ++j)
-                    if (results[i].object == results[j].object)
-                        valid = false;
-            }
-        AcquireSRWLockExclusive(&arenaLock);
-        arena->importsLoading = false;
-        if (valid)
-            for (uint32_t i = 1; i < count; ++i)
-                arena->views[indices[i]] = results[i];
-        ReleaseSRWLockExclusive(&arenaLock);
-        if (SUCCEEDED(hr) && !valid)
-            return timing.finish(DXGI_ERROR_DEVICE_REMOVED);
-        if (FAILED(hr))
-            return timing.finish(hr == E_OUTOFMEMORY ? direct() : hr);
-        *reply = {};
-        reply->values[0] = results[0].object;
-        reply->values[1] = results[0].gpu;
-        return timing.finish(backend.connection_status());
-    }
-    HRESULT release_unused(AsbD3DBackend &backend, AsbD3DPoolArena &arena)
-    {
-        std::array<uint64_t, arenaUnits> ids = {};
-        uint32_t count = 0;
-        for (const auto &view : arena.views)
-            if (view.object)
-                ids[count++] = view.object;
-        AsbD3DReply reply = {};
-        if (count) {
-            const uint64_t args[8] = {};
-            HRESULT hr = backend.call(ASB_D3D_RELEASE_BUFFER_VIEWS, args, ids.data(),
-                                      static_cast<uint32_t>(count * sizeof(ids[0])), &reply);
-            if (FAILED(hr))
-                return hr;
-        }
-        if (arena.backing.alignedParent) {
-            const uint64_t args[8] = {arena.backing.alignedParent};
-            return backend.call(ASB_D3D_RELEASE, args, nullptr, 0, &reply);
-        }
-        return S_OK;
+        const uint64_t args[8] = {hostDevice, type,
+                                   allocation->dataOffset + allocation->arenaOffset,
+                                   allocation->arenaBytes, allocation->alignedParent};
+        return backend.call(ASB_D3D_OPEN_SHARED_BUFFER, args, &allocation->surface,
+                            sizeof(allocation->surface), reply);
     }
     HRESULT retire_empty_arena(AsbD3DBackend &backend, AsbD3DPoolArena *drop, uint64_t *releasedArenaBytes)
     {
-        HRESULT hr = release_unused(backend, *drop);
+        HRESULT hr = S_OK;
+        if (drop->backing.alignedParent) {
+            const uint64_t args[8] = {drop->backing.alignedParent};
+            AsbD3DReply reply = {};
+            hr = backend.call(ASB_D3D_RELEASE, args, nullptr, 0, &reply);
+        }
         // Keep the KMT allocation quarantined if native cleanup is uncertain.
         // The connection's final client retirement precedes pool destruction.
         if (FAILED(hr))
@@ -599,7 +493,7 @@ struct AsbD3DPoolClient {
             AsbD3DPoolArena *drop = nullptr;
             AcquireSRWLockExclusive(&arenaLock);
             for (auto arena = arenas[type]; arena; arena = arena->next)
-                if (arena->empty() && !arena->retiring && !arena->importsLoading) {
+                if (arena->empty() && !arena->retiring) {
                     arena->retiring = true;
                     drop = arena;
                     break;
@@ -695,14 +589,13 @@ HRESULT AsbD3DBackend::pool_client(AsbD3DPoolClient **client)
 HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes, uint64_t type,
                                                 AsbD3DSharedBuffer *allocation, AsbD3DReply *reply,
                                                 bool alignedWriteBack, bool alignmentAnchor,
-                                                const AsbD3DTextureDesc *texture, uint32_t rowPitch,
-                                                uint32_t slicePitch, uint64_t initial, bool externalHeap, bool writeCombine)
+                                                bool externalHeap, bool writeCombine)
 {
-    if (!allocation || !reply || !sharedBuffers_ || type < 2 ||
+    if (!allocation || !reply || type < 2 ||
         type > ASB_D3D_BUFFER_CPU_READ_WRITE ||
-        (externalHeap && (!device || texture || type != ASB_D3D_BUFFER_CPU_READ_WRITE)))
+        (externalHeap && (!device || type != ASB_D3D_BUFFER_CPU_READ_WRITE)))
         return E_INVALIDARG;
-    alignedWriteBack = !texture && alignedWriteBack && type == ASB_D3D_BUFFER_CPU_READ_WRITE;
+    alignedWriteBack = alignedWriteBack && type == ASB_D3D_BUFFER_CPU_READ_WRITE;
     if(writeCombine&&!alignedWriteBack)return E_INVALIDARG;
     HRESULT hr = connection_status();
     if (FAILED(hr))
@@ -717,13 +610,12 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
         }
         if (!externalHeap) {
             const auto allocate = [&] {
-                return sharedBufferSlices_ ? pool->allocate_sliced(bytes, allocation, epoch_, client_, false,
-                                                                   alignedWriteBack ? this : nullptr, device,
-                                                                   alignmentAnchor,writeCombine)
-                                           : pool->allocate(bytes, allocation, epoch_, client_, alignedWriteBack,0,nullptr,writeCombine);
+                return pool->allocate_sliced(bytes, allocation, epoch_, client_, false,
+                                                   alignedWriteBack ? this : nullptr, device,
+                                                   alignmentAnchor,writeCombine);
             };
             hr = allocate();
-            if (hr == E_OUTOFMEMORY && sharedBufferSlices_) {
+            if (hr == E_OUTOFMEMORY) {
                 uint64_t releasedArenaBytes = 0;
                 const HRESULT retired = trim_shared_buffer_arenas(releasedArenaBytes);
                 if (FAILED(retired))
@@ -743,16 +635,10 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
                                   0, ASB_D3D_SHARED_BUFFER_EXTERNAL_HEAP};
         hr = call(ASB_D3D_OPEN_SHARED_BUFFER, args, &allocation->surface,
                   sizeof(allocation->surface), reply);
-    } else if (texture) {
-        const uint64_t args[8] = {device, allocation->arenaOffset,
-                                  allocation->arena ? allocation->arenaBytes : allocation->logicalBytes,
-                                  0, rowPitch, slicePitch, initial};
-        AsbD3DSharedTexture wire{allocation->surface, *texture};
-        hr = call(ASB_D3D_OPEN_SHARED_TEXTURE, args, &wire, sizeof(wire), reply);
     } else
         hr = alignedWriteBack && !allocation->arena
                  ? pool->prepare_aligned(*this, device, allocation, reply)
-                 : pool->import_buffer(*this, device, type, allocation, reply, bufferImportBatch_);
+                 : pool->import_buffer(*this, device, type, allocation, reply);
     device_loss(hr);
     if (FAILED(hr))
         free_shared_buffer(allocation, true); // No submission can refer to a failed import.
@@ -761,7 +647,7 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
 HRESULT AsbD3DBackend::import_shared_aligned(uint64_t device, AsbD3DSharedBuffer *allocation,
                                             AsbD3DReply *reply)
 {
-    if (!allocation || !reply || !sharedBuffers_ || !device || !allocation->cpu ||
+    if (!allocation || !reply || !device || !allocation->cpu ||
         !allocation->logicalBytes || allocation->surface.bytes < allocation->logicalBytes ||
         allocation->surface.bytes - allocation->logicalBytes < 65536)
         return E_INVALIDARG;
@@ -770,7 +656,7 @@ HRESULT AsbD3DBackend::import_shared_aligned(uint64_t device, AsbD3DSharedBuffer
 HRESULT AsbD3DBackend::trim_shared_buffer_arenas(uint64_t &releasedArenaBytes)
 {
     auto pool = pool_.load(std::memory_order_acquire);
-    if (!pool || !sharedBufferSlices_)
+    if (!pool)
         return S_OK;
     const auto hr = pool->reclaim_idle_arenas(*this, releasedArenaBytes);
     device_loss(hr);
@@ -1110,31 +996,12 @@ HRESULT AsbD3DBackend::open()
         close();
         return hr;
     }
-    AsbGpuHost h = {};
-    h.magic = ASB_D3D_MAGIC;
-    h.version = ASB_D3D_VERSION;
-    h.epoch = epoch;
-    h.reserved = features;
     rpcTransport_ = true;
-    // Fail device creation cleanly with an older host. Letting the first
-    // resource allocation discover a missing admission extension would turn
-    // an unsupported host/UMD pairing into a driver-internal device removal.
-    if (!(h.reserved & ASB_D3D_FEATURE_SURFACE_ADMISSION)) {
+    if ((features & ASB_GPU_RPC_REQUIRED_FEATURES) != ASB_GPU_RPC_REQUIRED_FEATURES) {
         close();
         return DXGI_ERROR_UNSUPPORTED;
     }
-    epoch_ = h.epoch;
-    const bool batchSupported = (h.reserved & ASB_D3D_FEATURE_COMMAND_BATCH) != 0;
-    sharedBuffers_ = (h.reserved & ASB_D3D_FEATURE_SHARED_BUFFERS) != 0;
-    queueProgress_ = (h.reserved & ASB_D3D_FEATURE_QUEUE_PROGRESS) != 0;
-    const bool asyncSubmit = (h.reserved & ASB_D3D_FEATURE_ASYNC_SUBMIT) != 0;
-    sharedBufferSlices_ = (h.reserved & ASB_D3D_FEATURE_SHARED_BUFFER_SLICES) != 0;
-    bufferImportBatch_ = (h.reserved & ASB_D3D_FEATURE_BUFFER_IMPORT_BATCH) != 0;
-    if (asyncSubmit &&
-        (!queueProgress_ || !batchSupported || !(h.reserved & ASB_D3D_FEATURE_NOTIFICATIONS))) {
-        close();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+    epoch_ = epoch;
     poisoned_ = false;
     clientRetired_ = false;
     return S_OK;
@@ -1154,8 +1021,8 @@ HRESULT AsbD3DBackend::call_impl(uint32_t op, const uint64_t (&args)[8], const v
                                  uint32_t inputBytes, AsbD3DReply *reply, void *output,
                                  uint32_t capacity)
 {
-    if (!reply || inputBytes > ASB_D3D_DATA_CAP || (inputBytes && !input) ||
-        capacity > ASB_D3D_DATA_CAP || (capacity && !output))
+    if (!reply || inputBytes > ASB_GPU_RPC_DATA_CAP || (inputBytes && !input) ||
+        capacity > ASB_GPU_RPC_DATA_CAP || (capacity && !output))
         return E_INVALIDARG;
     *reply = {};
     if (!rpcTransport_ || poisoned_)
@@ -1183,10 +1050,6 @@ void AsbD3DBackend::close()
     rpcTransport_ = false;
     epoch_ = client_ = 0;
     rpcBoundClient_.store(0, std::memory_order_release);
-    queueProgress_ = false;
-    sharedBuffers_ = false;
-    sharedBufferSlices_ = false;
-    bufferImportBatch_ = false;
     delete pool_.exchange(nullptr, std::memory_order_acq_rel);
 }
 HRESULT AsbD3DBackend::retire_lost_client()

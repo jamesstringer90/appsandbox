@@ -431,7 +431,6 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-size=%llu",
                     (unsigned long long)gpuPoolBytes],
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-slots=%u", gpuPoolSlots],
-                @"-global", @"asb-gpupv-global.x-dedicated-limit=on",
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-dedicated-memory-size=%llu",
                     (unsigned long long)((uint64_t)self.metalMemoryMb << 20)],
                 @"-global", @"asb-gpupv-adapter.x-driver-package=on",
@@ -471,7 +470,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 [NSString stringWithFormat:@"%u", (unsigned)owner],
                 [NSString stringWithFormat:@"%u", (unsigned)group],
                 [NSString stringWithFormat:@"%llu", (unsigned long long)priorGpuEpoch],
-                ivsPath, gpuSurfacePath, @"--"];
+                gpuSurfacePath, @"--"];
             task.arguments = [prefix arrayByAddingObjectsFromArray:launchArgs];
         } else {
             task.arguments = launchArgs;

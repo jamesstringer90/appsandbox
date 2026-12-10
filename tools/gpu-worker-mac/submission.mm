@@ -5134,13 +5134,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if (extent < sizeof(VertexBuffersCommand)) return {SubmissionStatus::InvalidRecording, 0};
                 VertexBuffersCommand c{};
                 std::memcpy(&c, cursor, sizeof(c));
-                if (c.first > VertexInputSlots || c.count > VertexInputSlots - c.first || c.present > 1 || extent != sizeof(c) +
-                    (c.present ? c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW) : 0))
+                if (c.first > VertexInputSlots || !c.count || c.count > VertexInputSlots - c.first || c.present != 1 ||
+                    extent != sizeof(c) + c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW))
                     return {SubmissionStatus::InvalidRecording, 0};
-                if (c.present)
-                    std::memcpy(render.vertices + c.first, cursor + sizeof(c), c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW));
-                // Older recorded null-array packets are also no-ops,
-                // not an instruction to clear the existing bindings.
+                std::memcpy(render.vertices + c.first, cursor + sizeof(c), c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW));
                 break;
             }
             case CommandOpcode::RSSetViewports:

@@ -96,7 +96,7 @@ struct GraphicsStatisticsDraw {
     std::uint32_t vertices,instances,vertexStart,instanceStart,topology,depthClip;
     bool indexed=false;
     std::uint32_t captureStart=0,captureVertices=0,indexedPrimitiveCount=0;
-    std::vector<std::uint32_t> lookup,primitiveIndices;
+    std::vector<std::uint32_t> lookup{},primitiveIndices{};
 };
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &,const void *indices,std::size_t bytes,
     std::uint32_t elementBytes,std::uint32_t stripCut);

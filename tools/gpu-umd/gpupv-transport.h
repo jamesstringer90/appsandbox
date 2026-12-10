@@ -71,7 +71,6 @@ public:
         const ObjectId *viewHulls=nullptr,std::uint32_t viewCount=0);
     bool samplerFeedbackSupported() const noexcept {return (transportFeatures_&TransportFeatureSamplerFeedback)!=0;}
     bool externalHeapSupported() const noexcept {return (transportFeatures_&TransportFeatureExternalHeap)!=0;}
-    bool patchTopologySupported() const noexcept {return (transportFeatures_&TransportFeaturePatchTopology)!=0;}
     bool guardBandPipelineSupported() const noexcept {return (transportFeatures_&TransportFeatureGuardBandPipeline)!=0;}
     HRESULT createViewInstancedPipeline(const ViewInstancedPipelineWire &, ObjectId &pipeline);
     HRESULT setResidency(bool resident, UINT count, const ObjectId *objects);
@@ -83,38 +82,25 @@ public:
     HRESULT createQueryHeap(UINT type, UINT count, ObjectId &heap);
     HRESULT registerDescriptorHeap(ObjectId buffer, UINT type, UINT count, UINT stride, UINT metadataStride=0,bool packedBorder=false,bool pointReduction=false,bool unclampedViews=false,
         bool compactSparse=false,bool deferredMetadata=false,ObjectId sparseCompanion=0);
-    HRESULT publishTypedBufferViews(ObjectId buffer,UINT first,const ViewDescription *views,UINT count);
     HRESULT publishTypedViewRanges(const void *bytes,UINT count);
-    bool typedViewRangesSupported() const noexcept {return (transportFeatures_&TransportFeatureTypedViewRanges)!=0;}
-    bool structuredSrvViewsSupported() const noexcept {return (transportFeatures_&TransportFeatureStructuredSrvViews)!=0;}
     bool structuredSrvTripleSupported() const noexcept {
-        return (transportFeatures_&TransportFeatureStructuredSrvTriple)&&
-            (descriptorMetadataSupported()||samplerFeedbackSupported())&&(customBorderSupported()||samplerFeedbackSupported());
+        return (descriptorMetadataSupported()||samplerFeedbackSupported())&&(customBorderSupported()||samplerFeedbackSupported());
     }
-    bool independentStencilSupported() const noexcept {return (transportFeatures_&TransportFeatureIndependentStencil)!=0;}
-    bool triangleFanSupported() const noexcept {return (transportFeatures_&TransportFeatureTriangleFan)!=0;}
-    bool independentDevicesSupported() const noexcept {return (transportFeatures_&TransportFeatureIndependentDevices)!=0;}
-    bool dynamicRasterStateSupported() const noexcept {return (transportFeatures_&TransportFeatureDynamicRasterState)!=0;}
     bool samplerCoordinatesSupported() const noexcept {return (transportFeatures_&TransportFeatureSamplerCoordinates)!=0;}
     bool raytracing11Supported() const noexcept {return (transportFeatures_&TransportFeatureRaytracing11)!=0;}
-    bool sharedFP16Supported() const noexcept {return (transportFeatures_&TransportFeatureSharedFP16)!=0;}
-    bool sharedRGB10A2Supported() const noexcept {return (transportFeatures_&TransportFeatureSharedRGB10A2)!=0;}
     bool sharedAlpha8Supported() const noexcept {return (transportFeatures_&TransportFeatureSharedAlpha8)!=0;}
     bool descriptorMetadataSupported() const noexcept {return (transportFeatures_&TransportFeatureDescriptorMetadata)!=0;}
     bool compactSparseDescriptorsSupported() const noexcept {return (transportFeatures_&TransportFeatureCompactSparseDescriptors)!=0;}
-    bool deferredDescriptorMetadataSupported() const noexcept {return (transportFeatures_&TransportFeatureDeferredDescriptorMetadata)!=0;}
     bool sparseResidencySupported() const noexcept {return (transportFeatures_&TransportFeatureSparseResidency)!=0;}
     bool tiledPlacementSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTiledPlacement)!=0;}
     UINT viewMetadataStride() const noexcept {
         if(sparseResidencySupported())return sizeof(DescriptorSparseViewMetadata);
         if(samplerFeedbackSupported()||descriptorMetadataSupported())
-            return samplerFeedbackSupported()||customBorderSupported()?sizeof(DescriptorViewMetadata):sizeof(DescriptorMipMetadata);
+            return sizeof(DescriptorViewMetadata);
         return 0;
     }
     bool samplerMetadataSupported() const noexcept {return (transportFeatures_&TransportFeatureSamplerMetadata)!=0;}
     bool customBorderSupported() const noexcept {return (transportFeatures_&TransportFeatureCustomBorder)!=0;}
-    bool tessellationSOCompactionSupported() const noexcept {return (transportFeatures_&TransportFeatureTessellationSOCompaction)!=0;}
-    bool fixedDepthBiasSupported() const noexcept {return (transportFeatures_&TransportFeatureFixedDepthBias)!=0;}
     bool lineExpansionSupported() const noexcept {return (transportFeatures_&TransportFeatureLineExpansion)!=0;}
     bool forcedRasterCoverageSupported() const noexcept {return (transportFeatures_&TransportFeatureForcedRasterCoverage)!=0;}
     bool conservativeRasterSupported() const noexcept {return (transportFeatures_&TransportFeatureConservativeRaster)!=0;}
@@ -158,20 +144,16 @@ public:
     {return staticSamplers?staticSamplerHeapCapacity_:samplerHeapCapacity_;}
     bool writableMultisampleSupported() const noexcept {return (transportFeatures_&TransportFeatureWritableMultisample)!=0;}
     bool gdeflateSupported() const noexcept {return (transportFeatures_&TransportFeatureGDeflate)!=0;}
-    bool streamOutputInstancesSupported() const noexcept {return (transportFeatures_&TransportFeatureStreamOutputInstances)!=0;}
     bool atomic64Supported() const noexcept {return (transportFeatures_&TransportFeatureAtomic64)!=0;}
     bool raytracingAtomic64Supported() const noexcept {return (transportFeatures_&TransportFeatureRaytracingAtomic64)!=0;}
     bool viewInstancingSupported() const noexcept {return (transportFeatures_&TransportFeatureViewInstancing)!=0;}
-    bool rasterInputProjectionSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureRasterInputProjection)!=0;}
     bool meshStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMeshStatisticsCapture)!=0;}
     bool meshCullStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMeshCullStatistics)!=0;}
     bool rayLibraryLinkageSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureRayLibraryLinkage)!=0;}
     bool rayLocalMetadataSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureRayLocalMetadata)!=0;}
-    bool stateObjectRangesSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStateObjectRanges)!=0;}
     bool geometryStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryStatisticsCapture)!=0;}
     bool tessellationStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationStatisticsCapture)!=0;}
     bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
-    bool writeCombineMappingSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureWriteCombineMapping)!=0;}
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
@@ -179,12 +161,10 @@ public:
                     UINT count, std::uint64_t &completion);
     struct InlineRecording { ObjectId remote; const CommandStream *stream; };
     HRESULT executeInline(ObjectId queue,const InlineRecording *,UINT count,std::uint64_t &completion);
-    bool inlineExecutionSupported() const noexcept {return (transportFeatures_&TransportFeatureInlineExecuteRecordings)!=0;}
     HRESULT queryCompletion(std::uint64_t queue,std::uint64_t &completion,const MappedBuffer &mapped,std::uint64_t required);
     HRESULT release(std::uint64_t object);
     HRESULT queryVideoCodec(const VideoCodecDescription &, bool &, std::uint64_t requiredFeatures = 0,
         std::uint64_t *availableFeatures = nullptr, const void *configuration = nullptr, UINT bytes = 0, std::uint64_t *properties = nullptr);
-    bool videoCodecSupported() const noexcept { return (transportFeatures_ & TransportFeatureVideoCodec) != 0; }
     HRESULT importVideoBuffer(std::uint64_t gpuAddress, std::uint64_t bytes, ObjectId &);
     HRESULT openVideoCodec(const VideoCodecDescription &, const void *configuration, UINT bytes, ObjectId &,
         std::int32_t *nativeStatus = nullptr, VideoPacketMode mode = VideoPacketMode::Sample, std::uint64_t decodeOptions = 0);

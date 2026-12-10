@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
-  "branch": "asb-ivshmem-11.1.3-r2",
+  "branch": "gpu-memory-management",
   "upstreamTag": "v11.1.3",
-  "revision": "45dc8dd997b969b7b9952b58c566b55b5c372fef",
+  "revision": "7f70387525ea2adf1058142812eb055ad5db373e",
   "dependencies": {
     "glib": "2.90.1",
     "gettext": "1.0",
     "pcre2": "10.49"
   },
-  "tag": "2026-12-09"
+  "tag": "2026-12-10"
 }

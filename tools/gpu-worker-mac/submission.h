@@ -70,7 +70,7 @@ struct BufferResource {
     bool descriptorPackedBorder=false,descriptorPointReduction=false,descriptorUnclampedViews=false;
     std::shared_ptr<SparseResidencyBuffer> sparseResidency{};
     bool poolBacking = false;
-    NativeMemoryLease memory;
+    NativeMemoryLease memory{};
     std::shared_ptr<const SparseDescriptorTable> descriptorSparseTable{};
     bool descriptorCompactSparse=false;
     bool descriptorDeferredMetadata=false;

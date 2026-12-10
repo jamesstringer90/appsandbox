@@ -101,7 +101,7 @@ HRESULT ownPipeline(Device &device,ObjectId identity,std::shared_ptr<const Cache
     std::uint32_t descriptorMetadata,D3D12DDI_HPIPELINESTATE handle)
 {
     std::shared_ptr<PatchPipelineState> patch;
-    if(!cache->compute&&device.transport.patchTopologySupported()){
+    if(!cache->compute){
         const auto &hull=cache->stages[static_cast<unsigned>(ShaderStage::Hull)];
         if(hull.present){
             const auto count=shaderHullInputCount(hull.bytecode);
@@ -226,13 +226,12 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
             static_cast<UINT>(geometry.size()),helper);
         if(FAILED(status))return status;
         wire.geometry=helper;
-        if(wire.streamOutput.count<31&&device.transport.tessellationSOCompactionSupported()){
+        if(wire.streamOutput.count<31){
             std::vector<std::uint8_t> marked;
             if(tessellationPassthroughVariant(*hull,*domain,marked,&validity))
                 device.transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
         }
-    }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode&&
-        device.transport.tessellationSOCompactionSupported()){
+    }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode){
         std::vector<std::uint8_t> marked;
         if(shaderStreamOutputMarkerVariant(*geometryCode,marked,validity))
             device.transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
@@ -318,7 +317,7 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
     ObjectId fixedBiasFragment=0;
     if(fragment&&wire.fragment&&wire.depth.depthEnable&&wire.sampleCount==1&&!wire.streamOutput.count&&
         (wire.depthFormat==0||wire.depthFormat==DXGI_FORMAT_D24_UNORM_S8_UINT)&&
-        (rasterDepthBias(wire)!=0||wire.raster.slopeBias!=0||(wire.pipelineFlags&DynamicDepthBias))&&device.transport.fixedDepthBiasSupported()){
+        (rasterDepthBias(wire)!=0||wire.raster.slopeBias!=0||(wire.pipelineFlags&DynamicDepthBias))){
         const auto &source=fragmentVariant.empty()?*fragment:fragmentVariant;
         std::vector<std::uint8_t> projected;
         if(shaderFixedDepthBiasVariant(source,projected))
@@ -774,7 +773,7 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                 static_cast<UINT>(projectedFragment.size()),fragmentId);
             if(SUCCEEDED(variantStatus)){
                 auto projected=wire;projected.geometry=geometryId;projected.fragment=fragmentId;
-                if(device.transport.rasterInputProjectionSupported())projected.pipelineFlags|=NativeRasterInputProjection;
+                projected.pipelineFlags|=NativeRasterInputProjection;
                 variantStatus=publishGraphicsPipelineCore(device,projected,nullptr,nullptr,&projectedFragment,pipeline);
             }
             traceDdi("ShaderRasterInputVariant",geometry.size(),geometryId,variantStatus);
@@ -866,7 +865,7 @@ std::size_t libraryGraphicsBytes(const PipelineLibrary &lib)
     for(const auto &entry:lib.entries)
         if(entry.second->graphics.pipelineFlags||entry.second->graphics.floatDepthBias)
             return sizeof(GraphicsPipelineDescription);
-    return legacyGraphicsPipelineBytes;
+    return compactGraphicsPipelineBytes;
 }
 bool librarySize(const PipelineLibrary &lib,SIZE_T &bytes)
 {
@@ -891,7 +890,7 @@ HRESULT loadLibrary(PipelineLibrary &lib,const void *data,SIZE_T size)
         if(bytes)std::memcpy(dst,cursor,bytes);cursor+=bytes;remain-=bytes;return true;};
     LibraryHeader h{};if(!take(&h,sizeof(h))||h.magic!=libraryMagic)return E_INVALIDARG;
     if((h.format!=2&&h.format!=3&&h.format!=4)||std::memcmp(h.converter,converterDigest,sizeof(converterDigest)))return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
-    const auto graphicsBytes=h.format==2?legacyGraphicsPipelineBytes:sizeof(GraphicsPipelineDescription);
+    const auto graphicsBytes=h.format==2?compactGraphicsPipelineBytes:sizeof(GraphicsPipelineDescription);
     if(h.count>remain/(sizeof(CacheEntryHeader)+graphicsBytes+(h.format==4?sizeof(ViewInstancingWire):0)))return E_INVALIDARG;
     for(UINT i=0;i<h.count;++i){
         CacheEntryHeader e{};auto p=std::make_shared<CachedPipeline>();
@@ -1080,7 +1079,6 @@ void preparePatchDraw(CommandList &list)
 }
 void replayPatchTopology(CommandList &list,const CommandList &bundle)
 {
-    if(!list.device->transport.patchTopologySupported())return;
     if(!list.patchPipeline&&bundle.patchPipelines.empty()){
         if(bundle.patchTopology!=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)list.patchTopology=bundle.patchTopology;
         return;
@@ -1159,7 +1157,7 @@ HRESULT APIENTRY serializeLibrary(D3D12DDI_HDEVICE h,D3D12DDI_HPIPELINELIBRARY l
     auto append=[&](const void *src,SIZE_T count){if(count)std::memcpy(cursor,src,count);cursor+=count;};
     const bool views=std::any_of(library->entries.begin(),library->entries.end(),[](const auto &e){return e.second->views.count!=0;});
     const auto graphicsBytes=views?sizeof(GraphicsPipelineDescription):libraryGraphicsBytes(*library);
-    LibraryHeader header{};header.magic=libraryMagic;header.format=views?4:graphicsBytes==legacyGraphicsPipelineBytes?2:3;header.count=static_cast<UINT>(library->entries.size());
+    LibraryHeader header{};header.magic=libraryMagic;header.format=views?4:graphicsBytes==compactGraphicsPipelineBytes?2:3;header.count=static_cast<UINT>(library->entries.size());
     std::memcpy(header.converter,converterDigest,sizeof(converterDigest));append(&header,sizeof(header));
     for(const auto &entry:library->entries){
         const auto &p=*entry.second;CacheEntryHeader e{entry.first,p.compute?1u:0u,static_cast<UINT>(p.root.size()),0};
@@ -1783,7 +1781,7 @@ void APIENTRY setPipeline(D3D12DDI_HCOMMANDLIST lh, D3D12DDI_HPIPELINESTATE ph)
     }
     list->record([&](CommandStream &stream) {
         stream.SetPipelineState(pipeline->identity);
-        if(list->device->transport.patchTopologySupported())bindPatchPipeline(*list,pipeline->patch);
+        bindPatchPipeline(*list,pipeline->patch);
     });
 }
 

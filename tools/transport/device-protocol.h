@@ -22,8 +22,7 @@ enum class DeviceOperation : std::uint32_t {
     ExecuteRecordings,
     QueryCompletion,
     ReleaseObject,
-    ReleaseClient,
-    CreateTexture,
+    CreateTexture = 0x1000a,
     CreateSampler,
     QueryAllocation,
     CreateHeap,
@@ -153,11 +152,17 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureAtomicCopy32=1ull<<12,
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
 };
+constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
+    TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
+    TransportFeatureIndependentStencil|TransportFeatureIndexedStatistics|TransportFeatureMappedRetirement|
+    TransportFeatureTriangleFan|TransportFeatureIndependentDevices|TransportFeatureDynamicRasterState|
+    TransportFeatureDeferredDescriptorMetadata|TransportFeatureVideoCodec|TransportFeatureTessellationSOCompaction|
+    TransportFeaturePatchTopology|TransportFeatureStreamOutputInstances|TransportFeatureFixedDepthBias|
+    TransportFeatureStructuredSrvViews|TransportFeatureStructuredSrvTriple|TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
+constexpr std::uint64_t RequiredExtendedTransportFeatures=ExtendedTransportFeatureRasterInputProjection|
+    ExtendedTransportFeatureStateObjectRanges|ExtendedTransportFeatureWriteCombineMapping;
 constexpr std::size_t mappedRetirementBatch = 7 * 64;
 
-struct SparseDescriptorBackingWire {
-    std::uint64_t companion;
-};
 
 enum DescriptorHeapBackingFlags : std::uint32_t {
     DescriptorHeapCompactSparse=1u,
@@ -421,8 +426,7 @@ struct GraphicsPipelineDescription {
     VertexElementWire elements[VertexInputElements];
     StreamOutputWire streamOutput;
     // Genuine WDK pixel output register mask; high bit marks a known
-    // signature. This replaces a formerly zero reserved field, retaining
-    // the wire layout for earlier signed payloads.
+    // signature.
     std::uint32_t fragmentOutputMask;
     alignas(std::uint64_t) std::uint32_t pipelineFlags;
     std::uint32_t floatDepthBias;
@@ -455,8 +459,8 @@ inline bool validViewInstancing(const ViewInstancingWire &v) noexcept
 constexpr std::uint32_t DynamicDepthBias=4u,DynamicIndexStripCut=8u,NativeLineExpansion=16u,NativeForcedRasterCoverage=32u,
     NativeRasterSampleFrequency=64u,NativeRasterSamplePattern=128u,NativeSampleBroadcast=256u,NativeAliasedGeometryRaster=512u,NativeComposedGeometryRaster=1024u,NativeConservativeRaster=2048u,NativeConservativeSyntheticPixel=4096u,NativeConservativeNoRaster=8192u,NativeLogicalVisibility=16384u,NativeConservativeDrawable=32768u,NativeConservativeStreamOutput=65536u,NativeConservativeCapture=131072u,NativeConservativeReplay=262144u,NativeConservativeSidecar=524288u,NativeRasterInputProjection=1048576u;
 constexpr std::uint32_t NativeViewMapping=1u<<31,NativeViewShaderRouting=1u<<30;
-constexpr std::size_t legacyGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
-static_assert(sizeof(GraphicsPipelineDescription)==legacyGraphicsPipelineBytes+8);
+constexpr std::size_t compactGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
+static_assert(sizeof(GraphicsPipelineDescription)==compactGraphicsPipelineBytes+8);
 constexpr std::uint32_t projectedRasterSamples=16u,projectedNativeSampleGroup=8u;
 constexpr std::uint32_t rasterViewportCount=16u,projectedRasterPatternRow=2u*rasterViewportCount;
 inline constexpr std::int8_t standardRasterSampleOffsets1[1][2]={{0,0}};
@@ -842,8 +846,6 @@ inline bool multisampleViewLayout(const TextureDescription &source,MultisampleVi
 
 constexpr std::size_t CastableTextureDescriptionBytes=offsetof(TextureDescription,feedbackRegionWidth);
 static_assert(CastableTextureDescriptionBytes==816);
-constexpr std::size_t BaseTextureDescriptionBytes=offsetof(TextureDescription,castableCount);
-static_assert(BaseTextureDescriptionBytes==40);
 
 struct LinearPlaneLayout {
     std::uint32_t alignment=0;

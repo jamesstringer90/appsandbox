@@ -1,7 +1,7 @@
 #pragma once
 
 #include "submission.h"
-#include "queue-failure-control.h"
+#include "gpu-control.h"
 #include <functional>
 #include <deque>
 #include <memory>

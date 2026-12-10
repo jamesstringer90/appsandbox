@@ -143,12 +143,8 @@ HRESULT createDeviceImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_CREATEDEVIC
             status=DXGI_ERROR_UNSUPPORTED;
 #endif
         const auto coreVersion=version==D3D12DDI_SUPPORTED_0101||interface102Family(version)?D3D12DDI_SUPPORTED_0100:version;
-        if(SUCCEEDED(status)&&((coreVersion==D3D12DDI_SUPPORTED_0100&&(!samplerCoordinateShaderModel||!device->transport.samplerCoordinatesSupported()))||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099)&&!device->transport.dynamicRasterStateSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098)&&!device->transport.independentDevicesSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098||coreVersion==D3D12DDI_SUPPORTED_0097)&&!device->transport.triangleFanSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098||coreVersion==D3D12DDI_SUPPORTED_0097||coreVersion==D3D12DDI_SUPPORTED_0096||coreVersion==D3D12DDI_SUPPORTED_0095)&&
-                !device->transport.independentStencilSupported())))
+        if(SUCCEEDED(status)&&coreVersion==D3D12DDI_SUPPORTED_0100&&
+            (!samplerCoordinateShaderModel||!device->transport.samplerCoordinatesSupported()))
             status=DXGI_ERROR_UNSUPPORTED;
         if(SUCCEEDED(status)){
             UINT64 previous=0;
@@ -193,15 +189,13 @@ HRESULT APIENTRY supportedVersions(D3D12DDI_HADAPTER handle, UINT32 *count, UINT
     auto *adapter=static_cast<Adapter *>(handle.pDrvPrivate);
     if(!adapter||!count)return E_INVALIDARG;
     std::lock_guard<std::mutex> guard(adapter->queryMutex);
-    const bool independent=SUCCEEDED(adapter->queryTransport.open())&&adapter->queryTransport.independentStencilSupported();
-    const bool fan=independent&&adapter->queryTransport.triangleFanSupported();
-    const bool independentDevices=fan&&adapter->queryTransport.independentDevicesSupported();
-    const bool dynamicRaster=independentDevices&&adapter->queryTransport.dynamicRasterStateSupported();
-    const bool samplerCoordinates=dynamicRaster&&samplerCoordinateShaderModel&&adapter->queryTransport.samplerCoordinatesSupported();
+    const auto status=adapter->queryTransport.open();
+    if(FAILED(status))return status;
+    const bool samplerCoordinates=samplerCoordinateShaderModel&&adapter->queryTransport.samplerCoordinatesSupported();
     const bool interface102=samplerCoordinates&&adapter->queryTransport.interface102Supported();
     const bool interface107=interface102&&adapter->queryTransport.interface107Supported();
     const bool interface110=interface107&&adapter->queryTransport.interface110Supported();
-    const UINT32 availableBase=interface110?19u:interface107?16u:interface102?11u:samplerCoordinates?10u:dynamicRaster?8u:independentDevices?7u:fan?6u:independent?5u:3u;
+    const UINT32 availableBase=interface110?19u:interface107?16u:interface102?11u:samplerCoordinates?10u:8u;
 #if defined(D3D12DDI_BUILD_VERSION_0111)
     const bool interface111=interface110&&adapter->queryTransport.tightAlignmentSupported();
 #if defined(D3D12DDI_BUILD_VERSION_0118)
@@ -243,10 +237,11 @@ HRESULT APIENTRY supportedVersions(D3D12DDI_HADAPTER handle, UINT32 *count, UINT
     }
     if(interface102)versions[index++]=D3D12DDI_SUPPORTED_0102;
     if(samplerCoordinates){versions[index++]=D3D12DDI_SUPPORTED_0101;versions[index++]=D3D12DDI_SUPPORTED_0100;}
-    if(dynamicRaster)versions[index++]=D3D12DDI_SUPPORTED_0099;
-    if(independentDevices)versions[index++]=D3D12DDI_SUPPORTED_0098;
-    if(fan)versions[index++]=D3D12DDI_SUPPORTED_0097;
-    if(independent){versions[index++]=D3D12DDI_SUPPORTED_0096;versions[index++]=D3D12DDI_SUPPORTED_0095;}
+    versions[index++]=D3D12DDI_SUPPORTED_0099;
+    versions[index++]=D3D12DDI_SUPPORTED_0098;
+    versions[index++]=D3D12DDI_SUPPORTED_0097;
+    versions[index++]=D3D12DDI_SUPPORTED_0096;
+    versions[index++]=D3D12DDI_SUPPORTED_0095;
     versions[index++]=interfaceVersion;
     versions[index++]=D3D12DDI_SUPPORTED_0090;
     versions[index++]=D3D12DDI_SUPPORTED_0088;

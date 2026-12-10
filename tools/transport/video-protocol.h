@@ -96,17 +96,17 @@ struct VideoEncoderConfiguration {
     std::uint32_t minQp = 0, maxQp = 51;
     std::uint32_t aspectWidth = 1, aspectHeight = 1;
 
-    static constexpr std::size_t legacyBytes = 44;
+    static constexpr std::size_t baseBytes = 44;
     std::size_t wireBytes() const noexcept {
         return options & VideoEncoderAspectRatio ? sizeof(*this) :
-            options & (VideoEncoderMinQp | VideoEncoderMaxQp) ? offsetof(VideoEncoderConfiguration, aspectWidth) : legacyBytes;
+            options & (VideoEncoderMinQp | VideoEncoderMaxQp) ? offsetof(VideoEncoderConfiguration, aspectWidth) : baseBytes;
     }
 
     bool customized() const noexcept {
         return avcProfile != VideoAvcProfile::Default || rateControl != VideoRateControl::Default || options;
     }
 };
-static_assert(offsetof(VideoEncoderConfiguration, minQp) == VideoEncoderConfiguration::legacyBytes);
+static_assert(offsetof(VideoEncoderConfiguration, minQp) == VideoEncoderConfiguration::baseBytes);
 static_assert(offsetof(VideoEncoderConfiguration, aspectWidth) == 52);
 static_assert(sizeof(VideoEncoderConfiguration) == 60);
 

@@ -10,7 +10,7 @@ namespace asb {
 
 enum class GraphicsMode { Vertex, Geometry, Tessellation, Mesh };
 struct GraphicsShaderSources {
-    std::shared_ptr<const ShaderSource> vertex, fragment, geometry, hull, domain, mesh, amplification,fixedDepthBiasFragment,statisticsGeometry,statisticsDomain;
+    std::shared_ptr<const ShaderSource> vertex, fragment, geometry, hull, domain, mesh, amplification,fixedDepthBiasFragment,statisticsGeometry{},statisticsDomain{};
     std::uint64_t statisticsGeometryId=0,statisticsDomainId=0;
 };
 enum class GraphicsCompanion : std::uint8_t { Strip, Statistics, StreamStatistics, CutDisabled, Cut16, Cut32, FixedDepthBias, LogicalVisibility, StreamStatisticsVisibility };

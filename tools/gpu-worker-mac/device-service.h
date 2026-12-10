@@ -27,9 +27,8 @@ class DeviceService {
 public:
     static void useSecondaryObjectNamespace();
     DeviceService(std::shared_ptr<ViewerBridge> viewer,std::uint32_t pid,std::uint64_t key,
-        std::shared_ptr<NativeMemoryAccount> account,bool videoTransportSupported)
-        :viewer_(std::move(viewer)),viewerPid_(pid),viewerKey_(key),account_(std::move(account)),
-          videoTransportSupported_(videoTransportSupported){}
+        std::shared_ptr<NativeMemoryAccount> account)
+        :viewer_(std::move(viewer)),viewerPid_(pid),viewerKey_(key),account_(std::move(account)){}
     ~DeviceService();
     DeviceService(const DeviceService &) = delete;
     DeviceService &operator=(const DeviceService &) = delete;
@@ -72,14 +71,12 @@ public:
         std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
         std::shared_ptr<void> storageLease);
     std::shared_ptr<SubmissionQueue> queue(std::uint64_t id) const;
-    std::uint64_t allocatedBytes(std::unordered_set<const void *> &seen, bool backingAccounting) const;
 
 private:
     std::shared_ptr<ViewerBridge> viewer_;
     std::uint32_t viewerPid_=0;
     std::uint64_t viewerKey_=0;
     std::shared_ptr<NativeMemoryAccount> account_;
-    bool videoTransportSupported_=false;
     struct Recording {
         std::vector<std::shared_ptr<const std::vector<std::byte>>> ranges;
         std::vector<std::byte> partial;
