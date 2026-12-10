@@ -354,7 +354,7 @@ int main(int argc, char **argv)
                 return 1;
             auto *page=reinterpret_cast<AsbGpuBudgetPage *>(static_cast<std::byte *>(pool)+poolBytes);
             if (page->magic!=ASB_GPU_BUDGET_MAGIC || page->epoch!=header.epoch ||
-                page->capacity!=poolBytes-dataOffset ||
+                !page->capacity||page->capacity>poolBytes-dataOffset ||
                 __atomic_load_n(&page->committed,__ATOMIC_ACQUIRE)>page->capacity)
                 return 1;
             budget=std::shared_ptr<AsbGpuBudgetPage>(poolOwner,page);
@@ -395,7 +395,8 @@ int main(int argc, char **argv)
                 (clock ? ASB_GPU_CONTROL_FEATURE_CLOCK : 0) |
                 (externalHeap ? ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP : 0) |
                 ((header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY) ? ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY : 0) |
-                ((header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) ? ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION : 0)};
+                ((header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) ? ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION : 0) |
+                ((budget && (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET)) ? ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET : 0)};
         int status = 0;
         {
             auto wakePipe=std::make_shared<CompletionWakePipe>();
@@ -416,9 +417,15 @@ int main(int argc, char **argv)
             }
             const auto workingSet = device.recommendedMaxWorkingSetSize;
             [device release];
-            if (!secondary && poolBytes - dataOffset > workingSet) {
+            if (!secondary && (budget?budget->capacity:poolBytes-dataOffset) > workingSet) {
                 std::fprintf(stderr, "App Sandbox Metal GPU cannot accept the requested dedicated capacity\n");
                 return 1;
+            }
+            if (budget && (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET)) {
+                auto capacity=__atomic_load_n(&budget->shared_capacity,__ATOMIC_ACQUIRE);
+                const auto available=workingSet>budget->capacity?(workingSet-budget->capacity)&~UINT64_C(65535):0;
+                while(capacity>available &&
+                    !__atomic_compare_exchange_n(&budget->shared_capacity,&capacity,available,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
             }
             if (!channel->sendMessage(hello)) return 1;
             if (MACH_PORT_VALID(machInbox.name))

@@ -54,6 +54,7 @@ private:
     bool backingAccounting_ = false;
     bool exactRpcProcess_ = false;
     bool nativeAllocation_ = false;
+    bool sharedBudget_ = false;
     Notify notify_;
     std::shared_ptr<ViewerBridge> viewer_;
     std::unique_ptr<QueueBridge> queueBridge_;

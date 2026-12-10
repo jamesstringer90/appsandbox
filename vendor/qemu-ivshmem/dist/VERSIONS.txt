@@ -1,10 +1,10 @@
 AppSandbox bundled QEMU + dependencies — exact versions shipped in this dist/.
-Corresponding source: https://github.com/jamesstringer90/asb-qemu/tree/636370d798b6e6e2f1df893304d0c4ca0054374c/contrib/appsandbox/source-mirror
+Corresponding source: https://github.com/jamesstringer90/asb-qemu/tree/45dc8dd997b969b7b9952b58c566b55b5c372fef/contrib/appsandbox/source-mirror
 Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 
-QEMU emulator version 11.1.3 (v11.0.0-3727-g636370d798)
-  GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/636370d798b6e6e2f1df893304d0c4ca0054374c
-  branch: asb-ivshmem-11.1.3-r2; tag: 2026-12-08; upstream: v11.1.3; ivshmem and GPU-PV changes
+QEMU emulator version 11.1.3 (v11.0.0-3730-g45dc8dd997)
+  GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/45dc8dd997b969b7b9952b58c566b55b5c372fef
+  branch: asb-ivshmem-11.1.3-r2; tag: 2026-12-09; upstream: v11.1.3; ivshmem and GPU-PV changes
 vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     2.90.1   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  1.0   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)

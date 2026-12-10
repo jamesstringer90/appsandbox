@@ -25,15 +25,17 @@ namespace asb {
 struct NativeShader;
 class NativeMemoryAccount {
 public:
-    explicit NativeMemoryAccount(std::shared_ptr<AsbGpuBudgetPage> budget):budget_(std::move(budget)){}
-    std::uint64_t used() const noexcept { return used_.load(std::memory_order_acquire); }
+    NativeMemoryAccount(std::shared_ptr<AsbGpuBudgetPage> budget,bool sharedBudget):budget_(std::move(budget)),sharedBudget_(sharedBudget){}
+    std::uint64_t used() const noexcept { return used_.load(std::memory_order_acquire)+sharedUsed_.load(std::memory_order_acquire); }
     std::uint64_t residentUsed() const noexcept { return residentUsed_.load(std::memory_order_acquire); }
+    std::uint64_t sharedUsed() const noexcept { return sharedUsed_.load(std::memory_order_acquire); }
 private:
     friend class NativeMemoryCharge;
     std::shared_ptr<AsbGpuBudgetPage> budget_;
-    std::atomic<std::uint64_t> used_{0},residentUsed_{0};
-    bool acquire(std::uint64_t bytes);
-    void release(std::uint64_t bytes);
+    bool sharedBudget_;
+    std::atomic<std::uint64_t> used_{0},residentUsed_{0},sharedUsed_{0};
+    bool acquire(std::uint64_t bytes,bool shared);
+    void release(std::uint64_t bytes,bool shared);
 };
 
 class NativeMemoryCharge {
@@ -47,7 +49,7 @@ public:
 private:
     std::shared_ptr<NativeMemoryAccount> account_;
     std::uint64_t bytes_=0;
-    bool resident_=true;
+    bool resident_=true,shared_=false;
 };
 using NativeMemoryLease=std::shared_ptr<NativeMemoryCharge>;
 using NativeMemoryLeases=std::vector<NativeMemoryLease>;

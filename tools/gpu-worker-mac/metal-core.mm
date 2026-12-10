@@ -565,24 +565,24 @@ id<MTLCommandQueue> MetalDevice::newQueue() const
     return [device_ newCommandQueue];
 }
 
-bool NativeMemoryAccount::acquire(std::uint64_t bytes)
+bool NativeMemoryAccount::acquire(std::uint64_t bytes,bool shared)
 {
-    if (!asb_gpu_budget_acquire(budget_.get(),bytes)) return false;
-    used_.fetch_add(bytes,std::memory_order_release);
+    if ((shared&&!sharedBudget_)||!asb_gpu_budget_acquire(budget_.get(),bytes,shared)) return false;
+    (shared?sharedUsed_:used_).fetch_add(bytes,std::memory_order_release);
     return true;
 }
 
-void NativeMemoryAccount::release(std::uint64_t bytes)
+void NativeMemoryAccount::release(std::uint64_t bytes,bool shared)
 {
-    used_.fetch_sub(bytes,std::memory_order_release);
-    asb_gpu_budget_release(budget_.get(),bytes);
+    (shared?sharedUsed_:used_).fetch_sub(bytes,std::memory_order_release);
+    asb_gpu_budget_release(budget_.get(),bytes,shared);
 }
 
 NativeMemoryCharge::~NativeMemoryCharge()
 {
     if (bytes_) {
-        if(resident_)account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
-        account_->release(bytes_);
+        if(resident_&&!shared_)account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
+        account_->release(bytes_,shared_);
     }
 }
 
@@ -590,12 +590,21 @@ bool NativeMemoryCharge::resize(std::uint64_t bytes)
 {
     if(bytes>bytes_){
         const auto additional=bytes-bytes_;
-        if(!account_->acquire(additional))return false;
-        if(resident_)account_->residentUsed_.fetch_add(additional,std::memory_order_release);
+        if(account_->acquire(additional,shared_)){
+            if(resident_&&!shared_)account_->residentUsed_.fetch_add(additional,std::memory_order_release);
+        }else{
+            if(!account_->acquire(bytes,!shared_))return false;
+            if(resident_){
+                if(shared_)account_->residentUsed_.fetch_add(bytes,std::memory_order_release);
+                else account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
+            }
+            account_->release(bytes_,shared_);
+            shared_=!shared_;
+        }
     }else if(bytes<bytes_){
         const auto released=bytes_-bytes;
-        if(resident_)account_->residentUsed_.fetch_sub(released,std::memory_order_release);
-        account_->release(released);
+        if(resident_&&!shared_)account_->residentUsed_.fetch_sub(released,std::memory_order_release);
+        account_->release(released,shared_);
     }
     bytes_=bytes;
     return true;
@@ -604,9 +613,17 @@ bool NativeMemoryCharge::resize(std::uint64_t bytes)
 void NativeMemoryCharge::setResident(bool resident)
 {
     if(resident_==resident)return;
-    if(resident)account_->residentUsed_.fetch_add(bytes_,std::memory_order_release);
-    else account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
+    if(!shared_){
+        if(resident)account_->residentUsed_.fetch_add(bytes_,std::memory_order_release);
+        else account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
+    }
     resident_=resident;
+    const bool targetShared=!resident;
+    if(bytes_&&shared_!=targetShared&&account_->acquire(bytes_,targetShared)){
+        account_->release(bytes_,shared_);
+        shared_=targetShared;
+        if(resident&&!shared_)account_->residentUsed_.fetch_add(bytes_,std::memory_order_release);
+    }
 }
 
 bool MetalDevice::reserveMemory(std::uint64_t bytes,NativeMemoryLease &lease) const

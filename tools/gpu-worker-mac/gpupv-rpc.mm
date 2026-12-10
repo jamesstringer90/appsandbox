@@ -277,6 +277,7 @@ GpuPvRpc::GpuPvRpc(std::shared_ptr<void> pool, std::size_t poolBytes, Notify not
         backingAccounting_ = (header.features & ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING) != 0;
         exactRpcProcess_ = (header.features & ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS) != 0;
         nativeAllocation_ = (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) != 0;
+        sharedBudget_ = budget_ && (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET);
         pipelineQueue_=dispatch_queue_create("AppSandbox.PSOCompilationQueue",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,QOS_CLASS_USER_INITIATED,0));
         queueBridge_ = std::make_unique<QueueBridge>(epoch_, notify_,std::move(wake));
@@ -714,7 +715,7 @@ std::shared_ptr<NativeMemoryAccount> GpuPvRpc::memoryAccount(std::uint64_t proce
     if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
         if (auto account=it->second.lock()) return account;
     pruneMemoryAccounts();
-    auto account=std::make_shared<NativeMemoryAccount>(budget_);
+    auto account=std::make_shared<NativeMemoryAccount>(budget_,sharedBudget_);
     memoryAccounts_.emplace(processKey,account);
     return account;
 }
@@ -730,10 +731,16 @@ bool GpuPvRpc::handleMemoryQuery(const AsbGpuControlMessage &message)
         receipt.status = invalidArgument;
         return notify_(receipt);
     }
-    if (message.value) return notify_(receipt);
+    if (message.value) {
+        if(sharedBudget_){
+            if(const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
+                if(const auto account=it->second.lock())receipt.value=account->sharedUsed();
+        }
+        return notify_(receipt);
+    }
     id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
     if (!metal) { receipt.status = ASB_GPU_CONTROL_DEVICE_REMOVED; return notify_(receipt); }
-    const auto limit = static_cast<std::uint64_t>(poolBytes_ - dataOffset_);
+    const auto limit = budget_ ? budget_->capacity : static_cast<std::uint64_t>(poolBytes_ - dataOffset_);
     receipt.object = std::min<std::uint64_t>(metal.recommendedMaxWorkingSetSize, limit);
     [metal release];
     std::uint64_t usage = 0;
