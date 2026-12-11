@@ -351,7 +351,7 @@ bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::u
     id=nextId;
     rows.push_back(doc.add({"i32 "+std::to_string(id),"!\"ASB_STREAM_OUTPUT_INSTANCE\"","i8 5","i8 0",
         doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(nextRow),"i8 0","null"}));
-    if(signature=="null")signature=doc.add(rows);else doc.set(signature,rows);
+    signature=doc.add(rows);
     doc.set(entry[2],signatures);
     return true;
 }
@@ -661,7 +661,8 @@ bool findOrAddVertexSystemInputs(ModuleText &doc,Fields &entry,std::uint32_t *ve
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
     std::uint32_t nextId=0,nextRow=0;
-    for(const auto &ref:inputs){
+    bool normalized=false;
+    for(auto &ref:inputs){
         Fields row;std::uint32_t semantic=0,id=0,rows=0,start=0;
         if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||
             !value8(row[3],semantic)||!value32(row[6],rows)||!value32(row[8],start))return false;
@@ -672,7 +673,7 @@ bool findOrAddVertexSystemInputs(ModuleText &doc,Fields &entry,std::uint32_t *ve
             *system=id;
             if(row[5]!="i8 0"){
                 row[5]="i8 0";
-                doc.set(ref,row);
+                ref=doc.add(row);normalized=true;
             }
         }
     }
@@ -687,9 +688,9 @@ bool findOrAddVertexSystemInputs(ModuleText &doc,Fields &entry,std::uint32_t *ve
     };
     if((vertexId&&!addSystem(*vertexId,"SV_VertexID",1))||
         (instanceId&&!addSystem(*instanceId,"SV_InstanceID",2)))return false;
-    if(added){
-        if(!extendViewState(doc,(nextRow-1)*4+1))return false;
-        if(signatures[0]=="null")signatures[0]=doc.add(inputs);else doc.set(signatures[0],inputs);
+    if(added&&!extendViewState(doc,(nextRow-1)*4+1))return false;
+    if(added||normalized){
+        signatures[0]=doc.add(inputs);
         doc.set(entry[2],signatures);
     }
     return true;
