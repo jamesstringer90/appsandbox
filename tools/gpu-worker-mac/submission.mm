@@ -5774,8 +5774,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 auto uncompactedPipeline=drawPipeline;
                 StreamOutputCompaction compactionPlan{};
                 bool compacted=false;
-                if(!indirectCommand&&!useIndirect&&!meshCommand&&statistics.empty()&&
-                    (instances==1||(streamQueries.empty()&&visibility.empty()))&&drawPipeline->compactStreamOutput&&
+                if(!indirectCommand&&!useIndirect&&!meshCommand&&
+                    (instances==1||(statistics.empty()&&streamQueries.empty()&&visibility.empty()))&&drawPipeline->compactStreamOutput&&
+                    (statistics.empty()||drawPipeline->compactStreamOutput->companion(GraphicsCompanion::Statistics))&&
                     tessellationCompactionPlan(*drawPipeline,*drawPipeline->compactStreamOutput,render.topology,count,instances,queue_.device,compactionPlan)){
                     drawPipeline=drawPipeline->compactStreamOutput;compacted=true;
                 }
