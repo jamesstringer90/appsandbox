@@ -406,16 +406,13 @@ inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputC
 {
     layout={};
     if(!wire.count||wire.count>31||wire.strideCount>4||wire.rasterizedStream!=UINT32_MAX)return false;
-    std::uint32_t streams=0;
     for(std::uint32_t i=0;i<wire.count;++i){
         const auto &entry=wire.entries[i];
         if(entry.stream>=4||entry.slot>=wire.strideCount||!entry.mask||entry.mask>15||
             (layout.slotStreams[entry.slot]!=UINT32_MAX&&layout.slotStreams[entry.slot]!=entry.stream))return false;
         layout.slotStreams[entry.slot]=entry.stream;
-        streams|=1u<<entry.stream;
         for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c))layout.payloadBytes[entry.slot]+=4;
     }
-    if(!(streams&(streams-1)))return false;
     layout.stride=4;
     for(unsigned slot=0;slot<4;++slot){
         if(layout.payloadBytes[slot]>wire.strides[slot])return false;

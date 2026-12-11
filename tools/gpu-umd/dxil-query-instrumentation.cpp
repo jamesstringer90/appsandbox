@@ -328,8 +328,13 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
     std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture)
 {
     StreamOutputCaptureLayout layout{};
-    if(capture.verticesPerPrimitive!=1||capture.instances!=1||!capture.maxVertices||
-        !(capture.streamMask&(capture.streamMask-1))||!streamOutputCaptureLayout(wire,layout))return false;
+    if(capture.verticesPerPrimitive!=1||!capture.instances||!capture.maxVertices||
+        !streamOutputCaptureLayout(wire,layout))return false;
+    if(capture.instances==1){
+        std::uint32_t streams=0;
+        for(auto stream:layout.slotStreams)if(stream<4)streams|=1u<<stream;
+        if(!(streams&(streams-1))||!(capture.streamMask&(capture.streamMask-1)))return false;
+    }
     Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||
         signatures[1]=="null"||!doc.get(signatures[1],outputs))return false;
@@ -408,17 +413,31 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         init+="  store i32 0, i32* "+name(j)+", align 4\n";
     }
     const auto maximum=std::to_string(capture.maxVertices);
+    const bool instanced=capture.instances>1;
+    const std::string primitiveRange=instanced?"%asb.query.so.primitiveInRange":"%asb.query.so.inRange";
     std::string header="  %asb.query.so.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
         std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
         "  %asb.query.so.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 1\n"+
         "  %asb.query.so.stride = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 2\n"+
         "  %asb.query.so.layout = icmp eq i32 %asb.query.so.stride, "+std::to_string(stride)+"\n"+
         "  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n"+
-        "  %asb.query.so.primitives = udiv i32 %asb.query.so.capacity, "+maximum+"\n"+
+        "  %asb.query.so.primitives = udiv i32 %asb.query.so.capacity, "+
+            std::to_string(std::uint64_t(capture.instances)*capture.maxVertices)+"\n"+
         "  %asb.query.so.indexValid = icmp ult i32 %asb.query.so.primitive, %asb.query.so.primitives\n"+
-        "  %asb.query.so.inRange = and i1 %asb.query.so.indexValid, %asb.query.so.layout\n"+
-        "  %asb.query.so.safePrimitive = select i1 %asb.query.so.inRange, i32 %asb.query.so.primitive, i32 0\n"+
-        "  %asb.query.so.base = mul i32 %asb.query.so.safePrimitive, "+maximum+"\n";
+        "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, %asb.query.so.layout\n"+
+        "  %asb.query.so.safePrimitive = select i1 "+primitiveRange+", i32 %asb.query.so.primitive, i32 0\n";
+    if(instanced){
+        const auto instances=std::to_string(capture.instances);
+        header+="  %asb.query.so.instance = call i32 @dx.op.gsInstanceID.i32(i32 100)\n"
+            "  %asb.query.so.instanceValid = icmp ult i32 %asb.query.so.instance, "+instances+"\n"+
+            "  %asb.query.so.inRange = and i1 %asb.query.so.primitiveInRange, %asb.query.so.instanceValid\n"+
+            "  %asb.query.so.safeInstance = select i1 %asb.query.so.instanceValid, i32 %asb.query.so.instance, i32 0\n"+
+            "  %asb.query.so.firstInvocation = mul i32 %asb.query.so.safePrimitive, "+instances+"\n"+
+            "  %asb.query.so.invocation = add i32 %asb.query.so.firstInvocation, %asb.query.so.safeInstance\n"+
+            "  %asb.query.so.base = mul i32 %asb.query.so.invocation, "+maximum+"\n";
+    }else{
+        header+="  %asb.query.so.base = mul i32 %asb.query.so.safePrimitive, "+maximum+"\n";
+    }
     for(const auto &[line,stream]:capture.emissions){
         const auto stem="%asb.query.so.record."+std::to_string(line);
         auto &op=operations[line];
@@ -1261,7 +1280,10 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
     }
     declare("@dx.op.atomicBinOp.i32","i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)");
     if(streamCapture.rasterMask||streamCapture.payload){
-        if(streamCapture.payload)declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
+        if(streamCapture.payload){
+            declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
+            if(streamCapture.instances>1)declare("@dx.op.gsInstanceID.i32","i32 @dx.op.gsInstanceID.i32(i32)");
+        }
         addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
         declare("@dx.op.bufferLoad.i32","%dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)");
         declare("@dx.op.bufferStore.i32","void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)");

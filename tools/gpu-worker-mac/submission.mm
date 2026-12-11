@@ -5825,9 +5825,13 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
                     streamOutputCaptureLayout(uncompactedPipeline->description.streamOutput,directLayout)){
                     const GraphicsStatisticsDraw input{count,1,0,0,static_cast<std::uint32_t>(render.topology),0};
-                    const auto records=std::uint64_t(graphicsInputPrimitiveCount(input))*uncompactedPipeline->streamCaptureVertices;
-                    if(records&&records<=(UINT32_MAX-QueryCaptureDataOffset)/directLayout.stride&&
-                        QueryCaptureDataOffset+records*directLayout.stride<=queue_.device.maxBufferLength){
+                    const auto primitives=graphicsInputPrimitiveCount(input);
+                    const auto recordsPerPrimitive=std::uint64_t(uncompactedPipeline->geometryInstances)*
+                        uncompactedPipeline->streamCaptureVertices;
+                    const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
+                    if(primitives&&recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
+                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives){
+                        const auto records=primitives*recordsPerPrimitive;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
                         directCapture=true;
