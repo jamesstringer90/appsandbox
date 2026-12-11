@@ -59,7 +59,7 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
             if (!input_integer(json,token,L"x",&a->x,0,1) || !input_integer(json,token,L"y",&a->y,0,1) ||
                 !input_integer(json,token,L"width",&a->width,0,1) || !input_integer(json,token,L"height",&a->height,0,1) ||
                 !input_integer(json,token,L"button",&a->button,0,0) || a->width<2 || a->width>7680 ||
-                a->height<2 || a->height>4320 || a->x<0 || a->x>=a->width || a->y<0 || a->y>=a->height || a->button<0 || a->button>2) return 87;
+                a->height<2 || a->height>4320 || a->x<0 || a->x>=a->width || a->y<0 || a->y>=a->height || a->button<0 || a->button>INPUT_BTN_X2) return 87;
         } else if (!wcscmp(type,L"text") || !wcscmp(type,L"unicode")) {
             a->type=!wcscmp(type,L"unicode")?INPUT_UNICODE:ASB_API_TEXT;
             a->text=calloc(8193,sizeof(wchar_t));if (!a->text) return 8;
@@ -76,7 +76,7 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
                 !input_boolean(json,token,L"down",&a->down,1) || !input_boolean(json,token,L"extended",&a->extended,0)) return 87;
         } else if (!wcscmp(type,L"button")) {
             a->type=INPUT_MOUSE_BUTTON;
-            if (!input_integer(json,token,L"button",&a->button,0,0) || a->button<0 || a->button>2 ||
+            if (!input_integer(json,token,L"button",&a->button,0,0) || a->button<0 || a->button>INPUT_BTN_X2 ||
                 !input_boolean(json,token,L"down",&a->down,1)) return 87;
         } else if (!wcscmp(type,L"scroll")) {
             a->type=INPUT_MOUSE_WHEEL;

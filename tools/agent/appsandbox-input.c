@@ -115,6 +115,11 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version)
         case INPUT_BTN_MIDDLE:
             inp.mi.dwFlags = pkt->param2 ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
             break;
+        case INPUT_BTN_X1:
+        case INPUT_BTN_X2:
+            inp.mi.dwFlags = pkt->param2 ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            inp.mi.mouseData = pkt->param1 == INPUT_BTN_X1 ? XBUTTON1 : XBUTTON2;
+            break;
         default:
             return;
         }

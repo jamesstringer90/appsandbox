@@ -427,8 +427,9 @@ contains `xNormalized`, `yNormalized`, and `range: 65535`.
 Each request contains `actions`, a nonempty array of at most 128 actions.
 Send coordinates in the native screenshot's pixel space, supplying its
 `width` and `height` with each move or click. Buttons are `0` left, `1` right,
-and `2` middle. Keys use PC set-1 scan codes; `down` defaults to true and
-`extended` defaults to false.
+`2` middle, `3` back (X1), and `4` forward (X2); a guest input helper older
+than side-button support ignores `3` and `4`. Keys use PC set-1 scan codes;
+`down` defaults to true and `extended` defaults to false.
 
 | Action | Fields |
 |---|---|
