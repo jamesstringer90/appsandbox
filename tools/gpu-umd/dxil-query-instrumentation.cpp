@@ -6609,6 +6609,165 @@ bool shaderEntryPointName(std::string_view original,std::string &name)
 
 static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage);
 
+namespace {
+bool combineLegacyTailDispatch(ModuleText &doc)
+{
+    constexpr std::string_view definition="define internal void @dx.fb.";
+    constexpr std::string_view suffix="() alwaysinline {";
+    constexpr std::string_view dispatcher="@asb.interface.tail.dispatch";
+    constexpr std::size_t subroutineNestingLimit=32;
+    struct Body {
+        std::size_t begin=0,end=0;
+        std::map<std::string,std::string,std::less<>> locals;
+        std::set<std::string,std::less<>> returnBlocks;
+        std::map<std::size_t,std::size_t> calls;
+        std::set<std::size_t> terminators;
+    };
+    std::vector<Body> bodies;
+    std::map<std::string,std::size_t,std::less<>> names;
+    std::set<std::string,std::less<>> types;
+    const auto identifier=[](std::string_view name){
+        return !name.empty()&&std::all_of(name.begin(),name.end(),rawIdentifierChar);
+    };
+    if(std::any_of(doc.lines.begin(),doc.lines.end(),[&](const auto &line){return rawCode(line).find(dispatcher)!=std::string_view::npos;}))return false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto line=rawCode(doc.lines[i]);
+        const auto type=line.find(" = type ");
+        if(begins(line,"%")&&type!=std::string_view::npos)types.emplace(line.substr(0,type));
+        if(!begins(line,definition))continue;
+        if(line.size()<=definition.size()+suffix.size()||line.substr(line.size()-suffix.size())!=suffix)return false;
+        const auto name=line.substr(sizeof("define internal void ")-1,line.size()-(sizeof("define internal void ")-1)-suffix.size());
+        if(!identifier(name.substr(1))||!names.emplace(std::string(name),bodies.size()).second)return false;
+        Body body;body.begin=i;
+        while(++i<doc.lines.size()&&rawCode(doc.lines[i])!="}"){}
+        if(i==doc.lines.size())return false;
+        body.end=i;bodies.push_back(std::move(body));
+    }
+    if(bodies.size()<2)return false;
+    const auto localPrefix=[](std::size_t index){return "%asb.iface."+std::to_string(index)+".";};
+    const auto nextInstruction=[&](std::size_t line,std::size_t end){
+        while(++line<end&&rawCode(doc.lines[line]).empty()){}
+        return line;
+    };
+    for(std::size_t index=0;index<bodies.size();++index){
+        auto &body=bodies[index];
+        for(std::size_t i=body.begin+1;i<body.end;++i){
+            const auto line=rawCode(doc.lines[i]);
+            if(line.empty())continue;
+            if(line.find(" alloca ")!=std::string_view::npos||line.find("blockaddress(")!=std::string_view::npos||
+                line.find("%\"")!=std::string_view::npos)return false;
+            if(line.find("call ")!=std::string_view::npos&&!begins(line,"call void @dx.fb.")){
+                RawCall call;if(!rawCall(line,call))return false;
+            }
+            std::string name;
+            if(line.back()==':'){
+                name="%"+std::string(line.substr(0,line.size()-1));
+                const auto next=nextInstruction(i,body.end);
+                if(next<body.end&&rawCode(doc.lines[next])=="ret void")body.returnBlocks.insert(name);
+            }else if(begins(line,"%")){
+                const auto eq=line.find(" = ");
+                if(eq==std::string_view::npos)return false;
+                name=std::string(line.substr(0,eq));
+            }
+            if(!name.empty()&&(!identifier(std::string_view(name).substr(1))||types.count(name)||
+                !body.locals.emplace(name,localPrefix(index)+name.substr(1)).second))return false;
+        }
+        if(!body.locals.count("%entry"))return false;
+    }
+    std::vector<std::size_t> incoming(bodies.size());
+    std::map<std::size_t,std::size_t> entries;
+    std::size_t bodyIndex=0;bool sourceSubroutine=false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        while(bodyIndex<bodies.size()&&i>bodies[bodyIndex].end)++bodyIndex;
+        const bool inside=bodyIndex<bodies.size()&&i>=bodies[bodyIndex].begin&&i<=bodies[bodyIndex].end;
+        const auto line=rawCode(doc.lines[i]);
+        if(begins(line,"define "))sourceSubroutine=line.find("@dx.label.")!=std::string_view::npos;
+        if(inside&&(i==bodies[bodyIndex].begin||i==bodies[bodyIndex].end))continue;
+        if(line.find("@dx.fb.")==std::string_view::npos)continue;
+        if(!begins(line,"call void @dx.fb.")||line.size()<2||line.substr(line.size()-2)!="()")return false;
+        const auto found=names.find(line.substr(sizeof("call void ")-1,line.size()-(sizeof("call void ")-1)-2));
+        if(found==names.end())return false;
+        if(!inside){if(sourceSubroutine)return false;entries.emplace(i,found->second);continue;}
+        auto &body=bodies[bodyIndex];
+        const auto next=nextInstruction(i,body.end);
+        if(next==body.end)return false;
+        const auto after=rawCode(doc.lines[next]);
+        if(after!="ret void"&&(!begins(after,"br label ")||!body.returnBlocks.count(after.substr(sizeof("br label ")-1))))return false;
+        const auto end=nextInstruction(next,body.end);
+        if(end<body.end&&rawCode(doc.lines[end]).back()!=':')return false;
+        body.calls.emplace(i,found->second);body.terminators.insert(next);++incoming[found->second];
+    }
+    if(entries.empty())return false;
+    const bool shared=std::any_of(incoming.begin(),incoming.end(),[](auto count){return count>1;});
+    std::vector<std::size_t> ready;
+    for(std::size_t i=0;i<incoming.size();++i)if(!incoming[i])ready.push_back(i);
+    for(std::size_t i=0;i<ready.size();++i)
+        for(const auto &[line,target]:bodies[ready[i]].calls)if(!--incoming[target])ready.push_back(target);
+    if(ready.size()!=bodies.size())return false;
+    std::vector<std::size_t> minimum(bodies.size(),SIZE_MAX),maximum(bodies.size());
+    for(const auto &[line,target]:entries)minimum[target]=maximum[target]=1;
+    for(const auto index:ready){
+        if(!maximum[index])continue;
+        for(const auto &[line,target]:bodies[index].calls){
+            minimum[target]=std::min(minimum[target],minimum[index]+1);
+            maximum[target]=std::max(maximum[target],maximum[index]+1);
+        }
+    }
+    const bool deep=*std::max_element(maximum.begin(),maximum.end())>subroutineNestingLimit;
+    if(!shared&&!deep)return false;
+    bool variableDepth=false;
+    if(deep)for(std::size_t i=0;i<maximum.size();++i)
+        if(maximum[i]&&minimum[i]!=maximum[i]){variableDepth=true;break;}
+    std::string combined="define internal void "+std::string(dispatcher)+"(i32 %asb.iface.selector) alwaysinline {\nentry:\n";
+    if(variableDepth)combined+="  %asb.iface.depth = alloca i32\n  store i32 1, i32* %asb.iface.depth\n";
+    combined+="  switch i32 %asb.iface.selector, label %asb.iface.default [\n";
+    for(std::size_t i=0;i<bodies.size();++i)
+        combined+="    i32 "+std::to_string(i)+", label "+localPrefix(i)+"entry\n";
+    combined+="  ]\nasb.iface.default:\n  ret void\n";
+    for(std::size_t index=0;index<bodies.size();++index){
+        const auto &body=bodies[index];
+        for(std::size_t i=body.begin+1;i<body.end;++i){
+            const auto line=rawCode(doc.lines[i]);
+            if(line.empty()||body.terminators.count(i))continue;
+            if(const auto call=body.calls.find(i);call!=body.calls.end()){
+                if(variableDepth){
+                    const auto depth="%asb.iface.current."+std::to_string(i),allowed="%asb.iface.allowed."+std::to_string(i),
+                        next="%asb.iface.next."+std::to_string(i);
+                    combined+="  "+depth+" = load i32, i32* %asb.iface.depth\n";
+                    combined+="  "+allowed+" = icmp ult i32 "+depth+", "+std::to_string(subroutineNestingLimit)+"\n";
+                    combined+="  "+next+" = add i32 "+depth+", 1\n  store i32 "+next+", i32* %asb.iface.depth\n";
+                    combined+="  br i1 "+allowed+", label "+localPrefix(call->second)+"entry, label %asb.iface.default\n";
+                }else if(maximum[index]>=subroutineNestingLimit)combined+="  ret void\n";
+                else combined+="  br label "+localPrefix(call->second)+"entry\n";
+                continue;
+            }
+            if(line.back()==':'){
+                const auto label=body.locals.find("%"+std::string(line.substr(0,line.size()-1)));
+                if(label==body.locals.end())return false;
+                combined+=label->second.substr(1)+":\n";continue;
+            }
+            combined+="  ";
+            for(std::size_t offset=0;offset<line.size();){
+                if(line[offset]=='%'){
+                    auto end=offset+1;while(end<line.size()&&rawIdentifierChar(line[end]))++end;
+                    const auto token=line.substr(offset,end-offset);const auto found=body.locals.find(token);
+                    if(found!=body.locals.end())combined+=found->second;else combined.append(token);
+                    offset=end;
+                }else combined+=line[offset++];
+            }
+            combined+="\n";
+        }
+    }
+    combined+="}";
+    for(const auto &[line,target]:entries)
+        doc.lines[line]="  call void "+std::string(dispatcher)+"(i32 "+std::to_string(target)+")";
+    for(const auto &body:bodies)
+        for(std::size_t i=body.begin;i<=body.end;++i)doc.lines[i].clear();
+    doc.lines[bodies.front().begin]=std::move(combined);
+    return true;
+}
+}
+
 bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t &interfaceLayout)
 {
     variant.clear();interfaceLayout=0;ModuleText doc(original);Fields entries,entry,signatures,elements;
@@ -6760,6 +6919,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             version.size()!=2||!value32(version[0],major)||!value32(version[1],minor))return false;
         if(major==1&&minor<2)doc.set("!dx.valver",{doc.add({"i32 1","i32 2"})});
     }
+    if(interfaceLayout)combineLegacyTailDispatch(doc);
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;
 }
