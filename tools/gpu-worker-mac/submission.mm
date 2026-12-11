@@ -5799,11 +5799,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(count!=drawPipeline->tessellation.hsInputControlPointCount)
                         if(auto alternate=drawPipeline->topologyVariant(count))drawPipeline=std::move(alternate);
                 }
-                const bool listNoCut=logicalCut&&(indexed||assemblePrimitives)&&
+                const bool disableGeometryCut=logicalCut&&
                     (drawPipeline->vertexPassthrough||drawPipeline->mode==GraphicsMode::Geometry)&&
-                    (assemblePrimitives||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
+                    (!indexed||assemblePrimitives||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
                      render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                const auto compilerCut=listNoCut?0u:logicalCut;
+                const auto compilerCut=disableGeometryCut?0u:logicalCut;
                 if(compilerCut!=drawPipeline->description.stripCut){
                     drawPipeline=drawPipeline->companion(compilerCut==0?GraphicsCompanion::CutDisabled:
                         compilerCut==1?GraphicsCompanion::Cut16:GraphicsCompanion::Cut32);
