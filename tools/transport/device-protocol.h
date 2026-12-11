@@ -402,6 +402,7 @@ struct StreamOutputWire {
 };
 struct StreamOutputCaptureLayout {
     std::uint32_t payloadBytes[4]{},payloadOffsets[4]{},slotStreams[4]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+    std::uint32_t skippedWords[4][4]{};
     std::uint32_t stride=0;
 };
 constexpr std::array<std::uint8_t,7> geometryPatchInputPrimitives{0,1,2,3,6,0,7};
@@ -413,9 +414,14 @@ inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputC
     for(std::uint32_t i=0;i<wire.count;++i){
         const auto &entry=wire.entries[i];
         if(entry.stream>=4||entry.slot>=wire.strideCount||!entry.mask||entry.mask>15||
+            (entry.reg==UINT32_MAX&&(entry.mask&(entry.mask+1)))||
             (layout.slotStreams[entry.slot]!=UINT32_MAX&&layout.slotStreams[entry.slot]!=entry.stream))return false;
         layout.slotStreams[entry.slot]=entry.stream;
-        for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c))layout.payloadBytes[entry.slot]+=4;
+        for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c)){
+            const auto word=layout.payloadBytes[entry.slot]/4;
+            if(entry.reg==UINT32_MAX)layout.skippedWords[entry.slot][word/32]|=1u<<(word%32);
+            layout.payloadBytes[entry.slot]+=4;
+        }
     }
     layout.stride=4;
     for(unsigned slot=0;slot<4;++slot){

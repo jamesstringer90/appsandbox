@@ -294,6 +294,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(broadcast&&(!singleSampleBroadcastRaster(d)||!device.native().areProgrammableSamplePositionsSupported||
         d.sampleCount>projectedRasterSamples||d.depth.stencilEnable||d.depth.depthBounds))return nullptr;
     auto result = std::make_shared<NativeGraphicsPipeline>();
+    result->requiresStreamOutputCapture=!captureStreamOutput&&std::any_of(d.streamOutput.entries,
+        d.streamOutput.entries+d.streamOutput.count,[](const auto &entry){return entry.reg==UINT32_MAX;});
     result->vertexUsesUav=stages.vertex&&shaderUsesUav(stages.vertex->bytecode);
     for(const auto &shader:{stages.vertex,stages.fragment,stages.geometry,stages.hull,stages.domain,stages.mesh,stages.amplification}){
         if(!shader)continue;
@@ -345,7 +347,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         if (!source) return nullptr;
         settings.stage = stage;
         settings.streamOutput = streamOutput && stage==(geometry?IRShaderStageGeometry:IRShaderStageVertex) ?
-            (captureStreamOutput?&noNativeStreamOutput:&d.streamOutput) : nullptr;
+            (captureStreamOutput||result->requiresStreamOutputCapture?&noNativeStreamOutput:&d.streamOutput) : nullptr;
         return compileShader(device, source->bytecode.data(),
             static_cast<std::uint32_t>(source->bytecode.size()),settings,error);
     };
@@ -982,6 +984,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
         (stages.statisticsGeometry->queryFlags&QueryVariantGeometryPositionMask)&&pipeline->mode==GraphicsMode::Tessellation;
     if(nativeRoot!=root)pipeline->applicationRoot=root;
     if(captureSources.maxVertices)createStreamOutputCapture(device,d,stages,*root,captureSources,*pipeline);
+    if(pipeline->requiresStreamOutputCapture&&!pipeline->streamOutputCapture)return nullptr;
     if(d.hull&&pipeline->mode==GraphicsMode::Tessellation){
         const auto *owner=&device;
         pipeline->patchVariantFactory=[owner,d,stages,root](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){

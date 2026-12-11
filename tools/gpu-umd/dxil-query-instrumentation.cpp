@@ -392,18 +392,19 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         const auto &d=wire.entries[i];
         if(!(capture.streamMask&(1u<<d.stream)))return false;
         for(unsigned c=0;c<4;++c)if(d.mask&(1u<<c)){
+            const auto offset=sizes[d.slot];
+            sizes[d.slot]+=4;
+            if(d.reg==UINT32_MAX)continue;
             const Element *found=nullptr;
             for(const auto &e:elements)if(e.stream==d.stream&&d.reg>=e.start&&
                 d.reg-e.start<e.rows&&c>=e.column&&c-e.column<e.columns){
                 if(found)return false;found=&e;
             }
-            if(!found||sizes[d.slot]>UINT32_MAX-4)return false;
-            components.push_back({found->id,d.reg-found->start,c-found->column,d.stream,d.slot,sizes[d.slot]});
-            sizes[d.slot]+=4;
+            if(!found)return false;
+            components.push_back({found->id,d.reg-found->start,c-found->column,d.stream,d.slot,offset});
         }
     }
     const auto stride=layout.stride;
-    if(components.empty())return false;
     auto name=[](std::size_t i){return "%asb.query.so.payload."+std::to_string(i);};
     std::map<std::size_t,std::string> operations;
     for(std::size_t i=insertion;i<declaration;++i){

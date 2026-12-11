@@ -102,6 +102,7 @@ struct SOCompaction {
     uint rawPrimitives,primitiveVertices,markerSlot,markerOffset;
     uint declaredMask,boundMask,groupCount,directCapture;
     uint sourceOffsets[4],markerValue;
+    uint skippedWords[4][4];
 };
 kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
     device uint* ranks [[buffer(1)]],device uint* counts [[buffer(2)]],
@@ -176,7 +177,10 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
             const ulong to=ulong(snapshot[s])+(ulong(target)*a.primitiveVertices+v)*a.destinationStride[s];
             device const uint* source=(device const uint*)(a.source.buffers[s]+from);
             device uint* dest=(device uint*)(a.destination.buffers[s]+to);
-            for(uint k=0;k<a.payloadBytes[s]/4;++k)dest[k]=source[k];
+            for(uint k=0;k<a.payloadBytes[s]/4;++k){
+                if(a.directCapture&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
+                dest[k]=source[k];
+            }
         }
     }
 }
@@ -584,7 +588,7 @@ id<MTLComputePipelineState> newStreamOutputCompactionPipeline(id<MTLDevice> devi
 bool compactStreamOutput(id<MTLCommandBuffer> submission,id<MTLComputePipelineState> scan,id<MTLComputePipelineState> scatter,
     StreamOutputCompaction args,id<MTLBuffer> snapshot,const std::vector<id<MTLResource>> &resources,id<MTLFence> fence)
 {
-    static_assert(sizeof(StreamOutputCompaction)==264);
+    static_assert(sizeof(StreamOutputCompaction)==328);
     if(!scan||!scatter||!snapshot||snapshot.length<16||!args.rawPrimitives||!args.primitiveVertices||args.markerSlot>=4)return false;
     auto device=submission.commandQueue.device;
     const auto available=std::min<NSUInteger>({256,scan.maxTotalThreadsPerThreadgroup,scatter.maxTotalThreadsPerThreadgroup});

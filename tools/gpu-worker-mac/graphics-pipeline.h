@@ -24,6 +24,7 @@ struct NativeGraphicsPipeline {
     std::shared_ptr<NativeGraphicsPipeline> guardBand;
     std::shared_ptr<NativeGraphicsPipeline> compactStreamOutput,conservativeReplay;
     std::shared_ptr<NativeGraphicsPipeline> streamOutputCapture,streamOutputCaptureStatistics;
+    bool requiresStreamOutputCapture=false;
     std::uint32_t streamCaptureVertices=0;
     std::array<std::uint32_t,4> compactPayloadBytes{};
     std::uint32_t compactMarkerSlot=UINT32_MAX,compactMarkerOffset=0;

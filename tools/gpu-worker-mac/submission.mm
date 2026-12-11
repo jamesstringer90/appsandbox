@@ -5849,19 +5849,19 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::uint64_t directBytes=0;
                 bool directCapture=false;
                 const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
+                const auto capturePrimitives=uncompactedPipeline->streamCaptureVertices?
+                    graphicsInputPrimitiveCount({count,1,0,0,static_cast<std::uint32_t>(render.topology),0}):0u;
                 if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||rasterizedStream)&&count&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
                     streamOutputCaptureLayout(uncompactedPipeline->description.streamOutput,directLayout)){
-                    const GraphicsStatisticsDraw input{count,1,0,0,static_cast<std::uint32_t>(render.topology),0};
-                    const auto primitives=graphicsInputPrimitiveCount(input);
                     const auto recordsPerPrimitive=std::uint64_t(uncompactedPipeline->geometryInstances)*
                         uncompactedPipeline->streamCaptureVertices;
                     const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
-                    if(primitives&&recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
-                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives/instances){
-                        const auto records=primitives*recordsPerPrimitive*instances;
+                    if(capturePrimitives&&recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
+                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/capturePrimitives/instances){
+                        const auto records=capturePrimitives*recordsPerPrimitive*instances;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
                         directCapture=true;
@@ -5869,6 +5869,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             uncompactedPipeline->streamOutputCaptureStatistics;
                     }
                 }
+                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture&&(indirectCommand||(instances&&capturePrimitives)))
+                    return {SubmissionStatus::UnsupportedCommand,0};
                 const bool rasterizedCapture=directCapture&&rasterizedStream;
                 if(rasterizedCapture&&(!streamCaptureScratch.buffer||streamCaptureScratch.buffer.length<directBytes)){
                     [streamCaptureScratch.buffer release];
@@ -7100,6 +7102,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     resources.push_back(captureBuffer);
                     for(unsigned stream=0;stream<4;++stream){
                         StreamOutputCompaction plan{};
+                        std::memcpy(plan.skippedWords,directLayout.skippedWords,sizeof(plan.skippedWords));
                         plan.destination=streamState.arguments;plan.boundMask=streamState.boundMask;
                         plan.rawPrimitives=directRecords;plan.primitiveVertices=streamPrimitiveVertices;plan.markerValue=stream+1;plan.directCapture=1;
                         plan.markerSlot=UINT32_MAX;
