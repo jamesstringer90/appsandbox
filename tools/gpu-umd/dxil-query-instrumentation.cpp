@@ -252,12 +252,7 @@ struct GeometryStreamCapture {
     std::string rasterAllocations,rasterHeader;
 };
 
-// DXIL GS state and stream instructions use Microsoft's actual metadata
-// layout (DxilMetadataHelper::kDxilGSStateTag / fields and opcodes 97-99).
-// Count complete primitives as they are emitted, including those that
-// cannot fit in the bound native stream-output storage.
-bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+bool geometryStreamState(const ModuleText &doc,const Fields &entry,GeometryStreamCapture &capture)
 {
     Fields properties,state;
     if(entry[4]=="null"||!doc.get(entry[4],properties)||properties.size()%2)return false;
@@ -279,6 +274,17 @@ bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
     case 5:capture.verticesPerPrimitive=3;break;
     default:return false;
     }
+    return true;
+}
+
+// DXIL GS state and stream instructions use Microsoft's actual metadata
+// layout (DxilMetadataHelper::kDxilGSStateTag / fields and opcodes 97-99).
+// Count complete primitives as they are emitted, including those that
+// cannot fit in the bound native stream-output storage.
+bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
+    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+{
+    if(!geometryStreamState(doc,entry,capture))return false;
     bool inEntry=true;
     for(std::size_t i=insertion;i<declaration;++i){
         const auto line=trim(doc.lines[i]);
@@ -8114,6 +8120,96 @@ bool projectStreamOutputInstanceModule(std::string_view original,std::string &va
         variant+=line+"\n";
     }
     return typesWritten&&declarationsWritten;
+}
+
+bool limitGeometryEmissionsModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);
+    Fields entries,entry;
+    GeometryStreamCapture capture;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
+        entry.size()!=5||!begins(entry[0],"void ()* @")||!geometryStreamState(doc,entry,capture)||!capture.maxVertices)return false;
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    auto begin=doc.lines.size(),end=begin;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto text=rawCode(doc.lines[i]);
+        if(begins(text,"define ")&&text.find(symbol)!=std::string_view::npos)begin=i+1;
+        if(i>=begin&&text=="}"){end=i;break;}
+    }
+    if(begin>=end)return false;
+
+    std::map<std::size_t,std::string> emissions;
+    std::set<std::string,std::less<>> visitedBlocks;
+    std::string block="%0";
+    bool backwardBranch=false;
+    for(std::size_t i=begin;i<end;++i){
+        const auto code=rawCode(doc.lines[i]);
+        if(!code.empty()&&code.back()==':'){
+            block="%"+std::string(code.substr(0,code.size()-1));
+            visitedBlocks.insert(block);
+        }
+        rawReferences(code,[&](std::string_view ref){
+            const auto before=trim(code.substr(0,ref.data()-code.data()));
+            if(before.size()>=5&&before.substr(before.size()-5)=="label"&&visitedBlocks.find(ref)!=visitedBlocks.end())
+                backwardBranch=true;
+        });
+        RawCall call;
+        if(rawCall(code,call)&&(call.name=="@dx.op.emitStream"||call.name=="@dx.op.emitThenCutStream"))
+            emissions.emplace(i,block);
+    }
+    if(emissions.empty()||(!backwardBranch&&emissions.size()<capture.maxVertices))return false;
+    while(begin<end){
+        const auto code=rawCode(doc.lines[begin]);
+        if(!code.empty()&&code.back()!=':'&&code.find(" = alloca ")==std::string_view::npos)break;
+        ++begin;
+    }
+    if(begin>=end)return false;
+    if(!backwardBranch&&emissions.size()==capture.maxVertices){
+        auto after=emissions.rbegin()->first+1;
+        while(after<end&&rawCode(doc.lines[after]).empty())++after;
+        if(after+1==end&&rawCode(doc.lines[after])=="ret void")return false;
+    }
+
+    std::string prefix="asb.gs.limit.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    const auto counter="%"+prefix+"vertices";
+    const auto finish=prefix+"end";
+    std::map<std::string,std::string,std::less<>> outgoing;
+    for(const auto &[site,source]:emissions)
+        outgoing[source]="%"+prefix+"resume."+std::to_string(site);
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        if(i==begin)variant+="  "+counter+" = alloca i32, align 4\n  store i32 0, i32* "+counter+", align 4\n";
+        if(i==end)variant+=finish+":\n  ret void\n";
+        if(i>=begin&&i<end&&rawCode(doc.lines[i]).find(" = phi ")!=std::string_view::npos){
+            const auto line=std::string_view(doc.lines[i]);
+            std::size_t consumed=0;
+            rawReferences(line,[&](std::string_view ref){
+                const auto start=static_cast<std::size_t>(ref.data()-line.data());
+                const auto stop=start+ref.size();
+                const auto target=outgoing.find(ref);
+                const auto before=trim(line.substr(0,start));
+                if(target==outgoing.end()||before.empty()||before.back()!=','||
+                    !begins(trim(line.substr(stop)),"]"))return;
+                variant+=line.substr(consumed,start-consumed);
+                variant+=target->second;
+                consumed=stop;
+            });
+            variant+=line.substr(consumed);
+            variant+='\n';
+        }else variant+=doc.lines[i]+"\n";
+        if(emissions.find(i)==emissions.end())continue;
+        const auto id=std::to_string(i);
+        const auto stem="%"+prefix+id;
+        const auto resume=prefix+"resume."+id;
+        variant+="  "+stem+".old = load i32, i32* "+counter+", align 4\n  "+stem+".next = add i32 "+stem+
+            ".old, 1\n  store i32 "+stem+".next, i32* "+counter+", align 4\n  "+stem+".done = icmp eq i32 "+
+            stem+".next, "+std::to_string(capture.maxVertices)+"\n  br i1 "+stem+".done, label %"+finish+
+            ", label %"+resume+"\n"+resume+":\n";
+    }
+    return true;
 }
 
 bool markStreamOutputModule(std::string_view original,std::string &variant,std::uint32_t &marker)

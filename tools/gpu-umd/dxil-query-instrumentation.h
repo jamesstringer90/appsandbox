@@ -14,6 +14,7 @@ namespace asb::ddi {
 // elements; the original shader and Apple converter stay untouched.
 bool projectFixedDepthBiasModule(std::string_view original,std::string &variant);
 bool projectStreamOutputInstanceModule(std::string_view original,std::string &variant);
+bool limitGeometryEmissionsModule(std::string_view original,std::string &variant);
 bool markStreamOutputModule(std::string_view original,std::string &variant,std::uint32_t &marker);
 bool legalizeRawGatherModule(std::string_view original,std::string &variant);
 bool scalarizeRawBufferModule(std::string_view original,std::string &variant);
