@@ -1365,7 +1365,8 @@ bool primitiveAssemblyRequired(const NativeGraphicsPipeline &pipeline,D3D_PRIMIT
 {
     if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN||
         (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry))return true;
-    if(indexed&&logicalCut&&listPrimitiveWidth(pipeline,topology))return true;
+    if(indexed&&logicalCut&&(listPrimitiveWidth(pipeline,topology)||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry)))return true;
     if(!indexed||(topology!=D3D_PRIMITIVE_TOPOLOGY_LINESTRIP&&topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))return false;
     return (pipeline.mode==GraphicsMode::Vertex&&(dynamicIndex||logicalCut!=nativeCut))||
         (pipeline.mode==GraphicsMode::Geometry&&logicalCut)||
@@ -6253,6 +6254,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!meshCommand){
                     if(assemblePrimitives&&!assembledListWidth){
                         if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP)nativePrimitive=MTLPrimitiveTypeLine;
+                        else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ)
+                            nativePrimitive=IRRuntimePrimitiveTypeLineWithAdj;
                         else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
                             nativePrimitive=IRRuntimePrimitiveTypeTriangleWithAdj;
                     }else encodePrimitiveTopology(nativePrimitive,render.topology);
@@ -6420,6 +6423,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto mode=assembledListWidth?PrimitiveAssemblyMode::List:
                         fan?PrimitiveAssemblyMode::Fan:PrimitiveAssemblyMode::Strip;
                     const auto vertices=assembledListWidth?assembledListWidth:render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ?6u:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?4u:
                         render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
                     closeDirectRender();
                     if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,indexed?logicalCut:0,
@@ -6600,8 +6604,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         assembly.stripCut=logicalCut;
                         assembly.indexed=indexed||assemblePrimitives;assembly.indirect=useIndirect||assemblePrimitives;
                         if(assemblePrimitives){
-                            if(!assembledListWidth)assembly.topology=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?
-                                D3D_PRIMITIVE_TOPOLOGY_LINELIST:D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                            if(!assembledListWidth)assembly.topology=
+                                render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+                                render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+                                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
                             assembly.stripCut=0;
                             assembly.indexElementBytes=4;assembly.indexLength=drawAssembly.indices.length;
                         }else if(indexed&&indexResource&&indexResource->native){

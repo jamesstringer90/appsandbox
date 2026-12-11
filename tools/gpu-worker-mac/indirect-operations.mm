@@ -529,7 +529,7 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
     const bool adjacency=vertices==6&&!list;
     const bool segmentPrefix=adjacency||(list&&vertices>1);
     const bool validVertices=list?(vertices>=1&&vertices<=4)||vertices==6:
-        fan?vertices==3:vertices==2||vertices==3||adjacency;
+        fan?vertices==3:(vertices>=2&&vertices<=4)||adjacency;
     if(!count||!instances||!validVertices||(list&&!cut)||
         (elementBytes!=2&&elementBytes!=4&&((!fan&&!adjacency)||elementBytes!=0||cut))||cut>2||
         (length&&(!source||offset>source.length||length>source.length-offset)))return false;

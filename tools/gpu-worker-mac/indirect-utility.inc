@@ -276,7 +276,7 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
     const uint2 prefix=assembly_combine(local,group?prefixes[group-1]:uint2(0));
     if(candidate.x){
         const ulong dst=ulong(prefix.x-1)*a.vertices;
-        if(a.mode==AssemblyList){
+        if(a.mode==AssemblyList||a.vertices==4){
             const uint start=pos-(a.vertices-1);
             for(uint i=0;i<a.vertices;++i)indices[dst+i]=assembly_index(source,a,start+i);
         }else if(a.vertices==6){
