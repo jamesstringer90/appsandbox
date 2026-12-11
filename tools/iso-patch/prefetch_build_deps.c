@@ -220,9 +220,9 @@ static int parse_url(const wchar_t *url,
     return 0;
 }
 
-/* HTTP GET <url> -> file. Returns 0 on success. Uses a persistent
- * connection per-call (simple; for one-shot fetches this is fine). */
-static int http_download(const wchar_t *url, const wchar_t *out_path)
+/* HTTP GET <url> -> file, single attempt. Returns 0 on success,
+ * -2 for an HTTP 4xx (not worth retrying), -1 for anything else. */
+static int http_download_once(const wchar_t *url, const wchar_t *out_path)
 {
     wchar_t host[256], path[2048];
     INTERNET_PORT port = 443;
@@ -264,6 +264,7 @@ static int http_download(const wchar_t *url, const wchar_t *out_path)
                         WINHTTP_NO_HEADER_INDEX);
     if (status != 200) {
         log_err(L"prefetch: HTTP %lu for %s", status, url);
+        if (status >= 400 && status < 500) rc = -2;
         goto cleanup_req;
     }
 
@@ -304,6 +305,30 @@ cleanup_req:  WinHttpCloseHandle(hReq);
 cleanup_conn: WinHttpCloseHandle(hConn);
 cleanup_sess: WinHttpCloseHandle(hSession);
     return rc;
+}
+
+/* HTTP GET <url> -> file with retries. Mirrors (notably
+ * snapshot.ubuntu.com) return occasional HTTP 5xx and connection
+ * resets; a single transient failure used to abort the whole VM build.
+ * Retries network errors and 5xx with backoff (2s, 4s, 8s, 16s);
+ * gives up immediately on 4xx. Returns 0 on success. */
+#define HTTP_MAX_ATTEMPTS 5
+static int http_download(const wchar_t *url, const wchar_t *out_path)
+{
+    DWORD delay_ms = 2000;
+    int rc = -1;
+    for (int attempt = 1; attempt <= HTTP_MAX_ATTEMPTS; attempt++) {
+        rc = http_download_once(url, out_path);
+        if (rc == 0 || rc == -2) break;
+        if (attempt < HTTP_MAX_ATTEMPTS) {
+            log_msg(L"prefetch: retrying in %lus (attempt %d/%d): %s",
+                    delay_ms / 1000, attempt + 1, HTTP_MAX_ATTEMPTS, url);
+            Sleep(delay_ms);
+            delay_ms *= 2;
+        }
+    }
+    if (rc != 0) DeleteFileW(out_path);   /* don't leave a partial file */
+    return rc == 0 ? 0 : -1;
 }
 
 /* ====================================================================
