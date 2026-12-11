@@ -717,6 +717,16 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
                 variantFlags|=NativeMeshOutputRows;instrumented=std::move(meshRows);
             }
         }
+        if(stage==ShaderStage::Fragment){
+            std::string earlyDepth;
+            bool required=false;
+            const auto pruned=pruneEarlyDepthOutputModule(variantFlags?std::string_view(instrumented):disassembly,earlyDepth,required);
+            if(required){
+                flags|=NativeEarlyDepthOutputs;
+                if(!pruned)return false;
+                variantFlags|=NativeEarlyDepthOutputs;instrumented=std::move(earlyDepth);
+            }
+        }
         std::string rov;
         if(stage==ShaderStage::Fragment&&legalizeLegacyRovLoopModule(variantFlags?std::string_view(instrumented):disassembly,rov)){
             variantFlags|=NativeRovLoop;instrumented=std::move(rov);

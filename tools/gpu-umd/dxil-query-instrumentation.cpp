@@ -660,15 +660,29 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
 }
 
 static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
-    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects)
+    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr)
 {
     removedAspects=0;
+    if(earlyDepthRequired)*earlyDepthRequired=false;
     ModuleText doc(original);Fields modelName,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
        !doc.get(modelName[0],model)||model.size()!=3||model[0]!="!\"ps\""||
        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
        signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
+    if(earlyDepthRequired){
+        Fields properties;
+        if(entry[4]=="null"||!doc.get(entry[4],properties)||properties.size()%2)return false;
+        bool early=false;
+        for(std::size_t i=0;i<properties.size();i+=2){
+            std::uint32_t tag=0;if(!value32(properties[i],tag))return false;
+            if(tag==0){
+                std::uint64_t flags=0;if(!value64(properties[i+1],flags))return false;
+                early=(flags&8u)!=0;break;
+            }
+        }
+        if(!early)return false;
+    }
     struct Mapping{std::uint32_t id;bool removed;};
     std::map<std::uint32_t,Mapping> outputIds;Fields retained;
     std::uint32_t oldScalars=0,newScalars=0;std::array<std::uint32_t,8> active{};
@@ -705,7 +719,7 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
             }
         }
         if(!outputIds.emplace(id,Mapping{static_cast<std::uint32_t>(retained.size()),drop}).second)return false;
-        if(drop){removed=true;continue;}
+        if(drop){removed=true;if(earlyDepthRequired)*earlyDepthRequired=true;continue;}
         element[0]="i32 "+std::to_string(retained.size());doc.set(ref,element);retained.push_back(ref);
     }
     if(!removed||(dualSource&&retained.empty()))return false;
@@ -790,6 +804,12 @@ bool pruneDualSourceModule(std::string_view original,std::string &variant)
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed)
 {
     return omitted&&!(omitted&~FragmentOmitMask)&&pruneFragmentOutputModule(original,false,omitted,variant,removed);
+}
+
+bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required)
+{
+    std::uint32_t removed=0;
+    return pruneFragmentOutputModule(original,false,FragmentOmitMask,variant,removed,&required);
 }
 
 bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t signedness,std::string &variant)
