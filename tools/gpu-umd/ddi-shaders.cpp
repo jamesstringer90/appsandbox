@@ -420,6 +420,22 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             variants.ids[i]=id;variants.code[i]=std::move(projected);wire.fragment=id;
         }
     }
+    if(transport.framebufferLogicSupported()&&wire.fragment&&stages[static_cast<unsigned>(ShaderStage::Fragment)].bytecode){
+        const auto i=static_cast<unsigned>(ShaderStage::Fragment);
+        const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];
+        std::vector<std::uint8_t> projected;
+        auto status=shaderFramebufferLogicVariant(source,wire,projected);
+        if(FAILED(status))return status;
+        if(status==S_OK){
+            ObjectId id=0;
+            status=transport.createShader(ShaderStage::Fragment,projected.data(),static_cast<UINT>(projected.size()),id);
+            if(FAILED(status))return status;
+            if(variants.ids[i])transport.release(variants.ids[i]);
+            variants.ids[i]=id;variants.code[i]=std::move(projected);wire.fragment=id;
+            if(wire.blend.targets[0].logicOp>=D3D12_LOGIC_OP_NOOP)wire.pipelineFlags|=NativeFramebufferLogic;
+            for(auto &target:wire.blend.targets)target.logicEnabled=0;
+        }
+    }
     const auto code=[&](ShaderStage stage)->const std::vector<std::uint8_t> *{
         const auto i=static_cast<unsigned>(stage);
         return !stages[i].bytecode?nullptr:variants.code[i].empty()?stages[i].bytecode:&variants.code[i];

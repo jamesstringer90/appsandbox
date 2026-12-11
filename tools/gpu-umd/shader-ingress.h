@@ -61,6 +61,7 @@ HRESULT shaderViewInstanceVariant(const void *dxil,UINT bytes,ShaderStage stage,
 bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);
+HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &);
 bool shaderWritesCoverage(const std::vector<std::uint8_t> &dxil);
 bool shaderWritesClipDistance(const std::vector<std::uint8_t> &dxil);
 bool shaderWritesViewportIndex(const std::vector<std::uint8_t> &dxil);

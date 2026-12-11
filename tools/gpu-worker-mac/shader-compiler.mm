@@ -596,6 +596,8 @@ std::vector<std::byte> shaderStageKey(const ShaderBytecodeIdentity &identity,con
         scalar(std::uint8_t(settings.graphics&&(settings.graphics->pipelineFlags&NativeRasterSampleFrequency)));
     }
     scalar(std::uint8_t(settings.forcePassthrough&&settings.stage==IRShaderStageVertex));
+    if(settings.stage==IRShaderStageFragment&&settings.graphics&&(settings.graphics->pipelineFlags&NativeFramebufferLogic))
+        scalar(framebufferFetchSpace);
     return key;
 }
 
@@ -1607,6 +1609,8 @@ std::shared_ptr<const NativeShader> compileShader(const MetalDevice &device,
             IRCompilerSetInputTopology(compiler.get(),IRInputTopologyPoint);
         if (settings.stage == IRShaderStageFragment) {
             applyFragmentPolicy(compiler.get(),fragment);
+            if(settings.graphics->pipelineFlags&NativeFramebufferLogic)
+                IRCompilerSetFramebufferFetchResourceSpace(compiler.get(),framebufferFetchSpace);
         }
     }
 

@@ -540,7 +540,7 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
-enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage };
+enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
     std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
@@ -748,6 +748,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     case ModuleVariant::RasterSamples:changed=specializeRasterSampleCountModule(disassembly,samples,instrumented);break;
     case ModuleVariant::AttachmentOutputs:changed=pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
     case ModuleVariant::IntegerAttachment:changed=projectIntegerAttachmentModule(disassembly,samples,instrumented);break;
+    case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::ComputeLod:changed=samplers&&legalizeComputeLodModule(disassembly,*samplers,instrumented);break;
     case ModuleVariant::MipMetadata:{
         std::string gathers,offsets;
@@ -817,7 +818,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool comparisonVariant=mode==ModuleVariant::MipMetadata&&comparisonMipVariant;
     const bool integerRegisterVariant=mode==ModuleVariant::IntegerAttachment&&
         instrumented.find("%asb.integer.output.")!=std::string::npos;
-    const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||
+    const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||
         (mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
@@ -865,7 +866,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     IDxcBlob *containerRaw=nullptr;status=result->GetResult(&containerRaw);
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> container(containerRaw);
     if(FAILED(status)||!container||container->GetBufferSize()<32||container->GetBufferSize()>maxShaderBytes)return false;
-    if(capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage){
+    if(capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage){
         // The SDK's original validator checks SSA, DXIL resource operations
         // and shader metadata after component legalization. Never send a
         // rejected alternate to the Metal converter.
@@ -1231,7 +1232,7 @@ bool cacheableShaderVariant(ModuleVariant mode)
     case ModuleVariant::Atomic64:case ModuleVariant::DoubleLibrary:case ModuleVariant::WorkGraphRecords:case ModuleVariant::RasterSamples:
     case ModuleVariant::AttachmentOutputs:case ModuleVariant::IntegerAttachment:case ModuleVariant::ComputeLod:case ModuleVariant::GuardBand:
     case ModuleVariant::MipMetadata:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:
-    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:
+    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:
         return true;
     default:return false;
     }
@@ -1401,7 +1402,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
     if(sidecar||!dxil||!bytes||bytes>maxShaderBytes||(!view&&!cacheableShaderVariant(mode))||rasterInputs||rasterInterpolation||
         (!view&&(order||requiresView||viewRouting||linkedIndices||streamOutput||!viewSemantic.empty()||
         !fragmentSemantic.empty()||rasterStream||linkage||fragmentIndices))||
-        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&!semantic.empty())||!clip.empty())return run(resultReusable);
+        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&mode!=ModuleVariant::FramebufferLogic&&!semantic.empty())||!clip.empty())return run(resultReusable);
     std::string key;
     ShaderViewResult viewResult;
     try{
@@ -1899,6 +1900,41 @@ HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,con
     UINT flags=0;
     return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,variant,flags,
         ModuleVariant::IntegerAttachment,mismatch)?S_OK:E_NOTIMPL;
+}
+
+HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &dxil,
+    const GraphicsPipelineDescription &description,std::vector<std::uint8_t> &variant)
+{
+    variant.clear();
+    if(!description.colorCount||description.colorCount>8||description.sampleCount!=1||
+        description.blend.independent||!description.blend.targets[0].logicEnabled)return S_FALSE;
+    const auto operation=description.blend.targets[0].logicOp;
+    if(operation>D3D12_LOGIC_OP_OR_INVERTED)return E_INVALIDARG;
+    std::string widths(8*4,'\0');
+    bool packed=false;
+    for(unsigned i=0;i<description.colorCount;++i){
+        std::array<unsigned,4> bits{};
+        switch(description.colorFormats[i]){
+        case DXGI_FORMAT_UNKNOWN:continue;
+        case DXGI_FORMAT_R32G32B32A32_UINT:bits={32,32,32,32};break;
+        case DXGI_FORMAT_R32G32B32_UINT:bits={32,32,32,0};break;
+        case DXGI_FORMAT_R16G16B16A16_UINT:bits={16,16,16,16};break;
+        case DXGI_FORMAT_R32G32_UINT:bits={32,32,0,0};break;
+        case DXGI_FORMAT_R10G10B10A2_UINT:bits={10,10,10,2};packed=true;break;
+        case DXGI_FORMAT_R8G8B8A8_UINT:bits={8,8,8,8};break;
+        case DXGI_FORMAT_R16G16_UINT:bits={16,16,0,0};break;
+        case DXGI_FORMAT_R32_UINT:bits={32,0,0,0};break;
+        case DXGI_FORMAT_R8G8_UINT:bits={8,8,0,0};break;
+        case DXGI_FORMAT_R16_UINT:bits={16,0,0,0};break;
+        case DXGI_FORMAT_R8_UINT:bits={8,0,0,0};break;
+        default:return S_FALSE;
+        }
+        for(unsigned c=0;c<4;++c)widths[i*4+c]=static_cast<char>(bits[c]);
+    }
+    if(!packed)return S_FALSE;
+    UINT flags=0;
+    return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,
+        variant,flags,ModuleVariant::FramebufferLogic,operation,nullptr,widths)?S_OK:E_NOTIMPL;
 }
 
 std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull)

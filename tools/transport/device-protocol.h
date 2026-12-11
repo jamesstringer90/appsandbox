@@ -152,6 +152,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureAtomicCopy32=1ull<<12,
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
     ExtendedTransportFeatureColorBlit=1ull<<14,
+    ExtendedTransportFeatureFramebufferLogic=1ull<<15,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -459,7 +460,8 @@ inline bool validViewInstancing(const ViewInstancingWire &v) noexcept
 }
 constexpr std::uint32_t DynamicDepthBias=4u,DynamicIndexStripCut=8u,NativeLineExpansion=16u,NativeForcedRasterCoverage=32u,
     NativeRasterSampleFrequency=64u,NativeRasterSamplePattern=128u,NativeSampleBroadcast=256u,NativeAliasedGeometryRaster=512u,NativeComposedGeometryRaster=1024u,NativeConservativeRaster=2048u,NativeConservativeSyntheticPixel=4096u,NativeConservativeNoRaster=8192u,NativeLogicalVisibility=16384u,NativeConservativeDrawable=32768u,NativeConservativeStreamOutput=65536u,NativeConservativeCapture=131072u,NativeConservativeReplay=262144u,NativeConservativeSidecar=524288u,NativeRasterInputProjection=1048576u;
-constexpr std::uint32_t NativeAdjacencyPassthrough=1u<<21;
+constexpr std::uint32_t NativeAdjacencyPassthrough=1u<<21,NativeFramebufferLogic=1u<<22;
+constexpr std::uint32_t framebufferFetchSpace=UINT32_MAX-15;
 constexpr std::uint32_t NativeViewMapping=1u<<31,NativeViewShaderRouting=1u<<30;
 constexpr std::size_t compactGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
 static_assert(sizeof(GraphicsPipelineDescription)==compactGraphicsPipelineBytes+8);
@@ -529,7 +531,8 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
     const bool expanded=(d.pipelineFlags&NativeLineExpansion)!=0;
     const bool projectedAlpha=expanded&&d.raster.antialiasedLine&&!d.raster.multisample&&!perSample&&d.geometry;
     return !(d.pipelineFlags&~(DynamicDepthBias|DynamicIndexStripCut|NativeLineExpansion|NativeForcedRasterCoverage|
-        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeConservativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeAdjacencyPassthrough))&&d.floatDepthBias<=1u&&
+        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeConservativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeAdjacencyPassthrough|NativeFramebufferLogic))&&d.floatDepthBias<=1u&&
+        (!(d.pipelineFlags&NativeFramebufferLogic)||(d.fragment&&d.colorCount&&d.sampleCount==1))&&
         (!(d.pipelineFlags&NativeAdjacencyPassthrough)||(d.vertex&&d.geometry&&!d.hull&&!d.domain&&!d.mesh&&
             !d.amplification&&!d.streamOutput.count&&(d.topology==2||d.topology==3)))&&
         (!(d.pipelineFlags&NativeRasterInputProjection)||(d.vertex&&d.geometry&&d.fragment&&!d.hull&&!d.domain&&!d.mesh&&

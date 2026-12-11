@@ -850,6 +850,184 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t sign
     return declaration;
 }
 
+bool projectFramebufferLogicModule(std::string_view original,std::uint32_t operation,
+    std::string_view widths,std::string &variant)
+{
+    variant.clear();
+    if(widths.size()!=32||operation>15||original.find("%asb.logic.")!=std::string_view::npos)return false;
+    for(const auto width:widths)if(static_cast<unsigned char>(width)>32)return false;
+    ModuleText doc(original);
+    Fields models,model,entries,entry,signatures,outputs;
+    std::uint32_t major=0,minor=0;
+    if(doc.next>UINT32_MAX-64||!doc.get("!dx.shaderModel",models)||models.size()!=1||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !value32(model[1],major)||major!=6||!value32(model[2],minor)||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
+        entry.size()!=5||!doc.get(entry[2],signatures)||signatures.size()!=3||
+        !doc.get(signatures[1],outputs))return false;
+    struct Output {std::vector<std::uint32_t> slots;std::uint32_t column,columns;};
+    std::map<std::uint32_t,Output> targets;
+    std::array<bool,8> active{};
+    for(const auto &ref:outputs){
+        Fields element,indices;
+        std::uint32_t id=0,kind=0,type=0,rows=0,columns=0,column=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind))return false;
+        if(kind!=16)continue;
+        if(!value32(element[0],id)||!value8(element[2],type)||
+            !value32(element[6],rows)||!value8(element[7],columns)||!value8(element[9],column)||
+            !rows||rows>8||!columns||column>=4||columns>4-column||
+            !doc.get(element[4],indices)||indices.size()!=rows)return false;
+        Output output{{},column,columns};
+        bool required=false;
+        for(const auto &index:indices){
+            std::uint32_t slot=0;
+            if(!value32(index,slot)||slot>=8)return false;
+            output.slots.push_back(slot);
+            for(unsigned c=column;c<column+columns;++c)if(widths[slot*4+c]){
+                active[slot]=true;required=true;
+            }
+        }
+        if(required){
+            if(type!=4&&type!=5)return false;
+            if(!targets.emplace(id,std::move(output)).second)return false;
+        }
+    }
+    if(targets.empty())return false;
+    const bool fetch=operation>=4;
+    const auto space=std::to_string(static_cast<std::int32_t>(framebufferFetchSpace));
+    std::array<std::uint32_t,8> resourceIds{};
+    std::string typeText,declText;
+    const auto addType=[&](std::string_view name,std::string_view body){
+        if(original.find(std::string(name)+" = type")==std::string_view::npos)
+            typeText+=std::string(name)+" = type "+std::string(body)+"\n";
+    };
+    const auto declare=[&](std::string_view name,std::string_view signature){
+        if(original.find(std::string(name)+"(")==std::string_view::npos)
+            declText+="declare "+std::string(signature)+"\n";
+    };
+    if(fetch){
+        Fields resourceNames,resources={"null","null","null","null"},srvs;
+        std::string resourceNode;
+        if(doc.has("!dx.resources")){
+            if(!doc.get("!dx.resources",resourceNames)||resourceNames.size()!=1||
+                !doc.get(resourceNames[0],resources)||resources.size()!=4||entry[3]!=resourceNames[0])return false;
+            resourceNode=resourceNames[0];
+        }else if(entry[3]!="null")return false;
+        if(resources[0]!="null"&&!doc.get(resources[0],srvs))return false;
+        std::uint32_t id=0;
+        for(const auto &ref:srvs){
+            Fields row;std::uint32_t existing=0,bindingSpace=0;
+            if(!doc.get(ref,row)||row.size()!=9||!value32(row[0],existing)||
+                !value32(row[3],bindingSpace)||existing>=UINT32_MAX-8||bindingSpace==framebufferFetchSpace)return false;
+            id=std::max(id,existing+1);
+        }
+        const std::string type="%\"class.Texture2D<vector<unsigned int, 4> >\"";
+        addType(type,"{ <4 x i32> }");
+        const auto properties=doc.add({"i32 0","i32 5"});
+        for(unsigned slot=0;slot<8;++slot)if(active[slot]){
+            resourceIds[slot]=id++;
+            srvs.push_back(doc.add({"i32 "+std::to_string(resourceIds[slot]),type+"* undef",
+                "!\"ASB_Framebuffer\"","i32 "+space,"i32 "+std::to_string(slot),
+                "i32 1","i32 2","i32 0",properties}));
+        }
+        if(resources[0]=="null")resources[0]=doc.add(srvs);else doc.set(resources[0],srvs);
+        if(resourceNode.empty()){resourceNode=doc.add(resources);doc.set("!dx.resources",{resourceNode});}
+        else doc.set(resourceNode,resources);
+        entry[3]=resourceNode;doc.set(entries[0],entry);
+        addType("%dx.types.Handle","{ i8* }");
+        addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
+        declare("@dx.op.textureLoad.i32","%dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) nounwind readonly");
+        if(minor>=6){
+            addType("%dx.types.ResBind","{ i32, i32, i32, i8 }");
+            addType("%dx.types.ResourceProperties","{ i32, i32 }");
+            declare("@dx.op.createHandleFromBinding","%dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)");
+            declare("@dx.op.annotateHandle","%dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)");
+        }else declare("@dx.op.createHandle","%dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)");
+    }
+    std::uint32_t serial=0;
+    bool changed=false;
+    for(auto &line:doc.lines){
+        const auto text=trim(line);
+        if(!begins(text,"call void @dx.op.storeOutput.i32(")&&
+            !begins(text,"tail call void @dx.op.storeOutput.i32("))continue;
+        const auto open=line.find('('),end=line.find(')',open);
+        Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
+        if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
+            args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id)||
+            !value32(args[2],row)||!value8(args[3],column)||!begins(args[4],"i32 "))return false;
+        const auto found=targets.find(id);
+        if(found==targets.end())continue;
+        const auto &output=found->second;
+        if(row>=output.slots.size()||column>=output.columns)return false;
+        const auto slot=output.slots[row],component=column+output.column;
+        const auto width=static_cast<unsigned char>(widths[slot*4+component]);
+        if(!width)continue;
+        changed=true;
+        std::string replacement;
+        auto emit=[&](std::string value){
+            const auto name="%asb.logic."+std::to_string(serial++);
+            replacement+="  "+name+" = "+value+"\n";
+            return name;
+        };
+        const auto mask=width==32?UINT32_MAX:(1u<<width)-1;
+        const auto src=args[4].substr(4);
+        std::string dst;
+        if(fetch){
+            const auto reg=std::to_string(slot);
+            std::string handle;
+            if(minor>=6){
+                const auto raw=emit("call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 "+
+                    reg+", i32 "+reg+", i32 "+space+", i8 0 }, i32 "+reg+", i1 false)");
+                handle=emit("call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle "+raw+
+                    ", %dx.types.ResourceProperties { i32 2, i32 1029 })");
+            }else handle=emit("call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 "+
+                std::to_string(resourceIds[slot])+", i32 "+reg+", i1 false)");
+            const auto loaded=emit("call %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32 66, %dx.types.Handle "+
+                handle+", i32 0, i32 0, i32 0, i32 undef, i32 0, i32 0, i32 undef)");
+            dst=emit("extractvalue %dx.types.ResRet.i32 "+loaded+", "+std::to_string(component));
+        }
+        const auto op=[&](std::string_view name,const std::string &a,const std::string &b){
+            return emit(std::string(name)+" i32 "+a+", "+b);
+        };
+        const auto invert=[&](const std::string &a){return op("xor",a,"-1");};
+        std::string result;
+        switch(operation){
+        case 0:result="0";break;
+        case 1:result="-1";break;
+        case 2:result=src;break;
+        case 3:result=invert(src);break;
+        case 4:result=dst;break;
+        case 5:result=invert(dst);break;
+        case 6:result=op("and",src,dst);break;
+        case 7:result=invert(op("and",src,dst));break;
+        case 8:result=op("or",src,dst);break;
+        case 9:result=invert(op("or",src,dst));break;
+        case 10:result=op("xor",src,dst);break;
+        case 11:result=invert(op("xor",src,dst));break;
+        case 12:result=op("and",src,invert(dst));break;
+        case 13:result=op("and",invert(src),dst);break;
+        case 14:result=op("or",src,invert(dst));break;
+        case 15:result=op("or",invert(src),dst);break;
+        }
+        if(width!=32)result=op("and",result,std::to_string(mask));
+        line=replacement+"  call void @dx.op.storeOutput.i32("+args[0]+", "+args[1]+", "+args[2]+", "+
+            args[3]+", i32 "+result+")";
+    }
+    if(!changed)return false;
+    bool types=typeText.empty(),declared=declText.empty();
+    for(const auto &line:doc.lines){
+        const auto text=trim(line);
+        if(!types&&(begins(text,"define ")||begins(text,"declare ")||begins(text,"@"))){
+            variant+=typeText;types=true;
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            variant+=declText;declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return types&&declared;
+}
+
 bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::string &instrumented,std::uint32_t *variantFlags,
     bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture)
 {
