@@ -2913,6 +2913,80 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     return true;
 }
 
+bool projectEarlyTypedUavStoresModule(std::string_view original,std::uint64_t slots,std::string &variant)
+{
+    variant.clear();
+    if(!slots||(original.find("@dx.op.bufferStore.i32")==std::string_view::npos&&
+        original.find("@dx.op.textureStore.i32")==std::string_view::npos))return false;
+    ModuleText doc(original);
+    Fields models,model,entries,entry,properties,signatures,inputs,resources,uavs;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],properties)||properties.size()%2||!doc.get(entry[2],signatures)||signatures.size()!=3||
+        !doc.get(signatures[0],inputs)||!doc.get(entry[3],resources)||resources.size()!=4||!doc.get(resources[1],uavs))return false;
+    std::uint64_t shaderFlags=0;
+    for(std::size_t i=0;i<properties.size();i+=2)
+        if(properties[i]=="i32 0"&&!value64(properties[i+1],shaderFlags))return false;
+    if(!(shaderFlags&8u))return false;
+    bool sampleFrequency=false;
+    for(const auto &ref:inputs){
+        Fields input;std::uint32_t kind=0,interpolation=0;
+        if(!doc.get(ref,input)||input.size()!=11||!value8(input[3],kind)||!value8(input[5],interpolation))return false;
+        sampleFrequency|=kind==12||interpolation==6||interpolation==7;
+    }
+    if(!sampleFrequency)return false;
+    struct Range { std::uint32_t base,count,kind; };
+    std::map<std::uint32_t,Range> ranges;
+    for(const auto &ref:uavs){
+        Fields element;std::uint32_t id=0,space=0,base=0,count=0,kind=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value32(element[0],id)||!value32(element[3],space)||
+            !value32(element[4],base)||!value32(element[5],count)||!value32(element[6],kind))return false;
+        if(!space&&count&&element[7]=="i1 false"&&element[8]=="i1 false"&&element[9]=="i1 false"&&
+            (kind==1||kind==2||kind==4||kind==6||kind==7||kind==10))ranges.emplace(id,Range{base,count,kind});
+    }
+    if(ranges.empty())return false;
+    std::map<std::string,std::uint32_t,std::less<>> handles;
+    std::string prefix="asb.earlystore.";while(original.find(prefix)!=std::string_view::npos)prefix+="x";
+    unsigned serial=0;
+    for(auto &line:doc.lines){
+        if(begins(rawCode(line),"define "))handles.clear();
+        RawCall call;std::uint32_t opcode=0;
+        if(!rawCall(line,call)||call.args.empty()||!value32(call.args[0],opcode))continue;
+        const auto &args=call.args;
+        if(opcode==57&&call.name=="@dx.op.createHandle"&&args.size()==5&&args[1]=="i8 1"&&args[4]=="i1 false"){
+            std::uint32_t range=0,slot=0;
+            if(call.result.empty()||!value32(args[2],range)||!value32(args[3],slot)||slot>=64||!(slots&(UINT64_C(1)<<slot)))continue;
+            const auto found=ranges.find(range);
+            if(found!=ranges.end()&&slot>=found->second.base&&slot-found->second.base<found->second.count)
+                handles.emplace(call.result,found->second.kind);
+        }
+        const bool texture=opcode==67&&call.name=="@dx.op.textureStore.i32";
+        const bool buffer=opcode==69&&call.name=="@dx.op.bufferStore.i32";
+        constexpr std::string_view handleType="%dx.types.Handle ";
+        if((!texture&&!buffer)||call.type!="void"||args.size()!=(texture?10u:9u)||args.back()!="i8 15"||
+            !begins(args[1],handleType))continue;
+        const auto handle=handles.find(std::string_view(args[1]).substr(handleType.size()));
+        if(handle==handles.end()||(handle->second==10)!=buffer)continue;
+        const auto component=texture?5u:4u;
+        if(!begins(args[component],"i32 ")||!begins(args[2],"i32 ")||!begins(args[3],"i32 ")||
+            (texture&&!begins(args[4],"i32 ")))return false;
+        line="  %"+prefix+std::to_string(serial++)+
+            " = call i32 @dx.op.atomicBinOp.i32(i32 78, "+args[1]+", i32 8, "+args[2]+", "+
+            args[3]+", "+(texture?args[4]:"i32 undef")+", "+args[component]+")";
+    }
+    if(!serial)return false;
+    bool declared=original.find("declare i32 @dx.op.atomicBinOp.i32(")!=std::string_view::npos;
+    for(const auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(!declared&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) nounwind\n";
+            declared=true;
+        }
+        variant+=line+'\n';
+    }
+    return declared;
+}
+
 bool specializeRasterSampleCountModule(std::string_view original,std::uint32_t samples,std::string &variant)
 {
     variant.clear();

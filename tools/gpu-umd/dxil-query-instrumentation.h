@@ -112,6 +112,7 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     unsigned applicationClipPlanes,bool fourSided,bool dynamicPattern,bool polygonFacing,std::string &variant,bool &sampleFrequency,
     bool singleSampleBroadcast=false,bool suppressFragments=false,bool conservative=false,unsigned conservativeSamples=1,
     bool logicalVisibility=false,bool logicalVisibilityAvailable=false,bool earlyLogicalVisibility=false,const RasterSidecarPlan *sidecar=nullptr);
+bool projectEarlyTypedUavStoresModule(std::string_view original,std::uint64_t slots,std::string &variant);
 bool specializeRasterSampleCountModule(std::string_view original,std::uint32_t samples,std::string &variant);
 bool composeGeometryProjectionModule(std::string_view application,std::string_view projection,std::string &variant);
 bool instrumentQueryModule(std::string_view original, ShaderStage stage,std::string &instrumented,

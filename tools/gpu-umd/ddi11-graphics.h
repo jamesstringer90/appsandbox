@@ -44,6 +44,7 @@ struct ShaderBindings {
     std::array<ConstantBinding, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constants{};
     std::array<NativeSampler, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT> samplers{};
     std::array<View, D3D11_1_UAV_SLOT_COUNT> uavs{};
+    std::uint64_t scalarIntegerUavSlots = 0;
 };
 
 struct VertexBinding {
@@ -92,7 +93,7 @@ private:
         std::uint32_t metadata = 0;
     };
     std::map<std::array<UINT, 7>, RootBinding> roots_;
-    std::map<std::array<std::byte, sizeof(GraphicsPipelineDescription)>, ObjectId> graphicsPipelines_;
+    std::map<std::array<std::byte, sizeof(GraphicsPipelineDescription)+sizeof(std::uint64_t)>, ObjectId> graphicsPipelines_;
     std::map<ObjectId, ObjectId> computePipelines_;
     HRESULT root(bool compute, const RootBinding *&);
     HRESULT descriptors(bool compute);

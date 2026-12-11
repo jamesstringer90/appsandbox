@@ -91,6 +91,7 @@ bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,
     std::vector<std::uint8_t> &variant);
 bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool polygonFacing,bool suppressFragments,
     std::vector<std::uint8_t> &variant);
+bool shaderEarlyTypedUavStoresVariant(const std::vector<std::uint8_t> &,std::uint64_t,std::vector<std::uint8_t> &);
 bool shaderRasterSampleCountVariant(const void *dxil,UINT bytes,UINT samples,std::vector<std::uint8_t> &variant);
 bool shaderQueryVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,
     bool afterCoverage=false,bool capturePosition=true,bool indexedCapture=false,bool meshCapture=false,bool geometryCapture=false,bool meshCullCapture=false);

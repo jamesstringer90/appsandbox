@@ -621,7 +621,9 @@ template<ShaderStage Stage> void APIENTRY bindViews(D3D10DDI_HDEVICE h, UINT fir
 HRESULT bindUavs(Device &device, ShaderStage stage, UINT first, UINT count,
     const D3D11DDI_HUNORDEREDACCESSVIEW *views, const UINT *initialCounts)
 try {
-    auto &slots = device.graphics->stages[stageIndex(stage)].uavs;
+    auto &bindings = device.graphics->stages[stageIndex(stage)];
+    auto &slots = bindings.uavs;
+    static_assert(std::tuple_size_v<decltype(ShaderBindings::uavs)> <= 64);
     if (first > slots.size() || count > slots.size() - first || (count && !views)) return E_INVALIDARG;
     for (UINT i = 0; i != count; ++i) {
         auto value = handleValue<View>(views[i]);
@@ -634,6 +636,15 @@ try {
                 sizeof(ImmediateWriteCommand) + sizeof(ImmediateWriteEntry));
             packet.count = 1;
             *reinterpret_cast<ImmediateWriteEntry *>(&packet + 1) = {value->counter->gpuAddress, initialCounts[i], 0};
+        }
+        if(stage==ShaderStage::Fragment){
+            const auto bit=UINT64_C(1)<<(first+i);
+            const auto format=value?value->description.format:0u;
+            const bool scalar=value&&!value->counter&&!value->description.flags&&!value->description.structureStride&&
+                (format==DXGI_FORMAT_R32_UINT||format==DXGI_FORMAT_R32_SINT)&&
+                (value->resource->buffer()||value->resource->description.format==format);
+            if(scalar)bindings.scalarIntegerUavSlots|=bit;
+            else bindings.scalarIntegerUavSlots&=~bit;
         }
         slots[first + i] = std::move(value);
     }
@@ -900,7 +911,8 @@ void APIENTRY bindTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGETVIEW *
     auto &device = deviceFrom(h);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     auto &graphics = *device.graphics;
-    auto &slots = graphics.stages[stageIndex(ShaderStage::Fragment)].uavs;
+    auto &bindings = graphics.stages[stageIndex(ShaderStage::Fragment)];
+    auto &slots = bindings.uavs;
     if (count > graphics.targets.size() || clear > graphics.targets.size() - count ||
         (count && !targets) || firstUav > slots.size() || countUav > slots.size() - firstUav ||
         (countUav && !uavs) || rangeStart > slots.size() || rangeSize > slots.size() - rangeStart)
@@ -910,7 +922,10 @@ void APIENTRY bindTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGETVIEW *
     graphics.targetCount = count;
     graphics.depthTarget = handleValue<View>(depth);
     for (UINT i = rangeStart; i < rangeStart + rangeSize; ++i)
-        if (i < firstUav || i >= firstUav + countUav) slots[i].reset();
+        if (i < firstUav || i >= firstUav + countUav) {
+            slots[i].reset();
+            bindings.scalarIntegerUavSlots&=~(UINT64_C(1)<<i);
+        }
     device.error(bindUavs(device, ShaderStage::Fragment, firstUav, countUav, uavs, initialCounts));
 }
 
@@ -1394,8 +1409,12 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
     if (!passthrough&&!description.fragment&&!description.geometry&&!description.hull&&!description.domain&&
         !description.streamOutput.count&&!depth.depthEnable&&!depth.stencilEnable&&device.transport.vertexRasterDisabledSupported())
         description.pipelineFlags |= NativeVertexRasterDisabled;
-    std::array<std::byte, sizeof(description)> key{};
+    const std::uint64_t scalarUavSlots=description.fragment&&description.sampleCount>1&&
+        (description.depth.depthEnable||description.depth.stencilEnable)?
+        stages[stageIndex(ShaderStage::Fragment)].scalarIntegerUavSlots:0;
+    std::array<std::byte, sizeof(description)+sizeof(scalarUavSlots)> key{};
     std::memcpy(key.data(), &description, sizeof(description));
+    std::memcpy(key.data()+sizeof(description), &scalarUavSlots, sizeof(scalarUavSlots));
     const auto found = graphicsPipelines_.find(key);
     if (found != graphicsPipelines_.end()) { result = found->second; return S_OK; }
     std::array<ddi::PipelineShaderInput,8> inputs{};
@@ -1413,6 +1432,12 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
             description.fragment=0;
             inputs[stageIndex(ShaderStage::Fragment)]={&projectedFragment,false};
         }
+    }
+    std::vector<std::uint8_t> typedUavFragment;
+    auto &pixel=inputs[stageIndex(ShaderStage::Fragment)];
+    if(scalarUavSlots&&pixel.bytecode&&ddi::shaderEarlyTypedUavStoresVariant(*pixel.bytecode,scalarUavSlots,typedUavFragment)){
+        description.fragment=0;
+        pixel={&typedUavFragment,false};
     }
     const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, rootBinding.wire,
         rootBinding.metadata, inputs, result);
