@@ -8588,13 +8588,14 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
     const bool packedStaticBorder=feedbackSamplers&&std::any_of(feedbackSamplers->begin(),feedbackSamplers->end(),
         [](const auto &sampler){return sampler.packedStaticRegister!=UINT32_MAX;});
     const bool packedBorder=packedStaticBorder||std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.packedBorder;});
+    const bool sampleLevel=original.find("@dx.op.sampleLevel.")!=std::string_view::npos;
     const bool packedSample=packedBorder&&(original.find("@dx.op.sample.")!=std::string_view::npos||
-        original.find("@dx.op.sampleLevel.")!=std::string_view::npos||original.find("@dx.op.sampleCmpLevelZero.")!=std::string_view::npos||
+        sampleLevel||original.find("@dx.op.sampleCmpLevelZero.")!=std::string_view::npos||
         original.find("@dx.op.sampleBias.")!=std::string_view::npos||
         original.find("@dx.op.sampleGrad.")!=std::string_view::npos||original.find("@dx.op.textureGather.")!=std::string_view::npos);
     const bool structuredTriple=std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.structuredTriple;})&&
         (original.find("@dx.op.bufferLoad.")!=std::string_view::npos||original.find("@dx.op.getDimensions(")!=std::string_view::npos);
-    const bool direct=(feedback||sparse||multisample||packedSample||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
+    const bool direct=(feedback||sparse||multisample||packedSample||sampleLevel||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
         std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.space==directDescriptorMetadataBinding;});
     const bool border=packedStaticBorder||std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.border;});
     std::string directSamplerType="%struct.ASB_DirectSampler";
@@ -8611,7 +8612,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             begins(call.name,"@dx.op.sampleCmpLevelZero.")||gather(call);
     };
     if(ranges.empty()||(!feedback&&!sparse&&!multisample&&!packedSample&&!structuredTriple&&!expandedComparison&&!lodQueries&&original.find("@dx.op.textureLoad.")==std::string_view::npos&&
-        original.find("@dx.op.sampleLevel.")==std::string_view::npos&&
+        !sampleLevel&&
         (!border||(original.find("@dx.op.sample.")==std::string_view::npos&&
             original.find("@dx.op.sampleBias.")==std::string_view::npos&&original.find("@dx.op.sampleGrad.")==std::string_view::npos&&
             original.find("@dx.op.sampleCmpLevelZero.")==std::string_view::npos&&original.find("@dx.op.textureGather.i32")==std::string_view::npos&&original.find("@dx.op.textureGather.i16")==std::string_view::npos))))return false;
@@ -8802,7 +8803,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         declarations.insert("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32)");
         return emit("extractvalue %dx.types.CBufRet.i32 "+data+", "+std::to_string(lane));
     };
-    if(!unclampedSamplers.empty()||border||feedback||structuredTriple||sparse||expandedComparison){
+    if(sampleLevel||border||feedback||structuredTriple||sparse||expandedComparison){
         for(std::size_t begin=0;begin<doc.lines.size();++begin){
             if(!begins(trim(doc.lines[begin]),"define "))continue;
             std::size_t end=begin+1;
@@ -8813,7 +8814,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             rawReferences(doc.lines[begin],[&](std::string_view token){
                 std::uint32_t id=0;if(token.size()>1&&number(token.substr(1),id)&&id<UINT32_MAX)entrySlot=std::max(entrySlot,id+1);
             });
-            std::string block=(feedback||direct||border||structuredTriple||sparse||expandedComparison)?"%"+std::to_string(entrySlot):std::string{};
+            std::string block="%"+std::to_string(entrySlot);
             for(std::size_t i=begin+1;i<end;++i){
                 auto text=rawCode(doc.lines[i]);
                 if(!text.empty()&&text.back()==':')block="%"+std::string(trim(text.substr(0,text.size()-1)));
@@ -9438,7 +9439,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         }
         if(opcode==217&&call.name=="@dx.op.createHandleFromBinding"&&args.size()==4){
             Fields fields;std::uint32_t lower=0,upper=0,space=0,cls=0;
-            const bool zeroBinding=(feedback||sparse||direct||multisample||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
+            const bool zeroBinding=(feedback||sparse||direct||sampleLevel||multisample||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
             if((zeroBinding||(dataFields(args[1],"%dx.types.ResBind ",fields)&&fields.size()==4&&
                 value32(fields[0],lower)&&value32(fields[1],upper)&&value32(fields[2],space)&&
                 value8(fields[3],cls)))&&begins(args[2],"i32 ")){
@@ -10376,7 +10377,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         const auto *range=(load?mipResource:sampledTexture)?findRange(bound->second):nullptr;
         const Binding *sampleBinding=nullptr;
         const MipDescriptorRange *sampleRange=nullptr;
-        bool customBorder=false,staticLodFallback=false,pointReduction=false;
+        bool customBorder=false,clampSample=false,pointReduction=false;
         const FeedbackStaticSampler *packedStatic=nullptr,*staticReduction=nullptr;
         std::string component,loadName;
         if(sample){
@@ -10400,7 +10401,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 if(!range||uses==sampleUses.end()||uses->second.empty()||opaqueSamples.count(lineIndex)||
                     !number(sampleBinding->index,reg))continue;
                 const auto key=(std::uint64_t(sampleBinding->resource.space)<<32)|reg;
-                staticLodFallback=explicitLod&&mipResource&&
+                clampSample=explicitLod&&mipResource&&
                     std::find(unclampedSamplers.begin(),unclampedSamplers.end(),key)!=unclampedSamplers.end();
                 if(packedStaticBorder&&extendedViewMetadataStride(range->stride)&&blocks.count(lineIndex)&&
                     (call.type=="%dx.types.ResRet.f32"||call.type=="%dx.types.ResRet.f16")){
@@ -10411,12 +10412,18 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         if((found->aliasFlags&SamplerMetadataPointMipReduction)&&sampledTexture&&!gather(call))staticReduction=&*found;
                     }
                 }
-                if(!staticLodFallback&&!packedStatic&&!staticReduction)continue;
+                if(!clampSample&&!packedStatic&&!staticReduction)continue;
+            }else{
+                if(!explicitLod&&!customBorder)continue;
+                clampSample=explicitLod&&mipResource&&range&&uses!=sampleUses.end()&&
+                    !uses->second.empty()&&!opaqueSamples.count(lineIndex);
+            }
+            if(!sampleRange||clampSample||customBorder){
                 const auto suffix=call.name.substr(call.name.rfind('.')+1);
                 component=suffix=="f32"?"float":suffix=="f16"?"half":suffix=="i32"?"i32":suffix=="i16"?"i16":"";
                 if(component.empty()||call.type!="%dx.types.ResRet."+suffix)continue;
                 loadName="@dx.op.textureLoad."+suffix;
-            }else if(!explicitLod&&!customBorder)continue;
+            }
         }else if(!range)continue;
         if(comparisonZero&&(!customBorder||!sampleBinding->resource.comparisonSampler||
             sampleRange->stride!=sizeof(DescriptorFeedbackSamplerMetadata)||
@@ -10548,6 +10555,46 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             line=std::move(replacement);
             continue;
         }
+        if(load){
+            const auto minimum=emit("bitcast i32 "+bits+" to float");
+            const auto count=extract(emit,data,1);
+            args[2]="i32 "+projectLoadMip(emit,minimum,count,args[2].substr(4));
+            line=std::move(replacement)+rawRender(call,args,call.result,true);
+            continue;
+        }
+        const auto requestedLod=explicitLod?args[10].substr(6):std::string{};
+        std::string viewPresent,empty;
+        if(!sampleRange||clampSample){
+            if(sampleRange){
+                MetadataAccess view;
+                if(!access(emit,bound->second,*range,view))return false;
+                data=read(emit,view,view.address,3);
+            }
+            const auto count=extract(emit,data,1);
+            viewPresent=emit("icmp ne i32 "+count+", 0");
+            if(clampSample){
+                const auto minimum=emit("bitcast i32 "+(sampleRange?extract(emit,data,0):bits)+" to float");
+                const auto maximum=emit("uitofp i32 "+emit("sub i32 "+count+", 1")+" to float");
+                empty=emit("and i1 "+viewPresent+", "+emit("fcmp ogt float "+minimum+", "+maximum));
+                const auto greater=emit("fcmp ogt float "+minimum+", "+requestedLod);
+                const auto active=sampleRange?emit("and i1 "+viewPresent+", "+emit("fcmp ogt float "+minimum+", 0.000000e+00")):viewPresent;
+                const auto clamp=emit("and i1 "+active+", "+greater);
+                args[10]="float "+emit("select i1 "+clamp+", float "+minimum+", "+args[10]);
+            }
+        }
+        auto loadMissing=[&](){
+            const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
+            const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
+            RawCall missing=call;missing.name=loadName;
+            Fields loadArgs={"i32 66",args[1],"i32 -1"};
+            for(unsigned i=0;i<3;++i)loadArgs.push_back(i<dimensions?"i32 0":"i32 undef");
+            for(unsigned i=0;i<3;++i)loadArgs.push_back(i<offsets?"i32 0":"i32 undef");
+            const auto result=base+"missing";
+            replacement+=rawRender(missing,loadArgs,result,false);
+            declarations.insert("declare "+call.type+" "+loadName+
+                "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+            return result;
+        };
         auto emitPointReduction=[&](const std::string &normalBlock,const std::string &flagValue,
             const FeedbackStaticSampler *staticState,std::map<unsigned,std::string> &merged,std::string &lastBlock)->bool{
             const auto prepare=base+"reduction.prepare",start=base+"reduction.start",
@@ -10614,18 +10661,9 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             reductionEnabled=op("and","i1",reductionEnabled,op("icmp ne","i32",mipCount,"0"));
             auto fallbackValues=merged;
-            if(mipResource){
+            if(mipResource&&!clampSample){
                 const auto emptyView=op("and","i1",reductionEnabled,op("fcmp ogt","float",viewMin,viewMax));
-                const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
-                const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
-                RawCall missing=call;missing.name="@dx.op.textureLoad."+call.name.substr(call.name.rfind('.')+1);
-                Fields loadArgs={"i32 66",args[1],"i32 -1"};
-                for(unsigned q=0;q<3;++q)loadArgs.push_back(q<dimensions?"i32 0":"i32 undef");
-                for(unsigned q=0;q<3;++q)loadArgs.push_back(q<offsets?"i32 0":"i32 undef");
-                const auto missingResult=base+"reduction.missing";
-                replacement+=rawRender(missing,loadArgs,missingResult,false);
-                declarations.insert("declare "+call.type+" "+missing.name+
-                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+                const auto missingResult=loadMissing();
                 for(auto &item:fallbackValues){
                     const auto type=item.first==4?std::string("i1"):resultType;
                     item.second=select(emptyView,type,sampleComponent(missingResult,item.first),item.second);
@@ -10642,7 +10680,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 dy[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
             }
             replacement+="  br i1 "+reductionEnabled+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
-            std::string ideal=explicitLod?farg(10):zero,tapCount="1";
+            std::string ideal=explicitLod?requestedLod:zero,tapCount="1";
             if(!explicitLod){
                 const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
                 std::array<std::string,3> extent{one,one,one};
@@ -10819,6 +10857,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             lastBlock=done;
             return true;
         };
+        std::map<unsigned,std::string> merged,missingValues;
+        const auto viewBlock=base+"view",emptyBlock=base+"empty",viewJoin=base+"view.join";
+        if(clampSample){
+            replacement+="  br i1 "+empty+", label "+emptyBlock+", label "+viewBlock+"\n"+emptyBlock.substr(1)+":\n";
+            const auto missing=loadMissing();
+            for(const auto &use:sampleUses.at(lineIndex))if(!missingValues.count(use.lane))
+                missingValues.emplace(use.lane,sampleComponent(missing,use.lane));
+            replacement+="  br label "+viewJoin+"\n"+viewBlock.substr(1)+":\n";
+        }
         if(sampleRange){
             if(explicitLod){
                 const auto mask=emit("and i32 "+bits+", "+std::to_string(SamplerMetadataPointMip));
@@ -10849,7 +10896,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     active=emit("icmp ne i32 "+emit("and i32 "+bits+", "+std::to_string(mask))+", 0");
                 }else active=emit("icmp ne i32 "+emit("and i32 "+flagValue+", 1")+", 0");
                 const auto normal=base+"normal",borderBlock=base+"border",join=base+"join";
-                std::map<unsigned,std::string> primary,normalValues,adjusted,merged;
+                std::map<unsigned,std::string> primary,normalValues,adjusted;
                 if(packedProjection){
                     replacement+="  br i1 "+active+", label "+borderBlock+", label "+normal+"\n"+normal.substr(1)+":\n";
                     replacement+=rawRender(call,args,call.result,true);
@@ -10977,37 +11024,9 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 auto lastBlock=join;
                 if(pointReduction&&!emitPointReduction(join,flagValue,nullptr,merged,lastBlock))return false;
-                for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
-                    if(use.lane==4)rewriteStatus(use,merged.at(use.lane));
-                    else doc.lines[use.line]="  "+use.result+" = select i1 true, "+resultType+" "+merged.at(use.lane)+", "+resultType+" "+merged.at(use.lane);
-                }
                 finalBlocks[blocks.at(lineIndex)]=lastBlock;
             }
-            line=std::move(replacement);
-            continue;
-        }
-        const auto count=emit("extractvalue %dx.types.ResRet.i32 "+data+", 1");
-        const auto minimum=emit("bitcast i32 "+bits+" to float");
-        const auto present=emit("icmp ne i32 "+count+", 0");
-        const auto last=emit("sub i32 "+count+", 1");
-        const auto maximum=emit("uitofp i32 "+last+" to float");
-        const auto empty=emit("and i1 "+present+", "+emit("fcmp ogt float "+minimum+", "+maximum));
-        if(load){
-            const auto safe=emit("select i1 "+empty+", float 0.000000e+00, float "+minimum);
-            const auto floor=emit("fptosi float "+safe+" to i32");
-            const auto excluded=emit("icmp slt i32 "+args[2].substr(4)+", "+floor);
-            const auto invalid=emit("or i1 "+empty+", "+emit("and i1 "+present+", "+excluded));
-            const auto mip=emit("select i1 "+invalid+", i32 -1, "+args[2]);
-            args[2]="i32 "+mip;
-            replacement+=rawRender(call,args,call.result,true);
         }else{
-            if(staticLodFallback){
-                const auto greater=emit("fcmp ogt float "+minimum+", "+args[10].substr(6));
-                const auto clamp=emit("and i1 "+present+", "+greater);
-                const auto lod=emit("select i1 "+clamp+", float "+minimum+", "+args[10]);
-                args[10]="float "+lod;
-            }
-            std::map<unsigned,std::string> merged;
             if(staticReduction){
                 const auto normal=base+"reduction.normal";
                 replacement+="  br label "+normal+"\n"+normal.substr(1)+":\n";
@@ -11048,7 +11067,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     const auto b=emit("extractvalue "+call.type+" "+white+", "+std::to_string(lane));
                     const auto shift=gather(call)?emit("mul i32 "+args.back().substr(4)+", 3"):std::to_string(lane*3);
                     const auto channel=emit("and i32 "+emit("lshr i32 "+swizzle+", "+shift)+", 7");
-                    const auto chooseWhite=emit("and i1 "+present+", "+emit("icmp eq i32 "+channel+", 3"));
+                    const auto chooseWhite=emit("and i1 "+viewPresent+", "+emit("icmp eq i32 "+channel+", 3"));
                     packedValues[lane]=emit("select i1 "+chooseWhite+", "+component+" "+b+", "+component+" "+a);
                 }
                 replacement+="  br label "+join+"\n"+join.substr(1)+":\n";
@@ -11059,42 +11078,23 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 finalBlocks[blocks.at(lineIndex)]=join;
             }else replacement+=rawRender(call,args,call.result,true);
-            std::string missingResult;
-            const bool missingFallback=staticLodFallback;
-            if(missingFallback){
-                const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
-                const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
-                RawCall missing=call;missing.name=loadName;
-                Fields loadArgs={"i32 66",args[1],"i32 -1"};
-                for(unsigned i=0;i<3;++i)loadArgs.push_back(i<dimensions?"i32 0":"i32 undef");
-                for(unsigned i=0;i<3;++i)loadArgs.push_back(i<offsets?"i32 0":"i32 undef");
-                missingResult=base+"missing";
-                replacement+=rawRender(missing,loadArgs,missingResult,false);
-                declarations.insert("declare "+call.type+" "+loadName+
-                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+        }
+        if(clampSample){
+            for(const auto &item:missingValues)if(!merged.count(item.first))
+                merged.emplace(item.first,sampleComponent(call.result,item.first));
+            const auto &block=blocks.at(lineIndex);
+            const auto &incoming=customBorder||staticReduction||packedStatic?finalBlocks.at(block):viewBlock;
+            replacement+="  br label "+viewJoin+"\n"+viewJoin.substr(1)+":\n";
+            for(auto &item:merged){
+                const auto type=item.first==4?std::string("i1"):component;
+                item.second=emit("phi "+type+" [ "+item.second+", "+incoming+" ], [ "+missingValues.at(item.first)+", "+emptyBlock+" ]");
             }
-            for(const auto &use:sampleUses.at(lineIndex)){
-                if(use.lane==4){
-                    auto value=(packedStatic||staticReduction)?merged.at(4):sampleComponent(call.result,4);
-                    if(missingFallback){
-                        const auto missing=sampleComponent(missingResult,4);
-                        value=emit("select i1 "+empty+", i1 "+missing+", i1 "+value);
-                    }
-                    rewriteStatus(use,value);
-                    continue;
-                }
-                const auto &type=component;
-                const auto lane=std::to_string(use.lane);
-                const auto stem=base+"use."+std::to_string(use.line);
-                const auto normal=(packedStatic||staticReduction)?merged.at(use.lane):stem+".sample";
-                const auto missingValue=stem+".missing";
-                std::string lowered;
-                if(!packedStatic&&!staticReduction)lowered="  "+normal+" = extractvalue "+call.type+" "+call.result+", "+lane+"\n";
-                if(missingFallback)lowered+="  "+missingValue+" = extractvalue "+call.type+" "+missingResult+", "+lane+"\n"+
-                    "  "+use.result+" = select i1 "+empty+", "+type+" "+missingValue+", "+type+" "+normal;
-                else lowered+="  "+use.result+" = select i1 true, "+type+" "+normal+", "+type+" "+normal;
-                doc.lines[use.line]=std::move(lowered);
-            }
+            finalBlocks[block]=viewJoin;
+        }
+        if(!merged.empty())for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
+            const auto &value=merged.at(use.lane);
+            if(use.lane==4)rewriteStatus(use,value);
+            else doc.lines[use.line]="  "+use.result+" = select i1 true, "+component+" "+value+", "+component+" "+value;
         }
         line=std::move(replacement);
     }
