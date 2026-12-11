@@ -20,7 +20,11 @@
 #define BLOCK_SIZE             4096u
 #define INODE_SIZE             256u
 #define BLOCKS_PER_GROUP       32768u
-#define INODES_PER_GROUP       1024u
+#define LEGACY_INODES_PER_GROUP 1024u
+/* Match stock mke2fs's 16 KiB/inode for ordinary Ubuntu volumes.
+ * Keep the old floor for multi-terabyte volumes where that default changes. */
+#define DEFAULT_INODE_RATIO    (16u * 1024u)
+#define BIG_VOLUME_BYTES       (4ULL * 1024 * 1024 * 1024 * 1024)
 
 #define EXT4_SUPER_MAGIC       0xEF53u
 
@@ -723,29 +727,45 @@ ext4_writer_t *ext4_writer_open(HANDLE phys,
     w->part_lba_count = partition_lba_count;
     w->part_bytes = partition_lba_count * 512ULL;
 
-    w->total_blocks      = (uint32_t)(w->part_bytes / BLOCK_SIZE);
-    w->blocks_per_group  = BLOCKS_PER_GROUP;
-    w->inodes_per_group  = INODES_PER_GROUP;
-    w->num_groups = (w->total_blocks + w->blocks_per_group - 1) / w->blocks_per_group;
-
-    /* Inodes per group: scale UP if est_inodes exceeds current default,
-     * never DOWN. Always a multiple of 8 (kernel requirement). */
-    if (est_inodes > w->num_groups * w->inodes_per_group) {
-        uint32_t per = (est_inodes + w->num_groups - 1) / w->num_groups;
-        per = (per + 7) & ~7u;
-        /* A single 4 KiB inode bitmap block addresses at most BLOCK_SIZE*8
-         * inodes; never let inodes_per_group exceed that or write_inode_bitmap
-         * overruns its fixed bm[BLOCK_SIZE] stack buffer. */
-        if (per > BLOCK_SIZE * 8) per = BLOCK_SIZE * 8;
-        w->inodes_per_group = per;
+    uint64_t blocks = w->part_bytes / BLOCK_SIZE;
+    if (!blocks || blocks > UINT32_MAX) {
+        LOG_E("ext4 partition exceeds the supported 32-bit block layout");
+        free(w);
+        return NULL;
     }
-    w->total_inodes = w->inodes_per_group * w->num_groups;
-
-    w->inode_table_blocks_per_group =
-        (w->inodes_per_group * INODE_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
+    w->total_blocks = (uint32_t)blocks;
+    w->blocks_per_group = BLOCKS_PER_GROUP;
+    w->num_groups = (uint32_t)((blocks + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP);
     w->gdt_blocks = (w->num_groups * (uint32_t)sizeof(ext4_group_desc_t)
                      + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+    /* Retain squashfs population headroom and the single-bitmap limit. */
+    uint32_t required = (uint32_t)(((uint64_t)est_inodes + w->num_groups - 1)
+                                   / w->num_groups);
+    required = (required + 7u) & ~7u;
+    if (required < LEGACY_INODES_PER_GROUP) required = LEGACY_INODES_PER_GROUP;
+
+    uint32_t last = w->num_groups - 1;
+    uint32_t last_blocks = w->total_blocks - last * BLOCKS_PER_GROUP;
+    uint32_t overhead = 2u + (is_backup_group(last) ? 1u + w->gdt_blocks : 0u);
+    /* This writer keeps metadata inside its own group; do not enlarge the
+     * inode table past the final partial group's available blocks. */
+    uint32_t capacity = last_blocks > overhead
+        ? (last_blocks - overhead) * (BLOCK_SIZE / INODE_SIZE) : 0u;
+    if (capacity > BLOCK_SIZE * 8u) capacity = BLOCK_SIZE * 8u;
+    if (required > capacity) {
+        LOG_E("ext4 layout cannot fit the required inode tables in the last group");
+        free(w);
+        return NULL;
+    }
+    uint32_t target = w->part_bytes < BIG_VOLUME_BYTES
+        ? BLOCKS_PER_GROUP * BLOCK_SIZE / DEFAULT_INODE_RATIO
+        : LEGACY_INODES_PER_GROUP;
+    if (target > capacity) target = capacity;
+    w->inodes_per_group = target > required ? target : required;
+    w->total_inodes = w->inodes_per_group * w->num_groups;
+    w->inode_table_blocks_per_group =
+        (w->inodes_per_group * INODE_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
     LOG_I("ext4 layout:");
     LOG_I("  partition bytes      : %llu (%.2f GiB)",

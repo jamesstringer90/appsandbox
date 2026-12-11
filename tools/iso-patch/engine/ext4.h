@@ -8,7 +8,7 @@
  *   block_size       = 4096
  *   inode_size       = 256
  *   blocks_per_group = 32768  (128 MiB per group)
- *   inodes_per_group = 1024   (per-group default; total inodes = groups * 1024)
+ *   inodes_per_group is chosen from disk size and the estimated inode demand
  *
  * The writer is two-phase from the caller's perspective:
  *   1. ext4_writer_open(): allocates layout, opens the phys disk, NO I/O yet
@@ -17,7 +17,7 @@
  *   3. ext4_writer_close(): writes superblocks, GDT, bitmaps, inode tables,
  *      and directory data blocks. All in one pass at close time.
  *
- * Memory: roughly 100 B/entry held in memory until close. ~5 MB for 52k.
+ * Memory: roughly 100 B per populated entry, plus a pointer per inode slot.
  */
 #ifndef POC_EXT4_H
 #define POC_EXT4_H
@@ -29,7 +29,7 @@ typedef struct ext4_writer ext4_writer_t;
 
 /* Open a writer over [partition_lba_start, partition_lba_start+partition_lba_count)
  * on the given physical disk handle. Layout is computed but no I/O happens.
- * est_inodes is rounded up to a multiple of inodes_per_group. */
+ * est_inodes is the minimum estimated population across all groups. */
 ext4_writer_t *ext4_writer_open(HANDLE phys,
                                 uint64_t partition_lba_start,
                                 uint64_t partition_lba_count,
