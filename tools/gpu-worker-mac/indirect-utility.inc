@@ -178,11 +178,18 @@ static bool assembly_cut(device const uchar* source,constant PrimitiveAssemblyAr
 {
     return a.stripCut!=0&&assembly_index(source,a,pos)==(a.stripCut==1?0xffffu:0xffffffffu);
 }
-static uint2 assembly_candidate(device const uchar* source,constant PrimitiveAssemblyArgs& a,
+static uint2 assembly_cut_position(device const uchar* source,constant PrimitiveAssemblyArgs& a,
     device const uint* predicate,uint pos)
 {
     if(pos>=a.count||(a.predicated&&!predicate[0]))return uint2(0);
+    return uint2(0,assembly_cut(source,a,pos)?pos+1:0);
+}
+static uint2 assembly_candidate(device const uchar* source,constant PrimitiveAssemblyArgs& a,
+    device const uint* predicate,uint pos,uint segment=0)
+{
+    if(pos>=a.count||(a.predicated&&!predicate[0]))return uint2(0);
     if(assembly_cut(source,a,pos))return uint2(0,pos+1);
+    if(a.vertices==6)return uint2(pos>=segment&&pos-segment>=5&&((pos-segment)&1u),0);
     if(pos+1<a.vertices)return uint2(0);
     for(uint j=1;j<a.vertices;++j)
         if(assembly_cut(source,a,pos-j))return uint2(0);
@@ -211,7 +218,21 @@ kernel void summarize_strip(device const uchar* source [[buffer(0)]],device uint
 {
     threadgroup uint2 scratch[256];
     const uint pos=group*width+lane;
-    const uint2 total=assembly_scan(scratch,assembly_candidate(source,a,predicate,pos),lane,width);
+    const uint2 total=assembly_scan(scratch,a.vertices==6?assembly_cut_position(source,a,predicate,pos):
+        assembly_candidate(source,a,predicate,pos),lane,width);
+    if(lane==width-1)summaries[group]=total;
+}
+kernel void summarize_adjacency(device const uchar* source [[buffer(0)]],device uint2* summaries [[buffer(1)]],
+    constant PrimitiveAssemblyArgs& a [[buffer(2)]],device const uint* predicate [[buffer(3)]],
+    device const uint2* cuts [[buffer(4)]],uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])
+{
+    threadgroup uint2 scratch[256];
+    const uint pos=group*width+lane;
+    const uint2 cut=assembly_scan(scratch,assembly_cut_position(source,a,predicate,pos),lane,width);
+    const uint segment=max(cut.y,group?cuts[group-1].y:0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 total=assembly_scan(scratch,assembly_candidate(source,a,predicate,pos,segment),lane,width);
     if(lane==width-1)summaries[group]=total;
 }
 kernel void prefix_strip(device uint2* level [[buffer(0)]],device uint2* parent [[buffer(1)]],
@@ -238,12 +259,30 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
 {
     threadgroup uint2 scratch[256];
     const uint pos=group*width+lane;
-    const uint2 candidate=assembly_candidate(source,a,predicate,pos);
+    uint segment=0;
+    if(a.vertices==6){
+        const uint2 cut=assembly_scan(scratch,assembly_cut_position(source,a,predicate,pos),lane,width);
+        segment=max(cut.y,group?prefixes[group-1].y:0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint2 candidate=assembly_candidate(source,a,predicate,pos,segment);
     const uint2 local=assembly_scan(scratch,candidate,lane,width);
     const uint2 prefix=assembly_combine(local,group?prefixes[group-1]:uint2(0));
     if(candidate.x){
         const ulong dst=ulong(prefix.x-1)*a.vertices;
-        if(a.vertices==2){
+        if(a.vertices==6){
+            const uint start=pos-5;
+            const uint previous=start==segment?start+1:start-2;
+            const bool next=pos<a.count-2&&!assembly_cut(source,a,pos+1)&&!assembly_cut(source,a,pos+2);
+            const uint following=next?pos+1:pos;
+            const bool reverse=((start-segment)/2)&1u;
+            indices[dst]=assembly_index(source,a,start);
+            indices[dst+1]=assembly_index(source,a,reverse?start+3:previous);
+            indices[dst+2]=assembly_index(source,a,start+(reverse?4:2));
+            indices[dst+3]=assembly_index(source,a,following);
+            indices[dst+4]=assembly_index(source,a,start+(reverse?2:4));
+            indices[dst+5]=assembly_index(source,a,reverse?previous:start+3);
+        }else if(a.vertices==2){
             indices[dst]=assembly_index(source,a,pos-1);
             indices[dst+1]=assembly_index(source,a,pos);
         }else if(a.fan){

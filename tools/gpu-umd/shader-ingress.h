@@ -71,6 +71,8 @@ bool shaderComputeLodVariant(const void *dxil,UINT bytes,const std::vector<std::
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
     const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0);
 enum class AlphaLineCoverage : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor };
+bool shaderAdjacencyGeometryVariant(const std::vector<std::uint8_t> &,const std::vector<std::uint8_t> *,
+    std::uint32_t,std::vector<std::uint8_t> &);
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
     bool depthClip,float width,AlphaLineCoverage alpha,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderEmptyFragment(std::vector<std::uint8_t> &fragment);

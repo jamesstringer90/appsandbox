@@ -1224,6 +1224,9 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
     if (fragment) description.fragmentOutputMask = fragment->outputMask;
     const auto &geometry = stages[stageIndex(ShaderStage::Geometry)].shader;
     if (geometry) description.streamOutput = geometry->streamOutput;
+    const bool adjacency = !geometry && topology >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ &&
+        topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+    if (adjacency) description.pipelineFlags |= NativeAdjacencyPassthrough;
     std::array<std::byte, sizeof(description)> key{};
     std::memcpy(key.data(), &description, sizeof(description));
     const auto found = graphicsPipelines_.find(key);
@@ -1232,6 +1235,13 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
     for (const auto stage : graphicsStages) {
         const auto &shader = stages[stageIndex(stage)].shader;
         if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity};
+    }
+    std::vector<std::uint8_t> adjacencyGeometry;
+    if (adjacency) {
+        const auto vertex = inputs[stageIndex(ShaderStage::Vertex)].bytecode;
+        if (!vertex || !ddi::shaderAdjacencyGeometryVariant(*vertex,
+            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacencyGeometry)) return E_NOTIMPL;
+        inputs[stageIndex(ShaderStage::Geometry)] = {&adjacencyGeometry,false};
     }
     const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, graphicsRootWire_,
         graphicsRootMetadata_, inputs, result);

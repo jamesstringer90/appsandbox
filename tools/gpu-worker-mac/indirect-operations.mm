@@ -123,7 +123,7 @@ struct IndirectKernelEncoding {
 
 IndirectOperations::~IndirectOperations()
 {
-    [stripSummary_ release];[stripPrefix_ release];[stripPropagate_ release];[stripEmit_ release];
+    [stripSummary_ release];[stripPrefix_ release];[stripPropagate_ release];[stripEmit_ release];[adjacencySummary_ release];
     [pipeline_ release];
     [predicatePipeline_ release];
     for(auto pipeline:copyPipelines_)[pipeline release];
@@ -525,15 +525,19 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
     bool fan,std::uint32_t firstVertex,
     id<MTLBuffer> predicate,id<MTLFence> fence,bool wait,PreparedPrimitiveAssembly &out)
 {
-    if(!count||!instances||(vertices!=2&&vertices!=3)||(fan&&vertices!=3)||
-        (elementBytes!=2&&elementBytes!=4&&(!fan||elementBytes!=0||cut))||cut>2||
+    const bool adjacency=vertices==6;
+    if(!count||!instances||(vertices!=2&&vertices!=3&&!adjacency)||(fan&&vertices!=3)||
+        (elementBytes!=2&&elementBytes!=4&&((!fan&&!adjacency)||elementBytes!=0||cut))||cut>2||
         (length&&(!source||offset>source.length||length>source.length-offset)))return false;
-    const auto maxIndices=std::uint64_t(count>=vertices?count-vertices+1:0)*vertices;
+    const auto maxIndices=adjacency?std::uint64_t(count/2>=3?count/2-2:0)*6:
+        std::uint64_t(count>=vertices?count-vertices+1:0)*vertices;
     if(maxIndices>UINT32_MAX||maxIndices>device_.maxBufferLength/sizeof(std::uint32_t))return false;
     if(!ensurePipeline("summarize_strip",stripSummary_)||!ensurePipeline("prefix_strip",stripPrefix_)||
-        !ensurePipeline("propagate_strip_prefix",stripPropagate_)||!ensurePipeline("emit_strip",stripEmit_))return false;
+        !ensurePipeline("propagate_strip_prefix",stripPropagate_)||!ensurePipeline("emit_strip",stripEmit_)||
+        (adjacency&&!ensurePipeline("summarize_adjacency",adjacencySummary_)))return false;
     const auto width=std::min<NSUInteger>({256,stripSummary_.maxTotalThreadsPerThreadgroup,
-        stripPrefix_.maxTotalThreadsPerThreadgroup,stripPropagate_.maxTotalThreadsPerThreadgroup,stripEmit_.maxTotalThreadsPerThreadgroup});
+        stripPrefix_.maxTotalThreadsPerThreadgroup,stripPropagate_.maxTotalThreadsPerThreadgroup,stripEmit_.maxTotalThreadsPerThreadgroup,
+        adjacency?adjacencySummary_.maxTotalThreadsPerThreadgroup:256});
     if(width<2)return false;
     const auto groups=(std::uint64_t(count)+width-1)/width;
     out.indices=[device_ newBufferWithLength:std::max<std::uint64_t>(4,maxIndices*4) options:MTLResourceStorageModePrivate];
@@ -549,6 +553,11 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
         if(!level.buffer)return false;
         levels.buffers.emplace_back(level.buffer,n);level.buffer=nil;
         if(n<=width)break;
+    }
+    RetainedBuffer adjacencyCuts;
+    if(adjacency){
+        adjacencyCuts.buffer=[device_ newBufferWithLength:groups*8 options:MTLResourceStorageModePrivate];
+        if(!adjacencyCuts.buffer)return false;
     }
     struct Args {
         std::uint32_t count,instances,baseVertex,baseInstance,elementBytes,stripCut,vertices,meshStride,blockCount,predicated;
@@ -570,24 +579,38 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
     [encoder setBytes:&args length:sizeof(args) atIndex:2];
     [encoder setBuffer:predicate?predicate:out.arguments offset:0 atIndex:3];
     dispatch(count);barrier();
-    for(std::size_t i=0;i<levels.buffers.size();++i){
-        const auto &level=levels.buffers[i];
-        const bool parent=i+1<levels.buffers.size();
-        const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),parent?1u:0u};
-        [encoder setComputePipelineState:stripPrefix_];
-        [encoder setBuffer:level.first offset:0 atIndex:0];
-        [encoder setBuffer:parent?levels.buffers[i+1].first:level.first offset:0 atIndex:1];
-        [encoder setBytes:layout length:sizeof(layout) atIndex:2];
-        dispatch(level.second);barrier();
-    }
-    for(std::size_t i=levels.buffers.size()-1;i>0;--i){
-        const auto &level=levels.buffers[i-1];
-        const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),static_cast<std::uint32_t>(width)};
-        [encoder setComputePipelineState:stripPropagate_];
-        [encoder setBuffer:level.first offset:0 atIndex:0];
-        [encoder setBuffer:levels.buffers[i].first offset:0 atIndex:1];
-        [encoder setBytes:layout length:sizeof(layout) atIndex:2];
-        dispatch(level.second);barrier();
+    const auto scanGroups=[&]{
+        for(std::size_t i=0;i<levels.buffers.size();++i){
+            const auto &level=levels.buffers[i];
+            const bool parent=i+1<levels.buffers.size();
+            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),parent?1u:0u};
+            [encoder setComputePipelineState:stripPrefix_];
+            [encoder setBuffer:level.first offset:0 atIndex:0];
+            [encoder setBuffer:parent?levels.buffers[i+1].first:level.first offset:0 atIndex:1];
+            [encoder setBytes:layout length:sizeof(layout) atIndex:2];
+            dispatch(level.second);barrier();
+        }
+        for(std::size_t i=levels.buffers.size()-1;i>0;--i){
+            const auto &level=levels.buffers[i-1];
+            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),static_cast<std::uint32_t>(width)};
+            [encoder setComputePipelineState:stripPropagate_];
+            [encoder setBuffer:level.first offset:0 atIndex:0];
+            [encoder setBuffer:levels.buffers[i].first offset:0 atIndex:1];
+            [encoder setBytes:layout length:sizeof(layout) atIndex:2];
+            dispatch(level.second);barrier();
+        }
+    };
+    scanGroups();
+    if(adjacency){
+        std::swap(adjacencyCuts.buffer,levels.buffers[0].first);
+        [encoder setComputePipelineState:adjacencySummary_];
+        [encoder setBuffer:source?source:out.indices offset:0 atIndex:0];
+        [encoder setBuffer:levels.buffers[0].first offset:0 atIndex:1];
+        [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        [encoder setBuffer:predicate?predicate:out.arguments offset:0 atIndex:3];
+        [encoder setBuffer:adjacencyCuts.buffer offset:0 atIndex:4];
+        dispatch(count);barrier();
+        scanGroups();
     }
     [encoder setComputePipelineState:stripEmit_];
     [encoder setBuffer:source?source:out.indices offset:0 atIndex:0];

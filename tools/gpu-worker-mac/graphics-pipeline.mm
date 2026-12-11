@@ -358,7 +358,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(geometry&&!gs)return nullptr;
     if(gs)result->aliasedLineCoverage=lineOutput(gs->geometry.outputPrimitiveVertices);
     else if(!tessellated&&!mesh)result->aliasedLineCoverage=lineOutput(d.topology);
-    const bool geometryPassthrough=gs&&gs->geometry.passthrough&&!tessellated&&!streamOutput;
+    const bool geometryPassthrough=gs&&gs->geometry.passthrough&&!tessellated&&!streamOutput&&
+        !(d.pipelineFlags&NativeAdjacencyPassthrough);
     const bool emulatedGeometry=geometry&&!geometryPassthrough;
 
     if(gs&&!geometryPassthrough)result->geometryInstances=gs->geometry.instances;

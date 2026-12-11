@@ -2402,7 +2402,9 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
     if(sidecar){*sidecar={};sidecar->keySemantic=std::string(coverageSemantic)+"_KEY";}
     const bool cull=!cullSemantic.empty(),forcedCoverage=!coverageSemantic.empty();
     const bool deferred=projectedStreamOutput||fixedCapture||sidecar;
-    const bool point=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,line=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    const bool adjacency=primitive==6||primitive==7;
+    const bool point=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,line=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE||primitive==6;
+    if(adjacency&&(cull||validity||rasterInputs||lineExpansion||forcedCoverage||deferred||applicationGeometry))return false;
     const ForcedRasterClipLayout layout(conservative?0u:applicationClipPlanes,point||line);
     std::vector<std::string> coveragePlanes;
     if((cull&&validity)||(rasterInputs&&(validity||!rasterInterpolation||(!conservative&&(cull||(primitive!=3&&!line)))))||
@@ -2417,6 +2419,8 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
     case 1:input="point";stream="PointStream";vertices=1;break;
     case 2:input="line";stream="LineStream";vertices=2;break;
     case 3:case 4:input="triangle";stream="TriangleStream";vertices=3;break;
+    case 6:input="lineadj";stream="LineStream";vertices=2;break;
+    case 7:input="triangleadj";stream="TriangleStream";vertices=3;break;
     default:return false;
     }
     std::vector<SignatureField> fields;
@@ -2713,7 +2717,7 @@ int64_t asbCross(int2 a,int2 b)
     const auto outputVertices=sampleFrequency?(conservative?3:4)*projectedRasterSamples/projectedNativeSampleGroup:
         conservative?3:lineExpansion||forcedCoverage?4:vertices;
     const auto mainDeclaration="[maxvertexcount("+std::to_string(outputVertices)+")]\nvoid main("+std::string(input)+
-        ((cull||validity||rasterInputs||lineExpansion||forcedCoverage||primitiveId)?" ASB_Input v[":" ASB_Output v[")+std::to_string(vertices)+"]"+
+        ((cull||validity||rasterInputs||lineExpansion||forcedCoverage||primitiveId)?" ASB_Input v[":" ASB_Output v[")+std::to_string(adjacency?vertices*2:vertices)+"]"+
         (primitiveId?", uint primitive : SV_PrimitiveID":"")+", inout "+std::string(stream)+(sidecar?"<ASB_Token>":"<ASB_Output>")+" s) {\n";
     if(deferred){
         source+="void asbProject(ASB_Input v[3]"+std::string(primitiveId?", uint primitive":"")+
@@ -2750,9 +2754,10 @@ int64_t asbCross(int2 a,int2 b)
         source+="o."+linePosition+"=pos; o."+linePosition+".xy+=offset*pos.w*(k&1 ? -1.0f : 1.0f); s.Append(o); }\n";
         source+="s.RestartStrip();\n";
     }else for(unsigned i=0;i<vertices;++i){
-        if(!cull&&!validity&&!rasterInputs&&!primitiveId)source+="s.Append(v["+std::to_string(i)+"]);\n";
+        const auto inputVertex=adjacency?(line?i+1:i*2):i;
+        if(!cull&&!validity&&!rasterInputs&&!primitiveId)source+="s.Append(v["+std::to_string(inputVertex)+"]);\n";
         else {
-            source+="{ ASB_Input input=v["+std::to_string(i)+"]; ASB_Output o;\n"+assignments;
+            source+="{ ASB_Input input=v["+std::to_string(inputVertex)+"]; ASB_Output o;\n"+assignments;
             if(primitiveId)source+="o.asbPrimitive=primitive;\n";
             if(validity)source+="o.asbValidity=1;\n";
             if(rasterInputs)for(std::size_t n=0;n<rasterInputs->size();++n){
@@ -3044,6 +3049,14 @@ bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,co
     }
     if(offset!=wire.strides[0])return false;
     vertex=std::move(candidate);return true;
+}
+
+bool shaderAdjacencyGeometryVariant(const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,std::vector<std::uint8_t> &geometry)
+{
+    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)return geometryStreamVariant(producer,6,{},fragment,geometry);
+    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)return geometryStreamVariant(producer,7,{},fragment,geometry);
+    return false;
 }
 
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,

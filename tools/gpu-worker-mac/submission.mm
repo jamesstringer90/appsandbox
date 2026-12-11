@@ -1322,7 +1322,8 @@ void encodePrimitiveTopology(std::uint8_t &state,D3D_PRIMITIVE_TOPOLOGY topology
 bool primitiveAssemblyRequired(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology,
     bool indexed,bool dynamicIndex,std::uint32_t logicalCut,std::uint32_t nativeCut) noexcept
 {
-    if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN)return true;
+    if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry))return true;
     if(!indexed||(topology!=D3D_PRIMITIVE_TOPOLOGY_LINESTRIP&&topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))return false;
     return (pipeline.mode==GraphicsMode::Vertex&&(dynamicIndex||logicalCut!=nativeCut))||
         (pipeline.mode==GraphicsMode::Geometry&&logicalCut)||
@@ -5928,7 +5929,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled);
                 const bool iaStatistics=!statistics.empty()&&!meshCommand&&
                     ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||passthroughStatistics||geometryStatistics||rasterGeometryStatistics||
-                     (projectedVertex&&(logicalStatistics.pipelineFlags&NativeRasterInputProjection)));
+                     (projectedVertex&&(logicalStatistics.pipelineFlags&(NativeRasterInputProjection|NativeAdjacencyPassthrough))));
                 const bool indexedStatistics=iaStatistics&&indexed;
                 const bool indirectMeshStatistics=!statistics.empty()&&meshCommand&&useIndirect&&
                     drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
@@ -6171,6 +6172,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!meshCommand){
                     if(assemblePrimitives){
                         if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP)nativePrimitive=MTLPrimitiveTypeLine;
+                        else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
+                            nativePrimitive=IRRuntimePrimitiveTypeTriangleWithAdj;
                     }else encodePrimitiveTopology(nativePrimitive,render.topology);
                 }
                 const auto primitive=static_cast<MTLPrimitiveType>(nativePrimitive);
@@ -6332,7 +6335,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 auto encodeAssembly=[&](PreparedPrimitiveAssembly &out,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
                     std::uint32_t elementBytes,std::uint32_t drawCount,std::uint32_t drawInstances,std::int32_t baseVertex,
                     std::uint32_t baseInstance,std::uint32_t firstVertex,id<MTLBuffer> predicate){
-                    const auto vertices=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
+                    const auto vertices=render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ?6u:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
                     closeDirectRender();
                     if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,indexed?logicalCut:0,
                         vertices,drawCount,drawInstances,baseVertex,baseInstance,assembledUniforms.objectThreadgroupVertexStride,

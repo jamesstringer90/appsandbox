@@ -103,6 +103,6 @@ private:
     id<MTLComputePipelineState> meshPipeline_=nil;
     id<MTLComputePipelineState> pipeline_ = nil, predicatePipeline_ = nil, icbPipeline_ = nil;
     id<MTLComputePipelineState> copyPipelines_[2]{};
-    id<MTLComputePipelineState> stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil;
+    id<MTLComputePipelineState> stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,adjacencySummary_=nil;
 };
 }

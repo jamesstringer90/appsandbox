@@ -6354,7 +6354,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                 Fields indices;
                 for(unsigned i=0;i<rows;++i)
                     indices.push_back("i32 "+std::to_string(kind?(reg+i)*4+col:reg+i));
-                if(!kind)field[1]="!\"ASB_REGISTER_"+std::to_string(col)+"\"";
+                if(!kind)field[1]="!\"ASB_REGISTER_"+std::string(1,static_cast<char>('A'+col))+"\"";
                 field[4]=doc.add(indices);
                 doc.set(ref,field);
             }
