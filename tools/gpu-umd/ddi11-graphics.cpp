@@ -200,7 +200,10 @@ bool completeStreamOutputSignature(const UINT *code, std::vector<D3D11_1DDIARG_S
         const UINT token = code[offset];
         const auto opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
         UINT length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
-        if (opcode == D3D10_SB_OPCODE_CUSTOMDATA) {
+        if (opcode == D3D10_SB_OPCODE_CUSTOMDATA ||
+            (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token) &&
+                (opcode == D3D11_SB_OPCODE_DCL_FUNCTION_TABLE || opcode == D3D11_SB_OPCODE_DCL_INTERFACE ||
+                 opcode == D3D11_SB_OPCODE_INTERFACE_CALL))) {
             if (words - offset < 2) return false;
             length = code[offset + 1];
             if (length < 2) return false;
@@ -310,8 +313,8 @@ template<ShaderStage Stage> void bindShaderState(Device &device, D3D10DDI_HSHADE
                 auto *location = data.data() + (interfaceSlots + i) * 4;
                 location[0] = pointers[i].uCBID;
                 location[1] = pointers[i].uCBOffset;
-                location[2] = pointers[i].uBaseSamp;
-                location[3] = pointers[i].uBaseTex;
+                location[2] = pointers[i].uBaseTex;
+                location[3] = pointers[i].uBaseSamp;
             }
             if (bindings.interfaceData && std::memcmp(bindings.interfaceData->mapped.allocation.cpu,
                 data.data(), interfaceBytes) == 0) {

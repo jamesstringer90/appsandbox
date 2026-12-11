@@ -6613,6 +6613,15 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
 {
     variant.clear();interfaceLayout=0;ModuleText doc(original);Fields entries,entry,signatures,elements;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5)return false;
+    const auto arrayType=[](Fields &field,std::uint32_t count,std::string_view suffix){
+        const std::string_view type=field[1];
+        if(type.size()<=suffix.size()||type.substr(type.size()-suffix.size())!=suffix)return false;
+        const auto element=type.substr(0,type.size()-suffix.size());
+        if(begins(element,"["))return true;
+        if(!begins(element,"%"))return false;
+        field[1]="["+std::to_string(count)+" x "+std::string(element)+"]"+std::string(suffix);
+        return true;
+    };
     if(entry[3]!="null"){
         Fields resources,cbuffers;
         if(!doc.get(entry[3],resources)||resources.size()!=4)return false;
@@ -6631,13 +6640,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                         !value32(field[5],count))return false;
                     if(space!=1)continue;
                     if(reg||count!=14)return false;
-                    constexpr std::string_view suffix=" addrspace(2)* undef";
-                    const std::string_view type=field[1];
-                    if(type.size()<=suffix.size()||type.substr(type.size()-suffix.size())!=suffix)return false;
-                    const auto element=type.substr(0,type.size()-suffix.size());
-                    if(begins(element,"["))continue;
-                    if(!begins(element,"%"))return false;
-                    field[1]="["+std::to_string(count)+" x "+std::string(element)+"]"+std::string(suffix);
+                    if(!arrayType(field,count," addrspace(2)* undef"))return false;
                     doc.set(ref,field);
                 }
             }
@@ -6650,7 +6653,8 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                 if(!doc.get(ref,field)||field.size()<6||!value32(field[3],space)||
                     !value32(field[4],reg)||!value32(field[5],count))return false;
                 if(space){
-                    if(reg||count!=128)return false;
+                    if(reg||count!=128||!arrayType(field,count," addrspace(1)* undef"))return false;
+                    doc.set(ref,field);
                     spaces.push_back(space);
                 }
             }
@@ -6659,6 +6663,18 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                 if(spaces[i]!=i+1)return false;
             if(spaces.size()>=UINT32_MAX)return false;
             interfaceLayout+=static_cast<std::uint32_t>(spaces.size());
+        }
+        if(interfaceLayout&&resources[3]!="null"){
+            Fields samplers;
+            if(!doc.get(resources[3],samplers))return false;
+            for(const auto &ref:samplers){
+                Fields field;std::uint32_t space=0,reg=0,count=0;
+                if(!doc.get(ref,field)||field.size()!=8||!value32(field[3],space)||
+                    !value32(field[4],reg)||!value32(field[5],count))return false;
+                if(!space)continue;
+                if(space>2||reg||count!=16||!arrayType(field,count," addrspace(1)* undef"))return false;
+                doc.set(ref,field);
+            }
         }
     }
     if(stage==ShaderStage::Compute&&!interfaceLayout)return true;
