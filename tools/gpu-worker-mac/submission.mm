@@ -5522,6 +5522,13 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(indirectCommand&&!resetIndirectBindings(arguments,graphicsRoot,render))return {SubmissionStatus::InvalidRecording,0};
                     break;
                 }
+                const auto &boundGraphicsPipeline=graphicsPipeline;
+                std::shared_ptr<NativeGraphicsPipeline> adjacencyPipeline;
+                if(!computeCommand&&!meshCommand&&boundGraphicsPipeline&&
+                    render.topology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ&&render.topology<=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&
+                    !(boundGraphicsPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry))
+                    adjacencyPipeline=boundGraphicsPipeline->topologyVariant(VertexAdjacencyVariantKey);
+                const auto &graphicsPipeline=adjacencyPipeline?adjacencyPipeline:boundGraphicsPipeline;
                 if(segmented&&(!indirectCommand||nativeIndirectDispatch)&&!meshCommand){
                     const bool compatible=computeCommand?
                         pipeline&&!pipeline->usesInlineRaytracing&&!pipeline->usesAtomic64&&!capturedPredicate.buffer&&statistics.empty():
@@ -5773,7 +5780,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     render.topology<=D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST){
                     const auto count=static_cast<std::uint32_t>(render.topology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1);
                     if(count!=drawPipeline->tessellation.hsInputControlPointCount)
-                        if(auto alternate=drawPipeline->patchVariant(count))drawPipeline=std::move(alternate);
+                        if(auto alternate=drawPipeline->topologyVariant(count))drawPipeline=std::move(alternate);
                 }
                 const bool listNoCut=logicalCut&&(indexed||assemblePrimitives)&&
                     (drawPipeline->vertexPassthrough||drawPipeline->mode==GraphicsMode::Geometry)&&
@@ -6339,7 +6346,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             data=static_cast<const std::byte *>(readback.buffer.contents);
                         }
                     }
-                    return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,logicalCut)&&
+                    return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,logicalCut,!meshGeometryStatistics)&&
                         (noClipStatistics||draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
                 };
                 auto initializeDeferredStatistics=[&]{

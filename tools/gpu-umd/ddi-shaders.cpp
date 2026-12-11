@@ -21,14 +21,15 @@ struct CachedPipeline {
     std::array<CachedShader,8> stages{};
 };
 
-struct PatchPipelineState {
+struct PipelineTopologyState {
     Device *device=nullptr;
     ObjectId identity=0;
     std::shared_ptr<const CachedPipeline> cache;
     std::uint32_t inputCount=0,descriptorMetadata=0;
+    bool vertexAdjacency=false;
     std::mutex lock;
     std::bitset<33> attempted;
-    ~PatchPipelineState(){if(identity)device->error(device->transport.release(identity));}
+    ~PipelineTopologyState(){if(identity)device->error(device->transport.release(identity));}
 };
 
 namespace {
@@ -97,31 +98,48 @@ std::string viewLinkSemantic(const CachedPipeline &cache)
     }))linkSemantic+="X";
     return linkSemantic;
 }
+HRESULT publishAdjacencyVariant(const PipelineTopologyState &);
+
 HRESULT ownPipeline(Device &device,ObjectId identity,std::shared_ptr<const CachedPipeline> cache,
     std::uint32_t descriptorMetadata,D3D12DDI_HPIPELINESTATE handle)
 {
-    std::shared_ptr<PatchPipelineState> patch;
+    std::shared_ptr<PipelineTopologyState> patch;
     if(!cache->compute){
         const auto &hull=cache->stages[static_cast<unsigned>(ShaderStage::Hull)];
-        if(hull.present){
-            const auto count=shaderHullInputCount(hull.bytecode);
-            if(count){
-                try{patch=std::make_shared<PatchPipelineState>();}
-                catch(const std::bad_alloc &){device.transport.release(identity);return E_OUTOFMEMORY;}
-                patch->device=&device;patch->identity=identity;patch->cache=cache;
-                patch->inputCount=count;patch->descriptorMetadata=descriptorMetadata;
-            }
+        const auto &geometry=cache->stages[static_cast<unsigned>(ShaderStage::Geometry)];
+        const auto topology=cache->graphics.topology;
+        const bool vertexAdjacency=(!geometry.present||geometry.streamOutputOnly)&&!hull.present&&
+            cache->stages[static_cast<unsigned>(ShaderStage::Vertex)].present&&
+            (topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE||topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        const auto count=hull.present?shaderHullInputCount(hull.bytecode):0u;
+        if(count||vertexAdjacency){
+            try{patch=std::make_shared<PipelineTopologyState>();}
+            catch(const std::bad_alloc &){device.transport.release(identity);return E_OUTOFMEMORY;}
+            patch->device=&device;patch->identity=identity;patch->cache=cache;
+            patch->inputCount=count;patch->descriptorMetadata=descriptorMetadata;patch->vertexAdjacency=vertexAdjacency;
         }
     }
     ::new(handle.pDrvPrivate) Pipeline{&device,identity,std::move(cache),std::move(patch)};
     return S_OK;
 }
-void preparePatchTopology(CommandList &list)
+void preparePipelineTopology(CommandList &list)
 {
-    const auto &patch=list.patchPipeline;
-    if(!patch||list.patchTopology<D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST||
-        list.patchTopology>D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)return;
-    const auto count=static_cast<std::uint32_t>(list.patchTopology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1);
+    const auto &patch=list.topologyPipeline;
+    if(!patch)return;
+    if(patch->vertexAdjacency){
+        if(list.primitiveTopology<D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ||
+            list.primitiveTopology>D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)return;
+        std::lock_guard<std::mutex> lock(patch->lock);
+        if(patch->attempted.test(VertexAdjacencyVariantKey))return;
+        const auto status=publishAdjacencyVariant(*patch);
+        traceDdi("VertexAdjacencyVariant",list.primitiveTopology,patch->identity,status);
+        if(SUCCEEDED(status))patch->attempted.set(VertexAdjacencyVariantKey);
+        else list.error(status);
+        return;
+    }
+    if(list.primitiveTopology<D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST||
+        list.primitiveTopology>D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)return;
+    const auto count=static_cast<std::uint32_t>(list.primitiveTopology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1);
     if(count==patch->inputCount)return;
     std::lock_guard<std::mutex> lock(patch->lock);
     if(patch->attempted.test(count))return;
@@ -150,22 +168,22 @@ void preparePatchTopology(CommandList &list)
             status=publishHull(status==S_FALSE?alternate:specialized,shaders.ids[i]);
             if(FAILED(status))break;
         }
-        if(SUCCEEDED(status))status=device.transport.setGraphicsPatchVariant(patch->identity,0,count,
+        if(SUCCEEDED(status))status=device.transport.setGraphicsTopologyVariant(patch->identity,0,GraphicsTopologyVariant::HullInputCount,count,
             shaders.ids.data(),patch->cache->views.count);
         traceDdi("HullInputCountVariant",count,patch->identity,status);
     }else{
         ObjectId identity=0;
         auto status=publishHull(alternate,identity);
-        if(SUCCEEDED(status))status=device.transport.setGraphicsPatchVariant(patch->identity,identity,count);
+        if(SUCCEEDED(status))status=device.transport.setGraphicsTopologyVariant(patch->identity,identity,GraphicsTopologyVariant::HullInputCount,count);
         traceDdi("HullInputCountVariant",count,identity,status);
         if(identity)device.transport.release(identity);
     }
 }
-void bindPatchPipeline(CommandList &list,const std::shared_ptr<PatchPipelineState> &patch)
+void bindTopologyPipeline(CommandList &list,const std::shared_ptr<PipelineTopologyState> &patch)
 {
-    list.patchPipeline=patch;
-    if(patch&&std::find(list.patchPipelines.begin(),list.patchPipelines.end(),patch)==list.patchPipelines.end())
-        list.patchPipelines.push_back(patch);
+    list.topologyPipeline=patch;
+    if(patch&&std::find(list.topologyPipelines.begin(),list.topologyPipelines.end(),patch)==list.topologyPipelines.end())
+        list.topologyPipelines.push_back(patch);
 }
 
 void normalize(GraphicsPipelineDescription &d)
@@ -964,6 +982,34 @@ HRESULT publishViewInstancedPipeline(Device &device,GraphicsPipelineDescription 
     return device.transport.createViewInstancedPipeline(group,pipeline);
 }
 
+HRESULT publishAdjacencyVariant(const PipelineTopologyState &state)
+{
+    auto cache=*state.cache;
+    auto &vertex=cache.stages[static_cast<unsigned>(ShaderStage::Vertex)];
+    auto &fragment=cache.stages[static_cast<unsigned>(ShaderStage::Fragment)];
+    auto &geometry=cache.stages[static_cast<unsigned>(ShaderStage::Geometry)];
+    std::vector<std::uint8_t> projectedFragment;
+    if(!shaderPassthroughGeometryVariant(vertex.bytecode,fragment.present?&fragment.bytecode:nullptr,
+        cache.graphics.topology,true,geometry.bytecode,projectedFragment))return E_NOTIMPL;
+    geometry.present=true;
+    geometry.streamOutputOnly=false;
+    if(!projectedFragment.empty())fragment.bytecode=std::move(projectedFragment);
+    auto &device=*state.device;
+    RootSignature root{&device,0,std::move(cache.root)};
+    auto status=device.transport.createRootSignature(root.wire.data(),static_cast<UINT>(root.wire.size()),
+        root.identity,&root.descriptorMetadata);
+    if(FAILED(status))return status;
+    auto wire=cache.graphics;
+    wire.root=root.identity;
+    wire.pipelineFlags=(wire.pipelineFlags&~NativeVertexRasterDisabled)|NativeVertexPassthroughGeometry;
+    ObjectId variant=0;
+    status=cache.views.count?publishViewInstancedPipeline(device,wire,root,cache,variant):
+        publishGraphicsPipeline(device,wire,root,cache.stages,variant);
+    if(SUCCEEDED(status))status=device.transport.setGraphicsTopologyVariant(state.identity,variant,GraphicsTopologyVariant::VertexAdjacency);
+    if(variant)device.transport.release(variant);
+    return status;
+}
+
 std::size_t libraryGraphicsBytes(const PipelineLibrary &lib)
 {
     for(const auto &entry:lib.entries)
@@ -1186,18 +1232,18 @@ HRESULT publishComputePipelineShared(GpuPvTransport &transport,const std::vector
 RootSignature::~RootSignature() { if (identity) device->error(device->transport.release(identity)); }
 Pipeline::~Pipeline() { if (identity&&!patch) device->error(device->transport.release(identity)); }
 
-void bindPatchTopology(CommandList &list,D3D_PRIMITIVE_TOPOLOGY topology)
+void bindPrimitiveTopology(CommandList &list,D3D_PRIMITIVE_TOPOLOGY topology)
 {
-    list.patchTopology=topology;
+    list.primitiveTopology=topology;
 }
-void preparePatchDraw(CommandList &list)
+void prepareTopologyDraw(CommandList &list)
 {
-    if(list.patchPipeline)preparePatchTopology(list);
+    if(list.topologyPipeline)preparePipelineTopology(list);
 }
-void replayPatchTopology(CommandList &list,const CommandList &bundle)
+void replayPipelineTopology(CommandList &list,const CommandList &bundle)
 {
-    if(!list.patchPipeline&&bundle.patchPipelines.empty()){
-        if(bundle.patchTopology!=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)list.patchTopology=bundle.patchTopology;
+    if(!list.topologyPipeline&&bundle.topologyPipelines.empty()){
+        if(bundle.primitiveTopology!=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)list.primitiveTopology=bundle.primitiveTopology;
         return;
     }
     for(const auto &chunk:bundle.stream.chunks()){
@@ -1211,15 +1257,15 @@ void replayPatchTopology(CommandList &list,const CommandList &bundle)
             if(opcode==CommandOpcode::SetPipelineState||opcode==CommandOpcode::ClearState){
                 ObjectCommand c{};if(extent!=sizeof(c))throw std::length_error("bundle pipeline");
                 std::memcpy(&c,cursor,sizeof(c));
-                const auto it=std::find_if(bundle.patchPipelines.begin(),bundle.patchPipelines.end(),
+                const auto it=std::find_if(bundle.topologyPipelines.begin(),bundle.topologyPipelines.end(),
                     [&](const auto &p){return p->identity==c.object;});
-                if(opcode==CommandOpcode::ClearState)list.patchTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-                bindPatchPipeline(list,it==bundle.patchPipelines.end()?nullptr:*it);
+                if(opcode==CommandOpcode::ClearState)list.primitiveTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+                bindTopologyPipeline(list,it==bundle.topologyPipelines.end()?nullptr:*it);
             }else if(opcode==CommandOpcode::PrimitiveTopology){
                 SingleCommand c{};if(extent!=sizeof(c))throw std::length_error("bundle topology");
-                std::memcpy(&c,cursor,sizeof(c));bindPatchTopology(list,static_cast<D3D_PRIMITIVE_TOPOLOGY>(c.value));
+                std::memcpy(&c,cursor,sizeof(c));bindPrimitiveTopology(list,static_cast<D3D_PRIMITIVE_TOPOLOGY>(c.value));
             }else if(opcode==CommandOpcode::DrawInstanced||opcode==CommandOpcode::DrawIndexedInstanced||opcode==CommandOpcode::ExecuteIndirect){
-                preparePatchDraw(list);
+                prepareTopologyDraw(list);
             }
             cursor+=extent;
         }
@@ -1883,7 +1929,7 @@ void APIENTRY setPipeline(D3D12DDI_HCOMMANDLIST lh, D3D12DDI_HPIPELINESTATE ph)
     }
     list->record([&](CommandStream &stream) {
         stream.SetPipelineState(pipeline->identity);
-        bindPatchPipeline(*list,pipeline->patch);
+        bindTopologyPipeline(*list,pipeline->patch);
     });
 }
 

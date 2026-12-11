@@ -1448,7 +1448,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
     case DeviceOperation::CreateStateObject:
     case DeviceOperation::CreateComputePipeline:
     case DeviceOperation::CreateGraphicsPipeline:
-    case DeviceOperation::SetGraphicsPatchVariant:
+    case DeviceOperation::SetGraphicsTopologyVariant:
         invalidateSubmissionInputs(SubmissionChange::Pipelines);
         break;
     case DeviceOperation::CreateQueryHeap:
@@ -2399,14 +2399,37 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(defer){defer(std::move(work));return {};}
             return publishPipeline(work());
         }
-        case DeviceOperation::SetGraphicsPatchVariant: {
+        case DeviceOperation::SetGraphicsTopologyVariant: {
             const auto &p=graphicsPipelines_.lookup(args[1]);
-            if(!device_||args[0]!=deviceId_||!p||!args[3]||args[3]>32)
-                return failure(invalidArgument);
-            const auto count=static_cast<std::uint32_t>(args[3]);
+            if(!device_||args[0]!=deviceId_||!p)return failure(invalidArgument);
             auto base=p;
             const auto views=base->viewInstancing.count;
             const auto childCount=views?views:1u;
+            const auto kind=static_cast<GraphicsTopologyVariant>(args[4]);
+            if(kind==GraphicsTopologyVariant::VertexAdjacency){
+                const auto &variant=graphicsPipelines_.lookup(args[2]);
+                if(!variant||variant==base||inputBytes||args[3]||
+                    std::memcmp(&variant->viewInstancing,&base->viewInstancing,sizeof(base->viewInstancing)))
+                    return failure(invalidArgument);
+                for(std::uint32_t i=0;i<childCount;++i){
+                    const auto &original=views?base->viewPipelines[i]:base;
+                    const auto &projected=views?variant->viewPipelines[i]:variant;
+                    if(!original||!projected||original==projected||projected->mode!=GraphicsMode::Geometry||
+                        !(projected->description.pipelineFlags&NativeVertexPassthroughGeometry)||
+                        (original->description.pipelineFlags&NativeVertexPassthroughGeometry)||
+                        original->description.topology!=projected->description.topology)
+                        return failure(invalidArgument);
+                }
+                for(std::uint32_t i=0;i<childCount;++i){
+                    const auto &original=views?base->viewPipelines[i]:base;
+                    const auto &projected=views?variant->viewPipelines[i]:variant;
+                    std::lock_guard<std::mutex> lock(original->companionMutex);
+                    original->topologyVariants.emplace(VertexAdjacencyVariantKey,projected);
+                }
+                break;
+            }
+            if(kind!=GraphicsTopologyVariant::HullInputCount||!args[3]||args[3]>32)return failure(invalidArgument);
+            const auto count=static_cast<std::uint32_t>(args[3]);
             std::array<std::uint64_t,MaxViewInstances> hulls{};
             if(views){
                 if(args[2]||inputBytes!=views*sizeof(hulls[0]))return failure(invalidArgument);
@@ -2422,7 +2445,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 if(!bases[i]||!bases[i]->patchVariantFactory||h==shaders_.end()||h->second->stage!=ShaderStage::Hull)
                     return failure(invalidArgument);
                 auto &child=bases[i];
-                if((variants[i]=child->patchVariant(count)))continue;
+                if((variants[i]=child->topologyVariant(count)))continue;
                 auto variant=child->patchVariantFactory(hulls[i],h->second);
                 if(!variant||variant->mode!=GraphicsMode::Tessellation||variant->tessellation.hsInputControlPointCount!=count)
                     return failure(notImplemented);
@@ -2440,7 +2463,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             for(std::uint32_t i=0;i<childCount;++i){
                 std::lock_guard<std::mutex> lock(bases[i]->companionMutex);
-                bases[i]->patchVariants.emplace(count,std::move(variants[i]));
+                bases[i]->topologyVariants.emplace(count,std::move(variants[i]));
             }
             break;
         }

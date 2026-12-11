@@ -886,14 +886,17 @@ HRESULT GpuPvTransport::publishTypedViewRanges(const void *bytes,UINT count)
     return call(DeviceOperation::PublishTypedBufferViews,args,bytes,count,reply);
 }
 
-HRESULT GpuPvTransport::setGraphicsPatchVariant(ObjectId pipeline,ObjectId hull,std::uint32_t inputCount,
+HRESULT GpuPvTransport::setGraphicsTopologyVariant(ObjectId pipeline,ObjectId variant,GraphicsTopologyVariant kind,std::uint32_t inputCount,
     const ObjectId *viewHulls,std::uint32_t viewCount)
 {
-    if(!pipeline||!inputCount||inputCount>32||
-        (viewCount?(!viewInstancingSupported()||!viewHulls||viewCount>MaxViewInstances||hull):(!hull||viewHulls)))
+    if(!pipeline)return E_INVALIDARG;
+    if(kind==GraphicsTopologyVariant::VertexAdjacency){
+        if(!variant||inputCount||viewHulls||viewCount)return E_INVALIDARG;
+    }else if(kind!=GraphicsTopologyVariant::HullInputCount||!inputCount||inputCount>32||
+        (viewCount?(!viewInstancingSupported()||!viewHulls||viewCount>MaxViewInstances||variant):(!variant||viewHulls)))
         return E_INVALIDARG;
-    const std::uint64_t args[8]={device_,pipeline,hull,inputCount};DeviceReply reply{};
-    return call(DeviceOperation::SetGraphicsPatchVariant,args,viewHulls,viewCount*sizeof(ObjectId),reply);
+    const std::uint64_t args[8]={device_,pipeline,variant,inputCount,static_cast<std::uint32_t>(kind)};DeviceReply reply{};
+    return call(DeviceOperation::SetGraphicsTopologyVariant,args,viewHulls,viewCount*sizeof(ObjectId),reply);
 }
 
 HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription &description, ObjectId &pipeline,ObjectId guardVertex,

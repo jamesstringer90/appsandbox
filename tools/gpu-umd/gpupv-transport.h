@@ -70,7 +70,7 @@ public:
     HRESULT createComputePipeline(ObjectId shader, ObjectId root, ObjectId &pipeline);
     HRESULT createGraphicsPipeline(const GraphicsPipelineDescription &, ObjectId &pipeline,ObjectId guardVertex=0,
         ObjectId compactGeometry=0,const ShaderOutputWire *marker=nullptr,ObjectId compactVertex=0,ObjectId fixedDepthBiasFragment=0,const RasterReplayWire *replay=nullptr,UINT streamCaptureVertices=0,ObjectId statisticsGeometry=0,ObjectId statisticsDomain=0);
-    HRESULT setGraphicsPatchVariant(ObjectId pipeline,ObjectId hull,std::uint32_t inputCount,
+    HRESULT setGraphicsTopologyVariant(ObjectId pipeline,ObjectId variant,GraphicsTopologyVariant,std::uint32_t inputCount=0,
         const ObjectId *viewHulls=nullptr,std::uint32_t viewCount=0);
     bool samplerFeedbackSupported() const noexcept {return (transportFeatures_&TransportFeatureSamplerFeedback)!=0;}
     bool externalHeapSupported() const noexcept {return (transportFeatures_&TransportFeatureExternalHeap)!=0;}

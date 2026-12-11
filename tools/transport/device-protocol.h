@@ -55,7 +55,7 @@ enum class DeviceOperation : std::uint32_t {
     QueryRaytracingPrebuild,
     CreateStateObject,
     QueryStateObject,
-    SetGraphicsPatchVariant,
+    SetGraphicsTopologyVariant,
     QueryVideoCodec,
     OpenVideoCodec,
     SubmitVideoCodec,
@@ -63,6 +63,9 @@ enum class DeviceOperation : std::uint32_t {
     DrainVideoCodec,
     ImportVideoBuffer,
 };
+
+enum class GraphicsTopologyVariant : std::uint32_t { HullInputCount, VertexAdjacency };
+constexpr std::uint32_t VertexAdjacencyVariantKey = 0;
 
 constexpr bool isDeviceOperation(std::uint32_t opcode) noexcept
 {

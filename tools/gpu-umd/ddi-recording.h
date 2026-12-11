@@ -22,7 +22,7 @@ namespace asb {
 namespace ddi {
 
 struct DescriptorHeap;
-struct PatchPipelineState;
+struct PipelineTopologyState;
 struct Pipeline;
 struct VideoDecodeHeapState;
 
@@ -126,10 +126,10 @@ struct CommandList {
     bool renderPassActive = false;
     std::vector<ResolveRegionCommand> renderPassResolves;
     std::vector<ObjectId> descriptorHeapIdentities;
-    D3D_PRIMITIVE_TOPOLOGY patchTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D_PRIMITIVE_TOPOLOGY primitiveTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     std::shared_ptr<const WorkGraphProgramDescription> graphProgram;
-    std::shared_ptr<PatchPipelineState> patchPipeline;
-    std::vector<std::shared_ptr<PatchPipelineState>> patchPipelines;
+    std::shared_ptr<PipelineTopologyState> topologyPipeline;
+    std::vector<std::shared_ptr<PipelineTopologyState>> topologyPipelines;
     std::vector<std::shared_ptr<VideoDecodeHeapState>> videoHeaps;
 
 

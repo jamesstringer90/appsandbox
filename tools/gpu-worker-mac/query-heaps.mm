@@ -291,6 +291,7 @@ kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
         }
     }else{
         const uint base=id.y*args.vertices;
+        uint step=1;
         switch(args.topology){
         case 1:vertices=1;first=primitive;break;
         case 2:vertices=2;first=primitive*2;break;
@@ -298,11 +299,15 @@ kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
         case 4:vertices=3;first=primitive*3;break;
         case 5:vertices=3;first=primitive;break;
         case 6:vertices=3;first=primitive+1;break;
+        case 10:vertices=2;first=primitive*4+1;break;
+        case 11:vertices=2;first=primitive+1;break;
+        case 12:vertices=3;first=primitive*6;step=2;break;
+        case 13:vertices=3;first=primitive*2;step=2;break;
         default:return;
         }
         add_statistic_u64(counters,5,1);
         for(uint v=0;v<vertices;++v){
-            const uint local=args.indexed?indices[ulong(primitive)*3+v]:(args.topology==6&&v==2?0:first+v);
+            const uint local=args.indexed?indices[ulong(primitive)*3+v]:(args.topology==6&&v==2?0:first+v*step);
             if(local>=args.vertices)return;
             poly[v]=positions[base+local];
         }
@@ -691,7 +696,7 @@ std::uint32_t graphicsInputPrimitiveCount(const GraphicsStatisticsDraw &draw)
 }
 
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *data,std::size_t bytes,
-    std::uint32_t elementBytes,std::uint32_t stripCut)
+    std::uint32_t elementBytes,std::uint32_t stripCut,bool captureAdjacency)
 {
     const bool ordinary=draw.topology>=1&&draw.topology<=6;
     const bool adjacency=draw.topology>=10&&draw.topology<=13;
@@ -707,7 +712,7 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
         if(index<bytes/elementBytes)std::memcpy(&value,source+std::size_t(index)*elementBytes,elementBytes);
         return value;
     };
-    if(!ordinary){
+    if(!ordinary&&!(adjacency&&captureAdjacency)){
         draw.indexed=true;draw.indexedPrimitiveCount=0;draw.vertices=count;
         if(!strip||!stripCut){draw.indexedPrimitiveCount=graphicsPrimitives(draw.topology,count);return true;}
         std::uint32_t segment=0;
@@ -738,6 +743,9 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
             static_cast<std::uint32_t>(std::lower_bound(keys.begin(),keys.end(),value)-keys.begin());
     };
     const auto vertices=draw.topology==1?1u:draw.topology<=3?2u:3u;
+    const bool lineAdjacency=adjacency&&draw.topology<=11;
+    const auto assemblyVertices=adjacency?(lineAdjacency?4u:6u):vertices;
+    const auto primitiveStep=strip?(draw.topology==13?2u:1u):assemblyVertices;
     std::uint32_t segment=0,first=0,previous=0,older=0;
     for(std::uint32_t i=0;i<count;++i){
         const auto value=read(i);
@@ -745,8 +753,13 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
         const auto index=ordinal(value);
         if(!segment)first=index;
         ++segment;
-        if(segment>=vertices&&(strip||segment%vertices==0)){
-            if(draw.topology==1)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{index,index,index});
+        if(segment>=assemblyVertices&&(segment-assemblyVertices)%primitiveStep==0){
+            if(adjacency){
+                const auto start=i-(assemblyVertices-1);
+                const auto last=ordinal(read(start+(lineAdjacency?2u:4u)));
+                draw.primitiveIndices.insert(draw.primitiveIndices.end(),{
+                    ordinal(read(start+(lineAdjacency?1u:0u))),ordinal(read(start+2)),last});
+            }else if(draw.topology==1)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{index,index,index});
             else if(vertices==2)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{previous,index,index});
             else draw.primitiveIndices.insert(draw.primitiveIndices.end(),{draw.topology==6?first:older,previous,index});
         }
@@ -760,7 +773,8 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
 bool graphicsStatisticsSize(const GraphicsStatisticsDraw &draw,std::uint64_t &bytes)
 {
     bytes=0;
-    if(draw.topology<1||draw.topology>6||(!draw.indexed&&!draw.vertices)||!draw.instances)return false;
+    const bool supported=(draw.topology>=1&&draw.topology<=6)||(draw.topology>=10&&draw.topology<=13);
+    if(!supported||(!draw.indexed&&!draw.vertices)||!draw.instances)return false;
     const auto entries=std::uint64_t(draw.indexed?draw.captureVertices:draw.vertices)*draw.instances;
     if(entries>(UINT32_MAX-QueryCaptureDataOffset)/16)return false;
     bytes=QueryCaptureDataOffset+entries*16;

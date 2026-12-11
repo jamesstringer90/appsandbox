@@ -38,16 +38,16 @@ struct Pipeline {
     Device *device;
     ObjectId identity;
     std::shared_ptr<const CachedPipeline> cache;
-    std::shared_ptr<PatchPipelineState> patch;
+    std::shared_ptr<PipelineTopologyState> patch;
     ~Pipeline();
 };
 
 HRESULT createGenericProgramPipeline(Device &,const D3D12DDI_GENERIC_PROGRAM_DESC_0108 &,
     const std::array<const ProgramShader *,8> &,RootSignature &,UINT,std::shared_ptr<Pipeline> &);
 
-void bindPatchTopology(CommandList &,D3D_PRIMITIVE_TOPOLOGY);
-void preparePatchDraw(CommandList &);
-void replayPatchTopology(CommandList &,const CommandList &);
+void bindPrimitiveTopology(CommandList &,D3D_PRIMITIVE_TOPOLOGY);
+void prepareTopologyDraw(CommandList &);
+void replayPipelineTopology(CommandList &,const CommandList &);
 
 SIZE_T APIENTRY pipelineLibrarySize(D3D12DDI_HDEVICE,const D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 *);
 HRESULT APIENTRY createPipelineLibrary(D3D12DDI_HDEVICE,const D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 *,D3D12DDI_HPIPELINELIBRARY);

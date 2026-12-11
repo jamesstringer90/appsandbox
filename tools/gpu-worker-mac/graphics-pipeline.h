@@ -44,11 +44,11 @@ struct NativeGraphicsPipeline {
     std::array<std::shared_ptr<NativeGraphicsPipeline>,9> companions;
     std::array<bool,9> companionAttempted{};
     std::mutex companionMutex;
-    std::map<std::uint32_t,std::shared_ptr<NativeGraphicsPipeline>> patchVariants;
+    std::map<std::uint32_t,std::shared_ptr<NativeGraphicsPipeline>> topologyVariants;
     std::function<std::shared_ptr<NativeGraphicsPipeline>(std::uint64_t,const std::shared_ptr<const ShaderSource> &)> patchVariantFactory;
-    std::shared_ptr<NativeGraphicsPipeline> patchVariant(std::uint32_t count){
+    std::shared_ptr<NativeGraphicsPipeline> topologyVariant(std::uint32_t count){
         std::lock_guard<std::mutex> lock(companionMutex);
-        auto it=patchVariants.find(count);return it==patchVariants.end()?nullptr:it->second;
+        auto it=topologyVariants.find(count);return it==topologyVariants.end()?nullptr:it->second;
     }
 
     IRRuntimeGeometryPipelineConfig geometry{};

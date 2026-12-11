@@ -112,9 +112,9 @@ void APIENTRY resetCommandList(D3D12DDI_HCOMMANDLIST list,
     recording->stream.reset();
     recording->descriptorHeapIdentities.clear();
     recording->graphProgram.reset();
-    recording->patchPipeline.reset();recording->patchPipelines.clear();
+    recording->topologyPipeline.reset();recording->topologyPipelines.clear();
     recording->videoHeaps.clear();
-    recording->patchTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    recording->primitiveTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 
     recording->renderPassActive=false;recording->renderPassResolves.clear();
     recording->pool = recorder->pool;
@@ -152,7 +152,8 @@ void APIENTRY draw(D3D12DDI_HCOMMANDLIST list, UINT vertices, UINT instances,
 {
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
-            if(recording->patchPipeline)preparePatchDraw(*recording);
+            if(recording->topologyPipeline&&recording->primitiveTopology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)
+                prepareTopologyDraw(*recording);
             stream.DrawInstanced(vertices, instances, firstVertex, firstInstance);
         });
 }
@@ -162,7 +163,8 @@ void APIENTRY drawIndexed(D3D12DDI_HCOMMANDLIST list, UINT indices, UINT instanc
 {
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
-            if(recording->patchPipeline)preparePatchDraw(*recording);
+            if(recording->topologyPipeline&&recording->primitiveTopology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)
+                prepareTopologyDraw(*recording);
             stream.DrawIndexedInstanced(indices, instances, firstIndex, baseVertex, firstInstance);
         });
 }
@@ -191,7 +193,7 @@ void APIENTRY executeBundle(D3D12DDI_HCOMMANDLIST callerHandle,D3D12DDI_HCOMMAND
     caller->record([&](CommandStream &stream){
         if(caller->device->transport.viewInstancingSupported())stream.SetViewInstanceMask(0);
         stream.append(bundle->stream);
-        replayPatchTopology(*caller,*bundle);
+        replayPipelineTopology(*caller,*bundle);
         for(auto identity:bundle->descriptorHeapIdentities)
             if(std::find(caller->descriptorHeapIdentities.begin(),caller->descriptorHeapIdentities.end(),identity)==caller->descriptorHeapIdentities.end())
                 caller->descriptorHeapIdentities.push_back(identity);
@@ -208,7 +210,7 @@ void APIENTRY setTopology(D3D12DDI_HCOMMANDLIST list, D3D12DDI_PRIMITIVE_TOPOLOG
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
             stream.IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
-            bindPatchTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
+            bindPrimitiveTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
         });
 }
 
