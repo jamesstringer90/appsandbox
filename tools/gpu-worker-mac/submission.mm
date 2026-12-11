@@ -5944,16 +5944,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 GraphicsStatisticsDraw statisticsDraw{};
                 MeshStatisticsDraw meshStatisticsDraw{};
                 const auto &logicalStatistics=graphicsPipeline->description;
+                const bool projectedStreamOutput=logicalStatistics.streamOutput.count&&
+                    (logicalStatistics.pipelineFlags&NativeVertexPassthroughGeometry);
                 const bool projectedVertex=graphicsPipeline->mode==GraphicsMode::Geometry&&usesSyntheticRasterGeometry(logicalStatistics)&&
                     !logicalStatistics.hull&&!logicalStatistics.domain&&!logicalStatistics.mesh&&!logicalStatistics.streamOutput.count;
                 const bool passthroughStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->mode==GraphicsMode::Geometry&&
-                    drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor;
+                    (drawPipeline->vertexPassthrough||projectedStreamOutput)&&drawPipeline->meshDescriptor;
                 bool noClipStatistics=(passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled)||
                     (!statistics.empty()&&drawPipeline->mode==GraphicsMode::Vertex&&
                      (logicalStatistics.pipelineFlags&NativeVertexRasterDisabled));
                 const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&
                     (drawPipeline->mode==GraphicsMode::Geometry||(drawPipeline->mode==GraphicsMode::Tessellation&&logicalStatistics.geometry))&&
-                    !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
+                    !passthroughStatistics&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool tessellationGeometryStatistics=geometryStatistics&&drawPipeline->mode==GraphicsMode::Tessellation;
                 const bool syntheticTessellationStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->queryTessellationProjection&&
                     drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
@@ -6113,7 +6115,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     streamQueryBuffer=streamScratch.buffer;
                     if(!streamQueryBuffer||!resetStreamOutputScratch(submission,streamQueryBuffer,
                         lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
-                    if(!drawPipeline->vertexPassthrough){
+                    if(!drawPipeline->vertexPassthrough&&!projectedStreamOutput){
                         drawPipeline=drawPipeline->companion(GraphicsCompanion::StreamStatistics);
                         if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                         if(!bindStreamQueryArguments())return {SubmissionStatus::MetalFailure,0};
