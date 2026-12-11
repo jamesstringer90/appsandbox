@@ -5923,13 +5923,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 bool noClipStatistics=(passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled)||
                     (!statistics.empty()&&drawPipeline->mode==GraphicsMode::Vertex&&
                      (logicalStatistics.pipelineFlags&NativeVertexRasterDisabled));
-                const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&drawPipeline->mode==GraphicsMode::Geometry&&
+                const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&
+                    (drawPipeline->mode==GraphicsMode::Geometry||(drawPipeline->mode==GraphicsMode::Tessellation&&logicalStatistics.geometry))&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
+                const bool tessellationGeometryStatistics=geometryStatistics&&drawPipeline->mode==GraphicsMode::Tessellation;
                 const bool syntheticTessellationStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->queryTessellationProjection&&
                     drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool rasterGeometryStatistics=syntheticTessellationStatistics||(!statistics.empty()&&!meshCommand&&!projectedVertex&&logicalStatistics.geometry&&
                     !usesSyntheticRasterGeometry(logicalStatistics)&&(drawPipeline->mode==GraphicsMode::Geometry||drawPipeline->mode==GraphicsMode::Tessellation)&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled);
+                const bool meshGeometryStatistics=rasterGeometryStatistics||tessellationGeometryStatistics;
                 const bool iaStatistics=!statistics.empty()&&!meshCommand&&
                     ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||passthroughStatistics||geometryStatistics||rasterGeometryStatistics||
                      (projectedVertex&&(logicalStatistics.pipelineFlags&(NativeRasterInputProjection|NativeVertexPassthroughGeometry))));
@@ -5947,12 +5950,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     return statisticsScratch.buffer!=nil;
                 };
-                auto rasterGeometryStatisticsSize=[&](std::uint64_t &bytes){
-                    const auto stream=logicalStatistics.streamOutput.count?logicalStatistics.streamOutput.rasterizedStream:0u;
-                    if(stream>=4||!(drawPipeline->queryGeometryPositionMask&(1u<<stream))||!drawPipeline->queryGeometryMaxVertices||
-                        !drawPipeline->queryGeometryPrimitiveVertices||drawPipeline->queryGeometryPrimitiveVertices>3)return false;
+                auto meshGeometryStatisticsSize=[&](std::uint64_t &bytes){
                     const auto iaVertices=std::uint64_t(statisticsDraw.vertices)*statisticsDraw.instances;
                     const auto iaPrimitives=std::uint64_t(graphicsInputPrimitiveCount(statisticsDraw))*statisticsDraw.instances;
+                    if(!drawPipeline->queryGeometryPrimitiveVertices||drawPipeline->queryGeometryPrimitiveVertices>3)return false;
+                    if(tessellationGeometryStatistics){
+                        meshStatisticsDraw={0,3,1,drawPipeline->queryGeometryPrimitiveVertices,statisticsDraw.depthClip,0,iaVertices,iaPrimitives};
+                        std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride)&&stride==QueryGeometryRecordStride;
+                    }
+                    const auto stream=logicalStatistics.streamOutput.count?logicalStatistics.streamOutput.rasterizedStream:0u;
+                    if(stream>=4||!(drawPipeline->queryGeometryPositionMask&(1u<<stream))||!drawPipeline->queryGeometryMaxVertices)return false;
                     std::uint64_t capacity=iaPrimitives;
                     const auto multiply=[&](std::uint32_t factor){
                         if(!factor||capacity>UINT32_MAX/factor)return false;capacity*=factor;return true;
@@ -6019,7 +6026,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if(!meshGroupStatistics&&!deferredStatistics){
                             statisticsDraw={count,instances,dn.draw.StartVertexLocation,dn.draw.StartInstanceLocation,
                                 static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
-                            if(!(rasterGeometryStatistics?rasterGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
+                            if(!(meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
                                 bytes>queue_.device.maxBufferLength)return {SubmissionStatus::UnsupportedCommand,0};
                         }
                     }else{
@@ -6028,7 +6035,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                     }
                     if(!reserveStatisticsScratch(std::max(bytes,directBytes))||
-                        (!deferredStatistics&&!((meshCaptureStatistics||rasterGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
+                        (!deferredStatistics&&!((meshCaptureStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                         concurrentStreamVisibility?resetStreamOutputScratch(submission,statisticsScratch.buffer,lifetime->orderingFence,priorGPU):
                         (statistics.empty()||meshGroupStatistics)?resetStatistics(submission,statisticsScratch.buffer,0,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU))))
@@ -6284,7 +6291,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 };
                 auto readStatisticsIndices=[&](GraphicsStatisticsDraw &draw,const StatisticsIndexRange &range){
                     const bool strip=draw.topology==3||draw.topology==5||draw.topology==6||draw.topology==11||draw.topology==13;
-                    if(rasterGeometryStatistics&&(!strip||!logicalCut)){
+                    if(meshGeometryStatistics&&(!strip||!logicalCut)){
                         draw.indexedPrimitiveCount=graphicsInputPrimitiveCount(draw);draw.indexed=true;return true;
                     }
                     if(range.length&&(!range.source||range.offset>range.source.length||
@@ -6309,9 +6316,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     std::uint64_t bytes=0;
                     std::uint32_t stride=0;
                     if(!(indirectMeshStatistics?meshStatisticsSize(meshStatisticsDraw,bytes,stride):
-                        rasterGeometryStatistics?rasterGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
+                        meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
                         !reserveStatisticsScratch(std::max(bytes,directBytes))||
-                        !((indirectMeshStatistics||rasterGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
+                        !((indirectMeshStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU)))return false;
                     if(combinedStreamStatistics||directCapture)streamQueryBuffer=statisticsScratch.buffer;
                     if(countedLogicalVisibility&&!resetVisibilityCounter(submission,visibilityScratch.buffer,0,lifetime->orderingFence,true))return false;

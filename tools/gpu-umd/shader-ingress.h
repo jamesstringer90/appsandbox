@@ -117,6 +117,7 @@ bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::v
 bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
     std::vector<std::uint8_t> &variant,UINT &maxVertices);
+bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,ShaderOutputWire &marker);
 bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,
     const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &geometry,ShaderOutputWire *validity=nullptr,
