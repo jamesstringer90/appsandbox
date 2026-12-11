@@ -723,6 +723,8 @@ HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT b
                     traceDdi("ShaderMeshOutputRowsVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
                 if(flags&ddi::NativeEarlyDepthOutputs)
                     traceDdi("ShaderEarlyDepthOutputVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
+                if(flags&ddi::NativeDiscardedUav)
+                    traceDdi("ShaderDiscardedUavVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
             }else if(flags&ddi::NativeNormalClassification){
                 traceDdi("ShaderNormalClassificationVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
                 return E_NOTIMPL;
@@ -731,6 +733,9 @@ HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT b
                 return E_NOTIMPL;
             }else if(flags&ddi::NativeEarlyDepthOutputs){
                 traceDdi("ShaderEarlyDepthOutputVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
+                return E_NOTIMPL;
+            }else if(flags&ddi::NativeDiscardedUav){
+                traceDdi("ShaderDiscardedUavVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
                 return E_NOTIMPL;
             }
         }catch(const std::bad_alloc &){
@@ -756,7 +761,7 @@ HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT b
                 UINT flags=0;bool valid=false;
                 if(ddi::shaderNativeLegalizationVariant(visibilityQuery->data(),static_cast<UINT>(visibilityQuery->size()),stage,queryLegalized,flags,&valid))
                     visibilityQuery=&queryLegalized;
-                else if(flags&(ddi::NativeNormalClassification|ddi::NativeEarlyDepthOutputs))return E_NOTIMPL;
+                else if(flags&(ddi::NativeNormalClassification|ddi::NativeEarlyDepthOutputs|ddi::NativeDiscardedUav))return E_NOTIMPL;
                 inputReusable&=valid;
                 bool deviceLock=false;
                 if(atomic64Supported()){

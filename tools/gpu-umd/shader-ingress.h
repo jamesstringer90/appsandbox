@@ -50,7 +50,7 @@ HRESULT projectWorkGraphLibrary(std::vector<std::uint8_t> &dxil);
 // disassembler/assembler. The original application's DXIL stays intact.
 // Alternate compiler input for per-component raw buffer bounds. The
 // application's shader and the native Apple converter stay unchanged.
-enum NativeLegalization : UINT { NativeRawComponents=1, NativeLegacyHalf=2, NativePreservedMultiply=4, NativeInputDerivative=8, NativeIntegerDivision=16, NativeSingleView=32, NativeEmptyWaveRead=64, NativeSampleHelper=128, NativePreservedAdd=256, NativeDoubleArithmetic=512, NativeRawGather=1024, NativeRovLoop=2048, NativeIntegerIntrinsics=4096, NativePreservedDivisionMad=8192, NativeTranscendentalSpecialValues=16384, NativeTextureOffsets=32768, NativeMeshOutputRows=65536, NativeNormalClassification=131072, NativeEarlyDepthOutputs=262144 };
+enum NativeLegalization : UINT { NativeRawComponents=1, NativeLegacyHalf=2, NativePreservedMultiply=4, NativeInputDerivative=8, NativeIntegerDivision=16, NativeSingleView=32, NativeEmptyWaveRead=64, NativeSampleHelper=128, NativePreservedAdd=256, NativeDoubleArithmetic=512, NativeRawGather=1024, NativeRovLoop=2048, NativeIntegerIntrinsics=4096, NativePreservedDivisionMad=8192, NativeTranscendentalSpecialValues=16384, NativeTextureOffsets=32768, NativeMeshOutputRows=65536, NativeNormalClassification=131072, NativeEarlyDepthOutputs=262144, NativeDiscardedUav=524288 };
 bool projectRaytracingAtomic64Library(std::vector<std::uint8_t> &);
 bool shaderAtomic64Variant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,bool &deviceLock,bool *reusable=nullptr);
 bool shaderNativeLegalizationVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,bool *reusable=nullptr);

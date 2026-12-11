@@ -75,6 +75,7 @@ bool legalizeTranscendentalSpecialValuesModule(std::string_view original,std::st
 bool legalizeIntegerIntrinsicsModule(std::string_view original,std::string &variant);
 bool guardBandPositionModule(std::string_view original,std::string &variant);
 bool legalizeEmptyWaveReadFirstModule(std::string_view original,std::string &variant);
+bool legalizeDiscardedUavModule(std::string_view original,std::string &variant,bool &required);
 bool legalizeSampleHelperModule(std::string_view original,std::string &variant);
 bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices=nullptr,
     const std::vector<std::uint32_t> *outputOrder=nullptr);

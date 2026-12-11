@@ -731,6 +731,16 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(stage==ShaderStage::Fragment&&legalizeLegacyRovLoopModule(variantFlags?std::string_view(instrumented):disassembly,rov)){
             variantFlags|=NativeRovLoop;instrumented=std::move(rov);
         }
+        if(stage==ShaderStage::Fragment){
+            std::string discarded;
+            bool required=false;
+            const auto legalized=legalizeDiscardedUavModule(variantFlags?std::string_view(instrumented):disassembly,discarded,required);
+            if(required){
+                flags|=NativeDiscardedUav;
+                if(!legalized)return false;
+                variantFlags|=NativeDiscardedUav;instrumented=std::move(discarded);
+            }
+        }
         changed=variantFlags!=0;break;
     }
     case ModuleVariant::LineCoverage:{
@@ -834,10 +844,11 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
     const bool rovLoop=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeRovLoop);
+    const bool discardedUav=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeDiscardedUav);
     const bool meshOutputRows=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeMeshOutputRows);
     const bool atomicLibrary=mode==ModuleVariant::Atomic64&&samples!=0;
     if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
-        rovLoop||meshOutputRows||sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
+        discardedUav||rovLoop||meshOutputRows||sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
         IDxcOptimizer *optimizerRaw=nullptr;status=factory(CLSID_DxcOptimizer,IID_PPV_ARGS(&optimizerRaw));
         std::unique_ptr<IDxcOptimizer,ReleaseCom<IDxcOptimizer>> optimizer(optimizerRaw);
         if(FAILED(status)||!optimizer)return false;
@@ -849,10 +860,12 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         LPCWSTR atomicLibraryPasses[]={L"-always-inline",L"-strip-dead-prototypes",L"-hlsl-dxilemit"};
         LPCWSTR metadataPasses[]={L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR rovPasses[]={L"-loop-rotate",L"-instcombine",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
+        LPCWSTR discardPasses[]={L"-loop-rotate",L"-instcombine",L"-always-inline",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshOutputPasses[]={L"-always-inline",L"-globaldce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshCullPasses[]={L"-mem2reg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         status=mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
             meshOutputRows?optimizer->RunOptimizer(module.get(),meshOutputPasses,static_cast<UINT>(std::size(meshOutputPasses)),&optimizedRaw,nullptr):
+            discardedUav?optimizer->RunOptimizer(module.get(),discardPasses+(rovLoop?0u:2u),static_cast<UINT>(std::size(discardPasses))-(rovLoop?0u:2u),&optimizedRaw,nullptr):
             rovLoop?optimizer->RunOptimizer(module.get(),rovPasses,static_cast<UINT>(std::size(rovPasses)),&optimizedRaw,nullptr):
             (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||(mode==ModuleVariant::ForcedTriangleCoverage&&(samples&0x80000000u)))?
             optimizer->RunOptimizer(module.get(),metadataPasses,static_cast<UINT>(std::size(metadataPasses)),&optimizedRaw,nullptr):

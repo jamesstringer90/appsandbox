@@ -5894,6 +5894,97 @@ bool legalizeEmptyWaveReadFirstModule(std::string_view original,std::string &var
     return typeAdded&&declarationAdded;
 }
 
+bool legalizeDiscardedUavModule(std::string_view original,std::string &variant,bool &required)
+{
+    variant.clear();required=false;
+    if(original.find("@dx.op.discard(")==std::string_view::npos)return false;
+    ModuleText doc(original);Fields models,model,entries,entry,signatures,inputs;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+       !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+       !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs))return false;
+    bool sampleFrequency=false;
+    for(const auto &ref:inputs){
+        Fields element;std::uint32_t kind=0,interpolation=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind)||!value8(element[5],interpolation))return false;
+        sampleFrequency|=kind==12||interpolation==6||interpolation==7;
+    }
+    if(!sampleFrequency)return false;
+    const auto mutation=[](std::uint32_t opcode){
+        return opcode==67||opcode==69||opcode==70||opcode==78||opcode==79||opcode==140||
+            (opcode>=174&&opcode<=177)||opcode==225||opcode==304;
+    };
+    const auto at=entry[0].find('@');if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at);
+    std::size_t first=doc.lines.size(),end=doc.lines.size(),declarations=doc.lines.size(),functions=0;
+    bool writes=false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto line=rawCode(doc.lines[i]);
+        if(begins(line,"define ")){
+            ++functions;
+            if(line.find(symbol+"(")!=std::string_view::npos&&!line.empty()&&line.back()=='{')first=i+1;
+        }
+        if(first<i&&end==doc.lines.size()&&line=="}")end=i;
+        if(declarations==doc.lines.size()&&(begins(line,"attributes ")||begins(line,"!")))declarations=i;
+        RawCall call;std::uint32_t opcode=0;
+        if(rawCall(line,call)&&!call.args.empty()&&value32(call.args[0],opcode)&&mutation(opcode))writes=true;
+    }
+    if(!writes)return false;
+    required=true;
+    if(functions!=1||first>=end||end>=declarations)return false;
+    while(first<end){
+        const auto line=rawCode(doc.lines[first]);
+        if(line.empty()||line.back()==':'||line.find(" = alloca ")!=std::string_view::npos)++first;
+        else break;
+    }
+    if(first>=end)return false;
+    std::string prefix="asb.discard.";while(original.find(prefix)!=std::string_view::npos)prefix+="x";
+    const auto state="%"+prefix+"state";
+    std::map<std::size_t,std::string> edits;
+    std::string definitions;
+    unsigned serial=0;
+    for(std::size_t i=first;i<end;++i){
+        RawCall call;std::uint32_t opcode=0;
+        if(!rawCall(doc.lines[i],call)||call.args.empty()||!value32(call.args[0],opcode))continue;
+        const auto tag="%"+prefix+std::to_string(serial);
+        if(opcode==82&&call.name=="@dx.op.discard"){
+            if(call.args.size()!=2||!begins(call.args[1],"i1 ")||call.type!="void")return false;
+            edits[i]="  "+tag+".old = load i1, i1* "+state+"\n  "+tag+".next = or i1 "+tag+".old, "+
+                call.args[1].substr(3)+"\n  store i1 "+tag+".next, i1* "+state+"\n"+doc.lines[i]+"\n";
+            ++serial;continue;
+        }
+        if(!mutation(opcode))continue;
+        const auto helper="@"+prefix+std::to_string(serial++);
+        std::string parameters="i1 %active",arguments="i1 "+tag+".active";
+        auto operands=call.args;
+        for(std::size_t n=1;n<operands.size();++n){
+            const auto split=operands[n].rfind(' ');
+            if(split==std::string::npos||split+1>=operands[n].size())return false;
+            if(operands[n][split+1]!='%')continue;
+            const auto parameter="%arg"+std::to_string(n);
+            parameters+=", "+operands[n].substr(0,split)+" "+parameter;
+            arguments+=", "+operands[n];
+            operands[n]=operands[n].substr(0,split+1)+parameter;
+        }
+        const bool returns=call.type!="void";
+        if(returns==call.result.empty())return false;
+        definitions+="define internal "+call.type+" "+helper+"("+parameters+") alwaysinline {\nentry:\n"
+            "  br i1 %active, label %write, label %skip\nwrite:\n"+
+            rawRender(call,operands,returns?"%value":"",true)+
+            (returns?"  ret "+call.type+" %value\n":"  ret void\n")+
+            "skip:\n"+(returns?"  ret "+call.type+" undef\n":"  ret void\n")+"}\n";
+        edits[i]="  "+tag+".discarded = load i1, i1* "+state+"\n  "+tag+".active = xor i1 "+tag+".discarded, true\n  "+
+            (returns?call.result+" = ":"")+"call "+call.type+" "+helper+"("+arguments+")\n";
+    }
+    if(definitions.empty())return false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        if(i==first)variant+="  "+state+" = alloca i1\n  store i1 false, i1* "+state+"\n";
+        if(i==declarations)variant+=definitions;
+        const auto edit=edits.find(i);
+        if(edit!=edits.end())variant+=edit->second;else variant+=doc.lines[i]+"\n";
+    }
+    return true;
+}
+
 bool legalizeSampleHelperModule(std::string_view original,std::string &variant)
 {
     variant.clear();
