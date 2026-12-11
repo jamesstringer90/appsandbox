@@ -436,9 +436,20 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             for(auto &target:wire.blend.targets)target.logicEnabled=0;
         }
     }
+    if(!wire.fragment&&!wire.raster.conservative&&maskedDepthRaster(wire)&&
+        transport.maskedDepthFragmentSupported()){
+        const auto i=static_cast<unsigned>(ShaderStage::Fragment);
+        if(!shaderEmptyFragment(variants.code[i]))return E_NOTIMPL;
+        const auto status=transport.createShader(ShaderStage::Fragment,variants.code[i].data(),
+            static_cast<UINT>(variants.code[i].size()),variants.ids[i]);
+        if(FAILED(status))return status;
+        wire.fragment=variants.ids[i];
+        wire.fragmentOutputMask=0x80000000u;
+        wire.pipelineFlags|=NativeSyntheticPixel;
+    }
     const auto code=[&](ShaderStage stage)->const std::vector<std::uint8_t> *{
         const auto i=static_cast<unsigned>(stage);
-        return !stages[i].bytecode?nullptr:variants.code[i].empty()?stages[i].bytecode:&variants.code[i];
+        return variants.code[i].empty()?stages[i].bytecode:&variants.code[i];
     };
     if(wire.mesh){
         const auto *mesh=code(ShaderStage::Mesh);
@@ -532,7 +543,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             projected.geometry=geometryId;projected.fragment=fragmentId;
             if(producerId)(tessellated?projected.domain:projected.vertex)=producerId;
             projected.pipelineFlags|=NativeConservativeRaster|(wire.geometry?NativeComposedGeometryRaster:0u)|
-                (syntheticPixel?NativeConservativeSyntheticPixel:0u)|
+                (syntheticPixel?NativeSyntheticPixel:0u)|
                 (logicalVisibility?NativeLogicalVisibility:0u)|
                 (drawableProjection?NativeConservativeDrawable:0u)|
                 (conservativeSO?NativeConservativeStreamOutput:0u)|

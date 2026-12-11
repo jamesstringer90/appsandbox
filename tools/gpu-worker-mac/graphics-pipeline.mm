@@ -1020,7 +1020,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
         for(unsigned i=0;i<selected.size();++i){
             if(!originals[i])continue;
             if((originals[i]->stage==ShaderStage::Geometry&&usesSyntheticRasterGeometry(d))||
-                (originals[i]->stage==ShaderStage::Fragment&&(d.pipelineFlags&NativeConservativeSyntheticPixel))){
+                (originals[i]->stage==ShaderStage::Fragment&&(d.pipelineFlags&NativeSyntheticPixel))){
                 selected[i]=originals[i];continue;
             }
             if(originals[i]->queryBytecode.empty())return nullptr;
