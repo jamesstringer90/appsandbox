@@ -310,7 +310,7 @@ template<ShaderStage Stage> void bindShaderState(Device &device, D3D10DDI_HSHADE
             for (UINT i = 0; i != count; ++i) {
                 if (pointers[i].uReserved) return device.error(E_INVALIDARG);
                 data[i * 4] = tables[i];
-                auto *location = data.data() + (interfaceSlots + i) * 4;
+                auto *location = data.data() + (count + i) * 4;
                 location[0] = pointers[i].uCBID;
                 location[1] = pointers[i].uCBOffset;
                 location[2] = pointers[i].uBaseTex;
