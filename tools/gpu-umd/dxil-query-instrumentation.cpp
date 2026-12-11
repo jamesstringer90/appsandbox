@@ -6330,10 +6330,10 @@ static bool refreshViewArrayIndexFlag(ModuleText &doc,Fields &entry,const Fields
 }
 
 bool projectSystemLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices,
-    const std::vector<std::uint32_t> *outputOrder,bool primitiveId)
+    const std::vector<std::uint32_t> *outputOrder,bool primitiveId,std::uint32_t rasterStream)
 {
     variant.clear();if(indices)*indices=0;
-    if(!linkage||linkage&~3u||semantic.empty()||(primitiveId&&(indices||outputOrder)))return false;
+    if(!linkage||linkage&~3u||semantic.empty()||(primitiveId&&(indices||outputOrder||rasterStream>3)))return false;
     ModuleText doc(original);
     Fields entries,entry,signature;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
@@ -6349,6 +6349,18 @@ bool projectSystemLinkageModule(std::string_view original,std::uint32_t linkage,
             if(!doc.get(ref,row)||row.size()!=11||!value8(row[3],kind))return false;
             if(primitiveId?kind!=10:(kind!=4&&kind!=5))continue;
             if(primitiveId){
+                if(i==1){
+                    std::uint32_t stream=0;
+                    if(row[10]!="null"){
+                        Fields properties;
+                        if(!doc.get(row[10],properties)||properties.size()%2)return false;
+                        for(std::size_t p=0;p<properties.size();p+=2){
+                            std::uint32_t tag=0;
+                            if(!value32(properties[p],tag)||(!tag&&!value32(properties[p+1],stream)))return false;
+                        }
+                    }
+                    if(stream!=rasterStream)continue;
+                }
                 std::uint32_t component=0,count=0,columns=0,start=0;
                 if(!value8(row[2],component)||component!=5||!value32(row[6],count)||count!=1||
                     !value8(row[7],columns)||columns!=1||!value32(row[8],start))return false;

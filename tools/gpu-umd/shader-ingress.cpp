@@ -598,7 +598,9 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             flags=UINT_MAX;if(cacheable)*cacheable=true;return false;
         }
         break;
-    case ModuleVariant::PrimitiveIdLinkage:changed=projectSystemLinkageModule(disassembly,samples,semantic,instrumented,nullptr,nullptr,true)&&!instrumented.empty();break;
+    case ModuleVariant::PrimitiveIdLinkage:
+        changed=projectSystemLinkageModule(disassembly,samples&3u,semantic,instrumented,nullptr,nullptr,true,samples>>2)&&
+            !instrumented.empty();break;
     case ModuleVariant::GeometryProjection:{
         if(!composition||composition->empty()||composition->size()>maxShaderBytes)return false;
         IDxcBlobEncoding *projectionRaw=nullptr;
@@ -2008,14 +2010,16 @@ std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> 
     return readWord(psv+16);
 }
 namespace {
-bool signatureSystemValue(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::uint32_t value)
+bool signatureSystemValue(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::uint32_t value,std::uint32_t stream=UINT32_MAX)
 {
     const std::uint8_t *p=nullptr;std::size_t size=0;
     if(!containerPart(bytes,kind,p,size)||size<8)return false;
     const auto count=readWord(p),first=readWord(p+4);
     if(first<8||first>size||count>(size-first)/32)return false;
-    for(std::uint32_t i=0;i<count;++i)
-        if(readWord(p+first+32*i+12)==value)return true;
+    for(std::uint32_t i=0;i<count;++i){
+        const auto *row=p+first+32*i;
+        if(readWord(row+12)==value&&(stream==UINT32_MAX||readWord(row)==stream))return true;
+    }
     return false;
 }
 bool signatureSemanticName(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::string_view semantic)
@@ -3150,6 +3154,20 @@ bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,co
     vertex=std::move(candidate);return true;
 }
 
+bool shaderGeometryPrimitiveIdLinkage(const std::vector<std::uint8_t> &geometry,const std::vector<std::uint8_t> &fragment,
+    std::uint32_t rasterStream,std::vector<std::uint8_t> &projectedGeometry,std::vector<std::uint8_t> &projectedFragment)
+{
+    if(rasterStream>3||!signatureSystemValue(geometry,0x3147534fu,7,rasterStream)||
+        !signatureSystemValue(fragment,0x31475349u,7))return false;
+    std::string semantic="ASB_PRIMITIVE_ID";
+    while(signatureSemanticName(geometry,0x3147534fu,semantic)||signatureSemanticName(fragment,0x31475349u,semantic))semantic+="X";
+    UINT flags=0;
+    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,projectedGeometry,flags,
+        ModuleVariant::PrimitiveIdLinkage,2u|(rasterStream<<2),nullptr,semantic)&&
+        shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,projectedFragment,flags,
+        ModuleVariant::PrimitiveIdLinkage,1,nullptr,semantic);
+}
+
 bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
     const std::vector<std::uint8_t> *fragment,std::uint32_t topology,bool adjacency,std::vector<std::uint8_t> &geometry,
     std::vector<std::uint8_t> &projectedFragment)
@@ -3159,13 +3177,8 @@ bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
         topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE?(adjacency?7u:3u):0u;
     if(!primitive||!geometryStreamVariant(producer,primitive,{},fragment,geometry))return false;
     if(!fragment||!signatureSystemValue(*fragment,0x31475349u,7))return true;
-    std::string semantic="ASB_PRIMITIVE_ID";
-    while(signatureSemanticName(geometry,0x3147534fu,semantic)||signatureSemanticName(*fragment,0x31475349u,semantic))semantic+="X";
-    std::vector<std::uint8_t> projectedGeometry;UINT flags=0;
-    if(!shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,projectedGeometry,flags,
-        ModuleVariant::PrimitiveIdLinkage,2,nullptr,semantic)||
-       !shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
-        ModuleVariant::PrimitiveIdLinkage,1,nullptr,semantic))return false;
+    std::vector<std::uint8_t> projectedGeometry;
+    if(!shaderGeometryPrimitiveIdLinkage(geometry,*fragment,0,projectedGeometry,projectedFragment))return false;
     geometry=std::move(projectedGeometry);
     return true;
 }
@@ -3187,7 +3200,15 @@ bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const s
         if(!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
             ModuleVariant::LineCoverage,static_cast<UINT>(coverage)|(dynamicPattern?8u:0u),nullptr,semantic))return false;
     }else projectedFragment.clear();
-    return geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,nullptr,&interpolation,true,depthClip,width,semantic);
+    if(!geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,nullptr,&interpolation,true,depthClip,width,semantic))return false;
+    if(fragment&&signatureSystemValue(*fragment,0x31475349u,7)){
+        const auto &pixel=projectedFragment.empty()?*fragment:projectedFragment;
+        std::vector<std::uint8_t> linkedGeometry,linkedFragment;
+        if(!shaderGeometryPrimitiveIdLinkage(geometry,pixel,0,linkedGeometry,linkedFragment))return false;
+        geometry=std::move(linkedGeometry);
+        projectedFragment=std::move(linkedFragment);
+    }
+    return true;
 }
 
 

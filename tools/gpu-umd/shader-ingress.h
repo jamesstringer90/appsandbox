@@ -73,6 +73,8 @@ bool shaderComputeLodVariant(const void *dxil,UINT bytes,const std::vector<std::
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
     const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0);
 enum class LineCoverageMode : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor, Aliased };
+bool shaderGeometryPrimitiveIdLinkage(const std::vector<std::uint8_t> &geometry,const std::vector<std::uint8_t> &fragment,
+    std::uint32_t rasterStream,std::vector<std::uint8_t> &projectedGeometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &,const std::vector<std::uint8_t> *,
     std::uint32_t,bool adjacency,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,

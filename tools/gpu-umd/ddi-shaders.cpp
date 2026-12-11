@@ -487,6 +487,31 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         const auto i=static_cast<unsigned>(stage);
         return variants.code[i].empty()?stages[i].bytecode:&variants.code[i];
     };
+    if(legacyRegisterOutput&&wire.geometry&&wire.fragment){
+        const auto *geometry=code(ShaderStage::Geometry),*fragment=code(ShaderStage::Fragment);
+        const auto rasterStream=wire.streamOutput.count?wire.streamOutput.rasterizedStream:0;
+        std::vector<std::uint8_t> projectedGeometry,projectedFragment;
+        if(geometry&&fragment&&shaderGeometryPrimitiveIdLinkage(*geometry,*fragment,rasterStream,projectedGeometry,projectedFragment)){
+            const auto gi=static_cast<unsigned>(ShaderStage::Geometry),pi=static_cast<unsigned>(ShaderStage::Fragment);
+            ObjectId geometryId=0,fragmentId=0;
+            auto status=transport.createShader(ShaderStage::Geometry,projectedGeometry.data(),
+                static_cast<UINT>(projectedGeometry.size()),geometryId);
+            if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Fragment,projectedFragment.data(),
+                static_cast<UINT>(projectedFragment.size()),fragmentId);
+            traceDdi("ShaderGeometryPrimitiveIdLinkage",geometryId,fragmentId,status);
+            if(FAILED(status)){
+                if(geometryId)transport.release(geometryId);
+                if(fragmentId)transport.release(fragmentId);
+                return status;
+            }
+            if(variants.ids[gi])transport.release(variants.ids[gi]);
+            if(variants.ids[pi])transport.release(variants.ids[pi]);
+            variants.ids[gi]=wire.geometry=geometryId;
+            variants.ids[pi]=wire.fragment=fragmentId;
+            variants.code[gi]=std::move(projectedGeometry);
+            variants.code[pi]=std::move(projectedFragment);
+        }
+    }
     if(wire.mesh){
         const auto *mesh=code(ShaderStage::Mesh);
         std::vector<std::uint8_t> projectedMesh,projectedFragment;

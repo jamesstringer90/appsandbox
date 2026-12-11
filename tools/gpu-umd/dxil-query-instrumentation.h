@@ -78,7 +78,7 @@ bool legalizeEmptyWaveReadFirstModule(std::string_view original,std::string &var
 bool legalizeDiscardedUavModule(std::string_view original,std::string &variant,bool &required);
 bool legalizeSampleHelperModule(std::string_view original,std::string &variant);
 bool projectSystemLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices=nullptr,
-    const std::vector<std::uint32_t> *outputOrder=nullptr,bool primitiveId=false);
+    const std::vector<std::uint32_t> *outputOrder=nullptr,bool primitiveId=false,std::uint32_t rasterStream=0);
 bool projectViewRoutingModule(std::string_view original,ShaderStage stage,const ViewInstanceLocationWire &location,
     std::uint32_t rasterStream,std::uint32_t fragmentIndices,std::string_view fragmentSemantic,
     const StreamOutputWire *streamOutput,std::string &variant);
