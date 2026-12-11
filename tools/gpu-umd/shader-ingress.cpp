@@ -3087,11 +3087,11 @@ bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,co
     vertex=std::move(candidate);return true;
 }
 
-bool shaderAdjacencyGeometryVariant(const std::vector<std::uint8_t> &producer,
-    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,std::vector<std::uint8_t> &geometry)
+bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,bool adjacency,std::vector<std::uint8_t> &geometry)
 {
-    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)return geometryStreamVariant(producer,6,{},fragment,geometry);
-    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)return geometryStreamVariant(producer,7,{},fragment,geometry);
+    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)return geometryStreamVariant(producer,adjacency?6:2,{},fragment,geometry);
+    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)return geometryStreamVariant(producer,adjacency?7:3,{},fragment,geometry);
     return false;
 }
 

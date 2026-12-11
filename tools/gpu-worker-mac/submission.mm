@@ -5929,7 +5929,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled);
                 const bool iaStatistics=!statistics.empty()&&!meshCommand&&
                     ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||passthroughStatistics||geometryStatistics||rasterGeometryStatistics||
-                     (projectedVertex&&(logicalStatistics.pipelineFlags&(NativeRasterInputProjection|NativeAdjacencyPassthrough))));
+                     (projectedVertex&&(logicalStatistics.pipelineFlags&(NativeRasterInputProjection|NativeVertexPassthroughGeometry))));
                 const bool indexedStatistics=iaStatistics&&indexed;
                 const bool indirectMeshStatistics=!statistics.empty()&&meshCommand&&useIndirect&&
                     drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;

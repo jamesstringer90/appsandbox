@@ -1224,9 +1224,13 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
     if (fragment) description.fragmentOutputMask = fragment->outputMask;
     const auto &geometry = stages[stageIndex(ShaderStage::Geometry)].shader;
     if (geometry) description.streamOutput = geometry->streamOutput;
-    const bool adjacency = !geometry && topology >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ &&
+    const bool adjacency = (!geometry||!geometry->identity) && topology >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ &&
         topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
-    if (adjacency) description.pipelineFlags |= NativeAdjacencyPassthrough;
+    const bool streamStrip=geometry&&!geometry->identity&&description.streamOutput.count&&
+        description.streamOutput.rasterizedStream!=UINT32_MAX&&
+        (topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    const bool passthrough=(adjacency||streamStrip)&&!description.hull&&!description.domain;
+    if (passthrough) description.pipelineFlags |= NativeVertexPassthroughGeometry;
     std::array<std::byte, sizeof(description)> key{};
     std::memcpy(key.data(), &description, sizeof(description));
     const auto found = graphicsPipelines_.find(key);
@@ -1236,12 +1240,12 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
         const auto &shader = stages[stageIndex(stage)].shader;
         if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity};
     }
-    std::vector<std::uint8_t> adjacencyGeometry;
-    if (adjacency) {
+    std::vector<std::uint8_t> passthroughGeometry;
+    if (passthrough) {
         const auto vertex = inputs[stageIndex(ShaderStage::Vertex)].bytecode;
-        if (!vertex || !ddi::shaderAdjacencyGeometryVariant(*vertex,
-            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacencyGeometry)) return E_NOTIMPL;
-        inputs[stageIndex(ShaderStage::Geometry)] = {&adjacencyGeometry,false};
+        if (!vertex || !ddi::shaderPassthroughGeometryVariant(*vertex,
+            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacency,passthroughGeometry)) return E_NOTIMPL;
+        inputs[stageIndex(ShaderStage::Geometry)] = {&passthroughGeometry,false};
     }
     const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, graphicsRootWire_,
         graphicsRootMetadata_, inputs, result);
