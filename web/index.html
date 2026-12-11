@@ -37,6 +37,7 @@
                 <th class="icon-col">&#x2715;&#xFE0F;</th>
                 <th class="icon-col">&#x1F5D1;&#xFE0F;</th>
                 <th class="icon-col">&#x270F;&#xFE0F;</th>
+                <th class="icon-col win-only" title="Physical USB disks">USB</th>
             </tr></thead>
             <tbody id="vm-tbody"></tbody>
         </table>
@@ -48,6 +49,23 @@
     <h2 class="collapsible" onclick="toggleSection('log-section')"><span class="collapse-arrow" id="log-section-arrow">&#x25BC;</span> Log</h2>
     <div id="log-panel"></div>
 </section>
+
+<div class="modal-overlay" id="usb-overlay">
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="usb-title">
+        <h3 id="usb-title">Physical USB disks</h3>
+        <div class="modal-form-body">
+            <p>The guest gets the entire disk as a SCSI drive, including hidden partitions.
+               Close files on the host first. Windows takes the disk offline until you disconnect it or stop the VM.</p>
+            <p>VM snapshots do not protect these disks. Wait for the disk to return to the host before unplugging.</p>
+            <div id="usb-list"></div>
+            <p id="usb-status" role="status"></p>
+        </div>
+        <div class="modal-buttons">
+            <button onclick="refreshUsb()">Refresh</button>
+            <button class="primary" onclick="closeUsb()">Done</button>
+        </div>
+    </div>
+</div>
 
 <!-- Prerequisite modal -->
 <div class="modal-overlay" id="prereq-overlay">

@@ -179,6 +179,10 @@
     <ClCompile Include="src\backend_win\asb_core.c" />
     <ClCompile Include="src\backend_win\asb_display.c" />
     <ClCompile Include="src\backend_win\hcs_vm.c" />
+    <ClCompile Include="src\backend_win\physical_disk.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="src\backend_win\hcn_network.c" />
     <ClCompile Include="src\backend_win\gpu_enum.c" />
     <ClCompile Include="src\backend_win\gpu_delivery.c" />
@@ -210,6 +214,7 @@
     <ClInclude Include="src\backend_win\asb_display.h" />
     <ClInclude Include="src\ui.h" />
     <ClInclude Include="src\backend_win\hcs_vm.h" />
+    <ClInclude Include="src\backend_win\physical_disk.h" />
     <ClInclude Include="src\backend_win\hcn_network.h" />
     <ClInclude Include="src\backend_win\gpu_enum.h" />
     <ClInclude Include="src\backend_win\gpu_delivery.h" />

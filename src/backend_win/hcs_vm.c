@@ -1536,6 +1536,72 @@ HRESULT hcs_start_vm(VmInstance *instance)
     return hr;
 }
 
+/* The disk guard reopens only the exact runtime it was asked to serve.
+   S_FALSE is positive evidence that this runtime no longer owns the disk.
+   Access errors and incomplete HCS responses must never trigger remount. */
+BOOL physical_hcs_init(void) { return hcs_init(); }
+void physical_hcs_close(void *system) { pfnClose(system); }
+
+HRESULT physical_hcs_open(const wchar_t *name, const GUID *runtime, void **system)
+{
+    HcsBasicQuery query;
+    *system = NULL;
+    if (!pfnOpen || !pfnModify) return E_NOTIMPL;
+    HRESULT hr = pfnOpen(name, GENERIC_ALL, system);
+    if (hr == HCS_E_SYSTEM_NOT_FOUND || hr == HCS_E_SYSTEM_ALREADY_STOPPED) return S_FALSE;
+    if (FAILED(hr)) return hr;
+    query_basic_properties(*system, 5000, &query);
+    if (query.record.has_state && query.record.state == HCS_BASIC_STOPPED)
+        hr = S_FALSE;
+    else if (!query.record.has_runtime_id)
+        hr = E_PENDING;
+    else if (!IsEqualGUID(&query.record.runtime_id, runtime))
+        hr = S_FALSE;
+    else
+        return S_OK;
+    pfnClose(*system);
+    *system = NULL;
+    return hr;
+}
+
+HRESULT physical_access(const wchar_t *name, const wchar_t *path, BOOL grant)
+{
+    PFN_HcsGrantVmAccess revoke = (PFN_HcsGrantVmAccess)GetProcAddress(g_hcs_dll, "HcsRevokeVmAccess");
+    if (!pfnGrantAccess || !revoke) return E_NOTIMPL;
+    HRESULT hr = (grant ? pfnGrantAccess : revoke)(name, path);
+    ui_log(L"USB disk access %s for %s (0x%08X)", grant ? L"grant" : L"revoke", name, hr);
+    return hr;
+}
+
+HRESULT physical_hcs_change(void *system, const wchar_t *path, unsigned slot)
+{
+    wchar_t json[1024], escaped[MAX_PATH * 2];
+    if (!path) {
+        swprintf_s(json, ARRAYSIZE(json),
+                   L"{\"ResourcePath\":\"VirtualMachine/Devices/Scsi/Primary/Attachments/%u\","
+                   L"\"RequestType\":\"Remove\"}",
+                   slot);
+    } else {
+        escape_json_path(path, escaped, ARRAYSIZE(escaped));
+        swprintf_s(json, ARRAYSIZE(json),
+                   L"{\"ResourcePath\":\"VirtualMachine/Devices/Scsi/Primary/Attachments/%u\","
+                   L"\"RequestType\":\"Add\",\"Settings\":{\"Type\":\"PassThru\","
+                   L"\"Path\":\"%s\",\"ReadOnly\":false}}",
+                   slot, escaped);
+    }
+    HCS_OPERATION op = pfnCreateOp(NULL, NULL);
+    if (!op) return E_OUTOFMEMORY;
+    /* This runs in the guard, never on the GUI thread. A GUI timeout could
+       return the disk to the host while HCS is still attaching it. */
+    PWSTR result = NULL;
+    HRESULT hr = pfnModify(system, op, json, NULL);
+    if (SUCCEEDED(hr)) hr = pfnWaitOp(op, INFINITE, &result);
+    if (FAILED(hr)) ui_log(L"Physical SCSI change failed (0x%08X) %s", hr, result ? result : L"");
+    if (result) LocalFree(result);
+    pfnCloseOp(op);
+    return hr;
+}
+
 /* Hot-detach the network adapter from a running VM so that HCS can
    deliver SystemExited when the guest shuts down. */
 void hcs_detach_network(VmInstance *instance)

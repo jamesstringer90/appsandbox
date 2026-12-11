@@ -1104,6 +1104,72 @@ static BOOL json_vm_index(const wchar_t *json, int *idx)
     return *idx >= 0;
 }
 
+static void send_physical_disks(VmInstance *vm, HRESULT result)
+{
+    PhysicalDisk disks[ASB_USB_LIMIT];
+    int count = 0;
+    HRESULT scan = physical_list(disks, ASB_USB_LIMIT, &count);
+    wchar_t *buf = calloc(65536, sizeof(wchar_t));
+    if (!buf) return;
+    JsonBuilder jb;
+    wchar_t id[ASB_TEMPLATE_ID_TEXT_SIZE], error[256] = L"";
+    asb_resource_id_format_w(vm->unique_id, FALSE, id);
+    if (FAILED(scan)) swprintf_s(error, 256, L"Could not list USB disks (0x%08X).", scan);
+    if (FAILED(result))
+        swprintf_s(error, 256,
+                   L"Could not update the disk (0x%08X). Refresh and check the VM and disk state.", result);
+    if (result == HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES))
+        wcscpy_s(error, 256, L"Remove a saved disk first. Each VM supports up to four USB disks.");
+    jb_init(&jb, buf, 65536);
+    jb_object_begin(&jb);
+    jb_string(&jb, L"type", L"physicalDisks");
+    jb_string(&jb, L"vmId", id);
+    jb_bool(&jb, L"running", vm->running);
+    jb_string(&jb, L"error", error);
+    jb_array_begin(&jb, L"disks");
+    for (int i = 0; i < count; ++i) {
+        if (i) jb_append(&jb, L",");
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", disks[i].selection.id);
+        jb_string(&jb, L"label", disks[i].selection.label);
+        jb_bool(&jb, L"offline", disks[i].offline);
+        jb_bool(&jb, L"busy", disks[i].busy);
+        jb_bool(&jb, L"protected", disks[i].protected_media);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_array_begin(&jb, L"active");
+    BOOL any = FALSE;
+    for (unsigned i = 0; vm->running && i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection disk;
+        if (!physical_active(&vm->runtime_id, i, &disk)) continue;
+        if (any) jb_append(&jb, L",");
+        any = TRUE;
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", disk.id);
+        jb_string(&jb, L"label", disk.label);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_array_begin(&jb, L"saved");
+    BOOL first = TRUE;
+    for (int i = 0; i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection *s = &vm->physical[i];
+        if (!*s->id) continue;
+        if (!first) jb_append(&jb, L",");
+        first = FALSE;
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", s->id);
+        jb_string(&jb, L"label", s->label);
+        jb_bool(&jb, L"automatic", s->automatic);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+    webview2_post(buf);
+    free(buf);
+}
+
 static void handle_webview2_message(const wchar_t *json)
 {
     wchar_t action[64] = { 0 };
@@ -1359,6 +1425,24 @@ static void handle_webview2_message(const wchar_t *json)
             }
             send_templates();
         }
+    } else if (!wcscmp(action, L"physicalDisks") || !wcscmp(action, L"setPhysicalDisk")) {
+        int idx;
+        if (!json_vm_index(json, &idx)) return;
+        VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+        if (!vm || vm->is_template) return;
+        HRESULT hr = S_OK;
+        if (!wcscmp(action, L"setPhysicalDisk")) {
+            wchar_t id[65];
+            BOOL remove, automatic, running;
+            hr = E_INVALIDARG;
+            if (json_get_string(json, L"diskId", id, ARRAYSIZE(id)) &&
+                json_get_bool(json, L"remove", &remove) && json_get_bool(json, L"automatic", &automatic) &&
+                json_get_bool(json, L"running", &running))
+                hr = physical_select(vm->unique_id, id, remove, automatic, running);
+            else if (vm->running && json_get_string(json, L"detachId", id, ARRAYSIZE(id)))
+                hr = physical_detach(&vm->runtime_id, id);
+        }
+        send_physical_disks(vm, hr);
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
         wchar_t field[64], value[256];

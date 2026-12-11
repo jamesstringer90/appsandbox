@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <ole2.h>
+#include <shellapi.h>
+#include "../backend_win/physical_disk.h"
 #include <stdio.h>
 #include "ui.h"
 #include "headless.h"
@@ -15,6 +17,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 
     (void)hPrevInstance;
     (void)pCmdLine;
+
+    /* A disk guard lives independently of the GUI and its single-instance mutex. */
+    if (!wcsncmp(pCmdLine, L"--disk-guard ", 13)) {
+        int argc = 0;
+        wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        DWORD result = argv ? physical_guard(argc, argv) : ERROR_INVALID_PARAMETER;
+        LocalFree(argv);
+        return (int)result;
+    }
 
     /* Per-monitor DPI awareness (Windows 10 1703+) */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

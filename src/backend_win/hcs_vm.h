@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "gpu_enum.h"
+#include "physical_disk.h"
 
 /* DLL export/import */
 #ifndef ASB_API
@@ -114,6 +115,7 @@ typedef struct {
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;
+    PhysicalSelection physical[ASB_USB_SLOTS];
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.

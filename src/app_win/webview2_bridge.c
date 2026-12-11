@@ -238,7 +238,7 @@ static HRESULT STDMETHODCALLTYPE MenuResult_Invoke(ICoreWebView2ExecuteScriptCom
     if (SUCCEEDED(hr) && result && api_json_parse(&json,result,tokens,ARRAYSIZE(tokens)) && tokens[0].type==API_JSON_OBJECT &&
         api_json_string(&json,api_json_field(&json,0,L"vmId"),id,ARRAYSIZE(id))) {
         int array=api_json_field(&json,0,L"items");
-        ICoreWebView2ContextMenuItem *custom[8]={0};unsigned count=0;
+        ICoreWebView2ContextMenuItem *custom[9]={0};unsigned count=0;
         ICoreWebView2ContextMenuItemCollection *items=NULL;
         hr=E_INVALIDARG;
         if (array>=0 && tokens[array].type==API_JSON_ARRAY) {
