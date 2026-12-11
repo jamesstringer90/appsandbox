@@ -2998,8 +2998,8 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
 - (void)mouseUp:(NSEvent *)e    { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:0 p3:0]; }
 - (void)rightMouseDown:(NSEvent *)e { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:1 p3:0]; }
 - (void)rightMouseUp:(NSEvent *)e   { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:0 p3:0]; }
-- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:1 p3:0]; } }
-- (void)otherMouseUp:(NSEvent *)e   { if (e.buttonNumber == 2) { [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:0 p3:0]; } }
+- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber >= 2 && e.buttonNumber <= 4) { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)(INPUT_BTN_MIDDLE + e.buttonNumber - 2) p2:1 p3:0]; } }
+- (void)otherMouseUp:(NSEvent *)e   { if (e.buttonNumber >= 2 && e.buttonNumber <= 4) { [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)(INPUT_BTN_MIDDLE + e.buttonNumber - 2) p2:0 p3:0]; } }
 - (void)scrollWheel:(NSEvent *)e
 {
     [self.owner flushMove];

@@ -497,6 +497,7 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
     case WM_MOUSEWHEEL:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
@@ -684,7 +685,7 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
 
 static void idd_flush_mouse_buttons(VmDisplayIdd *d)
 {
-    for (UINT button = INPUT_BTN_LEFT; button <= INPUT_BTN_MIDDLE; button++) {
+    for (UINT button = INPUT_BTN_LEFT; button <= INPUT_BTN_X2; button++) {
         if (d->mouse_buttons & (1u << button))
             send_input(d, INPUT_MOUSE_BUTTON, button, 0, 0);
     }
@@ -3461,7 +3462,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     if (d && d->mouse_sync_pending &&
         (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
-         msg == WM_MBUTTONDOWN || msg == WM_MOUSEWHEEL))
+         msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN || msg == WM_MOUSEWHEEL))
         idd_resume_absolute_mouse(d, NULL);
 
     switch (msg) {
@@ -4040,6 +4041,25 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             d->mouse_buttons &= ~(1u << INPUT_BTN_MIDDLE);
         }
         return 0;
+
+    /* Side buttons (back/forward). Unlike the other button messages,
+       WM_XBUTTONDOWN/UP must return TRUE. */
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP: {
+        UINT button = GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? INPUT_BTN_X1 :
+                      GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? INPUT_BTN_X2 : 0;
+        if (!d || !button) return TRUE;
+        if (msg == WM_XBUTTONDOWN) {
+            if (d->mouse_in) {
+                send_input(d, INPUT_MOUSE_BUTTON, button, 1, 0);
+                d->mouse_buttons |= 1u << button;
+            }
+        } else if (d->mouse_in || (d->mouse_buttons & (1u << button))) {
+            send_input(d, INPUT_MOUSE_BUTTON, button, 0, 0);
+            d->mouse_buttons &= ~(1u << button);
+        }
+        return TRUE;
+    }
 
     case WM_MOUSEWHEEL:
         if (d && d->mouse_in) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);

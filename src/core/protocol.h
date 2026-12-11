@@ -27,6 +27,8 @@
 #define INPUT_BTN_LEFT        0
 #define INPUT_BTN_RIGHT       1
 #define INPUT_BTN_MIDDLE      2
+#define INPUT_BTN_X1          3
+#define INPUT_BTN_X2          4
 #define INPUT_KEY_EXTENDED    1
 #define INPUT_KEY_UP          2
 
@@ -36,6 +38,8 @@
  * KEY_PHYSICAL: param2 = set-1 make byte, EXTENDED = E0, UP = release.
  * With scan zero only, param1 identifies a Windows VK non-text function key
  * (Pause/Break, Print Screen, Sleep, or browser/media/launch keys).
+ * MOUSE_BUTTON: param1 = INPUT_BTN_*, param2 = 1 down / 0 up. Guests that
+ * predate INPUT_BTN_X1/X2 ignore those buttons.
  * MOUSE_QUERY/REPLY: param1 = mouse version, param2 = echoed request ID, param3 = 0.
  * Without a matching mouse reply, senders retain absolute mouse movement.
  * MOUSE_RELATIVE: param1/param2 = signed int32 X/Y deltas, param3 = 0.
