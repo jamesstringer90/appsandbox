@@ -435,19 +435,19 @@ bool GpuPvRpc::handleNativeShare(const AsbGpuControlMessage &message)
     const auto client=clients_.find(message.client);
     if(message.type==ASB_GPU_CONTROL_NATIVE_SHARE_PUBLISHED){
         if(!message.client||message.sequence||!message.value)return false;
-        const auto found=sharedHeaps_.find(message.object);
-        if(found==sharedHeaps_.end()||found->second.owner!=message.client||
+        const auto found=sharedAllocations_.find(message.object);
+        if(found==sharedAllocations_.end()||found->second.owner!=message.client||
             found->second.bytes!=message.value||found->second.published)return false;
         found->second.published=true;
-        if(client!=clients_.end())client->second.device->markNativeHeapShared(message.object);
+        if(client!=clients_.end())client->second.device->markNativeAllocationShared(message.object);
         return true;
     }
     if(message.type==ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED){
         if(!message.client||message.sequence||message.value)return false;
-        const auto found=sharedHeaps_.find(message.object);
-        if(found!=sharedHeaps_.end()){
+        const auto found=sharedAllocations_.find(message.object);
+        if(found!=sharedAllocations_.end()){
             if(found->second.owner!=message.client)return false;
-            sharedHeaps_.erase(found);
+            sharedAllocations_.erase(found);
         }
         return true;
     }
@@ -462,14 +462,14 @@ bool GpuPvRpc::handleNativeShare(const AsbGpuControlMessage &message)
         return true;
     }
     if(message.type!=ASB_GPU_CONTROL_NATIVE_SHARE_OPEN||!message.client||!message.sequence||message.value)return false;
-    const auto found=sharedHeaps_.find(message.object);
+    const auto found=sharedAllocations_.find(message.object);
     AsbGpuControlMessage result=message;
     result.type=ASB_GPU_CONTROL_NATIVE_SHARE_RESULT;
     result.object=0;
     result.status=invalidArgument;
-    if(client!=clients_.end()&&found!=sharedHeaps_.end()&&found->second.published){
+    if(client!=clients_.end()&&found!=sharedAllocations_.end()&&found->second.published){
         try{
-            const auto reply=client->second.device->importNativeHeap(found->second.backing);
+            const auto reply=client->second.device->importNativeAllocation(found->second.backing);
             result.status=reply.status;
             if(!reply.status)result.object=reply.values[0];
         }catch(const std::bad_alloc &){result.status=outOfMemory;}
@@ -1001,7 +1001,9 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                             deferred=true;
                         };
                     }
-                    reply=found->second.device->dispatch(request,std::move(input),defer);
+                    const bool sharedTexture=nativeAllocation_&&operation==DeviceOperation::CreateTexture&&request.args[7]==1;
+                    if(sharedTexture)reply=found->second.device->dispatch(request,input,defer);
+                    else reply=found->second.device->dispatch(request,std::move(input),defer);
                     if(deferred)return true;
                     if (!reply.status) {
                         if (operation == DeviceOperation::CreateDevice) {
@@ -1013,20 +1015,23 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                                 reply.values[5] |= ExtendedTransportFeatureWriteCombineMapping;
                                 if (header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY)
                                     reply.values[5] |= ExtendedTransportFeatureSystemMemory;
-                                if (nativeAllocation_ && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION))
+                                if (nativeAllocation_ && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION)){
                                     reply.values[5] |= ExtendedTransportFeatureNativeAllocation;
+                                    if(header.features&ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE)
+                                        reply.values[5]|=ExtendedTransportFeatureNativeTexture;
+                                }
                                 reply.values[1] |= TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
                                 if ((header.features & ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP) &&
                                     MACH_PORT_VALID(heapInbox_) && found->second.device->supportsExternalHeap(reply.values[0]))
                                     reply.values[1] |= TransportFeatureExternalHeap;
                             }
-                        } else if (nativeAllocation_&&
-                                   operation==DeviceOperation::CreateHeap&&
-                                   request.args[7]&&reply.values[1]==request.args[7]) {
+                        } else if (sharedTexture||(nativeAllocation_&&operation==DeviceOperation::CreateHeap&&
+                                   request.args[7]&&reply.values[1]==request.args[7])) {
                             const auto object=reply.values[0],bytes=reply.values[1];
                             try{
-                                auto backing=found->second.device->shareNativeHeap(object,bytes);
-                                if(backing&&sharedHeaps_.emplace(object,SharedHeap{message.client,bytes,std::move(backing)}).second){
+                                auto backing=found->second.device->shareNativeAllocation(object,bytes,
+                                    sharedTexture?input.data():nullptr,sharedTexture?input.size():0);
+                                if(backing&&sharedAllocations_.emplace(object,SharedAllocation{message.client,bytes,std::move(backing)}).second){
                                     nativeObject=object;nativeBytes=bytes;
                                 }else reply.status=invalidArgument;
                             }catch(const std::bad_alloc &){reply.status=outOfMemory;}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpupv-transport.h"
+#include <cstring>
 
 namespace asb {
 
@@ -19,8 +20,27 @@ inline bool standardSurface(const TextureDescription &d)
                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
 
+inline bool nativeTextureDescription(const AsbStandardSurface &surface,TextureDescription &description)
+{
+    AsbNativeTextureDescription ticket{};
+    std::memcpy(&ticket,&surface,sizeof(ticket));
+    if(ticket.magic!=ASB_STANDARD_SURFACE_MAGIC||ticket.version!=ASB_STANDARD_SURFACE_VERSION||
+        ticket.kind!=ASB_SURFACE_KIND_NATIVE_TEXTURE||ticket.flags!=ASB_SURFACE_NATIVE_ALLOCATION||
+        !ticket.bytes||!ticket.resource_key||!ticket.epoch||
+        !asb_native_texture_shape(ticket.width,ticket.height,ticket.format,ticket.subresources,ticket.resource_flags))
+        return false;
+    description={ticket.width,ticket.height,D3D12_RESOURCE_DIMENSION_TEXTURE2D,ticket.format,
+        static_cast<UINT16>(ticket.subresources>>16),static_cast<UINT16>(ticket.subresources),1,0,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,ticket.resource_flags};
+    return true;
+}
+
 inline bool validSurface(const AsbStandardSurface &s)
 {
+    if(s.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE){
+        TextureDescription description{};
+        return nativeTextureDescription(s,description);
+    }
     const auto texel = asb_surface_format_bytes(s.format);
     if (!texel || !s.width || s.width > 16384 || !s.height || s.height > 16384 ||
         (s.kind != 1 && s.kind != 2) || (s.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS)))

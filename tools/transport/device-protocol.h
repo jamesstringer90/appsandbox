@@ -153,6 +153,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
     ExtendedTransportFeatureColorBlit=1ull<<14,
     ExtendedTransportFeatureFramebufferLogic=1ull<<15,
+    ExtendedTransportFeatureNativeTexture=1ull<<16,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|

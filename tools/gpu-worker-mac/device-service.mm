@@ -76,11 +76,13 @@ struct PrivateHeapSpan {
     bool everSparse=false;
     ~PrivateHeapSpan(){if(arena&&reserved)arena->releaseSpan(offset,reserved);}
 };
-struct NativeSharedHeap {
+struct NativeSharedAllocation {
     std::shared_ptr<PrivateHeapSpan> span;
     id<MTLHeap> heap = nil;
     NativeMemoryLease memory;
-    ~NativeSharedHeap(){[heap release];}
+    NativeTextureStorage texture;
+    TextureDescription description{};
+    ~NativeSharedAllocation(){texture.release();[heap release];}
 };
 struct ExternalHeapBacking {
     std::shared_ptr<void> lease;
@@ -396,7 +398,7 @@ void DeviceService::releaseAll()
     textures_.clear();
     for (auto &entry : heaps_)
         [entry.second.native release];
-    heaps_.clear();sharedNativeHeaps_.clear();
+    heaps_.clear();sharedNativeAllocations_.clear();
     for(auto &entry:retiredSparseHeaps_)[entry.second.backing.native release];
     retiredSparseHeaps_.clear();
     externalHeaps_.clear();
@@ -447,11 +449,17 @@ id<MTLAllocation> DeviceService::backingAllocation(std::uint64_t resource,Native
     return query->second->allocation();
 }
 
-std::shared_ptr<NativeSharedHeap> DeviceService::shareNativeHeap(std::uint64_t object,std::uint64_t bytes)
+std::shared_ptr<NativeSharedAllocation> DeviceService::shareNativeAllocation(std::uint64_t object,std::uint64_t bytes,
+    const void *input,std::size_t inputBytes)
 {
     if(!device_||!object||!bytes)return {};
-    auto result=std::make_shared<NativeSharedHeap>();
-    if(const auto found=privateHeaps_.find(object);found!=privateHeaps_.end()){
+    auto result=std::make_shared<NativeSharedAllocation>();
+    if(inputBytes){
+        const auto found=textures_.find(object);
+        if(found==textures_.end()||!decodeTextureDescription(input,inputBytes,result->description))return {};
+        result->texture=found->second;
+        result->texture.retain();
+    }else if(const auto found=privateHeaps_.find(object);found!=privateHeaps_.end()){
         if(found->second->bytes!=bytes)return {};
         result->span=found->second;
     }else if(const auto found=heaps_.find(object);found!=heaps_.end()){
@@ -459,23 +467,34 @@ std::shared_ptr<NativeSharedHeap> DeviceService::shareNativeHeap(std::uint64_t o
         result->heap=[found->second.native retain];
         result->memory=found->second.memory;
     }else return {};
-    sharedNativeHeaps_.emplace(object,false);
+    sharedNativeAllocations_.emplace(object,false);
     return result;
 }
 
-void DeviceService::markNativeHeapShared(std::uint64_t object)
+void DeviceService::markNativeAllocationShared(std::uint64_t object)
 {
-    const auto found=sharedNativeHeaps_.find(object);
-    if(found!=sharedNativeHeaps_.end())found->second=true;
+    const auto found=sharedNativeAllocations_.find(object);
+    if(found!=sharedNativeAllocations_.end())found->second=true;
 }
 
-DeviceReply DeviceService::importNativeHeap(const std::shared_ptr<NativeSharedHeap> &backing)
+DeviceReply DeviceService::importNativeAllocation(const std::shared_ptr<NativeSharedAllocation> &backing)
 {
     if(!device_||!backing)return failure(invalidArgument);
+    if(backing->texture.primary){
+        if(backing->texture.primary.device!=device_->native())return failure(invalidArgument);
+        const auto identity=allocateObjectId();
+        sharedNativeAllocations_.emplace(identity,true);
+        backing->texture.retain();
+        try{registerTexture(identity,backing->texture,backing->description);}
+        catch(...){backing->texture.release();sharedNativeAllocations_.erase(identity);throw;}
+        updateResidency(backingAllocation(identity),true);
+        invalidateSubmissionInputs(SubmissionChange::Textures);
+        DeviceReply reply{};reply.values[0]=identity;return reply;
+    }
     const auto native=backing->span?backing->span->arena->heap:backing->heap;
     if(!native||native.device!=device_->native())return failure(invalidArgument);
     const auto identity=allocateObjectId();
-    sharedNativeHeaps_.emplace(identity,true);
+    sharedNativeAllocations_.emplace(identity,true);
     try {
         if(backing->span)privateHeaps_.emplace(identity,backing->span);
         else{
@@ -483,7 +502,7 @@ DeviceReply DeviceService::importNativeHeap(const std::shared_ptr<NativeSharedHe
             try{heaps_.emplace(identity,HeapResource{heap,backing->memory});}
             catch(...){[heap release];throw;}
         }
-    }catch(...){sharedNativeHeaps_.erase(identity);throw;}
+    }catch(...){sharedNativeAllocations_.erase(identity);throw;}
     updateResidency(native,true);
     DeviceReply reply{};reply.values[0]=identity;return reply;
 }
@@ -499,8 +518,8 @@ void DeviceService::updateResidency(id<MTLAllocation> allocation, bool resident)
 bool DeviceService::sharedHeapSlice(std::uint64_t id) const
 {
     if(privateHeaps_.count(id))return true;
-    const auto shared=sharedNativeHeaps_.find(id);
-    if(shared!=sharedNativeHeaps_.end()&&shared->second)return true;
+    const auto shared=sharedNativeAllocations_.find(id);
+    if(shared!=sharedNativeAllocations_.end()&&shared->second)return true;
     const auto buffer=buffers_.find(id);
     return buffer!=buffers_.end()&&buffer->second.sliceLifetime&&!buffer->second.ownsAllocation;
 }
@@ -1596,7 +1615,15 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         }
         case DeviceOperation::CreateTexture: {
             TextureDescription description{};
-            if (!device_ || args[0] != deviceId_ || !decodeTextureDescription(input,inputBytes,description))
+            if (!device_ || args[0] != deviceId_ || args[7]>1 || !decodeTextureDescription(input,inputBytes,description))
+                return failure(invalidArgument);
+            std::uint64_t registeredBytes=0,alignment=0;
+            if(args[7]&&(description.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||description.width>UINT32_MAX||
+                description.sampleCount!=1||description.sampleQuality||description.layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
+                description.castableCount||samplerFeedbackFormat(description.format)||
+                !asb_native_texture_shape(static_cast<std::uint32_t>(description.width),description.height,description.format,
+                    std::uint32_t(description.depthOrArraySize)<<16|description.mipLevels,description.flags)||
+                !resourceAllocation(device_->native(),description,0,registeredBytes,alignment)))
                 return failure(invalidArgument);
             const auto identity = allocateObjectId();
             NativeTextureStorage texture;
@@ -1611,6 +1638,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             catch(...){texture.release();throw;}
             updateResidency(backingAllocation(identity),true);
             reply.values[0] = identity;
+            reply.values[1] = registeredBytes;
             break;
         }
         case DeviceOperation::QueryLinearTextureLayout: {
@@ -3079,8 +3107,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 auto nativeBuffer=texture->second.primary.buffer;
                 const bool borrowedBuffer=nativeBuffer&&std::any_of(buffers_.begin(),buffers_.end(),
                     [nativeBuffer](const auto &entry){return entry.second.native==nativeBuffer;});
-                if ((texture->second.ownedHeap||!texture->second.primary.heap)&&!borrowedBuffer)
-                    updateResidency(backingAllocation(args[0]),false);
+                const bool shared=sharedNativeAllocations_.erase(args[0])!=0;
+                const auto native=backingAllocation(args[0]);
+                const bool otherView=shared&&std::any_of(textures_.begin(),textures_.end(),
+                    [&](const auto &entry){return entry.first!=args[0]&&entry.second.primary==texture->second.primary;});
+                if ((texture->second.ownedHeap||!texture->second.primary.heap)&&!borrowedBuffer&&!otherView)
+                    updateResidency(native,false);
                 texture->second.release();
                 textures_.erase(texture);
                 if(auto sparse=sparseResources_.find(args[0]);sparse!=sparseResources_.end()){
@@ -3094,12 +3126,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if (heap != heaps_.end()) {
                 if(heap->second.everSparse||externalHeaps_.count(args[0])){
                     retiredSparseHeaps_.emplace(args[0],RetiredHeap<HeapResource>{heap->second,{}});
-                    heaps_.erase(heap);sharedNativeHeaps_.erase(args[0]);
+                    heaps_.erase(heap);sharedNativeAllocations_.erase(args[0]);
                     collectRetiredSparseHeaps();
                 }else{
                     updateResidency(heap->second.native,false);
                     [heap->second.native release];
-                    heaps_.erase(heap);sharedNativeHeaps_.erase(args[0]);
+                    heaps_.erase(heap);sharedNativeAllocations_.erase(args[0]);
                 }
                 break;
             }
@@ -3107,7 +3139,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(privateHeap!=privateHeaps_.end()){
                 if(privateHeap->second->everSparse)retiredPrivateHeaps_.emplace(args[0],
                     RetiredHeap<std::shared_ptr<PrivateHeapSpan>>{privateHeap->second,{}});
-                privateHeaps_.erase(privateHeap);sharedNativeHeaps_.erase(args[0]);collectRetiredSparseHeaps();collectPrivateArenas();break;
+                privateHeaps_.erase(privateHeap);sharedNativeAllocations_.erase(args[0]);collectRetiredSparseHeaps();collectPrivateArenas();break;
             }
             if (args[0] == deviceId_ && device_) {
                 if (!recordings_.empty() || !queues_.empty() || !buffers_.empty() || !textures_.empty() || !heaps_.empty() ||

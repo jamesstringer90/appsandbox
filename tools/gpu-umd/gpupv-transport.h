@@ -34,7 +34,7 @@ public:
                                bool alignGpuAddress = false, bool externalHeap = false, bool writeCombine = false);
     HRESULT importRuntimeMappedBuffer(const AsbStandardSurface &,std::uint64_t,void *,MappedBuffer &);
     HRESULT releaseMappedBuffer(MappedBuffer &buffer);
-    HRESULT createTexture(const TextureDescription &description, std::uint64_t &texture);
+    HRESULT createTexture(const TextureDescription &description, std::uint64_t &texture, AsbStandardSurface *nativeAllocation=nullptr);
     HRESULT queryLinearTextureLayout(const TextureDescription &,LinearTextureLayout &,UINT64 rowPitch=0,UINT64 imagePitch=0);
     HRESULT createLinearTexture(ObjectId buffer,UINT64 offset,const TextureDescription &,
         ObjectId &texture,LinearTextureLayout &);
@@ -159,6 +159,7 @@ public:
     bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
+    bool nativeTextureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeTexture)!=0;}
     bool colorBlitSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureColorBlit)!=0;}
     bool framebufferLogicSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureFramebufferLogic)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);

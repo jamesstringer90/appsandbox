@@ -281,11 +281,15 @@ static void nativeAllocationTicket(AsbStandardSurface *allocation,std::uint64_t 
     allocation->epoch=epoch;
 }
 
-HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std::uint64_t &texture)
+HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std::uint64_t &texture, AsbStandardSurface *nativeAllocation)
 {
     if(samplerFeedbackFormat(description.format)&&!samplerFeedbackSupported())return DXGI_ERROR_UNSUPPORTED;
     texture = 0;
-    const std::uint64_t args[8] = {device_};
+    if(nativeAllocation){
+        *nativeAllocation={};
+        if(!nativeTextureSupported())return DXGI_ERROR_UNSUPPORTED;
+    }
+    const std::uint64_t args[8] = {device_,0,0,0,0,0,0,nativeAllocation?1u:0u};
     DeviceReply reply{};
     const auto allocate = [&] {
         const auto status = call(DeviceOperation::CreateTexture, args, &description,
@@ -306,8 +310,20 @@ HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std
             status = allocate();
         traceDdi("CreateTexture.reclaimArenas", releasedArenaBytes, description.format, status);
     }
-    if (SUCCEEDED(status))
+    if (SUCCEEDED(status)){
         texture = reply.values[0];
+        if(nativeAllocation){
+            if(!reply.values[1])return E_UNEXPECTED;
+            AsbNativeTextureDescription ticket{};
+            ticket.magic=ASB_STANDARD_SURFACE_MAGIC;ticket.version=ASB_STANDARD_SURFACE_VERSION;
+            ticket.kind=ASB_SURFACE_KIND_NATIVE_TEXTURE;ticket.width=static_cast<UINT>(description.width);
+            ticket.height=description.height;ticket.format=description.format;
+            ticket.subresources=UINT(description.depthOrArraySize)<<16|description.mipLevels;
+            ticket.bytes=reply.values[1];ticket.resource_key=texture;ticket.flags=ASB_SURFACE_NATIVE_ALLOCATION;
+            ticket.resource_flags=description.flags;ticket.epoch=transport_.epoch();
+            std::memcpy(nativeAllocation,&ticket,sizeof(ticket));
+        }
+    }
     return status;
 }
 
@@ -379,6 +395,8 @@ HRESULT GpuPvTransport::createSampler(const D3D12_SAMPLER_DESC &description,UINT
 HRESULT GpuPvTransport::importSurface(const AsbStandardSurface &surface, ObjectId &texture)
 {
     texture = 0;
+    if(surface.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE)
+        return nativeTextureSupported()?importNativeHeap(surface,texture):DXGI_ERROR_UNSUPPORTED;
     const std::uint64_t args[8] = {device_};
     AsbD3DReply result{};
     const auto status = transport_.call(ASB_D3D_OPEN_PRIMARY_SURFACE, args, &surface, sizeof(surface), &result);

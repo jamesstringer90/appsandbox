@@ -423,7 +423,7 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
         }
         if(!rh.pDrvPrivate||!validSurface(surface))return E_INVALIDARG;
         auto state = std::make_shared<HeapState>(device);
-        state->kind = HeapKind::Presentation;
+        state->kind = surface.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE?HeapKind::Committed:HeapKind::Presentation;
         state->surface = surface;
         const auto result = device->transport.importSurface(surface, state->identity);
         if (FAILED(result)) return result;
@@ -431,10 +431,13 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
         state->kernelAllocation = args->pOpenAllocationInfo[0].hAllocation;
         state->ownsKernel = true;
         state->bytes = surface.bytes;
-        state->alignment = surface.kind == 1 ? 65536 : 4096;
-        TextureDescription d{surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format,
-            1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        if (surface.flags & ASB_SURFACE_SIMULTANEOUS_ACCESS) d.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        state->alignment = surface.kind == 2 ? 4096 : 65536;
+        TextureDescription d{};
+        if(!nativeTextureDescription(surface,d)){
+            d={surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format,
+                1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+            if (surface.flags & ASB_SURFACE_SIMULTANEOUS_ACCESS) d.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        }
         ::new (rh.pDrvPrivate) Resource{device, state->identity, 0, 0, state->bytes, state->bytes,
             state->alignment, d, state, false};
         ::new (hh.pDrvPrivate) Heap{std::move(state)};

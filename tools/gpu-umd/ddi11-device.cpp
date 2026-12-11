@@ -163,10 +163,17 @@ HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
 {
     if (!runtime.handle || !device.kernel || !device.kernel->pfnAllocateCb || !device.kernel->pfnDeallocateCb)
         return E_INVALIDARG;
-    auto status = describeStandardSurface(description, surface);
-    if (FAILED(status)) return status;
-    status = device.transport.reserveSurface(surface);
-    if (FAILED(status)) return status;
+    const bool native=!standardSurface(description);
+    HRESULT status;
+    if(native){
+        if(!(args.MiscFlags&D3D10_DDI_RESOURCE_MISC_SHARED)||args.pPrimaryDesc||
+            (args.BindFlags&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
+        status=device.transport.createTexture(description,identity,&surface);
+    }else{
+        status=describeStandardSurface(description,surface);
+        if(SUCCEEDED(status))status=device.transport.reserveSurface(surface);
+    }
+    if(FAILED(status))return status;
     const auto reservation = surface;
     D3DDDI_ALLOCATIONINFO2 info{};
     info.pPrivateDriverData = &surface;
@@ -189,6 +196,7 @@ HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
     ownsAllocation = true;
     allocation = info.hAllocation;
     if (!allocation || !validSurface(surface)) return E_UNEXPECTED;
+    if(native)return std::memcmp(&surface,&reservation,sizeof(surface))?E_UNEXPECTED:S_OK;
     return device.transport.importSurface(surface, identity);
 }
 
@@ -241,7 +249,11 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
     if (args.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if ((args.MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || args.pPrimaryDesc || (args.BindFlags & D3D10_DDI_BIND_PRESENT)) {
         if (mapFlags || buffer()) return DXGI_ERROR_UNSUPPORTED;
-        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        auto presentation=description;
+        presentation.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if(standardSurface(presentation)||args.pPrimaryDesc||(args.BindFlags&D3D10_DDI_BIND_PRESENT))
+            description=presentation;
         auto status = allocateSurface(args);
         return FAILED(status) ? status : initializeData(args);
     }
@@ -358,8 +370,9 @@ HRESULT ResourceStorage::open(const D3D10DDIARG_OPENRESOURCE &args, D3D10DDI_HRT
     std::memcpy(&surface, args.pOpenAllocationInfo2[0].pPrivateDriverData, sizeof(surface));
     if (!validSurface(surface)) return DXGI_ERROR_UNSUPPORTED;
     if (!device.kernel || !device.kernel->pfnDeallocateCb) return E_INVALIDARG;
-    description = {surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format, 1, 1, 1, 0,
-        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS};
+    if(!nativeTextureDescription(surface,description))
+        description = {surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format, 1, 1, 1, 0,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS};
     const auto status = device.transport.importSurface(surface, identity);
     if (FAILED(status)) return status;
     runtime = rt;
