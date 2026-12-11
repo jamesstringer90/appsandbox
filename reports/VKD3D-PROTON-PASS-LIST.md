@@ -4,7 +4,7 @@ Tested December 10, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [126ed02](https://github.com/jamesstringer90/appsandbox/commit/126ed02375673096bc67c797e95500545d3b8b8a) |
+| App Sandbox driver | [1a59d1b](https://github.com/jamesstringer90/appsandbox/commit/1a59d1b5a38356b69a2c1d81eb720bea58ccb616) |
 | QEMU | [7f70387](https://github.com/jamesstringer90/asb-qemu/commit/7f70387525ea2adf1058142812eb055ad5db373e) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
@@ -15,7 +15,7 @@ Tested December 10, 2026.
 
 **590 cases.** 505 (85.59%) passed, 24 (4.07%) failed, 55 (9.32%) were skipped, marked TODO or empty, and 6 (1.02%) had unverified driver use.
 
-All 590 outcomes matched the pre-cleanup memory-management baseline. No native queue retirement failures or persistent native memory exhaustion were recorded.
+The full run on QEMU rebuilt from published tag `2026-12-10` produced 504 passes, 24 failures, 56 skips/TODO/empty cases and 6 unverified cases. The shared fence rewind case initially skipped because the GPU had already signalled the fence; the independent second attempt passed all 650 assertions. The totals above include that second-attempt pass. No native queue retirement failures or persistent native memory exhaustion were recorded.
 
 | Test | Result |
 |---|---|
@@ -63,7 +63,7 @@ All 590 outcomes matched the pre-cleanup memory-management baseline. No native q
 | `test_fence_ping_pong_deadlock_stress_plain` | Passed |
 | `test_fence_signal_order_deadlock_stress_plain` | Skipped, TODO or empty |
 | `test_fence_signal_availability_plain` | Passed |
-| `test_fence_pending_signal_cpu_rewind_shared` | Passed |
+| `test_fence_pending_signal_cpu_rewind_shared` | Passed (second attempt; initial timing skip) |
 | `test_fence_ping_pong_deadlock_stress_shared` | Passed |
 | `test_fence_signal_order_deadlock_stress_shared` | Skipped, TODO or empty |
 | `test_fence_signal_availability_shared` | Passed |
