@@ -1,16 +1,19 @@
 # Windows HLK results
 
-Tested December 9, 2026.
+Tested December 10, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [c5307d3](https://github.com/jamesstringer90/appsandbox/commit/c5307d313872e49ebc1f7e2cacab25dc38ebb1fc) |
-| QEMU | [636370d](https://github.com/jamesstringer90/asb-qemu/commit/636370d798b6e6e2f1df893304d0c4ca0054374c) |
+| App Sandbox driver | [126ed02](https://github.com/jamesstringer90/appsandbox/commit/126ed02375673096bc67c797e95500545d3b8b8a) |
+| QEMU | [7f70387](https://github.com/jamesstringer90/asb-qemu/commit/7f70387525ea2adf1058142812eb055ad5db373e) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
-| Guest | Windows 11 ARM64 26H2 (26300.9974) |
+| Guest | Windows 11 ARM64 26H2 (26300.10248) |
 | VM | 10 vCPUs, 16 GiB RAM, 8 GiB dedicated GPU memory |
 | Adapter | App Sandbox Metal GPU |
+| Display | 1920 × 1080, SDR |
+
+All 1,518 cases in the graphics, native video and encoder property suites matched the pre-cleanup memory-management baseline.
 
 ## D3D12 graphics
 
@@ -1553,7 +1556,7 @@ Tested December 9, 2026.
 
 ## Earlier encoder quality results
 
-These 10 separate cases were last tested on earlier encoder builds.
+These 10 separate cases were last tested on earlier encoder builds and were not rerun on December 10, 2026.
 
 | Test | Result |
 |---|---|

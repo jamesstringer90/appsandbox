@@ -1,20 +1,21 @@
 # vkd3d-proton results
 
-Tested December 9, 2026.
+Tested December 10, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [c5307d3](https://github.com/jamesstringer90/appsandbox/commit/c5307d313872e49ebc1f7e2cacab25dc38ebb1fc) |
-| QEMU | [636370d](https://github.com/jamesstringer90/asb-qemu/commit/636370d798b6e6e2f1df893304d0c4ca0054374c) |
+| App Sandbox driver | [126ed02](https://github.com/jamesstringer90/appsandbox/commit/126ed02375673096bc67c797e95500545d3b8b8a) |
+| QEMU | [7f70387](https://github.com/jamesstringer90/asb-qemu/commit/7f70387525ea2adf1058142812eb055ad5db373e) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
-| Guest | Windows 11 ARM64 26H2 (26300.9974) |
+| Guest | Windows 11 ARM64 26H2 (26300.10248) |
 | VM | 10 vCPUs, 16 GiB RAM, 8 GiB dedicated GPU memory |
 | Adapter | App Sandbox Metal GPU |
+| Display | 1920 × 1080, SDR |
 
-**590 cases.** 503 (85.25%) passed, 25 (4.24%) failed, 56 (9.49%) were skipped, marked TODO or empty, and 6 (1.02%) had unverified driver use.
+**590 cases.** 505 (85.59%) passed, 24 (4.07%) failed, 55 (9.32%) were skipped, marked TODO or empty, and 6 (1.02%) had unverified driver use.
 
-The full-run outcome for `test_large_heap` is retained. A separate run on the same build after a cold boot passed all 92 assertions. All previously passing cases from the previous same-VM full run passed again.
+All 590 outcomes matched the pre-cleanup memory-management baseline. No native queue retirement failures or persistent native memory exhaustion were recorded.
 
 | Test | Result |
 |---|---|
@@ -324,7 +325,7 @@ The full-run outcome for `test_large_heap` is retained. A separate run on the sa
 | `test_stress_suballocation` | Passed |
 | `test_stress_suballocation_multithread` | Passed |
 | `test_stress_suballocation_rebar` | Passed |
-| `test_stress_fallback_render_target_allocation_device` | Failed |
+| `test_stress_fallback_render_target_allocation_device` | Passed |
 | `test_placed_image_alignment` | Passed |
 | `test_root_parameter_preservation` | Passed |
 | `test_cbv_hoisting_sm51` | Passed |
@@ -494,7 +495,7 @@ The full-run outcome for `test_large_heap` is retained. A separate run on the sa
 | `test_gs_topology_mismatch_dxil` | Passed |
 | `test_sm67_helper_lane_only_wave_ops` | Passed |
 | `test_srgb_unorm_mismatch_usage_aliasing` | Passed |
-| `test_large_heap` | Skipped, TODO or empty |
+| `test_large_heap` | Passed |
 | `test_wmma_matmul` | Skipped, TODO or empty |
 | `test_wmma_fp8_fp32_conversions` | Skipped, TODO or empty |
 | `test_wmma_fp32_fp8_conversions` | Skipped, TODO or empty |
