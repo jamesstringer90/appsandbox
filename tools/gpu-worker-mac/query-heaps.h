@@ -100,7 +100,7 @@ struct GraphicsStatisticsDraw {
     std::vector<std::uint32_t> lookup{},primitiveIndices{};
 };
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &,const void *indices,std::size_t bytes,
-    std::uint32_t elementBytes,std::uint32_t stripCut,bool captureAdjacency);
+    std::uint32_t elementBytes,std::uint32_t stripCut,bool capturePositions);
 std::uint32_t graphicsInputPrimitiveCount(const GraphicsStatisticsDraw &);
 bool graphicsStatisticsSize(const GraphicsStatisticsDraw &,std::uint64_t &bytes);
 bool initializeGraphicsStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,const GraphicsStatisticsDraw &,

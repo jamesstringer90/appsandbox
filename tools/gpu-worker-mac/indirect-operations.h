@@ -46,6 +46,7 @@ struct PreparedPrimitiveAssembly {
     static constexpr NSUInteger meshOffset=32;
     ~PreparedPrimitiveAssembly(){[indices release];[arguments release];}
 };
+enum class PrimitiveAssemblyMode : std::uint32_t { Strip, Fan, List };
 
 class IndirectOperations {
 public:
@@ -68,7 +69,7 @@ public:
     bool assemblePrimitives(id<MTLCommandBuffer>,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
         std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
         std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
-        bool fan,std::uint32_t firstVertex,
+        PrimitiveAssemblyMode mode,std::uint32_t firstVertex,
         id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &);
     id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
         std::uint32_t,std::uint32_t,id<MTLFence>,bool);
@@ -103,6 +104,6 @@ private:
     id<MTLComputePipelineState> meshPipeline_=nil;
     id<MTLComputePipelineState> pipeline_ = nil, predicatePipeline_ = nil, icbPipeline_ = nil;
     id<MTLComputePipelineState> copyPipelines_[2]{};
-    id<MTLComputePipelineState> stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,adjacencySummary_=nil;
+    id<MTLComputePipelineState> stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,segmentedSummary_=nil;
 };
 }

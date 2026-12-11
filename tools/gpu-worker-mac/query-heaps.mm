@@ -709,7 +709,7 @@ std::uint32_t graphicsInputPrimitiveCount(const GraphicsStatisticsDraw &draw)
 }
 
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *data,std::size_t bytes,
-    std::uint32_t elementBytes,std::uint32_t stripCut,bool captureAdjacency)
+    std::uint32_t elementBytes,std::uint32_t stripCut,bool capturePositions)
 {
     const bool ordinary=draw.topology>=1&&draw.topology<=6;
     const bool adjacency=draw.topology>=10&&draw.topology<=13;
@@ -725,9 +725,9 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
         if(index<bytes/elementBytes)std::memcpy(&value,source+std::size_t(index)*elementBytes,elementBytes);
         return value;
     };
-    if(!ordinary&&!(adjacency&&captureAdjacency)){
+    if(!capturePositions||patches){
         draw.indexed=true;draw.indexedPrimitiveCount=0;draw.vertices=count;
-        if(!strip||!stripCut){draw.indexedPrimitiveCount=graphicsPrimitives(draw.topology,count);return true;}
+        if(!stripCut){draw.indexedPrimitiveCount=graphicsPrimitives(draw.topology,count);return true;}
         std::uint32_t segment=0;
         for(std::uint32_t i=0;i<count;++i){
             if(read(i)==cut){draw.indexedPrimitiveCount+=graphicsPrimitives(draw.topology,segment);segment=0;--draw.vertices;}
@@ -739,7 +739,7 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
     keys.reserve(count);
     for(std::uint32_t i=0;i<count;++i){
         const auto value=read(i);
-        if(strip&&stripCut&&value==cut)continue;
+        if(stripCut&&value==cut)continue;
         keys.push_back(value);
     }
     draw.vertices=static_cast<std::uint32_t>(keys.size());
@@ -762,7 +762,7 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
     std::uint32_t segment=0,first=0,previous=0,older=0;
     for(std::uint32_t i=0;i<count;++i){
         const auto value=read(i);
-        if(strip&&stripCut&&value==cut){segment=0;continue;}
+        if(stripCut&&value==cut){segment=0;continue;}
         const auto index=ordinal(value);
         if(!segment)first=index;
         ++segment;

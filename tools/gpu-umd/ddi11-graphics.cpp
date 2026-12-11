@@ -1365,10 +1365,13 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
         topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
         description.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     else return E_INVALIDARG;
-    if (topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
+    const bool listRestart=description.topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH&&
+        device.transport.listPrimitiveRestartSupported();
+    if (listRestart || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
         topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ)
         description.stripCut = indexFormat == DXGI_FORMAT_R16_UINT ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF :
             indexFormat == DXGI_FORMAT_R32_UINT ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : 0;
+    if(listRestart&&description.stripCut)description.pipelineFlags|=NativeListPrimitiveRestart;
     description.sampleCount = 1;
     bool sampleSet = false;
     const auto attachment = [&](const View &view) -> bool {
