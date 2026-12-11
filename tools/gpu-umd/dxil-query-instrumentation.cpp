@@ -362,14 +362,9 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
 {
     StreamOutputCaptureLayout layout{};
     const bool rasterized=wire.rasterizedStream!=UINT32_MAX;
-    if((!rasterized&&capture.verticesPerPrimitive!=1)||!capture.instances||!capture.maxVertices||
+    if(!capture.instances||!capture.maxVertices||
         (capture.verticesPerPrimitive!=1&&(capture.streamMask&(capture.streamMask-1)))||
         !streamOutputCaptureLayout(wire,layout))return false;
-    if(!rasterized&&capture.instances==1){
-        std::uint32_t streams=0;
-        for(auto stream:layout.slotStreams)if(stream<4)streams|=1u<<stream;
-        if(!(streams&(streams-1))||!(capture.streamMask&(capture.streamMask-1)))return false;
-    }
     Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||
         signatures[1]=="null"||!doc.get(signatures[1],outputs))return false;

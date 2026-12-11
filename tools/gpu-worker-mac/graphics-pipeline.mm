@@ -844,8 +844,7 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     const bool rasterized=d.streamOutput.rasterizedStream!=UINT32_MAX;
     if(!sources.geometry||sources.geometry->stage!=ShaderStage::Geometry||!d.geometry||d.hull||d.domain||
         !stages.vertex||!root.queryRoot||!pipeline.streamOutputPrimitiveVertices||
-        (rasterized?(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex):
-            (sources.vertexId||pipeline.streamOutputPrimitiveVertices!=1)))return;
+        (rasterized?(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex):sources.vertexId!=0))return;
     StreamOutputCaptureLayout layout{};
     if(!streamOutputCaptureLayout(d.streamOutput,layout))return;
 
