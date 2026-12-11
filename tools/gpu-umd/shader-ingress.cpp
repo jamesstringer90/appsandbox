@@ -618,8 +618,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0);break;
     case ModuleVariant::RasterInputPlan:return rasterInputs&&rasterInterpolation&&
         rasterInputProjectionPlan(disassembly,*rasterInputs,*rasterInterpolation,samples==1,samples==2);
-    case ModuleVariant::RasterInput:changed=rasterInputs&&(samples==2?
-        rebindRasterInputModule(disassembly,*rasterInputs,instrumented):
+    case ModuleVariant::RasterInput:changed=rasterInputs&&(samples>=2?
+        rebindRasterInputModule(disassembly,*rasterInputs,instrumented,samples==3):
         projectRasterInputModule(disassembly,*rasterInputs,instrumented,samples!=0));break;
     case ModuleVariant::FixedDepthBias:changed=projectFixedDepthBiasModule(disassembly,instrumented);break;
     case ModuleVariant::StreamOutputInstance:
@@ -2924,11 +2924,13 @@ int64_t asbCross(int2 a,int2 b)
         if(!signature(candidate,0x31475349u,inputFields,primitiveId,false,conservative)||
             !signature(candidate,0x3147534fu,outputFields,primitiveId,false,conservative))continue;
         if(conservative&&!applicationGeometry&&attempt&&!compatibleSignature(fields,inputFields))continue;
-        if(conservative&&!applicationGeometry&&!attempt){
-            if(!compatibleSignature(fields,inputFields,true))continue;
+        const bool passthrough=!applicationGeometry&&!conservative&&!cull&&!forcedCoverage&&!rasterInputs&&
+            !lineExpansion&&!primitiveId&&!validity&&(!sameSignature(fields,inputFields)||!sameSignature(fields,outputFields));
+        if((conservative&&!applicationGeometry&&!attempt)||passthrough){
+            if(!compatibleSignature(fields,inputFields,true)||(passthrough&&!compatibleSignature(fields,outputFields,true)))continue;
             auto expected=fields;
             std::sort(expected.begin(),expected.end(),[](const auto &a,const auto &b){return a.reg!=b.reg?a.reg<b.reg:a.mask<b.mask;});
-            if(!sameSignature(expected,inputFields)){
+            if(!sameSignature(expected,inputFields)||(passthrough&&!sameSignature(expected,outputFields))){
                 std::vector<RasterInputProjection> locations;locations.reserve(expected.size());
                 for(const auto &f:expected){
                     RasterInputProjection location{};location.sourceName=f.name;location.sourceIndex=f.index;
@@ -2936,10 +2938,11 @@ int64_t asbCross(int2 a,int2 b)
                 }
                 std::vector<std::uint8_t> rebound;UINT flags=0;
                 if(!shaderModuleVariant(candidate.data(),static_cast<UINT>(candidate.size()),ShaderStage::Geometry,rebound,flags,
-                    ModuleVariant::RasterInput,2,nullptr,{},{},nullptr,nullptr,nullptr,&locations))continue;
+                    ModuleVariant::RasterInput,passthrough?3u:2u,nullptr,{},{},nullptr,nullptr,nullptr,&locations))continue;
                 inputFields.clear();outputFields.clear();
-                if(!signature(rebound,0x31475349u,inputFields,primitiveId,false,true)||!sameSignature(expected,inputFields)||
-                    !signature(rebound,0x3147534fu,outputFields,primitiveId,false,true))continue;
+                if(!signature(rebound,0x31475349u,inputFields,primitiveId,false,conservative)||!sameSignature(expected,inputFields)||
+                    !signature(rebound,0x3147534fu,outputFields,primitiveId,false,conservative)||
+                    (passthrough&&!sameSignature(expected,outputFields)))continue;
                 candidate=std::move(rebound);
             }
         }

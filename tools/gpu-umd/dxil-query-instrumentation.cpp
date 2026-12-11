@@ -7280,41 +7280,45 @@ bool rasterInputProjectionPlan(std::string_view original,std::vector<RasterInput
     return acceptEither||(interpolationOnly?projections.empty():!projections.empty());
 }
 
-bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &locations,std::string &variant)
+bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &locations,std::string &variant,bool passthrough)
 {
     variant.clear();if(locations.empty())return false;
-    ModuleText doc(original);Fields entries,entry,signatures,elements;
+    ModuleText doc(original);Fields entries,entry,signatures;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
-        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],elements))return false;
+        !doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     const auto equalName=[](std::string_view a,std::string_view b){
         const auto lower=[](char c){return c>='A'&&c<='Z'?char(c-'A'+'a'):c;};
         return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[&](char x,char y){return lower(x)==lower(y);});
     };
-    std::vector<bool> found(locations.size());
-    for(const auto &ref:elements){
-        Fields row,indices;std::uint32_t start=0,rows=0,cols=0;
-        if(!doc.get(ref,row)||row.size()!=11||!value32(row[8],start))return false;
-        if(start==UINT32_MAX)continue;
-        if(!value32(row[6],rows)||!value8(row[7],cols)||!doc.get(row[4],indices)||
-            !rows||rows!=indices.size()||!cols||cols>4||!begins(row[1],"!\"")||row[1].size()<3||row[1].back()!='"')return false;
-        const auto name=std::string_view(row[1]).substr(2,row[1].size()-3);
-        std::uint32_t firstReg=0,firstCol=0;
-        for(unsigned r=0;r<rows;++r){
-            std::uint32_t index=0;if(!value32(indices[r],index))return false;
-            const auto it=std::find_if(locations.begin(),locations.end(),[&](const auto &v){
-                return v.sourceIndex==index&&equalName(v.sourceName,name);
-            });
-            if(it==locations.end()||it->reg>=32||!it->mask||found[it-locations.begin()])return false;
-            unsigned col=0;while(col<4&&!(it->mask&(1u<<col)))++col;
-            if(col>=4||cols>4-col||it->mask!=((1u<<cols)-1)<<col)return false;
-            if(!r){firstReg=it->reg;firstCol=col;}
-            else if(it->reg!=firstReg+r||col!=firstCol)return false;
-            found[it-locations.begin()]=true;
+    for(unsigned slot=0;slot<(passthrough?2u:1u);++slot){
+        Fields elements;
+        if(!doc.get(signatures[slot],elements))return false;
+        std::vector<bool> found(locations.size());
+        for(const auto &ref:elements){
+            Fields row,indices;std::uint32_t start=0,rows=0,cols=0;
+            if(!doc.get(ref,row)||row.size()!=11||!value32(row[8],start))return false;
+            if(start==UINT32_MAX)continue;
+            if(!value32(row[6],rows)||!value8(row[7],cols)||!doc.get(row[4],indices)||
+                !rows||rows!=indices.size()||!cols||cols>4||!begins(row[1],"!\"")||row[1].size()<3||row[1].back()!='"')return false;
+            const auto name=std::string_view(row[1]).substr(2,row[1].size()-3);
+            std::uint32_t firstReg=0,firstCol=0;
+            for(unsigned r=0;r<rows;++r){
+                std::uint32_t index=0;if(!value32(indices[r],index))return false;
+                const auto it=std::find_if(locations.begin(),locations.end(),[&](const auto &v){
+                    return v.sourceIndex==index&&equalName(v.sourceName,name);
+                });
+                if(it==locations.end()||it->reg>=32||!it->mask||found[it-locations.begin()])return false;
+                unsigned col=0;while(col<4&&!(it->mask&(1u<<col)))++col;
+                if(col>=4||cols>4-col||it->mask!=((1u<<cols)-1)<<col)return false;
+                if(!r){firstReg=it->reg;firstCol=col;}
+                else if(it->reg!=firstReg+r||col!=firstCol)return false;
+                found[it-locations.begin()]=true;
+            }
+            row[8]="i32 "+std::to_string(firstReg);row[9]="i8 "+std::to_string(firstCol);
+            doc.set(ref,row);
         }
-        row[8]="i32 "+std::to_string(firstReg);row[9]="i8 "+std::to_string(firstCol);
-        doc.set(ref,row);
+        if(std::find(found.begin(),found.end(),false)!=found.end())return false;
     }
-    if(std::find(found.begin(),found.end(),false)!=found.end())return false;
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;
 }

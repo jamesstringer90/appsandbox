@@ -44,7 +44,7 @@ struct RasterInputProjection {
 bool rasterInputProjectionPlan(std::string_view original,std::vector<RasterInputProjection> &,
     std::vector<RasterInputInterpolation> &,bool interpolationOnly=false,bool acceptEither=false);
 bool projectRasterInputModule(std::string_view original,std::vector<RasterInputProjection> &,std::string &variant,bool allocateInputs=false);
-bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &,std::string &variant);
+bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &,std::string &variant,bool passthrough);
 bool projectHullInputCountModule(std::string_view original,std::uint32_t count,std::string &variant);
 bool projectGeometryPatchInputModule(std::string_view original,std::string &variant);
 bool projectDomainInputRowsModule(std::string_view original,std::string &variant);
