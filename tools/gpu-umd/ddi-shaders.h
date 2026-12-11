@@ -29,6 +29,12 @@ struct PipelineShaderInput {
     const std::vector<std::uint8_t> *bytecode = nullptr;
     bool streamOutputOnly = false;
 };
+inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, bool pixelShader, bool legacy) noexcept
+{
+    if (d.streamOutput.count && !pixelShader && !d.depth.depthEnable && !d.depth.stencilEnable &&
+        !d.depth.depthBounds && (legacy || (!d.colorCount && !d.depthFormat)))
+        d.streamOutput.rasterizedStream = UINT32_MAX;
+}
 HRESULT publishGraphicsPipelineShared(GpuPvTransport &, GraphicsPipelineDescription, const std::vector<std::byte> &,
     std::uint32_t, const std::array<PipelineShaderInput,8> &, ObjectId &);
 HRESULT publishComputePipelineShared(GpuPvTransport &, const std::vector<std::uint8_t> &, ObjectId,

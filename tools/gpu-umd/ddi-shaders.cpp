@@ -913,6 +913,7 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
     std::array<PipelineShaderInput,8> inputs{};
     for (unsigned i=0;i<stages.size();++i)
         inputs[i]={stages[i].present?&stages[i].bytecode:nullptr,stages[i].streamOutputOnly};
+    projectStreamOutputRasterization(wire,inputs[static_cast<unsigned>(ShaderStage::Fragment)].bytecode!=nullptr,false);
     return publishGraphicsPipelineImpl(device.transport,wire,root.wire,root.descriptorMetadata,inputs,pipeline,false);
 }
 

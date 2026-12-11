@@ -1401,12 +1401,8 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
     const auto &fragment = stages[stageIndex(ShaderStage::Fragment)].shader;
     if (fragment) description.fragmentOutputMask = fragment->outputMask;
     const auto &geometry = stages[stageIndex(ShaderStage::Geometry)].shader;
-    if (geometry) {
-        description.streamOutput = geometry->streamOutput;
-        if (description.streamOutput.count && !description.fragment &&
-            !description.depth.depthEnable && !description.depth.stencilEnable)
-            description.streamOutput.rasterizedStream = UINT32_MAX;
-    }
+    if (geometry) description.streamOutput = geometry->streamOutput;
+    ddi::projectStreamOutputRasterization(description, bool(fragment), true);
     const bool adjacency = (!geometry||!geometry->identity) && topology >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ &&
         topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
     const bool streamStrip=geometry&&!geometry->identity&&description.streamOutput.count&&
