@@ -1412,9 +1412,10 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
     const std::uint64_t scalarUavSlots=description.fragment&&description.sampleCount>1&&
         (description.depth.depthEnable||description.depth.stencilEnable)?
         stages[stageIndex(ShaderStage::Fragment)].scalarIntegerUavSlots:0;
-    std::array<std::byte, sizeof(description)+sizeof(scalarUavSlots)> key{};
+    GraphicsPipelineKey key{};
     std::memcpy(key.data(), &description, sizeof(description));
     std::memcpy(key.data()+sizeof(description), &scalarUavSlots, sizeof(scalarUavSlots));
+    key.back()=std::byte(adjacency);
     const auto found = graphicsPipelines_.find(key);
     if (found != graphicsPipelines_.end()) { result = found->second; return S_OK; }
     std::array<ddi::PipelineShaderInput,8> inputs{};

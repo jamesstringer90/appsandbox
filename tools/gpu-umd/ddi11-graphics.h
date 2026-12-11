@@ -93,7 +93,8 @@ private:
         std::uint32_t metadata = 0;
     };
     std::map<std::array<UINT, 7>, RootBinding> roots_;
-    std::map<std::array<std::byte, sizeof(GraphicsPipelineDescription)+sizeof(std::uint64_t)>, ObjectId> graphicsPipelines_;
+    using GraphicsPipelineKey = std::array<std::byte, sizeof(GraphicsPipelineDescription)+sizeof(std::uint64_t)+1>;
+    std::map<GraphicsPipelineKey, ObjectId> graphicsPipelines_;
     std::map<ObjectId, ObjectId> computePipelines_;
     HRESULT root(bool compute, const RootBinding *&);
     HRESULT descriptors(bool compute);
