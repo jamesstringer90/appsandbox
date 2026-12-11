@@ -1713,7 +1713,10 @@ RenderPassProjection projectRenderPass(const RenderState &render,const NativeGra
     }
     const bool aliasedCenter=pipeline.aliasedLineCoverage&&!render.depth&&result.rasterSamples>1&&
         result.rasterSamples==result.colorSamples;
-    if(aliasedCenter||((description.pipelineFlags&NativeSampleBroadcast)&&!(description.pipelineFlags&NativeRasterSamplePattern))){
+    const bool centerPattern=description.sampleQuality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
+    if(centerPattern&&!(description.pipelineFlags&NativeRasterSamplePattern)){
+        result.customSamples=result.rasterSamples;
+    }else if(aliasedCenter||((description.pipelineFlags&NativeSampleBroadcast)&&!(description.pipelineFlags&NativeRasterSamplePattern))){
         result.customSamples=result.rasterSamples;
         const bool programmed=!aliasedCenter&&render.sampleCount==1;
         for(unsigned i=0;i<result.customSamples;++i){
@@ -2113,6 +2116,7 @@ std::vector<MTLScissorRect> clearScissors(id<MTLTexture> texture, const std::byt
 struct SubmissionLifetime {
     NativeTransientStorage transientStorage;
     SubmissionMemory memory;
+    NativeMemoryLeases scratchMemory;
     std::vector<std::shared_ptr<NativeComputePipeline>> pipelines;
     std::vector<std::shared_ptr<NativeGraphicsPipeline>> graphicsPipelines;
     std::vector<std::shared_ptr<NativeRootSignature>> boundRoots;
@@ -2214,6 +2218,8 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
             switch(opcode){
             case CommandOpcode::ProcessVideoRgb:case CommandOpcode::DecodeAvc:case CommandOpcode::DecodeHevc:case CommandOpcode::DecodeVp9:case CommandOpcode::DecodeAv1:
                 policy.parallel=false;policy.modern=false;break;
+            case CommandOpcode::GenerateMips:case CommandOpcode::ColorBlit:
+                policy.modern=false;policy.serial=true;nativeWork=true;break;
             case CommandOpcode::GDeflate:policy.modern=false;break;
             case CommandOpcode::AtomicCopyBufferRegion:
                 if(tail)policy.modern=false;
@@ -4860,6 +4866,41 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 priorGPU=true;waitNext=false;
                 break;
             }
+            case CommandOpcode::GenerateMips: {
+                if(modern)return fallbackModern();
+                if(extent!=sizeof(GenerateMipsCommand))return {SubmissionStatus::InvalidRecording,0};
+                GenerateMipsCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                ViewKey key{};std::memcpy(key.data(),&command.view,sizeof(command.view));
+                const auto view=views.find(key);
+                const auto resource=textures.find(command.view.resource);
+                if(!view||view->description.kind!=ViewKind::ShaderResource||!view->texture||view->backing||
+                    resource==textures.end()||resource->second.chroma||view->texture.sampleCount!=1||
+                    !prepareMapped(command.view.resource,true))return {SubmissionStatus::InvalidResource,0};
+                const auto status=encodeMipGeneration(submission,*work.inputs->device,view->texture,command.view.format,
+                    lifetime->orderingFence,priorGPU,*indirect_,capturedPredicate.buffer,lifetime->scratchMemory);
+                if(status!=SubmissionStatus::Submitted)return {status,0};
+                priorGPU=true;waitNext=false;break;
+            }
+            case CommandOpcode::ColorBlit: {
+                if(extent!=sizeof(ColorBlitCommand))return {SubmissionStatus::InvalidRecording,0};
+                ColorBlitCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                const auto src=textures.find(command.source),dst=textures.find(command.destination);
+                if(src==textures.end()||dst==textures.end()||src->second.chroma||dst->second.chroma||
+                    !src->second.primary||!dst->second.primary)return {SubmissionStatus::InvalidResource,0};
+                const auto source=src->second.primary,destination=dst->second.primary;
+                if(!source.mipmapLevelCount||!destination.mipmapLevelCount||
+                    !prepareMapped(command.source,false)||!prepareMapped(command.destination,true))
+                    return {SubmissionStatus::InvalidResource,0};
+                const bool opaque=src->second.format==88||src->second.format==92||src->second.format==93;
+                if(!resolves_->blitColor(submission,source,command.sourceSubresource%source.mipmapLevelCount,
+                    command.sourceSubresource/source.mipmapLevelCount,destination,
+                    command.destinationSubresource%destination.mipmapLevelCount,
+                    command.destinationSubresource/destination.mipmapLevelCount,command.sourceBox,command.destinationBox,
+                    opaque,lifetime->orderingFence,priorGPU,capturedPredicate.buffer,lifetime->transientStorage))
+                    return {SubmissionStatus::UnsupportedCommand,0};
+                priorGPU=true;waitNext=false;
+                break;
+            }
             case CommandOpcode::ResolveSubresource:
             case CommandOpcode::ResolveSubresourceRegion: {
                 ResolveRegionCommand command{};
@@ -5151,10 +5192,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::InvalidRecording, 0};
                 if (viewport) {
                     render.viewports.resize(c.count);
-                    if (bytes) std::memcpy(render.viewports.data(), cursor + 12, bytes);
+                    if (bytes) std::memcpy(render.viewports.data(), cursor + RasterDataOffset, bytes);
                 } else {
                     render.scissors.resize(c.count);
-                    if (bytes) std::memcpy(render.scissors.data(), cursor + 12, bytes);
+                    if (bytes) std::memcpy(render.scissors.data(), cursor + RasterDataOffset, bytes);
                 }
                 break;
             }
@@ -5815,7 +5856,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             samples==8u?standardRasterSampleOffsets8:samples==projectedRasterSamples?projectedRasterSampleOffsets:nullptr;
                         if(!standard)return {SubmissionStatus::InvalidRecording,0};
                         for(unsigned i=0;i<samples;++i)for(unsigned axis=0;axis<2;++axis){
-                            const auto v=programmed?render.samplePositions[2*i+axis]:standard[i][axis];
+                            const auto v=drawPipeline->description.sampleQuality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN?0:
+                                programmed?render.samplePositions[2*i+axis]:standard[i][axis];
                             if(v<-8||v>7)return {SubmissionStatus::InvalidRecording,0};
                             raster.pattern[axis][i/8]|=(static_cast<std::uint32_t>(v)&15u)<<((i%8)*4);
                         }
@@ -5853,6 +5895,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const auto &logicalStatistics=graphicsPipeline->description;
                 const bool projectedVertex=graphicsPipeline->mode==GraphicsMode::Geometry&&usesSyntheticRasterGeometry(logicalStatistics)&&
                     !logicalStatistics.hull&&!logicalStatistics.domain&&!logicalStatistics.mesh&&!logicalStatistics.streamOutput.count;
+                const bool passthroughStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->mode==GraphicsMode::Geometry&&
+                    drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor;
+                bool passthroughNoClip=passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&drawPipeline->mode==GraphicsMode::Geometry&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool syntheticTessellationStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->queryTessellationProjection&&
@@ -5861,7 +5906,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !usesSyntheticRasterGeometry(logicalStatistics)&&(drawPipeline->mode==GraphicsMode::Geometry||drawPipeline->mode==GraphicsMode::Tessellation)&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled);
                 const bool iaStatistics=!statistics.empty()&&!meshCommand&&
-                    ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||geometryStatistics||rasterGeometryStatistics||
+                    ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||passthroughStatistics||geometryStatistics||rasterGeometryStatistics||
                      (projectedVertex&&(logicalStatistics.pipelineFlags&NativeRasterInputProjection)));
                 const bool indexedStatistics=iaStatistics&&indexed;
                 const bool indirectMeshStatistics=!statistics.empty()&&meshCommand&&useIndirect&&
@@ -5920,11 +5965,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!statistics.empty()){
                         meshGroupStatistics=meshCommand&&drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor;
                         if(!meshGroupStatistics&&((indexed&&!indexedStatistics)||(useIndirect&&!indirectStatistics)||meshCommand||
-                            (graphicsPipeline->mode!=GraphicsMode::Vertex&&!projectedVertex&&!geometryStatistics&&!rasterGeometryStatistics)))
+                            (graphicsPipeline->mode!=GraphicsMode::Vertex&&!projectedVertex&&!passthroughStatistics&&!geometryStatistics&&!rasterGeometryStatistics)))
                             return {SubmissionStatus::UnsupportedCommand,0};
                         if(!directCapture)drawPipeline=drawPipeline->companion(GraphicsCompanion::Statistics);
+                        if(drawPipeline&&passthroughStatistics&&!drawPipeline->queryCapturesPosition&&
+                            !logicalStatistics.fragment&&!logicalStatistics.colorCount&&!logicalStatistics.depthFormat)
+                            passthroughNoClip=true;
                         if(!drawPipeline||((geometryStatistics||rasterGeometryStatistics)?!drawPipeline->queryCapturesGeometryPrimitives:
-                            !meshGroupStatistics&&!drawPipeline->queryCapturesPosition))
+                            !meshGroupStatistics&&!passthroughNoClip&&!drawPipeline->queryCapturesPosition))
                             return {SubmissionStatus::UnsupportedCommand,0};
                         if(meshGroupStatistics){
                             meshRasterStatistics=drawPipeline->meshDescriptor.rasterizationEnabled;
@@ -6228,7 +6276,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                     }
                     return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,logicalCut)&&
-                        (draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
+                        (passthroughNoClip||draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
                 };
                 auto initializeDeferredStatistics=[&]{
                     std::uint64_t bytes=0;
@@ -6537,6 +6585,21 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 auto encoder=modern?(id<MTLRenderCommandEncoder>)directRender.modernEncoder:
                     continuing?directRender.encoder:[submission renderCommandEncoderWithDescriptor:pass];
+                if(!encoder&&!modern&&!continuing&&projection.colorMapping){
+                    auto ordinaryProjection=logical;
+                    ordinaryProjection.colorMapping=false;
+                    auto ordinaryState=drawPipeline->stateForPass(queue_.device,logicalAttachmentKey(logical,false));
+                    auto *ordinaryPass=ordinaryState?makeRenderPass(ordinaryProjection):nil;
+                    if(ordinaryPass){
+                        ordinaryPass.visibilityResultBuffer=pass.visibilityResultBuffer;
+                        ordinaryPass.visibilityResultType=pass.visibilityResultType;
+                        [pass release];
+                        pass=ordinaryPass;directRender.pass=ordinaryPass;
+                        projection=ordinaryProjection;directRender.projection=projection;
+                        mapping={0,1,2,3,4,5,6,7};nativePipeline=ordinaryState;
+                        encoder=[submission renderCommandEncoderWithDescriptor:pass];
+                    }
+                }
                 if (!encoder) return {SubmissionStatus::MetalFailure, 0};
                 if(!modern)directRender.encoder=encoder;
                 if(modern)directRender.bufferAliases|=activeBufferAliases;
@@ -6942,7 +7005,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!statistics.empty()){
                     if((meshRasterStatistics||rasterGeometryStatistics)&&!clipMeshStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         meshStatisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
-                    if(!meshGroupStatistics&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
+                    if(!meshGroupStatistics&&!passthroughNoClip&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
                     for(const auto &active:statistics)

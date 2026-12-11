@@ -3,11 +3,15 @@
 #include <wtsapi32.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <d3dkmthk.h>
+#include "../transport/gpu-control.h"
 
 #pragma comment(lib, "wtsapi32.lib")
 
 static HANDLE g_display_changed;
 static HANDLE g_display_stop;
+static BOOL g_publish_metal_mode;
+static BOOL g_prune_displays = TRUE;
 
 static BOOL is_appsandbox_display(const DISPLAYCONFIG_PATH_INFO *path)
 {
@@ -20,7 +24,118 @@ static BOOL is_appsandbox_display(const DISPLAYCONFIG_PATH_INFO *path)
         !_wcsicmp(target.monitorFriendlyDeviceName, L"AppSandboxVDD");
 }
 
-static int disable_extra_displays(void)
+static BOOL current_metal_mode(const DISPLAYCONFIG_PATH_INFO *path,
+                               const DISPLAYCONFIG_MODE_INFO *modes, UINT32 mode_count,
+                               AsbGpuDisplayModeInfo *mode)
+{
+    UINT32 index = path->sourceInfo.modeInfoIdx;
+    if (index >= mode_count || modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        return FALSE;
+    const DISPLAYCONFIG_SOURCE_MODE *source = &modes[index].sourceMode;
+    const DISPLAYCONFIG_PATH_TARGET_INFO *target = &path->targetInfo;
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {0};
+    name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    name.header.size = sizeof(name);
+    name.header.adapterId = path->sourceInfo.adapterId;
+    name.header.id = path->sourceInfo.id;
+    DEVMODEW settings = {0};
+    settings.dmSize = sizeof(settings);
+    if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+        !EnumDisplaySettingsExW(name.viewGdiDeviceName, ENUM_CURRENT_SETTINGS, &settings, 0))
+        return FALSE;
+    switch (source->pixelFormat) {
+    case DISPLAYCONFIG_PIXELFORMAT_8BPP: mode->format = D3DDDIFMT_P8; break;
+    case DISPLAYCONFIG_PIXELFORMAT_16BPP: mode->format = D3DDDIFMT_R5G6B5; break;
+    case DISPLAYCONFIG_PIXELFORMAT_24BPP: mode->format = D3DDDIFMT_R8G8B8; break;
+    case DISPLAYCONFIG_PIXELFORMAT_32BPP: mode->format = D3DDDIFMT_X8R8G8B8; break;
+    default: return FALSE;
+    }
+    switch (target->rotation) {
+    case DISPLAYCONFIG_ROTATION_IDENTITY: mode->rotation = D3DDDI_ROTATION_IDENTITY; break;
+    case DISPLAYCONFIG_ROTATION_ROTATE90: mode->rotation = D3DDDI_ROTATION_90; break;
+    case DISPLAYCONFIG_ROTATION_ROTATE180: mode->rotation = D3DDDI_ROTATION_180; break;
+    case DISPLAYCONFIG_ROTATION_ROTATE270: mode->rotation = D3DDDI_ROTATION_270; break;
+    default: return FALSE;
+    }
+    switch (target->scanLineOrdering) {
+    case DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED: mode->scanline = D3DDDI_VSSLO_UNINITIALIZED; break;
+    case DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE: mode->scanline = D3DDDI_VSSLO_PROGRESSIVE; break;
+    case DISPLAYCONFIG_SCANLINE_ORDERING_INTERLACED_UPPERFIELDFIRST: mode->scanline = D3DDDI_VSSLO_INTERLACED_UPPERFIELDFIRST; break;
+    case DISPLAYCONFIG_SCANLINE_ORDERING_INTERLACED_LOWERFIELDFIRST: mode->scanline = D3DDDI_VSSLO_INTERLACED_LOWERFIELDFIRST; break;
+    default: return FALSE;
+    }
+    BOOL sideways = mode->rotation == D3DDDI_ROTATION_90 || mode->rotation == D3DDDI_ROTATION_270;
+    mode->width = sideways ? source->height : source->width;
+    mode->height = sideways ? source->width : source->height;
+    mode->integer_refresh = settings.dmDisplayFrequency;
+    mode->refresh_numerator = target->refreshRate.Numerator;
+    mode->refresh_denominator = target->refreshRate.Denominator;
+    if (settings.dmFields & DM_DISPLAYFIXEDOUTPUT)
+        mode->fixed_output = settings.dmDisplayFixedOutput;
+    return mode->width && mode->height && mode->integer_refresh &&
+           mode->refresh_numerator && mode->refresh_denominator;
+}
+
+static void publish_metal_mode(const DISPLAYCONFIG_PATH_INFO *paths, UINT32 path_count,
+                               const DISPLAYCONFIG_MODE_INFO *modes, UINT32 mode_count)
+{
+    AsbGpuDisplayMode message = {0};
+    message.control.magic = ASB_GPU_CONTROL_MAGIC;
+    message.control.version = ASB_GPU_CONTROL_VERSION;
+    message.control.type = ASB_GPU_CONTROL_DISPLAY_MODE;
+    for (UINT32 i = 0; i < path_count; ++i) {
+        if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) ||
+            !is_appsandbox_display(&paths[i])) continue;
+        if (!current_metal_mode(&paths[i], modes, mode_count, &message.mode)) return;
+        break;
+    }
+
+    D3DKMT_ENUMADAPTERS2 enumeration = {0};
+    if (D3DKMTEnumAdapters2(&enumeration) < 0 || !enumeration.NumAdapters) return;
+    D3DKMT_ADAPTERINFO *adapters = calloc(enumeration.NumAdapters, sizeof(*adapters));
+    if (!adapters) return;
+    ULONG capacity = enumeration.NumAdapters;
+    enumeration.pAdapters = adapters;
+    if (D3DKMTEnumAdapters2(&enumeration) < 0 || enumeration.NumAdapters > capacity) {
+        free(adapters);
+        return;
+    }
+    for (ULONG i = 0; i < enumeration.NumAdapters; ++i) {
+        D3DKMT_UMDFILENAMEINFO name = {0};
+        name.Version = KMTUMDVERSION_DX12;
+        D3DKMT_QUERYADAPTERINFO query = {0};
+        query.hAdapter = adapters[i].hAdapter;
+        query.Type = KMTQAITYPE_UMDRIVERNAME;
+        query.pPrivateDriverData = &name;
+        query.PrivateDriverDataSize = sizeof(name);
+        if (D3DKMTQueryAdapterInfo(&query) >= 0) {
+            const wchar_t *basename = wcsrchr(name.UmdFileName, L'\\');
+            if (!_wcsicmp(basename ? basename + 1 : name.UmdFileName, L"asb_umd12.dll")) {
+                D3DKMT_CREATEDEVICE create = {0};
+                create.hAdapter = adapters[i].hAdapter;
+                if (D3DKMTCreateDevice(&create) >= 0) {
+                    D3DKMT_ESCAPE escape = {0};
+                    escape.hAdapter = create.hAdapter;
+                    escape.hDevice = create.hDevice;
+                    escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+                    escape.PrivateDriverDataSize = sizeof(message);
+                    AsbGpuDisplayMode request = message;
+                    escape.pPrivateDriverData = &request;
+                    D3DKMTEscape(&escape);
+                    D3DKMT_DESTROYDEVICE destroy = {0};
+                    destroy.hDevice = create.hDevice;
+                    D3DKMTDestroyDevice(&destroy);
+                }
+            }
+        }
+        D3DKMT_CLOSEADAPTER close = {0};
+        close.hAdapter = adapters[i].hAdapter;
+        D3DKMTCloseAdapter(&close);
+    }
+    free(adapters);
+}
+
+static int update_displays(void)
 {
     HDESK original_desktop = GetThreadDesktop(GetCurrentThreadId());
     HDESK input_desktop = OpenInputDesktop(0, FALSE, GENERIC_ALL);
@@ -52,7 +167,10 @@ static int disable_extra_displays(void)
         if (result != ERROR_INSUFFICIENT_BUFFER) break;
     }
 
-    if (result == ERROR_SUCCESS && paths && modes) {
+    if (result == ERROR_SUCCESS && g_publish_metal_mode)
+        publish_metal_mode(paths, path_count, modes, mode_count);
+
+    if (result == ERROR_SUCCESS && paths && modes && g_prune_displays) {
         UINT32 kept = 0, active = 0;
         BOOL activate = FALSE;
         for (UINT32 i = 0; i < path_count; i++) {
@@ -114,7 +232,7 @@ static DWORD WINAPI display_worker(LPVOID parameter)
     HWND window = (HWND)parameter;
     HANDLE events[] = {g_display_stop, g_display_changed};
     while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-        DWORD result = (DWORD)disable_extra_displays();
+        DWORD result = (DWORD)update_displays();
         if (result != ERROR_SUCCESS) {
             PostMessageW(window, WM_CLOSE, 0, 0);
             return result;
@@ -147,11 +265,13 @@ static int watch_hyperv_outputs(HANDLE stop_event, HANDLE parent)
 {
     static const GUID monitor_interface =
         {0xe6f07b5f, 0xee97, 0x4a90, {0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7}};
+    static const GUID display_adapter_interface =
+        {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}};
     WNDCLASSW cls = {0};
     DEV_BROADCAST_DEVICEINTERFACE_W filter = {0};
     HWND window = NULL;
     HANDLE worker = NULL;
-    HDEVNOTIFY notification = NULL;
+    HDEVNOTIFY notification = NULL, adapter_notification = NULL;
     BOOL session_notifications = FALSE;
     DWORD result = 1;
     MSG message;
@@ -172,6 +292,11 @@ static int watch_hyperv_outputs(HANDLE stop_event, HANDLE parent)
     notification = RegisterDeviceNotificationW(window, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
     session_notifications = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
     if (!notification) goto done;
+    if (g_publish_metal_mode) {
+        filter.dbcc_classguid = display_adapter_interface;
+        adapter_notification = RegisterDeviceNotificationW(window, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if (!adapter_notification) goto done;
+    }
     worker = CreateThread(NULL, 0, display_worker, window, 0, NULL);
     if (!worker) goto done;
     SetEvent(g_display_changed);
@@ -193,6 +318,7 @@ done:
         GetExitCodeThread(worker, &result);
         CloseHandle(worker);
     }
+    if (adapter_notification) UnregisterDeviceNotification(adapter_notification);
     if (notification) UnregisterDeviceNotification(notification);
     if (session_notifications) WTSUnRegisterSessionNotification(window);
     if (window && IsWindow(window)) DestroyWindow(window);
@@ -206,7 +332,17 @@ int wmain(int argc, wchar_t **argv)
     HANDLE stop_event = NULL;
     HANDLE parent = NULL;
     if (argc != 1) {
-        if (argc != 3 || wcscmp(argv[1], L"--stop-event")) return ERROR_INVALID_PARAMETER;
+        if ((argc != 3 && argc != 4) || wcscmp(argv[1], L"--stop-event")) return ERROR_INVALID_PARAMETER;
+        if (argc == 4) {
+            if (!wcscmp(argv[3], L"--metal-display-mode")) {
+                g_publish_metal_mode = TRUE;
+            } else if (!wcscmp(argv[3], L"--metal-display-mode-only")) {
+                g_publish_metal_mode = TRUE;
+                g_prune_displays = FALSE;
+            } else {
+                return ERROR_INVALID_PARAMETER;
+            }
+        }
         wchar_t *end;
         errno = 0;
         DWORD parent_id = wcstoul(argv[2], &end, 10);

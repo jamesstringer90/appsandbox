@@ -151,6 +151,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureNativeAllocation=1ull<<11,
     ExtendedTransportFeatureAtomicCopy32=1ull<<12,
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
+    ExtendedTransportFeatureColorBlit=1ull<<14,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -747,6 +748,7 @@ struct FormatInfo {
     std::uint64_t pixelFormat = 0, depthStencilFormat = 0, textureBufferFormat = 0;
     std::uint32_t properties = 0, sampleCounts = 0, tiled = 0;
     std::uint64_t vertexFormat = 0;
+    std::uint32_t vertexFormatBytes = 0;
 };
 
 enum NativeDeviceFeature : std::uint64_t {
@@ -861,15 +863,29 @@ struct LinearSubresourceLayout {
     std::uint64_t offset=0,rowPitch=0,imagePitch=0,width=0,height=0,depth=0;
     std::uint32_t mip=0,slice=0,plane=0;
 };
+inline std::uint32_t packedDepthStencilBytes(std::uint32_t format)
+{
+    if(format==19||format==20)return 8u;
+    if(format==44||format==45)return 4u;
+    return 0;
+}
+inline bool linearDepthFormat(std::uint32_t format)
+{
+    return format==40||format==55||packedDepthStencilBytes(format)!=0;
+}
 inline std::uint32_t planarVideoPlanes(std::uint32_t format)
 {
-    return format>=103&&format<=105?2u:1u;
+    return (format>=103&&format<=105)||format==110?2u:1u;
 }
 inline std::uint32_t planarVideoPlaneFormat(std::uint32_t format,std::uint32_t plane)
 {
-    if(format==103)return plane?49u:61u;
+    if(format==103||format==110)return plane?49u:61u;
     if(format==104||format==105)return plane?35u:56u;
     return format;
+}
+inline std::uint8_t planarVideoSubsample(std::uint32_t format,std::uint32_t plane)
+{
+    return plane&&planarVideoPlanes(format)>1?(format==110?0x20:0x11):0;
 }
 inline std::uint32_t textureMipLevels(const TextureDescription &source)
 {
@@ -921,6 +937,9 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
     if((layout.fixedRowPitch||layout.fixedImagePitch)&&
         (mips!=1||layout.planes[1].alignment))return false;
     const auto countPerPlane=std::uint64_t(mips)*layers;
+    const bool nv11=source.format==110;
+    std::uint64_t lumaPitch=0,lumaImage=0;
+    if(nv11&&(source.dimension!=3||mips!=1||(source.width&3)||!layout.planes[1].alignment))return false;
     bool found=false;
     for(std::uint32_t plane=0;plane<2;++plane){
         const auto &p=layout.planes[plane];
@@ -932,7 +951,7 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
         const auto sx=p.subsample>>4,sy=p.subsample&15;
         const auto align=std::uint64_t(p.alignment);
         if(total>UINT64_MAX-(align-1))return false;
-        const auto base=(total+align-1)&~(align-1);
+        const auto base=nv11?lumaImage:(total+align-1)&~(align-1);
         std::uint64_t chain=0;LinearSubresourceLayout selected{};
         const bool inPlane=index>=plane*countPerPlane&&index<(plane+1)*countPerPlane;
         const auto local=inPlane?index-plane*countPerPlane:0;
@@ -946,19 +965,28 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
             const auto columns=(w+p.blockWidth-1)/p.blockWidth,rows=(h+p.blockHeight-1)/p.blockHeight;
             if(columns>(UINT64_MAX-(align-1))/p.blockBytes)return false;
             const auto minimumPitch=(columns*p.blockBytes+align-1)&~(align-1);
-            const auto pitch=layout.fixedRowPitch?layout.fixedRowPitch:minimumPitch;
+            const auto pitch=nv11&&plane?lumaPitch/2:layout.fixedRowPitch?layout.fixedRowPitch:minimumPitch;
             if(!pitch||pitch<minimumPitch||(pitch&(align-1))||pitch>UINT64_MAX/rows)return false;
             const auto minimumImage=pitch*rows;
             const auto image=layout.fixedImagePitch?layout.fixedImagePitch:minimumImage;
             if(image<minimumImage||(image&(align-1)))return false;
             if(image>UINT64_MAX/depth||chain>UINT64_MAX-image*depth)return false;
+            if(nv11&&!plane)lumaPitch=pitch;
             if(inPlane&&local%mips==mip)
                 selected={chain,pitch,image,w,h,depth,mip,static_cast<std::uint32_t>(local/mips),plane};
             chain+=image*depth;
         }
-        if(chain>(UINT64_MAX-base)/layers)return false;
-        total=base+chain*layers;
-        if(inPlane){selected.offset+=base+chain*selected.slice;out=selected;found=true;}
+        if(nv11){
+            if(!plane)lumaImage=chain;
+            if(lumaImage>UINT64_MAX/2/layers||chain>lumaImage)return false;
+            const auto span=lumaImage*2;
+            total=span*layers;
+            if(inPlane){selected.offset+=base+span*selected.slice;out=selected;found=true;}
+        }else{
+            if(chain>(UINT64_MAX-base)/layers)return false;
+            total=base+chain*layers;
+            if(inPlane){selected.offset+=base+chain*selected.slice;out=selected;found=true;}
+        }
     }
     return total&&(index==UINT32_MAX||found);
 }

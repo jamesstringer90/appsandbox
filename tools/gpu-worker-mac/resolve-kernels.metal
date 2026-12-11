@@ -139,3 +139,19 @@ kernel void resolveVisibilityQuery(uint index [[thread_position_in_grid]],consta
     }
     reinterpret_cast<device ulong *>(slices[0])[index]=value;
 }
+
+struct ColorBlitArgs {
+    float4 mapping [[id(0)]];
+    uint opaque [[id(1)]];
+    constant ulong *predicate [[id(2)]];
+};
+
+fragment float4 blitColor(float4 position [[position]], texture2d<float> source [[texture(0)]],
+    constant ColorBlitArgs &args [[buffer(0)]])
+{
+    if(resolvePredication&&!*args.predicate)discard_fragment();
+    constexpr sampler sampleColor(coord::normalized,address::clamp_to_edge,filter::linear);
+    float4 color=source.sample(sampleColor,position.xy*args.mapping.xy+args.mapping.zw);
+    if(args.opaque)color.a=1.0f;
+    return color;
+}

@@ -771,6 +771,22 @@ HRESULT AsbD3DBackend::bind_rpc_channel(uint64_t *epoch, uint32_t *features)
     return S_OK;
 }
 
+HRESULT AsbD3DBackend::sample_clock(std::uint64_t &frequency, std::uint64_t &ticks)
+{
+    frequency = ticks = 0;
+    AsbD3DPoolClient *pool = nullptr;
+    const auto opened = pool_client(&pool);
+    if (FAILED(opened)) return opened;
+    D3DKMT_QUERYCLOCKCALIBRATION query{};
+    query.hAdapter = pool->adapter;
+    const auto status = AsbD3DPoolClient::result(D3DKMTQueryClockCalibration(&query));
+    if (FAILED(status)) return status;
+    if (!query.ClockData.GpuFrequency) return DXGI_ERROR_UNSUPPORTED;
+    frequency = query.ClockData.GpuFrequency;
+    ticks = query.ClockData.GpuClockCounter;
+    return S_OK;
+}
+
 HRESULT AsbD3DBackend::publish_clock_anchor()
 {
 #if defined(_M_ARM64) || defined(_M_ARM64EC)

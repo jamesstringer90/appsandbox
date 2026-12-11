@@ -54,9 +54,6 @@ struct Device {
     UINT nativeVideoVersion=0;
     UINT nativeVideoProfiles=0;
     bool nativeVideoRgbProcessing=false, nativeHevcExtendedReferences=false;
-    std::mutex formatMutex;
-    std::array<FormatInfo,192> formatCache{};
-    std::bitset<192> cachedFormats{};
     std::shared_mutex descriptorMutex;
     std::map<std::uintptr_t, DescriptorHeap *> descriptorHeaps;
     using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
@@ -68,19 +65,6 @@ struct Device {
     std::map<std::uint64_t,std::weak_ptr<ShaderIdentifierWire>> shaderIdentifiers;
     std::map<std::pair<ObjectId,std::uint64_t>,std::weak_ptr<const WorkGraphProgramDescription>> workGraphPrograms;
     std::map<ObjectId,std::weak_ptr<Pipeline>> genericPrograms;
-
-    // Device format records are immutable native capabilities. D3D12Core
-    // asks each format about dozens of sample counts during device
-    // initialization; query the same actual host record only once.
-    HRESULT queryFormat(UINT format,FormatInfo &info)
-    {
-        if(format>=formatCache.size())return transport.queryFormatInfo(format,info);
-        std::lock_guard<std::mutex> guard(formatMutex);
-        if(cachedFormats[format]){info=formatCache[format];return S_OK;}
-        const auto status=transport.queryFormatInfo(format,info);
-        if(SUCCEEDED(status)){formatCache[format]=info;cachedFormats.set(format);}
-        return status;
-    }
 
     void error(HRESULT status, const char *where = __builtin_FUNCTION(), UINT line = __builtin_LINE()) const
     {

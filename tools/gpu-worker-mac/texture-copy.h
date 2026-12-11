@@ -27,6 +27,8 @@ SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
     id<MTLFence> fence, bool wait, IndirectOperations *indirect = nullptr, id<MTLBuffer> predicate = nil,
     NativeBlitBatch *batch = nullptr, ResolvePipelines *resolver = nullptr,
     NativeTransientStorage *storage = nullptr, NativeUtilityEncoding *utility = nullptr, const TextureBlitEncoder *native = nullptr);
+SubmissionStatus encodeMipGeneration(id<MTLCommandBuffer>,const MetalDevice &,id<MTLTexture>,std::uint32_t,
+    id<MTLFence>,bool,IndirectOperations &,id<MTLBuffer>,NativeMemoryLeases &);
 bool encodeMappedTexture(id<MTLCommandBuffer>,const MappedTexture &,bool upload,id<MTLFence>,bool wait);
 bool encodeTextureViewSync(id<MTLCommandBuffer>,const TextureViewBacking &,bool toOrdinary,id<MTLFence>,bool wait);
 SubmissionStatus encodeWholeTextureCopy(id<MTLCommandBuffer> submission,

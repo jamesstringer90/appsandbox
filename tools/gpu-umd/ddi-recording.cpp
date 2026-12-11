@@ -247,10 +247,7 @@ template<class T> void setRaster(D3D12DDI_HCOMMANDLIST h, UINT count, const T *v
     if (!list) return;
     if (count > 16 || (count && !values)) { list->error(E_INVALIDARG); return; }
     list->record([&](CommandStream &stream) {
-        const auto bytes = count * sizeof(T);
-        auto &packet = stream.reserveCommand<RasterCountCommand>(opcode, sizeof(RasterCountCommand) + bytes);
-        packet.count = count;
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + 12, values, bytes);
+        stream.SetRasterState(opcode, count, values);
     });
 }
 }
@@ -373,16 +370,9 @@ static void clearUAV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_GPU_DESCRIPTOR_HANDLE gpu
     if(feedback&&opcode!=CommandOpcode::ClearUnorderedAccessViewUint){list->error(E_INVALIDARG);return;}
     if(feedback)count=0;
     list->record([&](CommandStream &stream) {
-        auto &command = stream.reserveCommand<ClearUAVCommand>(opcode,
-            sizeof(ClearUAVCommand) + std::uint64_t(count) * sizeof(D3D12_RECT));
-        command.gpuDescriptor = gpu.ptr;
-        command.resource = resource->identity;
-        std::memcpy(command.descriptor, descriptor, sizeof(descriptor));
-        if(feedback)std::memset(command.values,0,sizeof(command.values));
-        else std::memcpy(command.values, values, sizeof(command.values));
-        command.count = count;
-        if (count) std::memcpy(reinterpret_cast<std::byte *>(&command) + sizeof(command),
-            rects, std::size_t(count) * sizeof(D3D12_RECT));
+        const UINT zero[4]{};
+        stream.ClearUnorderedAccessView(opcode, gpu.ptr, resource->identity, descriptor,
+            feedback ? zero : values, count, rects);
     });
 }
 void APIENTRY clearUAVUint(D3D12DDI_HCOMMANDLIST h, D3D12DDI_GPU_DESCRIPTOR_HANDLE gpu,
@@ -407,12 +397,7 @@ void APIENTRY clearRTV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE h
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
-        auto &packet = stream.reserveCommand<ClearColorCommand>(CommandOpcode::ClearRenderTargetView,
-            sizeof(ClearColorCommand) + bytes);
-        packet.view = view.view; packet.count = count;
-        std::memcpy(packet.color, color, sizeof(packet.color));
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + 36, rects, static_cast<SIZE_T>(bytes));
+        stream.ClearRenderTargetView(view.view, color, count, rects);
     });
 }
 void APIENTRY clearDSV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle, UINT flags, FLOAT depth,
@@ -425,11 +410,7 @@ void APIENTRY clearDSV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE h
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
-        auto &packet = stream.reserveCommand<ClearDepthCommand>(CommandOpcode::ClearDepthStencilView,
-            sizeof(ClearDepthCommand) + bytes);
-        packet.view = view.view; packet.flags = flags; packet.depth = depth; packet.stencil = stencil; packet.count = count;
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + sizeof(packet), rects, static_cast<SIZE_T>(bytes));
+        stream.ClearDepthStencilView(view.view, flags, depth, stencil, count, rects);
     });
 }
 

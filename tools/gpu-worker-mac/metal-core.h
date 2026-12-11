@@ -174,7 +174,7 @@ bool nativeLogicOperations();
 bool setNativeColorAttachmentMapping(id descriptor,bool enabled);
 bool nativeFamily10Features(id<MTLDevice> device);
 bool nativeAtomicCopy32Supported(id<MTLDevice> device);
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality);
+bool nativeSampleQuality(id<MTLDevice> device,std::uint32_t count,std::uint32_t quality);
 std::uint8_t ordinaryRgb32TypedBuffersPolicy() noexcept;
 bool nativeBufferViewPoolsEnabled(id<MTLBuffer> buffer);
 bool applyNativeDepthBounds(id<MTLRenderCommandEncoder>,bool,float,float);

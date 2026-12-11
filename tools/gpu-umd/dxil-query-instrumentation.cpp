@@ -802,6 +802,7 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t sign
         !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
         signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
     std::uint32_t changed=0;
+    std::set<std::uint32_t> floatOutputs;
     for(const auto &ref:outputs){
         Fields element,indices;
         std::uint32_t kind=0,component=0,slot=0;
@@ -810,15 +811,43 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t sign
         if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
         const auto target=(signedness>>(2*slot))&3u;
         if(!target)continue;
-        if(target>2||(component!=4&&component!=5))return false;
+        if(target>2||(component!=4&&component!=5&&component!=9))return false;
         const auto type=target==1?5u:4u;
         if(type==component)return false;
+        if(component==9){
+            std::uint32_t id=0;
+            if(!value32(element[0],id)||!floatOutputs.insert(id).second)return false;
+        }
         element[2]="i8 "+std::to_string(type);doc.set(ref,element);
         changed|=target<<(2*slot);
     }
     if(changed!=signedness)return false;
-    for(const auto &line:doc.lines){variant+=line;variant+='\n';}
-    return true;
+    if(!floatOutputs.empty()){
+        if(original.find("%asb.integer.output.")!=std::string_view::npos)return false;
+        for(std::size_t i=0;i<doc.lines.size();++i){
+            auto &line=doc.lines[i];
+            if(!begins(trim(line),"call void @dx.op.storeOutput.f32("))continue;
+            const auto open=line.find('('),end=line.find(')',open);
+            Fields args;std::uint32_t opcode=0,id=0;
+            if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
+                args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
+            if(!floatOutputs.count(id))continue;
+            if(!begins(args[4],"float "))return false;
+            const auto name="%asb.integer.output."+std::to_string(i);
+            line="  "+name+" = bitcast "+args[4]+" to i32\n  call void @dx.op.storeOutput.i32("+
+                 args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", i32 "+name+")";
+        }
+    }
+    bool declaration=floatOutputs.empty()||original.find("declare void @dx.op.storeOutput.i32(")!=std::string_view::npos;
+    for(const auto &line:doc.lines){
+        const auto code=trim(line);
+        if(!declaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind\n";
+            declaration=true;
+        }
+        variant+=line;variant+='\n';
+    }
+    return declaration;
 }
 
 bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::string &instrumented,std::uint32_t *variantFlags,
@@ -1940,13 +1969,17 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             std::uint32_t type=0,columns=0,column=0;
             if(position!=UINT32_MAX||!value8(row[2],type)||type!=9||!value8(row[7],columns)||
                 !value8(row[9],column)||column||!columns||start==UINT32_MAX)return false;
-            if(mode==0&&!nativeAliasedLine&&original.find("!\"dxbc2dxil ")!=std::string_view::npos){
+            if(mode==0){
                 for(const auto &line:doc.lines){
                     RawCall call;std::uint32_t input=0;
-                    if(rawCall(line,call)&&begins(call.name,"@dx.op.loadInput.")&&call.args.size()==5&&
-                        value32(call.args[1],input)&&input==id)return false;
+                    if(rawCall(line,call)&&call.args.size()>=2&&
+                        (begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+                         begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+                         begins(call.name,"@dx.op.attributeAtVertex."))&&value32(call.args[1],input)&&input==id)return false;
                 }
                 mode=4;
+                row[5]="i8 4";
+                doc.set(ref,row);
             }
             if(mode!=4&&mode!=5&&mode!=7)return false;
             position=id;positionMode=mode;centroid|=mode==5;
@@ -6254,6 +6287,44 @@ bool shaderEntryPointName(std::string_view original,std::string &name)
         }else{name.push_back(value.front());value.remove_prefix(1);}
     }
     return !name.empty();
+}
+
+bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant)
+{
+    variant.clear();ModuleText doc(original);Fields entries,entry,signatures,elements;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5)return false;
+    if(entry[2]!="null"){
+        if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+        for(unsigned slot=0;slot<signatures.size();++slot){
+            if((slot==0&&stage==ShaderStage::Vertex)||signatures[slot]=="null")continue;
+            if(!doc.get(signatures[slot],elements))return false;
+            for(const auto &ref:elements){
+                Fields field;std::uint32_t kind=0,rows=0,cols=0,reg=0,col=0;
+                if(!doc.get(ref,field)||field.size()!=11||!value8(field[3],kind))return false;
+                if(slot==1&&stage==ShaderStage::Fragment){
+                    if(kind==17||kind==18||kind==19){
+                        Fields indices;std::uint32_t index=0;
+                        if(!doc.get(field[4],indices)||indices.size()!=1||!value32(indices[0],index))return false;
+                        if(index==UINT32_MAX){
+                            field[4]=doc.add({"i32 0"});
+                            doc.set(ref,field);
+                        }
+                    }
+                    continue;
+                }
+                if(kind)continue;
+                if(!value32(field[6],rows)||!value8(field[7],cols)||!value32(field[8],reg)||!value8(field[9],col)||
+                    !rows||reg>=32||rows>32-reg||col>=4||!cols||cols>4-col)return false;
+                Fields indices;
+                for(unsigned i=0;i<rows;++i)indices.push_back("i32 "+std::to_string(reg+i));
+                field[1]="!\"ASB_REGISTER_"+std::to_string(col)+"\"";
+                field[4]=doc.add(indices);
+                doc.set(ref,field);
+            }
+        }
+    }
+    for(const auto &line:doc.lines)variant+=line+"\n";
+    return true;
 }
 
 bool shaderSignatureOrder(std::string_view original,bool output,std::vector<std::uint32_t> &order)

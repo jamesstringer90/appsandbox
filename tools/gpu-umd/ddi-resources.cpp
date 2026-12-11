@@ -1,4 +1,5 @@
 #include "ddi-resources.h"
+#include "presentation-surface.h"
 #include "ddi-descriptors.h"
 #include "ddi-shaders.h"
 #include "ddi-queries.h"
@@ -202,36 +203,6 @@ D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY resourceSizes(D3D12DDI_HDEVICE handle,
 namespace {
 // The existing GPU-PV transport defines scanout pool storage. This is an
 // allocation/ownership boundary only; the new host renders in Metal.
-bool standardSurface(const TextureDescription &d)
-{
-    const bool color = d.format == DXGI_FORMAT_R8G8B8A8_UNORM || d.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-        d.format == DXGI_FORMAT_B8G8R8X8_UNORM || d.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-        d.format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    const bool rg = (d.format == DXGI_FORMAT_R8_UNORM || d.format == DXGI_FORMAT_R8G8_UNORM ||
-        d.format == DXGI_FORMAT_A8_UNORM) &&
-        (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-    return d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.width && d.width <= 16384 &&
-        d.height && d.height <= 16384 && (color || rg) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
-        d.sampleCount == 1 && !d.sampleQuality && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-        !(d.flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
-                      D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
-}
-
-bool validSurface(const AsbStandardSurface &s)
-{
-    const auto texel = asb_surface_format_bytes(s.format);
-    if (!texel || !s.width || s.width > 16384 || !s.height || s.height > 16384 ||
-        (s.kind != 1 && s.kind != 2) || (s.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS)))
-        return false;
-    const auto pitch = (std::uint64_t(s.width) * texel + 255) & ~UINT64_C(255);
-    const auto align = s.kind == 2 ? 4096u : 65536u;
-    const auto bytes = (pitch * s.height + align - 1) & ~(std::uint64_t(align) - 1);
-    return s.magic == ASB_STANDARD_SURFACE_MAGIC && s.version == ASB_STANDARD_SURFACE_VERSION &&
-        s.row_pitch == pitch && s.bytes == bytes && s.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES &&
-        s.resource_key && s.resource_key <= UINT32_MAX && s.epoch &&
-        asb_surface_pool_layout(s.slot + 1, nullptr, nullptr);
-}
-
 HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D3D12DDI_HHEAP hh,
     D3D12DDI_HRTRESOURCE runtime, const TextureDescription &description, D3D12DDI_HRESOURCE rh)
 {
@@ -244,17 +215,9 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     auto state = std::make_shared<HeapState>(&device);
     state->kind = HeapKind::Presentation;
     auto &surface = state->surface;
-    surface.magic = ASB_STANDARD_SURFACE_MAGIC;
-    surface.version = ASB_STANDARD_SURFACE_VERSION;
-    surface.kind = 1;
-    surface.width = static_cast<UINT>(description.width);
-    surface.height = description.height;
-    surface.format = description.format;
-    surface.row_pitch = static_cast<UINT>((description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255));
-    surface.bytes = (std::uint64_t(surface.row_pitch) * surface.height + 65535) & ~UINT64_C(65535);
-    surface.flags = description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? ASB_SURFACE_SIMULTANEOUS_ACCESS : 0;
-    if (surface.bytes > ASB_STANDARD_SURFACE_MAX_BYTES) return E_OUTOFMEMORY;
-    auto status = device.transport.reserveSurface(surface);
+    auto status = describeStandardSurface(description, surface);
+    if (FAILED(status)) return status;
+    status = device.transport.reserveSurface(surface);
     if (FAILED(status)) return status;
     const auto reservation = surface;
     D3D12DDI_ALLOCATION_INFO_0022 allocation{};
@@ -1657,12 +1620,23 @@ void APIENTRY blt(D3D12DDI_HCOMMANDLIST lh, const D3D12DDIARG_BLT *args)
         args->DstRight < args->DstLeft || args->DstBottom < args->DstTop) {
         list->error(E_INVALIDARG); return;
     }
-    if (args->SrcRight - args->SrcLeft != args->DstRight - args->DstLeft ||
-        args->SrcBottom - args->SrcTop != args->DstBottom - args->DstTop ||
-        args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY) {
-        list->error(E_NOTIMPL); return;
-    }
+    if (args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY) { list->error(E_NOTIMPL); return; }
+    const bool scaled = args->SrcRight - args->SrcLeft != args->DstRight - args->DstLeft ||
+        args->SrcBottom - args->SrcTop != args->DstBottom - args->DstTop;
     const D3D12_BOX box{args->SrcLeft,args->SrcTop,0,args->SrcRight,args->SrcBottom,1};
+    if (scaled || (args->Flags.Convert && src->description.format != dst->description.format)) {
+        const D3D12_BOX destinationBox{args->DstLeft,args->DstTop,0,args->DstRight,args->DstBottom,1};
+        if (!list->device->transport.colorBlitSupported() || args->Flags.Resolve) { list->error(E_NOTIMPL); return; }
+        if (!validColorBlitRegion(src->description,args->SrcSubresource,box) ||
+            !validColorBlitRegion(dst->description,args->DstSubresource,destinationBox)) {
+            list->error(E_INVALIDARG); return;
+        }
+        list->record([&](CommandStream &stream){
+            stream.BlitColor(dst->identity,args->DstSubresource,destinationBox,
+                src->identity,args->SrcSubresource,box);
+        });
+        return;
+    }
     recordSurfaceCopy(*list, *src, args->SrcSubresource, *dst, args->DstSubresource, args->DstLeft, args->DstTop, &box);
 }
 static_assert(std::is_same_v<decltype(&present), PFND3D12DDI_PRESENT_0051>);

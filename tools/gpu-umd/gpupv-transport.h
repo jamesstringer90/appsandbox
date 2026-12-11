@@ -6,6 +6,8 @@
 #include "../transport/device-protocol.h"
 #include "../transport/video-protocol.h"
 #include <list>
+#include <array>
+#include <bitset>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,7 @@ struct MappedBuffer {
 class GpuPvTransport {
 public:
     HRESULT open();
+    HRESULT sampleClock(std::uint64_t &frequency, std::uint64_t &ticks) { return transport_.sample_clock(frequency, ticks); }
     HRESULT createQueue(std::uint64_t &queue,MappedBuffer &completion);
     HRESULT createBuffer(std::uint64_t length, BufferStorage storage,
                          std::uint64_t &buffer, std::uint64_t &gpuAddress);
@@ -156,6 +159,7 @@ public:
     bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
+    bool colorBlitSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureColorBlit)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
                     UINT count, std::uint64_t &completion);
@@ -201,6 +205,9 @@ private:
     std::size_t raytracingPrebuildBytes_=0;
     HRESULT retireMappedBatch(MappedBuffer *,std::size_t &,bool &,std::uint64_t *releasedArenaBytes=nullptr);
     HRESULT collectMappedRetirements(bool &,std::uint64_t *releasedArenaBytes=nullptr);
+    std::mutex formatMutex_;
+    std::array<FormatInfo,192> formatCache_{};
+    std::bitset<192> cachedFormats_{};
     AsbD3DBackend transport_;
     SRWLOCK mappedRetirementLock_=SRWLOCK_INIT;
     std::list<MappedBuffer> mappedRetirements_;

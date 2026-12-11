@@ -776,6 +776,60 @@ void DeviceService::registerTexture(std::uint64_t identity,const NativeTextureSt
     }
 }
 
+bool DeviceService::makeResourceBufferView(const BufferResource &buffer,const BufferResource *counter,NativeView &view)
+{
+    const auto &d=view.description;
+    if(d.kind!=ViewKind::RenderTarget||!rgb96TextureFormat(d.format))
+        return makeBufferView(buffer,counter,view);
+    if(counter||d.flags||!d.elementCount||!(buffer.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+        return false;
+    const auto &row=formatRecord(static_cast<DXGI_FORMAT>(d.format));
+    const auto stride=row.ordinaryCastClass;
+    if(stride!=12||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)
+        return false;
+    const auto first=d.firstElement*stride,bytes=std::uint64_t(d.elementCount)*stride;
+    if(first>buffer.length||bytes>buffer.length-first||first>UINT64_MAX-buffer.baseOffset||bytes>UINT32_MAX)
+        return false;
+    const auto offset=buffer.baseOffset+first;
+    if(!buffer.native||offset>buffer.native.length||bytes>buffer.native.length-offset)
+        return false;
+    const auto key=std::make_tuple(d.resource,static_cast<std::uint32_t>(d.firstElement),
+        static_cast<std::uint32_t>(d.firstElement>>32),d.elementCount,d.format);
+    auto found=viewBackings_.find(key);
+    if(found==viewBackings_.end()){
+        auto backing=std::make_shared<TextureViewBacking>();
+        backing->baseBuffer=[buffer.native retain];
+        backing->bufferOffset=offset;
+        backing->bufferBytes=bytes;
+        backing->bufferSlice=buffer.sliceLifetime;
+        backing->bufferMemory=buffer.memory;
+        backing->baseFormat=backing->ordinaryFormat=d.format;
+        backing->resource=d.resource;
+        TextureDescription ordinary{};
+        ordinary.width=d.elementCount;
+        ordinary.height=1;
+        ordinary.dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        ordinary.depthOrArraySize=ordinary.mipLevels=1;
+        ordinary.sampleCount=1;
+        ordinary.format=d.format;
+        ordinary.flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        auto *descriptor=newTextureDescriptor(device_->native(),ordinary);
+        if(!descriptor)return false;
+        backing->ordinary=device_->newTexture(descriptor,backing->memory);
+        [descriptor release];
+        if(!backing->ordinary)return false;
+        found=viewBackings_.emplace(key,std::move(backing)).first;
+        submissionMemory_.views.reset();
+        updateResidency(found->second->ordinary,true);
+    }
+    view.backing=found->second;
+    view.texture=[view.backing->ordinary retain];
+    view.record[0]=view.identity;
+    view.record[1]=d.resource;
+    view.record[2]=d.flags;
+    return true;
+}
+
 bool DeviceService::makeResourceTextureView(id<MTLTexture> texture,NativeView &view)
 {
     const auto original=view.description;
@@ -785,7 +839,8 @@ bool DeviceService::makeResourceTextureView(id<MTLTexture> texture,NativeView &v
         const auto typed=packedVideoStorageFormat(format);
         const auto integer=format==DXGI_FORMAT_AYUV||format==DXGI_FORMAT_YUY2?DXGI_FORMAT_R8G8B8A8_UINT:
             format==DXGI_FORMAT_Y410?DXGI_FORMAT_R10G10B10A2_UINT:DXGI_FORMAT_R16G16B16A16_UINT;
-        if(original.kind!=ViewKind::ShaderResource||original.plane||
+        const bool renderTarget=format==DXGI_FORMAT_AYUV&&original.kind==ViewKind::RenderTarget;
+        if((original.kind!=ViewKind::ShaderResource&&!renderTarget)||original.plane||
             (original.format!=typed&&original.format!=integer))return false;
         return makeTextureView(texture,view);
     }
@@ -1418,6 +1473,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             deviceId_ = allocateObjectId();
             reply.values[0] = deviceId_;
             reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
+            reply.values[5]|=ExtendedTransportFeatureColorBlit;
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){
@@ -1572,7 +1628,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         case DeviceOperation::CreateLinearTexture: {
             const auto parent=buffers_.find(args[0]);
             TextureDescription description{};
-            if(!device_||parent==buffers_.end()||!decodeTextureDescription(input,inputBytes,description))
+            if(!device_||parent==buffers_.end()||!decodeTextureDescription(input,inputBytes,description)||
+                linearDepthFormat(description.format))
                 return failure(invalidArgument);
             const auto &base=parent->second;
             LinearTextureLayout layout{};LinearSubresourceLayout first{};std::uint64_t bytes=0;
@@ -1714,7 +1771,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     auto counter = buffers_.find(d.counter);
                     if (buffer == buffers_.end() || (d.counter && counter == buffers_.end()))
                         return failure(invalidArgument);
-                    if (!makeBufferView(buffer->second, d.counter ? &counter->second : nullptr, *view)) {
+                    if (!makeResourceBufferView(buffer->second, d.counter ? &counter->second : nullptr, *view)) {
                         const auto &base=buffer->second;
                         std::fprintf(stderr,"Native buffer view failed: kind=%u format=%u flags=%u resourceFlags=%u resource=%llu first=%llu count=%u stride=%u counter=%llu counterOffset=%llu length=%llu nativeLength=%llu sparseTier=%ld\n",
                             static_cast<unsigned>(d.kind),d.format,d.flags,base.resourceFlags,
@@ -1983,6 +2040,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             reply.values[4] = info.sampleCounts;
             reply.values[5] = info.tiled;
             reply.values[6] = info.vertexFormat;
+            reply.values[7] = info.vertexFormatBytes;
             break;
         }
         case DeviceOperation::CreateRootSignature: {

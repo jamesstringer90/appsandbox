@@ -277,7 +277,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         (streamOutput && ((tessellated&&!geometry) || d.streamOutput.count>31 || d.streamOutput.strideCount>4 ||
             d.streamOutput.signatureCount>128 || (d.streamOutput.rasterizedStream>3 && d.streamOutput.rasterizedStream!=UINT32_MAX))) ||
         (!mesh && stages.amplification) || d.elementCount > VertexInputElements || d.colorCount > 8 ||
-        !d.sampleCount || !nativeSampleQuality(d.sampleCount,d.sampleQuality) || d.topology > 4 ||
+        !d.sampleCount || !nativeSampleQuality(device.native(),d.sampleCount,d.sampleQuality) || d.topology > 4 ||
         (!mesh && (!d.topology || (tessellated != (d.topology == 4)))) ||
         (d.fragmentOutputMask&~0x800000ffu) || !validDualSourceTargets(d) || !validStencilMask(d.depth.readMask)||
         !validStencilMask(d.depth.writeMask)||d.stripCut>2 || (d.depth.depthBounds&&!nativeFamily10Features(device.native())) || (d.raster.conservative&&!(d.pipelineFlags&(NativeConservativeRaster|NativeConservativeNoRaster))) ||
@@ -360,6 +360,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     else if(!tessellated&&!mesh)result->aliasedLineCoverage=lineOutput(d.topology);
     const bool geometryPassthrough=gs&&gs->geometry.passthrough&&!tessellated&&!streamOutput;
     const bool emulatedGeometry=geometry&&!geometryPassthrough;
+
     if(gs&&!geometryPassthrough)result->geometryInstances=gs->geometry.instances;
     if(geometryPassthrough){
         settings.vertexViewportIndex=gs->geometry.viewportIndex;

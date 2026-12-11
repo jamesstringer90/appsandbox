@@ -5,6 +5,22 @@
 
 namespace asb::ddi {
 
+template<class Entry> bool projectStreamOutput(StreamOutputWire &so,UINT count,const Entry *entries,
+    UINT strideCount,const UINT *strides,UINT rasterizedStream)
+{
+    if(!count||count>31||!entries||strideCount>4||(strideCount&&!strides)||
+        (rasterizedStream>3&&rasterizedStream!=UINT32_MAX))return false;
+    StreamOutputWire wire{};
+    wire.count=count;wire.strideCount=strideCount;wire.rasterizedStream=rasterizedStream;
+    for(UINT i=0;i<strideCount;++i)wire.strides[i]=strides[i];
+    for(UINT i=0;i<count;++i){
+        const auto &e=entries[i];
+        if(e.Stream>=4||e.OutputSlot>=4||!e.RegisterMask||(e.RegisterMask&~15u))return false;
+        wire.entries[i]={e.Stream,e.OutputSlot,e.RegisterIndex,e.RegisterMask};
+    }
+    so=wire;return true;
+}
+
 class RuntimeShaderCacheScope {
 public:
     RuntimeShaderCacheScope(Device *,D3D12DDI_HRTPIPELINESTATE);
@@ -22,6 +38,7 @@ private:
 // Microsoft's system converter; no independent shader translator is used.
 HRESULT shaderDxil(const D3D12DDIARG_CREATE_SHADER_0026 &description,
     ShaderStage stage, std::vector<std::uint8_t> &dxil);
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage);
 HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring &output);
 HRESULT shaderProgramDxil(const UINT *,ShaderStage &,std::vector<std::uint8_t> &,
     std::vector<ShaderOutputWire> &,std::string *entryName);
@@ -43,9 +60,10 @@ HRESULT shaderViewInstanceVariant(const void *dxil,UINT bytes,ShaderStage stage,
     std::vector<std::uint32_t> *signatureOrder=nullptr);
 bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
-HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant);
+HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);
 bool shaderWritesCoverage(const std::vector<std::uint8_t> &dxil);
 bool shaderWritesClipDistance(const std::vector<std::uint8_t> &dxil);
+bool shaderWritesViewportIndex(const std::vector<std::uint8_t> &dxil);
 bool shaderUsesWaveOps(const std::vector<std::uint8_t> &dxil);
 bool shaderGuardBandVariant(const std::vector<std::uint8_t> &dxil,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed);
@@ -55,7 +73,7 @@ bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,cons
 enum class AlphaLineCoverage : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor };
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
     bool depthClip,float width,AlphaLineCoverage alpha,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
-bool shaderConservativeEmptyFragment(std::vector<std::uint8_t> &fragment);
+bool shaderEmptyFragment(std::vector<std::uint8_t> &fragment);
 bool shaderConservativeCaptureWire(const std::vector<std::uint8_t> &geometry,StreamOutputWire &wire,bool tokenOnly=false);
 bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &wire,
     std::vector<std::uint8_t> &vertex,RasterReplayWire &replay);

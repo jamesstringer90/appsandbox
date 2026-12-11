@@ -521,13 +521,21 @@ HRESULT GpuPvTransport::queryDeviceInfo(bool &unified, std::uint64_t &maxBufferL
 
 HRESULT GpuPvTransport::queryFormatInfo(std::uint32_t format, FormatInfo &info)
 {
-    const std::uint64_t args[8] = {device_, format};
-    DeviceReply reply{};
-    const auto status = call(DeviceOperation::QueryFormatInfo, args, nullptr, 0, reply);
-    if (SUCCEEDED(status))
-        info = {reply.values[0], reply.values[1], reply.values[2],
-            static_cast<std::uint32_t>(reply.values[3]), static_cast<std::uint32_t>(reply.values[4]),
-            static_cast<std::uint32_t>(reply.values[5]),reply.values[6]};
+    const auto query = [&]() {
+        const std::uint64_t args[8] = {device_, format};
+        DeviceReply reply{};
+        const auto status = call(DeviceOperation::QueryFormatInfo, args, nullptr, 0, reply);
+        if (SUCCEEDED(status))
+            info = {reply.values[0], reply.values[1], reply.values[2],
+                static_cast<std::uint32_t>(reply.values[3]), static_cast<std::uint32_t>(reply.values[4]),
+                static_cast<std::uint32_t>(reply.values[5]),reply.values[6],static_cast<std::uint32_t>(reply.values[7])};
+        return status;
+    };
+    if (format >= formatCache_.size()) return query();
+    std::lock_guard<std::mutex> guard(formatMutex_);
+    if (cachedFormats_[format]) { info = formatCache_[format]; return S_OK; }
+    const auto status = query();
+    if (SUCCEEDED(status)) { formatCache_[format] = info; cachedFormats_.set(format); }
     return status;
 }
 

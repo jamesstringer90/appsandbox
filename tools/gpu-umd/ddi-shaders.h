@@ -25,6 +25,14 @@ struct ProgramShader {
     std::vector<std::uint8_t> bytecode;
     std::vector<ShaderOutputWire> signature;
 };
+struct PipelineShaderInput {
+    const std::vector<std::uint8_t> *bytecode = nullptr;
+    bool streamOutputOnly = false;
+};
+HRESULT publishGraphicsPipelineShared(GpuPvTransport &, GraphicsPipelineDescription, const std::vector<std::byte> &,
+    std::uint32_t, const std::array<PipelineShaderInput,8> &, ObjectId &);
+HRESULT publishComputePipelineShared(GpuPvTransport &, const std::vector<std::uint8_t> &, ObjectId,
+    const std::vector<std::byte> &, std::uint32_t, ObjectId &);
 struct CachedPipeline;
 struct Pipeline {
     Device *device;

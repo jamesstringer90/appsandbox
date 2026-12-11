@@ -87,6 +87,8 @@ enum class CommandOpcode : std::uint8_t {
     DecodeHevc = 210,
     AtomicCopyBufferRegion = 211,
     DecodeAv1 = 212,
+    ColorBlit = 213,
+    GenerateMips = 214,
 };
 
 struct DecodeAvcCommand {
@@ -180,6 +182,7 @@ struct RasterCountCommand {
     std::uint64_t header;
     std::uint32_t count, reserved;
 };
+constexpr std::size_t RasterDataOffset = offsetof(RasterCountCommand, reserved);
 struct BlendFactorCommand {
     std::uint64_t header;
     float factor[4];
@@ -266,6 +269,11 @@ constexpr bool validIndirectExtent(std::uint32_t count,std::uint32_t stride,std:
     return count&&payload&&payload<=stride&&
         std::uint64_t(count-1)*stride+payload<=available;
 }
+struct GenerateMipsCommand {
+    std::uint64_t header;
+    ViewDescription view;
+};
+static_assert(sizeof(GenerateMipsCommand)==96);
 struct PredicationCommand {
     std::uint64_t header;
     ObjectId resource;
@@ -305,6 +313,7 @@ struct ResolveRegionCommand {
 };
 static_assert(sizeof(ResolveTextureCommand) == 40);
 static_assert(sizeof(ResolveRegionCommand) == 72);
+constexpr std::uint32_t PackedDepthStencilCopyLayout = 0x80000002u;
 struct TextureCopyLocation {
     ObjectId resource;
     std::uint64_t offset;
@@ -319,6 +328,23 @@ struct CopyTextureCommand {
 };
 static_assert(sizeof(TextureCopyLocation) == 56);
 static_assert(sizeof(CopyTextureCommand) == 160);
+struct ColorBlitCommand {
+    std::uint64_t header;
+    ObjectId destination, source;
+    std::uint32_t destinationSubresource, sourceSubresource;
+    D3D12_BOX destinationBox, sourceBox;
+};
+static_assert(sizeof(ColorBlitCommand) == 80);
+inline bool validColorBlitRegion(const TextureDescription &description, UINT subresource, const D3D12_BOX &box)
+{
+    if(description.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||description.sampleCount!=1||
+        !description.mipLevels||subresource>=UINT(description.mipLevels)*description.depthOrArraySize||
+        planarVideoPlanes(description.format)!=1||box.front||box.back!=1||
+        box.left>=box.right||box.top>=box.bottom)return false;
+    const auto mip=std::min<UINT>(subresource%description.mipLevels,31);
+    return box.right<=std::max<UINT64>(1,description.width>>mip)&&
+        box.bottom<=std::max<UINT>(1,description.height>>mip);
+}
 // The guest projects legacy/enhanced DDI barriers into value-only scope
 // records. All resource references are the new remote object IDs.
 enum class BarrierKind : std::uint32_t { Transition, UAV, Ranged, Enhanced };
@@ -451,6 +477,7 @@ public:
     }
 
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY);
+    void SetRasterState(CommandOpcode, UINT count, const void *values);
     void OMSetStencilRef(UINT);
     void OMSetStencilRefs(UINT front,UINT back);
     void SetViewInstanceMask(UINT);
@@ -466,6 +493,10 @@ public:
     void SetGraphicsRootDescriptorTable(UINT, std::uint64_t);
     void SetGraphicsRootShaderResourceView(UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     void SetGraphicsRootUnorderedAccessView(UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+    void ClearRenderTargetView(ObjectId, const FLOAT *, UINT, const D3D12_RECT *);
+    void ClearDepthStencilView(ObjectId, UINT, FLOAT, UINT8, UINT, const D3D12_RECT *);
+    void ClearUnorderedAccessView(CommandOpcode, UINT64, ObjectId, const std::uint64_t *, const void *,
+        UINT, const D3D12_RECT *);
     void ClearState(ObjectId);
     void SetComputeRootSignature(ObjectId);
     void SetGraphicsRootSignature(ObjectId);
@@ -481,7 +512,10 @@ public:
     void DrawInstanced(UINT, UINT, UINT, UINT);
     void DrawIndexedInstanced(UINT, UINT, UINT, INT, UINT);
     void CopyBufferRegion(ObjectId, UINT64, ObjectId, UINT64, UINT64, bool atomic=false);
+    void ResolveSubresource(ObjectId destination, UINT destinationSubresource, ObjectId source, UINT sourceSubresource, DXGI_FORMAT format);
     void CopyResource(ObjectId, ObjectId, std::uint32_t, std::uint32_t);
+    void BlitColor(ObjectId destination, UINT destinationSubresource, const D3D12_BOX &destinationBox,
+        ObjectId source, UINT sourceSubresource, const D3D12_BOX &sourceBox);
     void ResourceBarrier(const BarrierCommand &);
 
 private:

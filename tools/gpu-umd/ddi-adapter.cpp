@@ -629,7 +629,7 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (!device)
         return;
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (FAILED(status)) {
         device->error(status);
         return;
@@ -690,7 +690,7 @@ void APIENTRY checkMultisample(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT
         return;
     }
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (SUCCEEDED(status)){
         // UNKNOWN queries native attachment-less raster capability, not
         // a format record. Tiled resources require actual native layout

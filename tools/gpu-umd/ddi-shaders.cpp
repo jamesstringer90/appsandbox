@@ -188,26 +188,26 @@ bool samePipeline(const CachedPipeline &a,const CachedPipeline &b)
     }
     return true;
 }
-HRESULT publishComputePipeline(Device &device,const std::vector<std::uint8_t> &code,
-    const RootSignature &root,ObjectId &pipeline)
+HRESULT publishComputePipelineImpl(GpuPvTransport &transport,const std::vector<std::uint8_t> &code,
+    ObjectId rootIdentity,const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,ObjectId &pipeline)
 {
     std::vector<std::uint8_t> mipVariant,lodVariant;
-    const auto mip=root.descriptorMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
-        ShaderStage::Compute,root.wire,root.descriptorMetadata,device.transport.customBorderSupported(),device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),mipVariant);
+    const auto mip=rootMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
+        ShaderStage::Compute,rootWire,rootMetadata,transport.customBorderSupported(),transport.viewMetadataStride(),transport.samplerHeapCapacity(),mipVariant);
     const auto &source=mip?mipVariant:code;
-    const auto lod=shaderComputeLodVariant(source.data(),static_cast<UINT>(source.size()),root.wire,lodVariant);
+    const auto lod=shaderComputeLodVariant(source.data(),static_cast<UINT>(source.size()),rootWire,lodVariant);
     const auto &variant=lod?lodVariant:source;
     ObjectId helper=0;
-    auto status=device.transport.createShader(ShaderStage::Compute,variant.data(),static_cast<UINT>(variant.size()),helper);
+    auto status=transport.createShader(ShaderStage::Compute,variant.data(),static_cast<UINT>(variant.size()),helper);
     if(SUCCEEDED(status)){
-        status=device.transport.createComputePipeline(helper,root.identity,pipeline);
-        device.transport.release(helper);
+        status=transport.createComputePipeline(helper,rootIdentity,pipeline);
+        transport.release(helper);
     }
     if(mip||lod)traceDdi(mip?"ShaderMipMetadataVariant":"ShaderComputeLODVariant",variant.size(),helper,status);
     return status;
 }
 
-HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription wire,
+HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDescription wire,
     const std::vector<std::uint8_t> *hull,const std::vector<std::uint8_t> *domain,
     const std::vector<std::uint8_t> *fragment,ObjectId &pipeline,ObjectId guardVertex=0,
     const std::vector<std::uint8_t> *geometryCode=nullptr,const std::vector<std::uint8_t> *vertexCode=nullptr,
@@ -222,24 +222,24 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         if(!hull||!domain)return E_INVALIDARG;
         std::vector<std::uint8_t> geometry;
         if(!tessellationPassthroughVariant(*hull,*domain,geometry))return E_NOTIMPL;
-        const auto status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),
+        const auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),
             static_cast<UINT>(geometry.size()),helper);
         if(FAILED(status))return status;
         wire.geometry=helper;
         if(wire.streamOutput.count<31){
             std::vector<std::uint8_t> marked;
             if(tessellationPassthroughVariant(*hull,*domain,marked,&validity))
-                device.transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
+                transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
         }
     }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode){
         std::vector<std::uint8_t> marked;
         if(shaderStreamOutputMarkerVariant(*geometryCode,marked,validity))
-            device.transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
+            transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
     }else if(wire.geometry&&!wire.hull&&!wire.domain&&geometryCode&&wire.streamOutput.count&&
-        wire.streamOutput.rasterizedStream==UINT32_MAX&&device.transport.streamOutputCaptureSupported()){
+        wire.streamOutput.rasterizedStream==UINT32_MAX&&transport.streamOutputCaptureSupported()){
         std::vector<std::uint8_t> captured;
         if(shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices)){
-            const auto captureStatus=device.transport.createShader(ShaderStage::Geometry,captured.data(),
+            const auto captureStatus=transport.createShader(ShaderStage::Geometry,captured.data(),
                 static_cast<UINT>(captured.size()),compactGeometry);
             traceDdi("ShaderStreamOutputCaptureVariant",captured.size(),compactGeometry,captureStatus);
         }
@@ -254,14 +254,14 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         // declared colors. This variant removes only those unreachable
         // exports with the genuine Microsoft disassembler/assembler.
         if(!fragment||!shaderDualSourceVariant(fragment->data(),static_cast<UINT>(fragment->size()),fragmentVariant)){
-            if(compactGeometry)device.transport.release(compactGeometry);
-            if(helper)device.transport.release(helper);return E_NOTIMPL;
+            if(compactGeometry)transport.release(compactGeometry);
+            if(helper)transport.release(helper);return E_NOTIMPL;
         }
-        const auto variantStatus=device.transport.createShader(ShaderStage::Fragment,fragmentVariant.data(),
+        const auto variantStatus=transport.createShader(ShaderStage::Fragment,fragmentVariant.data(),
             static_cast<UINT>(fragmentVariant.size()),fragmentHelper,fragmentAfterCoverage);
         if(FAILED(variantStatus)){
-            if(compactGeometry)device.transport.release(compactGeometry);
-            if(helper)device.transport.release(helper);return variantStatus;
+            if(compactGeometry)transport.release(compactGeometry);
+            if(helper)transport.release(helper);return variantStatus;
         }
         wire.fragment=fragmentHelper;wire.fragmentOutputMask&=0x80000003u;
     }
@@ -277,7 +277,7 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         !wire.depthFormat&&!wire.depth.depthEnable&&!wire.depth.frontEnable&&!wire.depth.backEnable&&!wire.depth.depthBounds&&
         (!wire.blend.alphaToCoverage||nativeOutputlessAlpha||broadcastAlphaLine)&&!shaderWritesCoverage(*fragment);
     if(lineSource&&(quadrilateral||alphaLine)&&!wire.geometry&&!wire.mesh&&!wire.streamOutput.count&&
-        device.transport.lineExpansionSupported()&&!(wire.pipelineFlags&NativeViewMapping)){
+        transport.lineExpansionSupported()&&!(wire.pipelineFlags&NativeViewMapping)){
         const auto *source=fragmentVariant.empty()?fragment:&fragmentVariant;
         std::vector<std::uint8_t> geometry,projected;
         const auto width=alphaLine||wire.raster.multisample==2?1.0f:D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH;
@@ -287,21 +287,21 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         if(shaderLineGeometryVariant(*lineSource,source,wire.raster.depthClip!=0,width,alpha,
             (wire.pipelineFlags&NativeRasterSamplePattern)!=0,geometry,projected)){
             ObjectId lineGeometry=0,lineFragment=0;
-            auto status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),lineGeometry);
-            if(SUCCEEDED(status)&&!projected.empty())status=device.transport.createShader(ShaderStage::Fragment,projected.data(),
+            auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),lineGeometry);
+            if(SUCCEEDED(status)&&!projected.empty())status=transport.createShader(ShaderStage::Fragment,projected.data(),
                 static_cast<UINT>(projected.size()),lineFragment,alphaLine);
             traceDdi("ShaderLineGeometryVariant",geometry.size(),lineGeometry,status);
             if(SUCCEEDED(status)){
                 if(lineFragment){
-                    if(fragmentHelper)device.transport.release(fragmentHelper);
+                    if(fragmentHelper)transport.release(fragmentHelper);
                     fragmentHelper=lineFragment;wire.fragment=lineFragment;fragmentVariant=std::move(projected);
                     fragmentAfterCoverage=alphaLine;
                 }
                 helper=lineGeometry;wire.geometry=lineGeometry;wire.pipelineFlags|=NativeLineExpansion;
                 wire.raster.cullMode=D3D12_CULL_MODE_NONE;wire.raster.fillMode=D3D12_FILL_MODE_SOLID;wire.raster.frontCCW=0;
             }else{
-                if(lineGeometry)device.transport.release(lineGeometry);
-                if(lineFragment)device.transport.release(lineFragment);
+                if(lineGeometry)transport.release(lineGeometry);
+                if(lineFragment)transport.release(lineFragment);
             }
         }
     }
@@ -311,42 +311,43 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         std::vector<std::uint8_t> projected;
         if(shaderStreamOutputInstanceVariant(*vertexCode,projected)){
             if(projected.empty())compactVertex=wire.vertex;
-            else ownsCompactVertex=SUCCEEDED(device.transport.createShader(ShaderStage::Vertex,projected.data(),static_cast<UINT>(projected.size()),compactVertex));
+            else ownsCompactVertex=SUCCEEDED(transport.createShader(ShaderStage::Vertex,projected.data(),static_cast<UINT>(projected.size()),compactVertex));
         }
     }
     ObjectId fixedBiasFragment=0;
-    if(fragment&&wire.fragment&&wire.depth.depthEnable&&wire.sampleCount==1&&!wire.streamOutput.count&&
+    if(wire.depth.depthEnable&&wire.sampleCount==1&&!wire.streamOutput.count&&
         (wire.depthFormat==0||wire.depthFormat==DXGI_FORMAT_D24_UNORM_S8_UINT)&&
         (rasterDepthBias(wire)!=0||wire.raster.slopeBias!=0||(wire.pipelineFlags&DynamicDepthBias))){
-        const auto &source=fragmentVariant.empty()?*fragment:fragmentVariant;
-        std::vector<std::uint8_t> projected;
-        if(shaderFixedDepthBiasVariant(source,projected))
-            device.transport.createShader(ShaderStage::Fragment,projected.data(),static_cast<UINT>(projected.size()),fixedBiasFragment);
+        std::vector<std::uint8_t> emptyFragment,projected;
+        const auto *source=fragmentVariant.empty()?fragment:&fragmentVariant;
+        if(!source&&!wire.fragment&&shaderEmptyFragment(emptyFragment))source=&emptyFragment;
+        if(source&&shaderFixedDepthBiasVariant(*source,projected))
+            transport.createShader(ShaderStage::Fragment,projected.data(),static_cast<UINT>(projected.size()),fixedBiasFragment);
     }
     ObjectId statisticsGeometry=0,statisticsDomain=0;
-    if(wire.hull&&wire.domain&&!wire.geometry&&!wire.streamOutput.count&&hull&&domain&&device.transport.tessellationStatisticsCaptureSupported()){
+    if(wire.hull&&wire.domain&&!wire.geometry&&!wire.streamOutput.count&&hull&&domain&&transport.tessellationStatisticsCaptureSupported()){
         std::vector<std::uint8_t> geometry,linkedDomain;
         const auto *pixel=fragmentVariant.empty()?fragment:&fragmentVariant;
         if(tessellationPassthroughVariant(*hull,*domain,geometry,nullptr,pixel,&linkedDomain)){
-            auto status=linkedDomain.empty()?S_OK:device.transport.createShader(ShaderStage::Domain,linkedDomain.data(),
+            auto status=linkedDomain.empty()?S_OK:transport.createShader(ShaderStage::Domain,linkedDomain.data(),
                 static_cast<UINT>(linkedDomain.size()),statisticsDomain);
-            if(SUCCEEDED(status))status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),
+            if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Geometry,geometry.data(),
                 static_cast<UINT>(geometry.size()),statisticsGeometry);
-            if(FAILED(status)&&statisticsDomain){device.transport.release(statisticsDomain);statisticsDomain=0;}
+            if(FAILED(status)&&statisticsDomain){transport.release(statisticsDomain);statisticsDomain=0;}
             traceDdi("ShaderTessellationStatisticsVariant",geometry.size(),statisticsGeometry,status);
         }
     }
     const bool unsupportedAlpha=(projectedAlphaLine||nativeOutputlessAlpha||broadcastAlphaLine)&&!(wire.pipelineFlags&NativeLineExpansion);
-    auto status=unsupportedAlpha?E_NOTIMPL:device.transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,
+    auto status=unsupportedAlpha?E_NOTIMPL:transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,
         compactGeometry&&!streamCaptureVertices?&validity:nullptr,compactVertex,fixedBiasFragment,replay,streamCaptureVertices,statisticsGeometry,statisticsDomain);
     ObjectId domainHelper=0;
     if(status==E_NOTIMPL&&!unsupportedAlpha&&wire.domain&&domain){
         std::vector<std::uint8_t> specialized;
         if(shaderDomainInputRowsVariant(*domain,specialized)){
-            const auto projectedStatus=device.transport.createShader(ShaderStage::Domain,specialized.data(),static_cast<UINT>(specialized.size()),domainHelper);
+            const auto projectedStatus=transport.createShader(ShaderStage::Domain,specialized.data(),static_cast<UINT>(specialized.size()),domainHelper);
             if(SUCCEEDED(projectedStatus)){
                 wire.domain=domainHelper;
-                status=device.transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,compactGeometry&&!streamCaptureVertices?&validity:nullptr,compactVertex,fixedBiasFragment,replay,streamCaptureVertices,statisticsGeometry,statisticsDomain);
+                status=transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,compactGeometry&&!streamCaptureVertices?&validity:nullptr,compactVertex,fixedBiasFragment,replay,streamCaptureVertices,statisticsGeometry,statisticsDomain);
             }
             traceDdi("ShaderDomainInputRowsVariant",specialized.size(),domainHelper,projectedStatus);
         }
@@ -357,71 +358,71 @@ HRESULT publishGraphicsPipelineCore(Device &device,GraphicsPipelineDescription w
         const auto samples=rasterSampleCount(wire);
         if(shaderRasterSampleCountVariant(code.data(),static_cast<UINT>(code.size()),samples,specialized)){
             ObjectId rasterShader=0;
-            status=device.transport.createShader(ShaderStage::Fragment,specialized.data(),
+            status=transport.createShader(ShaderStage::Fragment,specialized.data(),
                 static_cast<UINT>(specialized.size()),rasterShader,fragmentAfterCoverage);
             if(SUCCEEDED(status)){
-                if(fragmentHelper)device.transport.release(fragmentHelper);
+                if(fragmentHelper)transport.release(fragmentHelper);
                 fragmentHelper=rasterShader;wire.fragment=fragmentHelper;
-                status=device.transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,compactGeometry&&!streamCaptureVertices?&validity:nullptr,compactVertex,0,replay,streamCaptureVertices,statisticsGeometry,statisticsDomain);
+                status=transport.createGraphicsPipeline(wire,pipeline,guardVertex,compactGeometry,compactGeometry&&!streamCaptureVertices?&validity:nullptr,compactVertex,0,replay,streamCaptureVertices,statisticsGeometry,statisticsDomain);
             }
         }
     }
-    if(statisticsDomain)device.transport.release(statisticsDomain);
-    if(statisticsGeometry)device.transport.release(statisticsGeometry);
-    if(domainHelper)device.transport.release(domainHelper);
-    if(fixedBiasFragment)device.transport.release(fixedBiasFragment);
-    if(fragmentHelper)device.transport.release(fragmentHelper);
-    if(compactVertex&&ownsCompactVertex)device.transport.release(compactVertex);
-    if(compactGeometry)device.transport.release(compactGeometry);
-    if(helper)device.transport.release(helper);
+    if(statisticsDomain)transport.release(statisticsDomain);
+    if(statisticsGeometry)transport.release(statisticsGeometry);
+    if(domainHelper)transport.release(domainHelper);
+    if(fixedBiasFragment)transport.release(fixedBiasFragment);
+    if(fragmentHelper)transport.release(fragmentHelper);
+    if(compactVertex&&ownsCompactVertex)transport.release(compactVertex);
+    if(compactGeometry)transport.release(compactGeometry);
+    if(helper)transport.release(helper);
     return status;
 }
 
-HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,const RootSignature &root,
-    const std::array<CachedShader,8> &stages,ObjectId &pipeline)
+HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDescription wire,const std::vector<std::byte> &rootWire,
+    std::uint32_t rootMetadata,const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline,bool legacyRegisterOutput)
 {
     struct StageVariants {
-        Device &device;
+        GpuPvTransport &transport;
         std::array<ObjectId,8> ids{};
         std::array<std::vector<std::uint8_t>,8> code;
-        ~StageVariants(){for(auto id:ids)if(id)device.transport.release(id);}
-    } variants{device};
+        ~StageVariants(){for(auto id:ids)if(id)transport.release(id);}
+    } variants{transport};
     ObjectId *stageIds[]={&wire.vertex,&wire.fragment,nullptr,&wire.geometry,&wire.hull,&wire.domain,&wire.mesh,&wire.amplification};
     for(unsigned i=0;i<stages.size();++i){
-        if(!stageIds[i]||!stages[i].present||stages[i].streamOutputOnly)continue;
-        const auto &code=stages[i].bytecode;
-        const bool mip=root.descriptorMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
-            static_cast<ShaderStage>(i),root.wire,root.descriptorMetadata,device.transport.customBorderSupported(),
-            device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),variants.code[i]);
+        if(!stageIds[i]||!stages[i].bytecode||stages[i].streamOutputOnly)continue;
+        const auto &code=*stages[i].bytecode;
+        const bool mip=rootMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
+            static_cast<ShaderStage>(i),rootWire,rootMetadata,transport.customBorderSupported(),
+            transport.viewMetadataStride(),transport.samplerHeapCapacity(),variants.code[i]);
         if(!mip){
             variants.code[i].clear();
             if(*stageIds[i])continue;
         }
         const auto &selected=mip?variants.code[i]:code;
         if(selected.empty()||selected.size()>UINT_MAX)return E_INVALIDARG;
-        const auto status=device.transport.createShader(static_cast<ShaderStage>(i),selected.data(),
+        const auto status=transport.createShader(static_cast<ShaderStage>(i),selected.data(),
             static_cast<UINT>(selected.size()),variants.ids[i]);
         if(mip)traceDdi("ShaderMipMetadataVariant",selected.size(),variants.ids[i],status);
         if(FAILED(status))return status;
         *stageIds[i]=variants.ids[i];
     }
-    if(wire.fragment&&stages[static_cast<unsigned>(ShaderStage::Fragment)].present){
+    if(wire.fragment&&stages[static_cast<unsigned>(ShaderStage::Fragment)].bytecode){
         const auto i=static_cast<unsigned>(ShaderStage::Fragment);
-        const auto &source=variants.code[i].empty()?stages[i].bytecode:variants.code[i];
+        const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];
         std::vector<std::uint8_t> projected;
-        auto status=shaderIntegerAttachmentVariant(source,wire,projected);
+        auto status=shaderIntegerAttachmentVariant(source,wire,projected,legacyRegisterOutput);
         if(FAILED(status))return status;
         if(status==S_OK){
             ObjectId id=0;
-            status=device.transport.createShader(ShaderStage::Fragment,projected.data(),static_cast<UINT>(projected.size()),id);
+            status=transport.createShader(ShaderStage::Fragment,projected.data(),static_cast<UINT>(projected.size()),id);
             if(FAILED(status))return status;
-            if(variants.ids[i])device.transport.release(variants.ids[i]);
+            if(variants.ids[i])transport.release(variants.ids[i]);
             variants.ids[i]=id;variants.code[i]=std::move(projected);wire.fragment=id;
         }
     }
     const auto code=[&](ShaderStage stage)->const std::vector<std::uint8_t> *{
         const auto i=static_cast<unsigned>(stage);
-        return !stages[i].present?nullptr:variants.code[i].empty()?&stages[i].bytecode:&variants.code[i];
+        return !stages[i].bytecode?nullptr:variants.code[i].empty()?stages[i].bytecode:&variants.code[i];
     };
     if(wire.mesh){
         const auto *mesh=code(ShaderStage::Mesh);
@@ -431,10 +432,10 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                 if(projected.empty())return S_OK;
                 const auto i=static_cast<unsigned>(stage);
                 ObjectId id=0;
-                const auto status=device.transport.createShader(stage,projected.data(),static_cast<UINT>(projected.size()),id);
+                const auto status=transport.createShader(stage,projected.data(),static_cast<UINT>(projected.size()),id);
                 traceDdi("ShaderMeshCullDistanceVariant",projected.size(),id,status);
                 if(FAILED(status))return status;
-                if(variants.ids[i])device.transport.release(variants.ids[i]);
+                if(variants.ids[i])transport.release(variants.ids[i]);
                 variants.ids[i]=id;variants.code[i]=std::move(projected);*stageIds[i]=id;
                 return status;
             };
@@ -447,16 +448,16 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         *domain=code(ShaderStage::Domain),*fragment=code(ShaderStage::Fragment);
 
     if(wire.raster.conservative){
-        if(!device.transport.conservativeRasterSupported())return E_NOTIMPL;
+        if(!transport.conservativeRasterSupported())return E_NOTIMPL;
         if((!wire.fragment&&!wire.depth.depthEnable&&!wire.depth.stencilEnable)||
-            (wire.streamOutput.count&&wire.streamOutput.rasterizedStream==UINT32_MAX&&device.transport.conservativeStreamOutputSupported())){
+            (wire.streamOutput.count&&wire.streamOutput.rasterizedStream==UINT32_MAX&&transport.conservativeStreamOutputSupported())){
             wire.pipelineFlags|=NativeConservativeNoRaster;
-            return publishGraphicsPipelineCore(device,wire,hull,domain,fragment,pipeline,0,
-                code(ShaderStage::Geometry),vertex,root.descriptorMetadata);
+            return publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,0,
+                code(ShaderStage::Geometry),vertex,rootMetadata);
         }
         const bool conservativeSO=wire.streamOutput.count!=0;
         if(!vertex||!wire.vertex||(wire.fragment&&!fragment)||
-            wire.mesh||(conservativeSO&&(!device.transport.conservativeStreamOutputSupported()||wire.streamOutput.rasterizedStream!=0))||
+            wire.mesh||(conservativeSO&&(!transport.conservativeStreamOutputSupported()||wire.streamOutput.rasterizedStream!=0))||
             ((wire.pipelineFlags&NativeViewMapping)&&!(wire.pipelineFlags&NativeViewShaderRouting))||
             wire.raster.fillMode!=D3D12_FILL_MODE_SOLID)return E_NOTIMPL;
         const bool tessellated=wire.hull&&wire.domain&&hull&&domain;
@@ -467,21 +468,21 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         if(!producer||(primitive!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE&&!(tessellated&&primitive==4)))return E_NOTIMPL;
         std::vector<std::uint8_t> emptyFragment,geometry,coverage,projectedProducer,visibilityQuery;
         const bool syntheticPixel=!fragment;
-        if(syntheticPixel&&!shaderConservativeEmptyFragment(emptyFragment))return E_NOTIMPL;
+        if(syntheticPixel&&!shaderEmptyFragment(emptyFragment))return E_NOTIMPL;
         const auto &applicationPixel=syntheticPixel?emptyFragment:*fragment;
         bool sampleFrequency=false;
         if(wire.blend.alphaToCoverage&&shaderWritesCoverage(applicationPixel))wire.blend.alphaToCoverage=0;
-        const bool projectedTIR=projectedConservativeTIR(wire)&&device.transport.forcedRasterCoverageSupported()&&
-            device.transport.rasterSamplePatternSupported()&&(device.transport.logicalVisibilitySupported()||!shaderWritesClipDistance(*producer));
-        const bool projectedOutputless=projectedConservativeOutputlessRaster(wire)&&device.transport.forcedRasterCoverageSupported()&&
-            device.transport.rasterSamplePatternSupported();
-        const bool drawableProjection=device.transport.conservativeDrawableSupported();
+        const bool projectedTIR=projectedConservativeTIR(wire)&&transport.forcedRasterCoverageSupported()&&
+            transport.rasterSamplePatternSupported()&&(transport.logicalVisibilitySupported()||!shaderWritesClipDistance(*producer));
+        const bool projectedOutputless=projectedConservativeOutputlessRaster(wire)&&transport.forcedRasterCoverageSupported()&&
+            transport.rasterSamplePatternSupported();
+        const bool drawableProjection=transport.conservativeDrawableSupported();
         const bool conservativeBroadcast=conservativeSampleBroadcastRaster(wire)&&
-            device.transport.sampleBroadcastSupported()&&device.transport.conservativeBroadcastSupported();
+            transport.sampleBroadcastSupported()&&transport.conservativeBroadcastSupported();
         const bool logicalProjection=projectedTIR||projectedOutputless;
         if(projectedOutputless)wire.blend.alphaToCoverage=0;
-        const bool requestVisibility=device.transport.logicalVisibilitySupported()&&
-            (projectedTIR||conservativeBroadcast||(projectedOutputless&&device.transport.logicalOutputlessVisibilitySupported()));
+        const bool requestVisibility=transport.logicalVisibilitySupported()&&
+            (projectedTIR||conservativeBroadcast||(projectedOutputless&&transport.logicalOutputlessVisibilitySupported()));
         const auto project=[&](RasterSidecarPlan *sidecar){
             return shaderForcedRasterCoverageStages(*producer,applicationPixel,stage,primitive,1.0f,
                 wire.raster.depthClip!=0,!wire.raster.forcedSamples,logicalProjection||conservativeBroadcast,
@@ -494,8 +495,8 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         StreamOutputWire capture{};
         if(!project(nullptr)){
             if(conservativeSO||tessellated||wire.geometry||logicalProjection||conservativeBroadcast||
-                !device.transport.conservativeCaptureSupported()||!device.transport.conservativeReplaySupported()||
-                !device.transport.conservativeSidecarSupported())return E_NOTIMPL;
+                !transport.conservativeCaptureSupported()||!transport.conservativeReplaySupported()||
+                !transport.conservativeSidecarSupported())return E_NOTIMPL;
             geometry.clear();coverage.clear();projectedProducer.clear();visibilityQuery.clear();sampleFrequency=false;
             if(!project(&sidecar)||sampleFrequency||!visibilityQuery.empty()||sidecar.replayVertex.empty()||
                 !shaderConservativeCaptureWire(geometry,capture,true))return E_NOTIMPL;
@@ -504,11 +505,11 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         }
         const bool logicalVisibility=!visibilityQuery.empty();
         ObjectId geometryId=0,fragmentId=0,producerId=0;
-        auto status=projectedProducer.empty()?S_OK:device.transport.createShader(stage,projectedProducer.data(),
+        auto status=projectedProducer.empty()?S_OK:transport.createShader(stage,projectedProducer.data(),
             static_cast<UINT>(projectedProducer.size()),producerId,false,false);
-        if(SUCCEEDED(status))status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),
+        if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Geometry,geometry.data(),
             static_cast<UINT>(geometry.size()),geometryId);
-        if(SUCCEEDED(status))status=device.transport.createShader(ShaderStage::Fragment,coverage.data(),
+        if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Fragment,coverage.data(),
             static_cast<UINT>(coverage.size()),fragmentId,true,true,logicalVisibility?&visibilityQuery:nullptr);
         if(SUCCEEDED(status)){
             auto projected=wire;
@@ -523,7 +524,7 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                 (logicalProjection?NativeForcedRasterCoverage|NativeRasterSamplePattern|
                     (sampleFrequency?NativeRasterSampleFrequency:0u):0u);
             if(!sidecar.replayVertex.empty()){
-                status=device.transport.createShader(ShaderStage::Vertex,sidecar.replayVertex.data(),
+                status=transport.createShader(ShaderStage::Vertex,sidecar.replayVertex.data(),
                     static_cast<UINT>(sidecar.replayVertex.size()),replay.vertex);
                 if(SUCCEEDED(status)){
                     projected.streamOutput=capture;
@@ -532,19 +533,19 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                     traceDdi("ShaderConservativeReplay",replay.elementCount,capture.strides[0],status);
                 }
             }
-            if(SUCCEEDED(status))status=publishGraphicsPipelineCore(device,projected,hull,
+            if(SUCCEEDED(status))status=publishGraphicsPipelineCore(transport,projected,hull,
                 tessellated&&producerId?&projectedProducer:domain,&coverage,pipeline,0,&geometry,vertex,
-                root.descriptorMetadata,replay.vertex?&replay:nullptr);
-            if(replay.vertex)device.transport.release(replay.vertex);
+                rootMetadata,replay.vertex?&replay:nullptr);
+            if(replay.vertex)transport.release(replay.vertex);
         }
         traceDdi(conservativeBroadcast?"ShaderConservativeRasterBroadcast":
             logicalProjection?"ShaderConservativeRasterProjection":"ShaderConservativeRasterVariant",geometry.size(),geometryId,status);
-        if(producerId)device.transport.release(producerId);
-        if(geometryId)device.transport.release(geometryId);
-        if(fragmentId)device.transport.release(fragmentId);
+        if(producerId)transport.release(producerId);
+        if(geometryId)transport.release(geometryId);
+        if(fragmentId)transport.release(fragmentId);
         return status;
     }
-    if(singleSampleBroadcastRaster(wire)&&device.transport.sampleBroadcastSupported()){
+    if(singleSampleBroadcastRaster(wire)&&transport.sampleBroadcastSupported()){
         wire.pipelineFlags|=NativeSampleBroadcast;
         if(wire.fragment){
             if(!fragment)return E_INVALIDARG;
@@ -556,9 +557,9 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
             if(!broadcast.empty()){
                 const auto i=static_cast<unsigned>(ShaderStage::Fragment);
                 ObjectId shader=0;
-                const auto status=device.transport.createShader(ShaderStage::Fragment,broadcast.data(),static_cast<UINT>(broadcast.size()),shader);
+                const auto status=transport.createShader(ShaderStage::Fragment,broadcast.data(),static_cast<UINT>(broadcast.size()),shader);
                 if(FAILED(status))return status;
-                if(variants.ids[i])device.transport.release(variants.ids[i]);
+                if(variants.ids[i])transport.release(variants.ids[i]);
                 variants.ids[i]=shader;variants.code[i]=std::move(broadcast);
                 wire.fragment=shader;fragment=&variants.code[i];
             }
@@ -566,25 +567,25 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
     }
     const bool outputless=projectedOutputlessRaster(wire);
     const bool forced=wire.raster.forcedSamples==projectedRasterSamples&&wire.sampleCount==1;
-    const bool canProject=(forced||outputless)&&device.transport.forcedRasterCoverageSupported()&&
+    const bool canProject=(forced||outputless)&&transport.forcedRasterCoverageSupported()&&
         vertex&&fragment&&wire.vertex&&wire.fragment&&!wire.mesh&&!wire.streamOutput.count&&
         !wire.depthFormat&&!wire.depth.depthEnable&&!wire.depth.stencilEnable&&
         !wire.depth.frontEnable&&!wire.depth.backEnable&&!wire.depth.depthBounds&&!wire.raster.conservative&&
         !(wire.pipelineFlags&NativeViewMapping);
-    if(canProject&&wire.geometry&&device.transport.aliasedGeometryRasterSupported()&&
+    if(canProject&&wire.geometry&&transport.aliasedGeometryRasterSupported()&&
         !wire.raster.multisample&&!wire.raster.antialiasedLine){
         const auto *geometry=code(ShaderStage::Geometry);
         if(!geometry)return E_INVALIDARG;
         const auto primitive=geometryOutputVertices(geometry->data(),geometry->size());
         const bool wireframe=primitive==3&&wire.raster.fillMode==D3D12_FILL_MODE_WIREFRAME&&
-            device.transport.projectedWireframeSupported();
+            transport.projectedWireframeSupported();
         const bool line=primitive==2;
         if(line||wireframe){
-            const bool dynamicPattern=device.transport.rasterSamplePatternSupported();
+            const bool dynamicPattern=transport.rasterSamplePatternSupported();
             std::vector<std::uint8_t> coverage;
             if(!shaderAliasedLineCoverageVariant(*fragment,dynamicPattern,wireframe,coverage))return E_NOTIMPL;
             ObjectId fragmentId=0;
-            auto status=coverage.empty()?S_OK:device.transport.createShader(ShaderStage::Fragment,coverage.data(),
+            auto status=coverage.empty()?S_OK:transport.createShader(ShaderStage::Fragment,coverage.data(),
                 static_cast<UINT>(coverage.size()),fragmentId);
             if(SUCCEEDED(status)){
                 auto projected=wire;
@@ -593,15 +594,15 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                     (dynamicPattern?NativeRasterSamplePattern:0u);
                 if(!projected.colorCount)projected.blend.alphaToCoverage=0;
                 if(line)projected.raster.fillMode=D3D12_FILL_MODE_SOLID;
-                status=publishGraphicsPipelineCore(device,projected,hull,domain,
-                    fragmentId?&coverage:fragment,pipeline,0,geometry,vertex,root.descriptorMetadata);
+                status=publishGraphicsPipelineCore(transport,projected,hull,domain,
+                    fragmentId?&coverage:fragment,pipeline,0,geometry,vertex,rootMetadata);
             }
             traceDdi("ShaderForcedRasterCoverage",coverage.size(),wire.geometry,status);
-            if(fragmentId)device.transport.release(fragmentId);
+            if(fragmentId)transport.release(fragmentId);
             return status;
         }
     }
-    if(canProject&&wire.geometry&&device.transport.composedGeometryRasterSupported()){
+    if(canProject&&wire.geometry&&transport.composedGeometryRasterSupported()){
         const auto *applicationGeometry=code(ShaderStage::Geometry);
         if(!applicationGeometry)return E_INVALIDARG;
         const auto primitive=geometryOutputVertices(applicationGeometry->data(),applicationGeometry->size());
@@ -610,14 +611,14 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         if(point||quadrilateral||(triangle&&wire.raster.fillMode==D3D12_FILL_MODE_SOLID)){
             std::vector<std::uint8_t> geometry,coverageFragment,unusedProducer;
             bool sampleFrequency=false;
-            const bool dynamicPattern=device.transport.rasterSamplePatternSupported();
+            const bool dynamicPattern=transport.rasterSamplePatternSupported();
             const float width=quadrilateral&&wire.raster.multisample==1?D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH:1.0f;
             if(!shaderForcedRasterCoverageStages(*applicationGeometry,*fragment,ShaderStage::Geometry,primitive,width,
                 wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,unusedProducer,sampleFrequency))
                 return E_NOTIMPL;
             ObjectId geometryId=0,fragmentId=0;
-            auto status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),geometryId);
-            if(SUCCEEDED(status))status=device.transport.createShader(ShaderStage::Fragment,coverageFragment.data(),
+            auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),geometryId);
+            if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Fragment,coverageFragment.data(),
                 static_cast<UINT>(coverageFragment.size()),fragmentId,true);
             if(SUCCEEDED(status)){
                 auto projected=wire;
@@ -626,11 +627,11 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                     (dynamicPattern?NativeRasterSamplePattern:0u)|(sampleFrequency?NativeRasterSampleFrequency:0u);
                 if(!projected.colorCount)projected.blend.alphaToCoverage=0;
                 if(point||line){projected.raster.cullMode=D3D12_CULL_MODE_NONE;projected.raster.fillMode=D3D12_FILL_MODE_SOLID;}
-                status=publishGraphicsPipelineCore(device,projected,hull,domain,&coverageFragment,pipeline,0,&geometry,vertex,root.descriptorMetadata);
+                status=publishGraphicsPipelineCore(transport,projected,hull,domain,&coverageFragment,pipeline,0,&geometry,vertex,rootMetadata);
             }
             traceDdi("ShaderForcedRasterCoverage",geometry.size(),geometryId,status);
-            if(geometryId)device.transport.release(geometryId);
-            if(fragmentId)device.transport.release(fragmentId);
+            if(geometryId)transport.release(geometryId);
+            if(fragmentId)transport.release(fragmentId);
             return status;
         }
     }
@@ -640,17 +641,17 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         const bool point=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
         const bool line=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
         const bool quadrilateral=line&&wire.raster.multisample!=0;
-        const bool dynamicPattern=device.transport.rasterSamplePatternSupported();
+        const bool dynamicPattern=transport.rasterSamplePatternSupported();
         const auto projectionFlags=NativeForcedRasterCoverage|(dynamicPattern?NativeRasterSamplePattern:0u);
         if(line&&!quadrilateral&&wire.raster.antialiasedLine){
             wire.pipelineFlags|=projectionFlags;
             if(!wire.colorCount)wire.blend.alphaToCoverage=0;
-            return publishGraphicsPipelineCore(device,wire,hull,domain,fragment,pipeline,0,nullptr,vertex,root.descriptorMetadata);
+            return publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,0,nullptr,vertex,rootMetadata);
         }
         const bool aliasedLine=line&&!quadrilateral;
         const bool triangle=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||(tessellated&&primitive==4);
         const bool aliasedWireframe=triangle&&wire.raster.fillMode==D3D12_FILL_MODE_WIREFRAME&&
-            !wire.raster.multisample&&!wire.raster.antialiasedLine&&device.transport.projectedWireframeSupported();
+            !wire.raster.multisample&&!wire.raster.antialiasedLine&&transport.projectedWireframeSupported();
         if(point||quadrilateral||aliasedLine||aliasedWireframe||(triangle&&wire.raster.fillMode==D3D12_FILL_MODE_SOLID)){
             std::vector<std::uint8_t> geometry,coverageFragment,coverageProducer;
             const auto stage=tessellated?ShaderStage::Domain:ShaderStage::Vertex;
@@ -662,11 +663,11 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                 wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,coverageProducer,sampleFrequency))
                 return E_NOTIMPL;
             ObjectId geometryId=0,fragmentId=0,producerId=0;
-            auto status=coverageProducer.empty()?S_OK:device.transport.createShader(stage,coverageProducer.data(),
+            auto status=coverageProducer.empty()?S_OK:transport.createShader(stage,coverageProducer.data(),
                 static_cast<UINT>(coverageProducer.size()),producerId,false,false);
-            if(SUCCEEDED(status)&&!geometry.empty())status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),
+            if(SUCCEEDED(status)&&!geometry.empty())status=transport.createShader(ShaderStage::Geometry,geometry.data(),
                 static_cast<UINT>(geometry.size()),geometryId);
-            if(SUCCEEDED(status)&&!coverageFragment.empty())status=device.transport.createShader(ShaderStage::Fragment,coverageFragment.data(),
+            if(SUCCEEDED(status)&&!coverageFragment.empty())status=transport.createShader(ShaderStage::Fragment,coverageFragment.data(),
                 static_cast<UINT>(coverageFragment.size()),fragmentId,!aliasedLine&&!aliasedWireframe);
             if(SUCCEEDED(status)){
                 auto projected=wire;
@@ -680,13 +681,13 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                     projected.raster.cullMode=D3D12_CULL_MODE_NONE;
                     projected.raster.fillMode=D3D12_FILL_MODE_SOLID;
                 }
-                status=publishGraphicsPipelineCore(device,projected,hull,tessellated&&producerId?&coverageProducer:domain,
+                status=publishGraphicsPipelineCore(transport,projected,hull,tessellated&&producerId?&coverageProducer:domain,
                     fragmentId?&coverageFragment:fragment,pipeline);
             }
             traceDdi("ShaderForcedRasterCoverage",geometry.size(),geometryId,status);
-            if(producerId)device.transport.release(producerId);
-            if(geometryId)device.transport.release(geometryId);
-            if(fragmentId)device.transport.release(fragmentId);
+            if(producerId)transport.release(producerId);
+            if(geometryId)transport.release(geometryId);
+            if(fragmentId)transport.release(fragmentId);
             return status;
         }
     }
@@ -697,25 +698,25 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         if(producer&&cullDistancePipelineVariants(*producer,stage,vertex,wire.hull?hull:nullptr,wire.domain?domain:nullptr,fragment,wire.topology,
             projectedProducer,geometry,projectedFragment,projectedVertex,projectedHull,projectedDomain)){
             struct TemporaryStages {
-                Device &device;
+                GpuPvTransport &transport;
                 ObjectId producer=0,geometry=0,fragment=0,vertex=0,hull=0,domain=0;
-                ~TemporaryStages(){for(auto id:{producer,geometry,fragment,vertex,hull,domain})if(id)device.transport.release(id);}
-            } ids{device};
-            auto status=projectedProducer.empty()?S_OK:device.transport.createShader(stage,projectedProducer.data(),
+                ~TemporaryStages(){for(auto id:{producer,geometry,fragment,vertex,hull,domain})if(id)transport.release(id);}
+            } ids{transport};
+            auto status=projectedProducer.empty()?S_OK:transport.createShader(stage,projectedProducer.data(),
                 static_cast<UINT>(projectedProducer.size()),ids.producer);
             if(SUCCEEDED(status)&&!projectedVertex.empty())
-                status=device.transport.createShader(ShaderStage::Vertex,projectedVertex.data(),
+                status=transport.createShader(ShaderStage::Vertex,projectedVertex.data(),
                     static_cast<UINT>(projectedVertex.size()),ids.vertex);
             if(SUCCEEDED(status)&&!projectedHull.empty())
-                status=device.transport.createShader(ShaderStage::Hull,projectedHull.data(),
+                status=transport.createShader(ShaderStage::Hull,projectedHull.data(),
                     static_cast<UINT>(projectedHull.size()),ids.hull);
             if(SUCCEEDED(status)&&!projectedDomain.empty())
-                status=device.transport.createShader(ShaderStage::Domain,projectedDomain.data(),
+                status=transport.createShader(ShaderStage::Domain,projectedDomain.data(),
                     static_cast<UINT>(projectedDomain.size()),ids.domain);
-            if(SUCCEEDED(status))status=device.transport.createShader(ShaderStage::Geometry,geometry.data(),
+            if(SUCCEEDED(status))status=transport.createShader(ShaderStage::Geometry,geometry.data(),
                 static_cast<UINT>(geometry.size()),ids.geometry);
             if(SUCCEEDED(status)&&!projectedFragment.empty())
-                status=device.transport.createShader(ShaderStage::Fragment,projectedFragment.data(),
+                status=transport.createShader(ShaderStage::Fragment,projectedFragment.data(),
                     static_cast<UINT>(projectedFragment.size()),ids.fragment);
             if(SUCCEEDED(status)){
                 auto projected=wire;
@@ -725,7 +726,7 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
                 if(ids.domain)projected.domain=ids.domain;
                 projected.geometry=ids.geometry;
                 if(ids.fragment)projected.fragment=ids.fragment;
-                status=publishGraphicsPipelineCore(device,projected,ids.hull?&projectedHull:hull,
+                status=publishGraphicsPipelineCore(transport,projected,ids.hull?&projectedHull:hull,
                     ids.domain?&projectedDomain:stage==ShaderStage::Domain?&projectedProducer:domain,
                     ids.fragment?&projectedFragment:fragment,pipeline);
             }
@@ -737,29 +738,29 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
     std::vector<std::uint8_t> guardVariant;
     if(vertex&&fragment&&wire.vertex&&wire.fragment&&!wire.geometry&&!wire.hull&&!wire.domain&&!wire.mesh&&
         !wire.streamOutput.count&&wire.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE&&wire.raster.fillMode==D3D12_FILL_MODE_SOLID&&
-        device.transport.guardBandPipelineSupported()&&shaderUsesWaveOps(*fragment)&&shaderGuardBandVariant(*vertex,guardVariant)){
-        const auto status=device.transport.createShader(ShaderStage::Vertex,guardVariant.data(),static_cast<UINT>(guardVariant.size()),guardVertex);
+        transport.guardBandPipelineSupported()&&shaderUsesWaveOps(*fragment)&&shaderGuardBandVariant(*vertex,guardVariant)){
+        const auto status=transport.createShader(ShaderStage::Vertex,guardVariant.data(),static_cast<UINT>(guardVariant.size()),guardVertex);
         traceDdi("ShaderGuardBandVariant",guardVariant.size(),guardVertex,status);
         if(FAILED(status))guardVertex=0;
     }
-    auto status=publishGraphicsPipelineCore(device,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,root.descriptorMetadata);
-    if(guardVertex)device.transport.release(guardVertex);
+    auto status=publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,rootMetadata);
+    if(guardVertex)transport.release(guardVertex);
     if(status==E_NOTIMPL&&vertex&&wire.vertex&&wire.geometry&&!wire.hull&&!wire.domain&&!wire.mesh&&!wire.streamOutput.count){
         const auto *geometry=code(ShaderStage::Geometry);
         std::vector<std::uint8_t> projectedVertex,projectedGeometry;
         if(geometry&&geometryDistanceLinkageVariants(*vertex,*geometry,projectedVertex,projectedGeometry)){
             ObjectId vertexId=0,geometryId=0;
-            auto variantStatus=device.transport.createShader(ShaderStage::Vertex,projectedVertex.data(),static_cast<UINT>(projectedVertex.size()),vertexId);
-            if(SUCCEEDED(variantStatus))variantStatus=device.transport.createShader(ShaderStage::Geometry,projectedGeometry.data(),
+            auto variantStatus=transport.createShader(ShaderStage::Vertex,projectedVertex.data(),static_cast<UINT>(projectedVertex.size()),vertexId);
+            if(SUCCEEDED(variantStatus))variantStatus=transport.createShader(ShaderStage::Geometry,projectedGeometry.data(),
                 static_cast<UINT>(projectedGeometry.size()),geometryId);
             if(SUCCEEDED(variantStatus)){
                 auto projected=wire;projected.vertex=vertexId;projected.geometry=geometryId;
-                variantStatus=publishGraphicsPipelineCore(device,projected,nullptr,nullptr,fragment,pipeline,
-                    0,&projectedGeometry,&projectedVertex,root.descriptorMetadata);
+                variantStatus=publishGraphicsPipelineCore(transport,projected,nullptr,nullptr,fragment,pipeline,
+                    0,&projectedGeometry,&projectedVertex,rootMetadata);
             }
             traceDdi("ShaderGeometryDistanceLinkageVariant",projectedGeometry.size(),geometryId,variantStatus);
-            if(vertexId)device.transport.release(vertexId);
-            if(geometryId)device.transport.release(geometryId);
+            if(vertexId)transport.release(vertexId);
+            if(geometryId)transport.release(geometryId);
             if(SUCCEEDED(variantStatus))status=variantStatus;
         }
     }
@@ -768,23 +769,38 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         std::vector<std::uint8_t> geometry,projectedFragment;
         if(rasterBarycentricPipelineVariants(*vertex,*fragment,wire.topology,geometry,projectedFragment)){
             ObjectId geometryId=0,fragmentId=0;
-            auto variantStatus=device.transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),geometryId);
-            if(SUCCEEDED(variantStatus))variantStatus=device.transport.createShader(ShaderStage::Fragment,projectedFragment.data(),
+            auto variantStatus=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),geometryId);
+            if(SUCCEEDED(variantStatus))variantStatus=transport.createShader(ShaderStage::Fragment,projectedFragment.data(),
                 static_cast<UINT>(projectedFragment.size()),fragmentId);
             if(SUCCEEDED(variantStatus)){
                 auto projected=wire;projected.geometry=geometryId;projected.fragment=fragmentId;
                 projected.pipelineFlags|=NativeRasterInputProjection;
-                variantStatus=publishGraphicsPipelineCore(device,projected,nullptr,nullptr,&projectedFragment,pipeline);
+                variantStatus=publishGraphicsPipelineCore(transport,projected,nullptr,nullptr,&projectedFragment,pipeline);
             }
             traceDdi("ShaderRasterInputVariant",geometry.size(),geometryId,variantStatus);
-            if(geometryId)device.transport.release(geometryId);
-            if(fragmentId)device.transport.release(fragmentId);
+            if(geometryId)transport.release(geometryId);
+            if(fragmentId)transport.release(fragmentId);
             if(SUCCEEDED(variantStatus))status=variantStatus;
         }
     }
     return status;
 }
 
+
+
+HRESULT publishComputePipeline(Device &device,const std::vector<std::uint8_t> &code,
+    const RootSignature &root,ObjectId &pipeline)
+{
+    return publishComputePipelineImpl(device.transport,code,root.identity,root.wire,root.descriptorMetadata,pipeline);
+}
+HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,const RootSignature &root,
+    const std::array<CachedShader,8> &stages,ObjectId &pipeline)
+{
+    std::array<PipelineShaderInput,8> inputs{};
+    for (unsigned i=0;i<stages.size();++i)
+        inputs[i]={stages[i].present?&stages[i].bytecode:nullptr,stages[i].streamOutputOnly};
+    return publishGraphicsPipelineImpl(device.transport,wire,root.wire,root.descriptorMetadata,inputs,pipeline,false);
+}
 
 HRESULT publishViewInstancedPipeline(Device &device,GraphicsPipelineDescription wire,const RootSignature &root,const CachedPipeline &cache,ObjectId &pipeline)
 {
@@ -1066,6 +1082,19 @@ void createShaderStage(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_
 }
 }
 
+HRESULT publishGraphicsPipelineShared(GpuPvTransport &transport,GraphicsPipelineDescription wire,
+    const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,
+    const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline)
+{
+    return publishGraphicsPipelineImpl(transport,wire,rootWire,rootMetadata,stages,pipeline,true);
+}
+
+HRESULT publishComputePipelineShared(GpuPvTransport &transport,const std::vector<std::uint8_t> &code,
+    ObjectId rootIdentity,const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,ObjectId &pipeline)
+{
+    return publishComputePipelineImpl(transport,code,rootIdentity,rootWire,rootMetadata,pipeline);
+}
+
 RootSignature::~RootSignature() { if (identity) device->error(device->transport.release(identity)); }
 Pipeline::~Pipeline() { if (identity&&!patch) device->error(device->transport.release(identity)); }
 
@@ -1242,21 +1271,6 @@ SIZE_T APIENTRY streamOutputShaderSize(D3D12DDI_HDEVICE h,
     const D3D12DDIARG_CREATE_GEOMETRY_SHADER_WITH_STREAM_OUTPUT_0026 *d)
 { return h.pDrvPrivate && d ? sizeof(Shader) : 0; }
 
-static bool projectStreamOutput(StreamOutputWire &so,UINT count,const D3D12DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entries,
-    UINT strideCount,const UINT *strides,UINT rasterizedStream)
-{
-    if(!count||count>31||!entries||strideCount>4||(strideCount&&!strides)||
-        (rasterizedStream>3&&rasterizedStream!=UINT32_MAX))return false;
-    StreamOutputWire wire{};
-    wire.count=count;wire.strideCount=strideCount;wire.rasterizedStream=rasterizedStream;
-    for(UINT i=0;i<strideCount;++i)wire.strides[i]=strides[i];
-    for(UINT i=0;i<count;++i){
-        const auto &e=entries[i];
-        if(e.Stream>=4||e.OutputSlot>=4||!e.RegisterMask||(e.RegisterMask&~15u))return false;
-        wire.entries[i]={e.Stream,e.OutputSlot,e.RegisterIndex,e.RegisterMask};
-    }
-    so=wire;return true;
-}
 
 void APIENTRY createStreamOutputShader(D3D12DDI_HDEVICE h,
     const D3D12DDIARG_CREATE_GEOMETRY_SHADER_WITH_STREAM_OUTPUT_0026 *d,D3D12DDI_HSHADER sh)

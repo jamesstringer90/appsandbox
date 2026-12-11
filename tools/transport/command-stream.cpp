@@ -66,6 +66,57 @@ void writeRootAddress(CommandStream *stream, CommandOpcode opcode, std::uint32_t
 }
 }
 
+void CommandStream::ClearRenderTargetView(ObjectId view, const FLOAT *color, UINT count, const D3D12_RECT *rects)
+{
+    const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
+    auto &packet = reserveCommand<ClearColorCommand>(CommandOpcode::ClearRenderTargetView,
+        sizeof(ClearColorCommand) + bytes);
+    packet.view = view;
+    packet.count = count;
+    std::memcpy(packet.color, color, sizeof(packet.color));
+    if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + offsetof(ClearColorCommand, reserved),
+        rects, static_cast<SIZE_T>(bytes));
+}
+
+void CommandStream::ClearDepthStencilView(ObjectId view, UINT flags, FLOAT depth, UINT8 stencil,
+    UINT count, const D3D12_RECT *rects)
+{
+    const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
+    auto &packet = reserveCommand<ClearDepthCommand>(CommandOpcode::ClearDepthStencilView,
+        sizeof(ClearDepthCommand) + bytes);
+    packet.view = view;
+    packet.flags = flags;
+    packet.depth = depth;
+    packet.stencil = stencil;
+    packet.count = count;
+    if (bytes) std::memcpy(&packet + 1, rects, static_cast<SIZE_T>(bytes));
+}
+
+void CommandStream::ClearUnorderedAccessView(CommandOpcode opcode, UINT64 gpuDescriptor, ObjectId resource,
+    const std::uint64_t *descriptor, const void *values, UINT count, const D3D12_RECT *rects)
+{
+    const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
+    auto &packet = reserveCommand<ClearUAVCommand>(opcode, sizeof(ClearUAVCommand) + bytes);
+    packet.gpuDescriptor = gpuDescriptor;
+    packet.resource = resource;
+    std::memcpy(packet.descriptor, descriptor, sizeof(packet.descriptor));
+    std::memcpy(packet.values, values, sizeof(packet.values));
+    packet.count = count;
+    if (bytes) std::memcpy(&packet + 1, rects, static_cast<SIZE_T>(bytes));
+}
+
+void CommandStream::SetRasterState(CommandOpcode opcode, UINT count, const void *values)
+{
+    if (count > 16 || (count && !values) ||
+        (opcode != CommandOpcode::RSSetViewports && opcode != CommandOpcode::RSSetScissorRects))
+        throw std::length_error("invalid raster state");
+    const auto bytes = count * (opcode == CommandOpcode::RSSetViewports ?
+        sizeof(D3D12_VIEWPORT) : sizeof(D3D12_RECT));
+    auto &packet = reserveCommand<RasterCountCommand>(opcode, sizeof(RasterCountCommand) + bytes);
+    packet.count = count;
+    if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + RasterDataOffset, values, bytes);
+}
+
 void CommandStream::IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology)
 {
     writeSingle(this, CommandOpcode::PrimitiveTopology, static_cast<std::uint32_t>(topology));
@@ -237,6 +288,15 @@ void CommandStream::DrawInstanced(UINT vertexCount, UINT instanceCount, UINT sta
     command.draw = {vertexCount, instanceCount, startVertex, startInstance};
 }
 
+void CommandStream::ResolveSubresource(ObjectId destination, UINT destinationSubresource, ObjectId source,
+                                       UINT sourceSubresource, DXGI_FORMAT format)
+{
+    auto &c = reserveCommand<ResolveTextureCommand>(CommandOpcode::ResolveSubresource);
+    c.destination = destination; c.source = source;
+    c.destinationSubresource = destinationSubresource; c.sourceSubresource = sourceSubresource;
+    c.format = static_cast<UINT>(format);
+}
+
 void CommandStream::CopyBufferRegion(ObjectId destination, UINT64 destinationOffset,
                                      ObjectId source, UINT64 sourceOffset, UINT64 byteCount,bool atomic)
 {
@@ -246,6 +306,15 @@ void CommandStream::CopyBufferRegion(ObjectId destination, UINT64 destinationOff
     command.source = source;
     command.sourceOffset = sourceOffset;
     command.byteCount = byteCount;
+}
+
+void CommandStream::BlitColor(ObjectId destination, UINT destinationSubresource, const D3D12_BOX &destinationBox,
+    ObjectId source, UINT sourceSubresource, const D3D12_BOX &sourceBox)
+{
+    auto &command=reserveCommand<ColorBlitCommand>(CommandOpcode::ColorBlit);
+    command.destination=destination;command.source=source;
+    command.destinationSubresource=destinationSubresource;command.sourceSubresource=sourceSubresource;
+    command.destinationBox=destinationBox;command.sourceBox=sourceBox;
 }
 
 void CommandStream::CopyResource(ObjectId destination, ObjectId source, std::uint32_t dstFormat, std::uint32_t srcFormat)

@@ -191,9 +191,10 @@ bool setNativeColorAttachmentMapping(id descriptor,bool enabled)
     return true;
 }
 
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality)
+bool nativeSampleQuality(id<MTLDevice> device,std::uint32_t count,std::uint32_t quality)
 {
-    return quality==0||(count>1&&quality==DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN);
+    return quality==0||(count>1&&(quality==DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN||
+        (quality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN&&count<=16&&device.areProgrammableSamplePositionsSupported)));
 }
 
 bool nativeFamily10Features(id<MTLDevice> device)

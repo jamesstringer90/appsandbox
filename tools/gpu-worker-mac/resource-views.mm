@@ -265,7 +265,8 @@ std::uint32_t bufferViewLogicalStride(const ViewDescription &d)
 static bool makeBufferRenderTarget(const BufferResource &resource,NativeView &view)
 {
     const auto &d=view.description;
-    if(d.flags||!d.elementCount||!(resource.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))return false;
+    if(d.flags||!d.elementCount||rgb96TextureFormat(d.format)||
+        !(resource.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))return false;
     const auto &row=formatRecord(static_cast<DXGI_FORMAT>(d.format));
     const auto stride=row.ordinaryCastClass;
     if(!stride||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)return false;

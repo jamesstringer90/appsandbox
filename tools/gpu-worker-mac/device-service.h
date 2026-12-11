@@ -168,6 +168,7 @@ private:
     std::uint32_t publishTypedBufferViews(std::uint64_t buffer,std::uint64_t first,std::uint64_t count,
         const void *input,std::size_t inputBytes);
     void registerTexture(std::uint64_t identity,const NativeTextureStorage &texture,const TextureDescription &description);
+    bool makeResourceBufferView(const BufferResource &,const BufferResource *,NativeView &);
     bool makeResourceTextureView(id<MTLTexture> texture,NativeView &view);
     id<MTLAllocation> backingAllocation(std::uint64_t resource,NativeMemoryLease *memory=nullptr) const;
     void updateResidency(id<MTLAllocation> allocation, bool resident);

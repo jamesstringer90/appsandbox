@@ -1,0 +1,1062 @@
+#include "ddi11-device.h"
+#include "ddi11-graphics.h"
+#include "ddi-trace.h"
+#include "presentation-surface.h"
+#include <algorithm>
+#include <cstring>
+
+namespace asb::ddi11 {
+
+Device::Device(const D3D10DDIARG_CREATEDEVICE &args)
+    : runtime(args.hRTDevice), core(args.hRTCoreLayer), kernel(args.pKTCallbacks),
+      setError(args.pUMCallbacks ? args.pUMCallbacks->pfnSetErrorCb : nullptr),
+      dxgi(args.DXGIBaseDDI.pDXGIBaseCallbacks) {}
+
+Device::~Device()
+{
+    if (queue_) {
+        for (auto &query : activeQueries_) {
+            if (query->active) endQuerySegment(*query);
+        }
+        activeQueries_.clear();
+        predicate_.reset();
+        const auto status = flush();
+        if (SUCCEEDED(status)) wait(false);
+    }
+    if (context && kernel && kernel->pfnDestroyContextCb) {
+        D3DDDICB_DESTROYCONTEXT args{};
+        args.hContext = context;
+        kernel->pfnDestroyContextCb(runtime.handle, &args);
+    }
+    resources_.clear();
+    pendingQueries_.clear();
+    pendingEvents_.clear();
+    graphics.reset();
+    if (queue_) transport.release(queue_);
+    if (completion_.object) transport.releaseMappedBuffer(completion_);
+}
+
+HRESULT Device::initialize()
+try {
+    if (!kernel || !kernel->pfnCreateContextCb || !kernel->pfnDestroyContextCb || !runtime.handle || !setError)
+        return E_INVALIDARG;
+    auto status = transport.open();
+    if (FAILED(status)) return status;
+    status = transport.createQueue(queue_, completion_);
+    if (FAILED(status)) return status;
+    AsbGpuQueueBinding binding{};
+    if (!transport.queueBinding(queue_, binding)) return DXGI_ERROR_UNSUPPORTED;
+    D3DDDICB_CREATECONTEXT args{};
+    args.EngineAffinity = 1;
+    args.pPrivateDriverData = &binding;
+    args.PrivateDriverDataSize = sizeof(binding);
+    status = kernel->pfnCreateContextCb(runtime.handle, &args);
+    if (FAILED(status)) return status;
+    context = args.hContext;
+    if (!context) return E_UNEXPECTED;
+    graphics = std::make_unique<GraphicsState>(*this);
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+void Device::error(HRESULT status, const char *where, UINT line) const
+{
+    if (FAILED(status)) {
+        traceDdi("D3D11.SetError", 0, 0, status);
+        traceDdi(where, line, 0, status);
+        if (setError) setError(core, status);
+    }
+}
+
+HRESULT Device::keep(const Resource &value)
+try {
+    if (!value || &value->device != this || !value->identity) return E_INVALIDARG;
+    resources_.push_back({value, value->generation});
+    value->pendingUse = true;
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT Device::flush()
+try {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if (commands.chunks().empty()) return S_OK;
+    if (!queue_) return E_UNEXPECTED;
+    for (auto &query : activeQueries_) {
+        auto status = endQuerySegment(*query);
+        if (FAILED(status)) return status;
+    }
+    UINT64 completion = 0;
+    const GpuPvTransport::InlineRecording recording{0, &commands};
+    auto status = transport.executeInline(queue_, &recording, 1, completion);
+    if (status == S_FALSE) {
+        ObjectId remote = 0;
+        status = transport.publishRecording(commands, remote);
+        if (SUCCEEDED(status)) {
+            status = transport.execute(queue_, &remote, 1, completion);
+            const auto released = transport.release(remote);
+            if (SUCCEEDED(status) && FAILED(released)) error(released);
+        }
+    }
+    if (FAILED(status)) return status;
+    submitted_ = completion;
+    if (graphics) graphics->submitted(completion);
+    for (auto &segment : pendingQueries_) segment->completion = completion;
+    pendingQueries_.clear();
+    for (auto &query : pendingEvents_) {
+        query->eventCompletion = completion;
+        query->eventPending = false;
+    }
+    pendingEvents_.clear();
+    commands.reset();
+    for (auto &entry : resources_) {
+        if (entry.generation != entry.resource->generation) continue;
+        entry.resource->lastUse = completion;
+        entry.resource->pendingUse = false;
+    }
+    resources_.clear();
+    for (auto &query : activeQueries_) {
+        status = beginQuerySegment(*query, true);
+        if (FAILED(status)) return status;
+    }
+    return predicate_ ? recordPredicate() : S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT Device::wait(bool noWait)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto status = flush();
+    if (FAILED(status) || !submitted_) return status;
+    for (;;) {
+        UINT64 completed = 0;
+        status = transport.queryCompletion(queue_, completed, completion_, submitted_);
+        if (FAILED(status) || completed >= submitted_) return status;
+        if (noWait) return DXGI_ERROR_WAS_STILL_DRAWING;
+        Sleep(1);
+    }
+}
+
+HRESULT Device::completedValue(UINT64 &value)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return transport.queryCompletion(queue_, value, completion_, 0);
+}
+
+ResourceStorage::~ResourceStorage()
+{
+    if (identity && (!mapped.object || identity != mapped.object)) device.transport.release(identity);
+    if (backingHeap) device.transport.release(backingHeap);
+    if (mapped.object) device.transport.releaseMappedBuffer(mapped);
+    if (streamCounter.object) device.transport.releaseMappedBuffer(streamCounter);
+    releaseAllocation();
+}
+
+void ResourceStorage::releaseAllocation()
+{
+    if (!ownsAllocation) return;
+    ownsAllocation = false;
+    D3DDDICB_DEALLOCATE args{};
+    args.hResource = runtime.handle;
+    device.error(device.kernel->pfnDeallocateCb(device.runtime.handle, &args));
+    allocation = 0;
+}
+
+HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
+{
+    if (!runtime.handle || !device.kernel || !device.kernel->pfnAllocateCb || !device.kernel->pfnDeallocateCb)
+        return E_INVALIDARG;
+    auto status = describeStandardSurface(description, surface);
+    if (FAILED(status)) return status;
+    status = device.transport.reserveSurface(surface);
+    if (FAILED(status)) return status;
+    const auto reservation = surface;
+    D3DDDI_ALLOCATIONINFO2 info{};
+    info.pPrivateDriverData = &surface;
+    info.PrivateDriverDataSize = sizeof(surface);
+    if (args.pPrimaryDesc) {
+        info.Flags.Primary = 1;
+        info.VidPnSourceId = args.pPrimaryDesc->VidPnSourceId;
+    }
+    D3DDDICB_ALLOCATE allocate{};
+    allocate.hResource = runtime.handle;
+    allocate.NumAllocations = 1;
+    allocate.pPrivateDriverData = &surface;
+    allocate.PrivateDriverDataSize = sizeof(surface);
+    allocate.pAllocationInfo2 = &info;
+    status = device.kernel->pfnAllocateCb(device.runtime.handle, &allocate);
+    if (FAILED(status)) {
+        device.transport.cancelSurface(reservation);
+        return status;
+    }
+    ownsAllocation = true;
+    allocation = info.hAllocation;
+    if (!allocation || !validSurface(surface)) return E_UNEXPECTED;
+    return device.transport.importSurface(surface, identity);
+}
+
+HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10DDI_HRTRESOURCE rt)
+{
+    if (!args.pMipInfoList || !args.MipLevels || args.MipLevels > UINT16_MAX || !args.ArraySize ||
+        args.ArraySize > UINT16_MAX || !args.SampleDesc.Count) return E_INVALIDARG;
+    const auto &mip = args.pMipInfoList[0];
+    if (!mip.TexelWidth || (args.ResourceDimension != D3D10DDIRESOURCE_BUFFER &&
+        (!mip.TexelHeight || !mip.TexelDepth))) return E_INVALIDARG;
+    runtime = rt;
+    usage = args.Usage;
+    mapFlags = args.MapFlags;
+    bindFlags = args.BindFlags;
+    miscFlags = args.MiscFlags;
+    structureStride = args.ByteStride;
+    description.width = mip.TexelWidth;
+    description.height = mip.TexelHeight;
+    description.format = args.Format;
+    description.mipLevels = static_cast<UINT16>(args.MipLevels);
+    description.depthOrArraySize = static_cast<UINT16>(args.ArraySize);
+    description.sampleCount = args.SampleDesc.Count;
+    description.sampleQuality = args.SampleDesc.Quality;
+    if (description.sampleCount == 1 && (description.sampleQuality == DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN ||
+        description.sampleQuality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN)) description.sampleQuality = 0;
+    description.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    switch (args.ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER:
+        description.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        description.height = 1;
+        description.format = DXGI_FORMAT_UNKNOWN;
+        description.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (args.MipLevels != 1 || args.ArraySize != 1 || args.SampleDesc.Count != 1) return E_INVALIDARG;
+        break;
+    case D3D10DDIRESOURCE_TEXTURE1D: description.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D; break;
+    case D3D10DDIRESOURCE_TEXTURE2D:
+    case D3D10DDIRESOURCE_TEXTURECUBE: description.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; break;
+    case D3D10DDIRESOURCE_TEXTURE3D:
+        if (mip.TexelDepth > UINT16_MAX || args.ArraySize != 1) return E_INVALIDARG;
+        description.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        description.depthOrArraySize = static_cast<UINT16>(mip.TexelDepth);
+        break;
+    default: return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (args.MiscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_TILED | D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL |
+        D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER | D3DWDDM2_0DDI_RESOURCE_MISC_HW_PROTECTED |
+        D3DWDDM2_0DDI_RESOURCE_MISC_CONTAINS_HW_PROTECTED)) return DXGI_ERROR_UNSUPPORTED;
+    if (args.BindFlags & D3D10_DDI_BIND_RENDER_TARGET) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (args.BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (args.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if ((args.MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || args.pPrimaryDesc || (args.BindFlags & D3D10_DDI_BIND_PRESENT)) {
+        if (mapFlags || buffer()) return DXGI_ERROR_UNSUPPORTED;
+        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        auto status = allocateSurface(args);
+        return FAILED(status) ? status : initializeData(args);
+    }
+    HRESULT status = S_OK;
+    if (buffer()) {
+        if (mapFlags || (args.BindFlags & D3D11_DDI_BIND_DECODER)) {
+            status = device.transport.createMappedBuffer(description.width, mapped, true);
+            if (SUCCEEDED(status)) { identity = mapped.object; gpuAddress = mapped.gpuAddress; }
+        } else if (description.flags) {
+            UINT64 bytes = 0, alignment = 0;
+            const bool tight = device.transport.tightAlignmentSupported();
+            auto allocationDescription = description;
+            if (tight) allocationDescription.flags |= TightAlignmentResourceFlag;
+            status = device.transport.queryAllocation(allocationDescription, tight ? 4096 : 0, bytes, alignment);
+            if (tight && status == E_INVALIDARG) {
+                status = device.transport.queryAllocation(description, 0, bytes, alignment);
+            }
+            if (SUCCEEDED(status) && (bytes < description.width || bytes == UINT64_MAX)) status = E_INVALIDARG;
+            if (SUCCEEDED(status)) status = device.transport.createHeap(bytes, true, backingHeap,
+                alignment == 4096 ? 4096 : 0);
+            if (SUCCEEDED(status)) status = device.transport.createPlacedBuffer(backingHeap, 0,
+                description.width, identity, gpuAddress, description.flags);
+        } else status = device.transport.createBuffer(description.width, BufferStorage::Private, identity, gpuAddress);
+    } else if (mapFlags) {
+        if (description.sampleCount != 1) return E_INVALIDARG;
+        status = device.transport.queryLinearTextureLayout(description, linear);
+        if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(linear.bytes, mapped);
+        if (SUCCEEDED(status)) {
+            if (usage == D3D10_DDI_USAGE_STAGING && linearDepthFormat(description.format)) {
+                identity = mapped.object;
+            } else status = device.transport.createLinearTexture(mapped.object, 0, description, identity, linear);
+        }
+    } else status = device.transport.createTexture(description, identity);
+    return FAILED(status) ? status : initializeData(args);
+}
+
+HRESULT ResourceStorage::initializeData(const D3D11DDIARG_CREATERESOURCE &args)
+try {
+    if (!args.pInitialDataUP) return S_OK;
+    auto upload = shared_from_this();
+    if (!mapped.allocation.cpu) {
+        upload = std::make_shared<ResourceStorage>(device);
+        upload->description = description;
+        HRESULT status;
+        if (buffer()) {
+            status = device.transport.createMappedBuffer(description.width, upload->mapped);
+            if (SUCCEEDED(status)) {
+                upload->identity = upload->mapped.object;
+                upload->gpuAddress = upload->mapped.gpuAddress;
+            }
+        } else {
+            if (linearDepthFormat(description.format)) {
+                upload->description.flags = 0;
+                upload->usage = D3D10_DDI_USAGE_STAGING;
+            }
+            status = device.transport.queryLinearTextureLayout(upload->description, upload->linear);
+            if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(upload->linear.bytes, upload->mapped);
+            if (SUCCEEDED(status)) {
+                if (linearDepthFormat(description.format)) upload->identity = upload->mapped.object;
+                else status = device.transport.createLinearTexture(upload->mapped.object, 0,
+                    description, upload->identity, upload->linear);
+            }
+        }
+        if (FAILED(status)) return status;
+    }
+    if (buffer()) {
+        if (!args.pInitialDataUP[0].pSysMem || description.width > SIZE_MAX) return E_INVALIDARG;
+        std::memcpy(upload->mapped.allocation.cpu, args.pInitialDataUP[0].pSysMem, static_cast<SIZE_T>(description.width));
+        return upload.get() == this ? S_OK : recordCopy(device, shared_from_this(), 0, 0, 0, 0, upload, 0, nullptr);
+    }
+    const UINT subresources = description.mipLevels *
+        (description.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : description.depthOrArraySize);
+    for (UINT sub = 0; sub != subresources; ++sub) {
+        const auto &source = args.pInitialDataUP[sub];
+        if (!source.pSysMem) return E_INVALIDARG;
+        UINT64 sourcePlaneOffset = 0;
+        for (UINT plane = 0; plane != planarVideoPlanes(description.format); ++plane) {
+            LinearSubresourceLayout layout{};
+            UINT64 total = 0;
+            if (!describeLinearTexture(description, upload->linear, sub + plane * subresources, layout, total) ||
+                total != upload->linear.bytes || total > upload->mapped.allocation.logicalBytes) return E_INVALIDARG;
+            const auto &block = upload->linear.planes[plane];
+            const UINT64 rows = (layout.height + block.blockHeight - 1) / block.blockHeight;
+            const UINT64 bytes = ((layout.width + block.blockWidth - 1) / block.blockWidth) * block.blockBytes;
+            const UINT64 sourcePitch = rows == 1 && planarVideoPlanes(description.format) == 1 ?
+                std::max<UINT64>(bytes, source.SysMemPitch) :
+                description.format == DXGI_FORMAT_NV11 && plane ? source.SysMemPitch / 2 : source.SysMemPitch;
+            const UINT64 sourceImagePitch = layout.depth > 1 ? source.SysMemSlicePitch : sourcePitch * rows;
+            if (sourcePitch < bytes || sourceImagePitch < sourcePitch * rows ||
+                sourceImagePitch > SIZE_MAX / layout.depth || sourcePlaneOffset > SIZE_MAX - sourceImagePitch * layout.depth)
+                return E_INVALIDARG;
+            auto *dst = static_cast<std::byte *>(upload->mapped.allocation.cpu) + layout.offset;
+            const auto *src = static_cast<const std::byte *>(source.pSysMem) + sourcePlaneOffset;
+            for (UINT64 z = 0; z != layout.depth; ++z)
+                for (UINT64 row = 0; row != rows; ++row)
+                    std::memcpy(dst + z * layout.imagePitch + row * layout.rowPitch,
+                        src + z * sourceImagePitch + row * sourcePitch, static_cast<SIZE_T>(bytes));
+            sourcePlaneOffset += sourceImagePitch * layout.depth;
+        }
+    }
+    if (upload.get() != this)
+        for (UINT sub = 0; sub != subresources; ++sub) {
+            const auto status = recordCopy(device, shared_from_this(), sub, 0, 0, 0, upload, sub, nullptr);
+            if (FAILED(status)) return status;
+        }
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT ResourceStorage::open(const D3D10DDIARG_OPENRESOURCE &args, D3D10DDI_HRTRESOURCE rt)
+{
+    if (!rt.handle || args.NumAllocations != 1 || !args.pOpenAllocationInfo2 ||
+        !args.pOpenAllocationInfo2[0].hAllocation || !args.pOpenAllocationInfo2[0].pPrivateDriverData ||
+        args.pOpenAllocationInfo2[0].PrivateDriverDataSize != sizeof(surface)) return E_INVALIDARG;
+    std::memcpy(&surface, args.pOpenAllocationInfo2[0].pPrivateDriverData, sizeof(surface));
+    if (!validSurface(surface)) return DXGI_ERROR_UNSUPPORTED;
+    if (!device.kernel || !device.kernel->pfnDeallocateCb) return E_INVALIDARG;
+    description = {surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format, 1, 1, 1, 0,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS};
+    const auto status = device.transport.importSurface(surface, identity);
+    if (FAILED(status)) return status;
+    runtime = rt;
+    allocation = args.pOpenAllocationInfo2[0].hAllocation;
+    ownsAllocation = true;
+    return S_OK;
+}
+
+HRESULT ResourceStorage::discardDynamicBuffer(bool noWait)
+try {
+    if (!pendingUse) {
+        if (!lastUse) return S_OK;
+        UINT64 completed = 0;
+        const auto status = device.completedValue(completed);
+        if (FAILED(status)) return status;
+        if (completed >= lastUse) return S_OK;
+    }
+    auto retired = std::make_shared<ResourceStorage>(device);
+    MappedBuffer next{};
+    auto status = device.transport.createMappedBuffer(description.width, next, true);
+    if (status == E_OUTOFMEMORY) return device.wait(noWait);
+    if (FAILED(status)) return status;
+    if (pendingUse) {
+        retired->identity = identity;
+        status = device.keep(retired);
+        if (FAILED(status)) {
+            retired->identity = 0;
+            device.transport.releaseMappedBuffer(next);
+            return status;
+        }
+    }
+    retired->identity = identity;
+    retired->mapped = mapped;
+    mapped = next;
+    identity = mapped.object;
+    gpuAddress = mapped.gpuAddress;
+    ++generation;
+    lastUse = 0;
+    pendingUse = false;
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE &out)
+{
+    out = {};
+    if (!mapped.allocation.cpu || mapActive || (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) return E_INVALIDARG;
+    const bool read = type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE;
+    const bool write = type != D3D10_DDI_MAP_READ;
+    if ((read && !(mapFlags & D3D10_DDI_CPU_ACCESS_READ)) ||
+        (write && !(mapFlags & D3D10_DDI_CPU_ACCESS_WRITE))) return E_INVALIDARG;
+    if (buffer() && (subresource || description.width > UINT_MAX)) return E_INVALIDARG;
+    const bool noWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
+    const bool dynamicBuffer = buffer() && usage == D3D10_DDI_USAGE_DYNAMIC;
+    HRESULT status = S_OK;
+    if (dynamicBuffer && type == D3D10_DDI_MAP_WRITE_DISCARD) status = discardDynamicBuffer(noWait);
+    else if (!dynamicBuffer || type != D3D10_DDI_MAP_WRITE_NOOVERWRITE) status = device.wait(noWait);
+    if (FAILED(status)) return status;
+    if (buffer()) {
+        out = {mapped.allocation.cpu, static_cast<UINT>(description.width), static_cast<UINT>(description.width)};
+    } else {
+        LinearSubresourceLayout layout{};
+        UINT64 total = 0;
+        if (!describeLinearTexture(description, linear, subresource, layout, total) ||
+            total != linear.bytes || layout.rowPitch > UINT_MAX || layout.imagePitch > UINT_MAX) return E_INVALIDARG;
+        const auto imagePitch = description.format == DXGI_FORMAT_NV11 && !layout.plane ?
+            layout.imagePitch * 2 : layout.imagePitch;
+        if (imagePitch > UINT_MAX) return E_INVALIDARG;
+        out = {static_cast<std::byte *>(mapped.allocation.cpu) + layout.offset,
+            static_cast<UINT>(layout.rowPitch), static_cast<UINT>(imagePitch)};
+    }
+    mapActive = true;
+    mappedSubresource = subresource;
+    return S_OK;
+}
+
+HRESULT ResourceStorage::unmap(UINT subresource)
+{
+    if (!mapActive || subresource != mappedSubresource) return E_INVALIDARG;
+    mapActive = false;
+    return S_OK;
+}
+
+HRESULT ResourceStorage::cpuBytes(UINT64 offset, UINT64 bytes, const void *&data) const
+{
+    data = nullptr;
+    if (!buffer() || !mapped.allocation.cpu || mapActive || !bytes ||
+        offset > description.width || bytes > description.width - offset) return E_INVALIDARG;
+    data = static_cast<const std::byte *>(mapped.allocation.cpu) + offset;
+    return S_OK;
+}
+
+Resource resource(Device &device, D3D10DDI_HRESOURCE handle)
+{
+    if (!handle.pDrvPrivate) return {};
+    const auto &value = *static_cast<const Resource *>(handle.pDrvPrivate);
+    return value && &value->device == &device ? value : Resource{};
+}
+
+HRESULT recordCopy(Device &device, const Resource &destination, UINT dstSubresource, UINT x, UINT y, UINT z,
+    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box)
+try {
+    if (!destination || !source || destination->buffer() != source->buffer() ||
+        destination->mapActive || source->mapActive) return E_INVALIDARG;
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    auto status = device.keep(destination);
+    if (SUCCEEDED(status)) status = device.keep(source);
+    if (FAILED(status)) return status;
+    if (destination->buffer()) {
+        const UINT64 start = box ? box->left : 0;
+        const UINT64 end = box ? box->right : source->description.width;
+        if (dstSubresource || srcSubresource || y || z || start > end || end > source->description.width ||
+            x > destination->description.width || end - start > destination->description.width - x) return E_INVALIDARG;
+        if (start != end) device.commands.CopyBufferRegion(destination->identity, x, source->identity, start, end - start);
+        return S_OK;
+    }
+    const auto &src = source->description;
+    const auto &dst = destination->description;
+    const UINT srcSubCount = src.mipLevels * (src.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : src.depthOrArraySize);
+    const UINT dstSubCount = dst.mipLevels * (dst.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : dst.depthOrArraySize);
+    if (!srcSubCount || !dstSubCount || srcSubresource >= srcSubCount || dstSubresource >= dstSubCount ||
+        src.dimension != dst.dimension || src.sampleCount != dst.sampleCount ||
+        planarVideoPlanes(src.format) != planarVideoPlanes(dst.format)) return E_INVALIDARG;
+    const auto dimension = [](UINT64 extent, UINT mip) { return std::max<UINT64>(1, extent >> std::min(mip, 63u)); };
+    const auto sm = srcSubresource % src.mipLevels, dm = dstSubresource % dst.mipLevels;
+    const UINT64 sw = dimension(src.width, sm), sh = dimension(src.height, sm);
+    const UINT64 sd = src.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dimension(src.depthOrArraySize, sm) : 1;
+    const UINT64 dw = dimension(dst.width, dm), dh = dimension(dst.height, dm);
+    const UINT64 dd = dst.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dimension(dst.depthOrArraySize, dm) : 1;
+    D3D12_BOX region{0, 0, 0, static_cast<UINT>(sw), static_cast<UINT>(sh), static_cast<UINT>(sd)};
+    if (box) {
+        if (box->left < 0 || box->top < 0 || box->front < 0 || box->right < 0 || box->bottom < 0 || box->back < 0)
+            return E_INVALIDARG;
+        region = {static_cast<UINT>(box->left), static_cast<UINT>(box->top), static_cast<UINT>(box->front),
+            static_cast<UINT>(box->right), static_cast<UINT>(box->bottom), static_cast<UINT>(box->back)};
+    }
+    if (region.left > region.right || region.top > region.bottom || region.front > region.back ||
+        region.right > sw || region.bottom > sh || region.back > sd ||
+        x > dw || region.right - region.left > dw - x ||
+        y > dh || region.bottom - region.top > dh - y ||
+        z > dd || region.back - region.front > dd - z) return E_INVALIDARG;
+    if (region.left == region.right || region.top == region.bottom || region.front == region.back) return S_OK;
+    const auto videoPlanes = planarVideoPlanes(src.format);
+    const auto subsample = planarVideoSubsample(src.format, 1);
+    const auto xMask = (1u << (subsample >> 4)) - 1;
+    const auto yMask = (1u << (subsample & 15)) - 1;
+    if (((region.left | region.right | x) & xMask) || ((region.top | region.bottom | y) & yMask) ||
+        subsample != planarVideoSubsample(dst.format, 1)) return E_INVALIDARG;
+    const bool rawSource = source->usage == D3D10_DDI_USAGE_STAGING && source->mapped.object;
+    const bool rawDestination = destination->usage == D3D10_DDI_USAGE_STAGING && destination->mapped.object;
+    const auto packedBytes = packedDepthStencilBytes(src.format);
+    if (packedBytes != packedDepthStencilBytes(dst.format)) return E_INVALIDARG;
+    const auto planes = packedBytes && !rawSource && !rawDestination ? 2u : videoPlanes;
+    const auto project = [videoPlanes](const Resource &res, UINT index, TextureCopyLocation &location) {
+        location = {res->identity, index, 0x40, res->description.format};
+        if (videoPlanes != 1 || res->usage != D3D10_DDI_USAGE_STAGING || !res->mapped.object) return true;
+        LinearSubresourceLayout layout{};
+        UINT64 total = 0;
+        if (!describeLinearTexture(res->description, res->linear, index, layout, total) ||
+            total != res->linear.bytes || total > res->mapped.allocation.logicalBytes ||
+            layout.width > UINT_MAX || layout.height > UINT_MAX || layout.depth > UINT_MAX ||
+            layout.rowPitch > UINT_MAX || layout.imagePitch > UINT_MAX) return false;
+        const auto &block = res->linear.planes[0];
+        const auto copyLayout = packedDepthStencilBytes(res->description.format) ? PackedDepthStencilCopyLayout : 2u;
+        location = {res->mapped.object, layout.offset, copyLayout, res->description.format,
+            UINT(layout.width), UINT(layout.height), UINT(layout.depth), UINT(layout.rowPitch), UINT(layout.imagePitch),
+            UINT((layout.width + block.blockWidth - 1) / block.blockWidth),
+            UINT((layout.height + block.blockHeight - 1) / block.blockHeight), UINT(layout.depth)};
+        return true;
+    };
+    for (UINT plane = 0; plane != planes; ++plane) {
+        TextureCopyLocation sourceLocation{}, destinationLocation{};
+        if (!project(source, srcSubresource + plane * srcSubCount, sourceLocation) ||
+            !project(destination, dstSubresource + plane * dstSubCount, destinationLocation)) return E_INVALIDARG;
+        auto &packet = device.commands.reserveCommand<CopyTextureCommand>(CommandOpcode::CopyTextureRegion);
+        packet.source = sourceLocation;
+        packet.destination = destinationLocation;
+        const auto shift = planarVideoSubsample(src.format, plane);
+        const auto sx = shift >> 4, sy = shift & 15;
+        packet.x = x >> sx; packet.y = y >> sy; packet.z = z;
+        packet.hasBox = box != nullptr;
+        if (box) packet.box = {region.left >> sx, region.top >> sy, region.front,
+            region.right >> sx, region.bottom >> sy, region.back};
+    }
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+
+namespace {
+
+Device &deviceFrom(D3D10DDI_HDEVICE handle)
+{
+    return *static_cast<Device *>(handle.pDrvPrivate);
+}
+
+SIZE_T APIENTRY resourceSize(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATERESOURCE *)
+{
+    return sizeof(Resource);
+}
+
+SIZE_T APIENTRY openedResourceSize(D3D10DDI_HDEVICE, const D3D10DDIARG_OPENRESOURCE *)
+{
+    return sizeof(Resource);
+}
+
+void APIENTRY createResource(D3D10DDI_HDEVICE handle, const D3D11DDIARG_CREATERESOURCE *args,
+    D3D10DDI_HRESOURCE h, D3D10DDI_HRTRESOURCE rt)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!h.pDrvPrivate) return device.error(E_INVALIDARG);
+    auto &result = *::new (h.pDrvPrivate) Resource{};
+    if (!args) return device.error(E_INVALIDARG);
+    try {
+        auto res = std::make_shared<ResourceStorage>(device);
+        const auto status = res->allocate(*args, rt);
+        if (FAILED(status)) {
+            traceDdi("D3D11.CreateResource", args->Format, args->Usage, status);
+            return device.error(status);
+        }
+        result = std::move(res);
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
+void APIENTRY openResource(D3D10DDI_HDEVICE handle, const D3D10DDIARG_OPENRESOURCE *args,
+    D3D10DDI_HRESOURCE h, D3D10DDI_HRTRESOURCE rt)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!h.pDrvPrivate) return device.error(E_INVALIDARG);
+    auto &result = *::new (h.pDrvPrivate) Resource{};
+    if (!args) return device.error(E_INVALIDARG);
+    try {
+        auto res = std::make_shared<ResourceStorage>(device);
+        const auto status = res->open(*args, rt);
+        if (FAILED(status)) return device.error(status);
+        result = std::move(res);
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
+void APIENTRY destroyResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (h.pDrvPrivate) {
+        auto &res = *static_cast<Resource *>(h.pDrvPrivate);
+        if (res) res->releaseAllocation();
+        res.~Resource();
+    }
+}
+
+void APIENTRY mapResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT subresource,
+    D3D10_DDI_MAP mode, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = resource(device, h);
+    if (!out) return device.error(E_INVALIDARG);
+    *out = {};
+    AsbUmdTiming timing("D3D11.ResourceMap", static_cast<UINT>(mode), res && res->description.width <= UINT_MAX ?
+        static_cast<UINT>(res->description.width) : 0);
+    const auto status = timing.finish(res ? res->map(subresource, mode, flags, *out) : E_INVALIDARG);
+    device.error(status == DXGI_ERROR_WAS_STILL_DRAWING ? DXGI_DDI_ERR_WASSTILLDRAWING : status);
+}
+
+void APIENTRY unmapResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT subresource)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = resource(device, h);
+    device.error(res ? res->unmap(subresource) : E_INVALIDARG);
+}
+
+BOOL APIENTRY stagingBusy(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!resource(device, h)) { device.error(E_INVALIDARG); return TRUE; }
+    const auto status = device.wait(true);
+    if (status == DXGI_ERROR_WAS_STILL_DRAWING) return TRUE;
+    device.error(status);
+    return FAILED(status);
+}
+
+BOOL APIENTRY flushDevice(D3D10DDI_HDEVICE handle, UINT, UINT flags)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (device.commands.chunks().empty() && (flags & D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS)) return FALSE;
+    const auto status = device.flush();
+    device.error(status);
+    return SUCCEEDED(status);
+}
+
+void APIENTRY copyRegion(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination, UINT dstSubresource,
+    UINT x, UINT y, UINT z, D3D10DDI_HRESOURCE source, UINT srcSubresource, const D3D10_DDI_BOX *box, UINT flags)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (flags & ~(D3D11_1DDI_COPY_NO_OVERWRITE | D3D11_1DDI_COPY_DISCARD | D3D11_1DDI_COPY_TILEABLE))
+        return device.error(DXGI_ERROR_UNSUPPORTED);
+    device.error(recordCopy(device, resource(device, destination), dstSubresource, x, y, z,
+        resource(device, source), srcSubresource, box));
+}
+
+void APIENTRY copyResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination, D3D10DDI_HRESOURCE source)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, destination);
+    const auto src = resource(device, source);
+    if (!dst || !src || dst->description.width != src->description.width ||
+        dst->description.height != src->description.height || dst->description.dimension != src->description.dimension ||
+        dst->description.mipLevels != src->description.mipLevels ||
+        dst->description.depthOrArraySize != src->description.depthOrArraySize ||
+        dst->description.sampleCount != src->description.sampleCount) return device.error(E_INVALIDARG);
+    const auto count = src->description.mipLevels * (src->description.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ?
+        1u : src->description.depthOrArraySize);
+    for (UINT sub = 0; sub != count; ++sub) {
+        const auto status = recordCopy(device, dst, sub, 0, 0, 0, src, sub, nullptr);
+        if (FAILED(status)) return device.error(status);
+    }
+}
+
+void APIENTRY resolveResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination, UINT dstSubresource,
+    D3D10DDI_HRESOURCE source, UINT srcSubresource, DXGI_FORMAT format)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, destination), src = resource(device, source);
+    if (!dst || !src || dst == src || dst->mapActive || src->mapActive) return device.error(E_INVALIDARG);
+    const auto &d = dst->description;
+    const auto &s = src->description;
+    if (d.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || s.dimension != d.dimension ||
+        d.sampleCount != 1 || s.sampleCount <= 1 || !d.mipLevels || s.mipLevels != 1 ||
+        dstSubresource >= UINT(d.mipLevels) * d.depthOrArraySize || srcSubresource >= s.depthOrArraySize ||
+        std::max<UINT64>(1, d.width >> std::min(dstSubresource % d.mipLevels, 63u)) != s.width ||
+        std::max<UINT>(1, d.height >> std::min(dstSubresource % d.mipLevels, 31u)) != s.height)
+        return device.error(E_INVALIDARG);
+    auto status = device.keep(dst);
+    if (SUCCEEDED(status)) status = device.keep(src);
+    if (FAILED(status)) return device.error(status);
+    try {
+        device.commands.ResolveSubresource(dst->identity, dstSubresource, src->identity, srcSubresource, format);
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
+void APIENTRY getResourceLayout(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT count,
+    D3DKMT_HANDLE *allocation, D3DWDDM2_0DDI_TEXTURE_LAYOUT *layout, UINT *swizzleTransition,
+    D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT *subresources)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!allocation || !layout || !swizzleTransition) return device.error(E_INVALIDARG);
+    *allocation = 0;
+    *layout = D3DWDDM2_0DDI_TL_UNDEFINED;
+    *swizzleTransition = 0;
+    const auto res = resource(device, h);
+    if (!res) return device.error(E_INVALIDARG);
+    const auto &d = res->description;
+    const UINT64 total = UINT64(d.mipLevels) * (d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : d.depthOrArraySize) *
+        std::max(1u, planarVideoPlanes(d.format));
+    if (count > total) return device.error(E_INVALIDARG);
+    *allocation = res->allocation;
+    if (subresources) std::fill_n(subresources, count, D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT{});
+}
+
+void APIENTRY updateResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination, UINT subresource,
+    const D3D10_DDI_BOX *box, const void *data, UINT rowPitch, UINT imagePitch, UINT flags)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, destination);
+    if (!dst || !data || dst->mapActive || !dst->description.mipLevels || dst->description.sampleCount != 1)
+        return device.error(E_INVALIDARG);
+    if (flags & ~(D3D11_1DDI_COPY_NO_OVERWRITE | D3D11_1DDI_COPY_DISCARD | D3D11_1DDI_COPY_TILEABLE))
+        return device.error(DXGI_ERROR_UNSUPPORTED);
+    const auto &d = dst->description;
+    const UINT count = d.mipLevels * (d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : d.depthOrArraySize);
+    if (subresource >= count || d.width > LONG_MAX) return device.error(E_INVALIDARG);
+    const auto mip = subresource % d.mipLevels;
+    const auto dim = [&](UINT64 extent) { return static_cast<UINT>(std::max<UINT64>(1, extent >> std::min(mip, 63u))); };
+    const UINT width = dim(d.width), height = dim(d.height);
+    const UINT depth = d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dim(d.depthOrArraySize) : 1;
+    D3D10_DDI_BOX region{0, 0, 0, LONG(width), LONG(height), LONG(depth)};
+    if (box) region = *box;
+    if (region.left < 0 || region.top < 0 || region.front < 0 || region.right < region.left ||
+        region.bottom < region.top || region.back < region.front || UINT(region.right) > width ||
+        UINT(region.bottom) > height || UINT(region.back) > depth) return device.error(E_INVALIDARG);
+    if (region.left == region.right || region.top == region.bottom || region.front == region.back) return;
+    D3D10DDI_MIPINFO extent{};
+    extent.TexelWidth = extent.PhysicalWidth = UINT(region.right - region.left);
+    extent.TexelHeight = extent.PhysicalHeight = UINT(region.bottom - region.top);
+    extent.TexelDepth = extent.PhysicalDepth = UINT(region.back - region.front);
+    D3D10_DDIARG_SUBRESOURCE_UP initial{const_cast<void *>(data), rowPitch, imagePitch};
+    D3D11DDIARG_CREATERESOURCE upload{};
+    upload.pMipInfoList = &extent;
+    upload.pInitialDataUP = &initial;
+    switch (d.dimension) {
+    case D3D12_RESOURCE_DIMENSION_BUFFER: upload.ResourceDimension = D3D10DDIRESOURCE_BUFFER; break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE1D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE1D; break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE3D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D; break;
+    default: return device.error(E_INVALIDARG);
+    }
+    upload.Usage = D3D10_DDI_USAGE_STAGING;
+    upload.MapFlags = D3D10_DDI_CPU_ACCESS_WRITE;
+    upload.Format = static_cast<DXGI_FORMAT>(d.format);
+    upload.SampleDesc = {1, 0};
+    upload.MipLevels = upload.ArraySize = 1;
+    try {
+        auto src = std::make_shared<ResourceStorage>(device);
+        auto status = src->allocate(upload, {});
+        if (SUCCEEDED(status)) status = recordCopy(device, dst, subresource, UINT(region.left), UINT(region.top),
+            UINT(region.front), src, 0, nullptr);
+        device.error(status);
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
+}
+
+void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
+{
+    table.pfnCalcPrivateResourceSize = resourceSize;
+    table.pfnCalcPrivateOpenedResourceSize = openedResourceSize;
+    table.pfnCreateResource = createResource;
+    table.pfnOpenResource = openResource;
+    table.pfnDestroyResource = destroyResource;
+    table.pfnResourceMap = mapResource;
+    table.pfnResourceUnmap = unmapResource;
+    table.pfnStagingResourceMap = mapResource;
+    table.pfnStagingResourceUnmap = unmapResource;
+    table.pfnDynamicIABufferMapNoOverwrite = mapResource;
+    table.pfnDynamicIABufferMapDiscard = mapResource;
+    table.pfnDynamicIABufferUnmap = unmapResource;
+    table.pfnDynamicConstantBufferMapDiscard = mapResource;
+    table.pfnDynamicConstantBufferUnmap = unmapResource;
+    table.pfnDynamicResourceMapDiscard = mapResource;
+    table.pfnDynamicResourceUnmap = unmapResource;
+    table.pfnResourceIsStagingBusy = stagingBusy;
+    table.pfnResourceCopyRegion = copyRegion;
+    table.pfnResourceCopy = copyResource;
+    table.pfnResourceResolveSubresource = resolveResource;
+    table.pfnGetResourceLayout = getResourceLayout;
+    table.pfnResourceUpdateSubresourceUP = updateResource;
+    table.pfnDefaultConstantBufferUpdateSubresourceUP = updateResource;
+    table.pfnFlush = flushDevice;
+}
+
+namespace {
+
+Resource dxgiResource(Device &device, DXGI_DDI_HRESOURCE h)
+{
+    return resource(device, MAKE_D3D10DDI_HRESOURCE(reinterpret_cast<void *>(h)));
+}
+
+HRESULT APIENTRY present1(DXGI1_6_1_DDI_ARG_PRESENT *args)
+{
+    if (!args || !args->hDevice || !args->SurfacesToPresent || !args->phSurfacesToPresent ||
+        (args->SurfacesToPresent > 1 && args->hDstResource) ||
+        (args->DirtyRects && !args->pDirtyRects)) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    Resource src;
+    for (UINT i = 0; i != args->SurfacesToPresent; ++i) {
+        const auto &surface = args->phSurfacesToPresent[i];
+        src = dxgiResource(device, surface.hSurface);
+        if (!src || !src->allocation || surface.SubResourceIndex) return DXGI_ERROR_UNSUPPORTED;
+    }
+    const auto dst = dxgiResource(device, args->hDstResource);
+    if ((args->hDstResource && (!dst || !dst->allocation || args->DstSubResourceIndex)) ||
+        !device.dxgi || !device.dxgi->pfnPresentCb || !device.context) return DXGI_ERROR_UNSUPPORTED;
+    if (dst && dst != src) {
+        if (src->description.width != dst->description.width ||
+            src->description.height != dst->description.height || src->description.format != dst->description.format)
+            return DXGI_ERROR_UNSUPPORTED;
+        for (UINT i = 0; i != args->DirtyRects; ++i) {
+            const auto &r = args->pDirtyRects[i];
+            if (r.left < 0 || r.top < 0 || r.right < r.left || r.bottom < r.top ||
+                UINT64(r.right) > src->description.width || UINT(r.bottom) > src->description.height)
+                return E_INVALIDARG;
+        }
+        if (!args->DirtyRects) {
+            const auto status = recordCopy(device, dst, 0, 0, 0, 0, src, 0, nullptr);
+            if (FAILED(status)) return status;
+        } else {
+            for (UINT i = 0; i != args->DirtyRects; ++i) {
+                const auto &r = args->pDirtyRects[i];
+                if (r.left == r.right || r.top == r.bottom) continue;
+                const D3D10_DDI_BOX box{r.left, r.top, 0, r.right, r.bottom, 1};
+                const auto status = recordCopy(device, dst, 0, UINT(r.left), UINT(r.top), 0, src, 0, &box);
+                if (FAILED(status)) return status;
+            }
+        }
+    }
+    const auto status = device.flush();
+    if (FAILED(status)) return status;
+    DXGIDDICB_PRESENT callback{};
+    callback.hSrcAllocation = src->allocation;
+    callback.hDstAllocation = dst ? dst->allocation : 0;
+    callback.pDXGIContext = args->pDXGIContext;
+    callback.hContext = device.context;
+    args->BackBufferMultiplicity = 1;
+    return device.dxgi->pfnPresentCb(device.runtime.handle, &callback);
+}
+
+HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT *args)
+{
+    if (!args) return E_INVALIDARG;
+    const DXGI_DDI_ARG_PRESENTSURFACE surface{args->hSurfaceToPresent, args->SrcSubResourceIndex};
+    DXGI1_6_1_DDI_ARG_PRESENT extended{};
+    extended.hDevice = args->hDevice;
+    extended.phSurfacesToPresent = &surface;
+    extended.SurfacesToPresent = 1;
+    extended.hDstResource = args->hDstResource;
+    extended.DstSubResourceIndex = args->DstSubResourceIndex;
+    extended.pDXGIContext = args->pDXGIContext;
+    extended.Flags = args->Flags;
+    extended.FlipInterval = args->FlipInterval;
+    extended.RotationHint = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    return present1(&extended);
+}
+
+HRESULT APIENTRY blt1(DXGI_DDI_ARG_BLT1 *args)
+try {
+    if (!args || !args->hDevice || args->SrcRight < args->SrcLeft || args->SrcBottom < args->SrcTop ||
+        args->DstRight < args->DstLeft || args->DstBottom < args->DstTop || args->SrcRight > LONG_MAX ||
+        args->SrcBottom > LONG_MAX) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto src = dxgiResource(device, args->hSrcResource);
+    const auto dst = dxgiResource(device, args->hDstResource);
+    if (!src || !dst) return E_INVALIDARG;
+    if (args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY || args->Flags.Resolve) return DXGI_ERROR_UNSUPPORTED;
+    const bool scaled = args->SrcRight - args->SrcLeft != args->DstRight - args->DstLeft ||
+        args->SrcBottom - args->SrcTop != args->DstBottom - args->DstTop;
+    if (scaled || (args->Flags.Convert && src->description.format != dst->description.format)) {
+        if (!device.transport.colorBlitSupported() || src->mapActive || dst->mapActive) return DXGI_ERROR_UNSUPPORTED;
+        const D3D12_BOX sourceBox{args->SrcLeft,args->SrcTop,0,args->SrcRight,args->SrcBottom,1};
+        const D3D12_BOX destinationBox{args->DstLeft,args->DstTop,0,args->DstRight,args->DstBottom,1};
+        if (!validColorBlitRegion(src->description,args->SrcSubresource,sourceBox) ||
+            !validColorBlitRegion(dst->description,args->DstSubresource,destinationBox)) return E_INVALIDARG;
+        auto status = device.keep(src);
+        if (SUCCEEDED(status)) status = device.keep(dst);
+        if (FAILED(status)) return status;
+        device.commands.BlitColor(dst->identity,args->DstSubresource,destinationBox,
+            src->identity,args->SrcSubresource,sourceBox);
+        return S_OK;
+    }
+    const D3D10_DDI_BOX box{LONG(args->SrcLeft), LONG(args->SrcTop), 0, LONG(args->SrcRight), LONG(args->SrcBottom), 1};
+    return recordCopy(device, dst, args->DstSubresource, args->DstLeft, args->DstTop, 0,
+        src, args->SrcSubresource, &box);
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; } catch (const std::length_error &) { return E_INVALIDARG; }
+
+HRESULT APIENTRY blt(DXGI_DDI_ARG_BLT *args)
+{
+    if (!args || !args->hDevice) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto src = dxgiResource(device, args->hSrcResource);
+    if (!src || !src->description.mipLevels || src->description.width > UINT_MAX) return E_INVALIDARG;
+    const auto mip = args->SrcSubresource % src->description.mipLevels;
+    DXGI_DDI_ARG_BLT1 extended{};
+    extended.hDevice = args->hDevice;
+    extended.hSrcResource = args->hSrcResource;
+    extended.SrcSubresource = args->SrcSubresource;
+    extended.SrcRight = std::max<UINT>(1, UINT(src->description.width) >> std::min(mip, 31u));
+    extended.SrcBottom = std::max<UINT>(1, src->description.height >> std::min(mip, 31u));
+    extended.hDstResource = args->hDstResource;
+    extended.DstSubresource = args->DstSubresource;
+    extended.DstLeft = args->DstLeft;
+    extended.DstTop = args->DstTop;
+    extended.DstRight = args->DstRight;
+    extended.DstBottom = args->DstBottom;
+    extended.Flags = args->Flags;
+    extended.Rotate = args->Rotate;
+    return blt1(&extended);
+}
+
+HRESULT APIENTRY rotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
+try {
+    if (!args || !args->hDevice || !args->Resources || !args->pResources) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    std::vector<Resource> resources;
+    resources.reserve(args->Resources);
+    for (UINT i = 0; i != args->Resources; ++i) {
+        auto res = dxgiResource(device, args->pResources[i]);
+        if (!res || res->mapActive || !res->allocation || !res->ownsAllocation ||
+            !(res->bindFlags & D3D10_DDI_BIND_PRESENT) || res->mapped.object ||
+            std::find(resources.begin(), resources.end(), res) != resources.end()) return E_INVALIDARG;
+        if (!resources.empty() && std::memcmp(&res->description, &resources.front()->description, sizeof(TextureDescription)))
+            return E_INVALIDARG;
+        resources.push_back(std::move(res));
+    }
+    const auto status = device.flush();
+    if (FAILED(status)) return status;
+    for (UINT i = 1; i != resources.size(); ++i) {
+        auto &previous = *resources[i - 1];
+        auto &next = *resources[i];
+        std::swap(previous.identity, next.identity);
+        std::swap(previous.gpuAddress, next.gpuAddress);
+        std::swap(previous.surface, next.surface);
+        std::swap(previous.allocation, next.allocation);
+    }
+    for (const auto &res : resources) ++res->generation;
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT APIENTRY resolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
+{
+    if (!args || !args->hDevice) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!dxgiResource(device, args->hResource)) return E_INVALIDARG;
+    return device.flush();
+}
+
+HRESULT APIENTRY setDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
+{
+    if (!args || !args->hDevice || args->SubResourceIndex) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = dxgiResource(device, args->hResource);
+    if (!res || !res->allocation || !device.kernel->pfnSetDisplayModeCb) return E_INVALIDARG;
+    const auto status = device.flush();
+    if (FAILED(status)) return status;
+    D3DDDICB_SETDISPLAYMODE callback{};
+    callback.hPrimaryAllocation = res->allocation;
+    return device.kernel->pfnSetDisplayModeCb(device.runtime.handle, &callback);
+}
+
+HRESULT APIENTRY setPriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
+{
+    if (!args || !args->hDevice) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = dxgiResource(device, args->hResource);
+    if (!res) return E_INVALIDARG;
+    if (res->allocation && device.kernel->pfnSetPriorityCb) {
+        D3DDDICB_SETPRIORITY callback{};
+        callback.NumAllocations = 1;
+        callback.HandleList = &res->allocation;
+        callback.pPriorities = &args->Priority;
+        const auto status = device.kernel->pfnSetPriorityCb(device.runtime.handle, &callback);
+        if (FAILED(status)) return status;
+    }
+    return device.transport.setObjectPriority(res->mapped.object ? res->mapped.object : res->identity, args->Priority);
+}
+
+HRESULT APIENTRY queryResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *args)
+{
+    if (!args || !args->hDevice || (args->Resources && (!args->pResources || !args->pStatus))) return E_INVALIDARG;
+    auto &device = *reinterpret_cast<Device *>(args->hDevice);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    for (SIZE_T i = 0; i != args->Resources; ++i) {
+        const auto res = dxgiResource(device, args->pResources[i]);
+        if (!res) return E_INVALIDARG;
+        UINT value = 0;
+        if (res->allocation && device.kernel->pfnQueryResidencyCb) {
+            D3DDDI_RESIDENCYSTATUS residency{};
+            D3DDDICB_QUERYRESIDENCY callback{};
+            callback.NumAllocations = 1;
+            callback.HandleList = &res->allocation;
+            callback.pResidencyStatus = &residency;
+            const auto status = device.kernel->pfnQueryResidencyCb(device.runtime.handle, &callback);
+            if (FAILED(status)) return status;
+            value = static_cast<UINT>(residency);
+        } else {
+            const auto status = device.transport.queryObjectResidency(res->mapped.object ? res->mapped.object : res->identity, value);
+            if (FAILED(status)) return status;
+        }
+        if (value < 1 || value > 3) return E_UNEXPECTED;
+        args->pStatus[i] = static_cast<DXGI_DDI_RESIDENCY>(value);
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY trimResidency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+    if (!args || !args->hDevice) return E_INVALIDARG;
+    return reinterpret_cast<Device *>(args->hDevice)->transport.trimOffered(args->NumBytesToTrim);
+}
+
+}
+
+void fillPresentationFunctions(DXGI1_6_1_DDI_BASE_FUNCTIONS &table)
+{
+    table.pfnPresent = present;
+    table.pfnPresent1 = present1;
+    table.pfnBlt = blt;
+    table.pfnBlt1 = blt1;
+    table.pfnRotateResourceIdentities = rotateResourceIdentities;
+    table.pfnResolveSharedResource = resolveSharedResource;
+    table.pfnSetDisplayMode = setDisplayMode;
+    table.pfnSetResourcePriority = setPriority;
+    table.pfnQueryResourceResidency = queryResidency;
+    table.pfnTrimResidencySet = trimResidency;
+}
+
+}
