@@ -1243,12 +1243,16 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
         const auto &shader = stages[stageIndex(stage)].shader;
         if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity};
     }
-    std::vector<std::uint8_t> passthroughGeometry;
+    std::vector<std::uint8_t> passthroughGeometry,projectedFragment;
     if (passthrough) {
         const auto vertex = inputs[stageIndex(ShaderStage::Vertex)].bytecode;
         if (!vertex || !ddi::shaderPassthroughGeometryVariant(*vertex,
-            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacency,passthroughGeometry)) return E_NOTIMPL;
+            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacency,passthroughGeometry,projectedFragment)) return E_NOTIMPL;
         inputs[stageIndex(ShaderStage::Geometry)] = {&passthroughGeometry,false};
+        if(!projectedFragment.empty()){
+            description.fragment=0;
+            inputs[stageIndex(ShaderStage::Fragment)]={&projectedFragment,false};
+        }
     }
     const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, graphicsRootWire_,
         graphicsRootMetadata_, inputs, result);

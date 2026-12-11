@@ -6153,11 +6153,11 @@ static bool refreshViewArrayIndexFlag(ModuleText &doc,Fields &entry,const Fields
     return true;
 }
 
-bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices,
-    const std::vector<std::uint32_t> *outputOrder)
+bool projectSystemLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices,
+    const std::vector<std::uint32_t> *outputOrder,bool primitiveId)
 {
     variant.clear();if(indices)*indices=0;
-    if(!linkage||linkage&~3u||semantic.empty())return false;
+    if(!linkage||linkage&~3u||semantic.empty()||(primitiveId&&(indices||outputOrder)))return false;
     ModuleText doc(original);
     Fields entries,entry,signature;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
@@ -6171,9 +6171,35 @@ bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,st
         for(auto &ref:rows){
             Fields row;std::uint32_t kind=0;
             if(!doc.get(ref,row)||row.size()!=11||!value8(row[3],kind))return false;
-            if(kind!=4&&kind!=5)continue;
-            if(indices)*indices|=1u<<(kind-4);
-            row[1]="!\""+std::string(semantic)+(kind==4?"_LAYER":"_VIEWPORT")+"\"";
+            if(primitiveId?kind!=10:(kind!=4&&kind!=5))continue;
+            if(primitiveId){
+                std::uint32_t component=0,count=0,columns=0,start=0;
+                if(!value8(row[2],component)||component!=5||!value32(row[6],count)||count!=1||
+                    !value8(row[7],columns)||columns!=1||!value32(row[8],start))return false;
+                if(start==UINT32_MAX){
+                    std::array<unsigned,32> occupied{},interpolation{};
+                    for(const auto &other:rows){
+                        Fields field;std::uint32_t first=0,n=0,width=0,column=0,mode=0;
+                        if(!doc.get(other,field)||field.size()!=11||!value32(field[8],first))return false;
+                        if(first==UINT32_MAX)continue;
+                        if(!value32(field[6],n)||!value8(field[7],width)||!value8(field[9],column)||!value8(field[5],mode)||
+                            first>=32||!n||n>32-first||!width||column>=4||width>4-column)return false;
+                        for(unsigned r=first;r<first+n;++r){
+                            if(occupied[r]&&interpolation[r]!=mode)interpolation[r]=UINT32_MAX;
+                            else interpolation[r]=mode;
+                            occupied[r]|=((1u<<width)-1u)<<column;
+                        }
+                    }
+                    unsigned r=0;while(r<32&&(occupied[r]==15||(occupied[r]&&interpolation[r]!=1)))++r;
+                    if(r==32)return false;
+                    unsigned column=0;while(occupied[r]&(1u<<column))++column;
+                    row[8]="i32 "+std::to_string(r);row[9]="i8 "+std::to_string(column);
+                }
+                row[1]="!\""+std::string(semantic)+"\"";row[5]="i8 1";
+            }else{
+                if(indices)*indices|=1u<<(kind-4);
+                row[1]="!\""+std::string(semantic)+(kind==4?"_LAYER":"_VIEWPORT")+"\"";
+            }
             row[3]="i8 0";ref=doc.add(row);projected=true;
         }
         if(i==1&&outputOrder){
@@ -6217,7 +6243,7 @@ bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,st
     }
     if(!changed)return true;
     doc.set(entry[2],signature);
-    if(!refreshViewArrayIndexFlag(doc,entry,signature))return false;
+    if(!primitiveId&&!refreshViewArrayIndexFlag(doc,entry,signature))return false;
     doc.set(entries[0],entry);
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;

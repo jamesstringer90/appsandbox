@@ -540,7 +540,7 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
-enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic };
+enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
     std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
@@ -593,6 +593,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     switch(mode){
     case ModuleVariant::IngressProgram:case ModuleVariant::GeneratedSource:return false;
     case ModuleVariant::LegacyRegisterLinkage:changed=projectLegacyRegisterLinkageModule(disassembly,stage,instrumented);break;
+    case ModuleVariant::PrimitiveIdLinkage:changed=projectSystemLinkageModule(disassembly,samples,semantic,instrumented,nullptr,nullptr,true)&&!instrumented.empty();break;
     case ModuleVariant::GeometryProjection:{
         if(!composition||composition->empty()||composition->size()>maxShaderBytes)return false;
         IDxcBlobEncoding *projectionRaw=nullptr;
@@ -787,7 +788,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(changed&&order&&!shaderSignatureOrder(disassembly,true,*order))return false;
         if(changed&&samples){
             std::string linked;
-            if(!projectViewLinkageModule(instrumented,samples,std::string(semantic)+"_ROUTING",linked))return false;
+            if(!projectSystemLinkageModule(instrumented,samples,std::string(semantic)+"_ROUTING",linked))return false;
             if(!linked.empty())instrumented=std::move(linked);
         }
         break;
@@ -800,7 +801,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             if(order&&linkage==1&&!shaderSignatureOrder(disassembly,false,*order)){
                 order->clear();if(requiresView)*requiresView=true;return false;
             }
-            if(!projectViewLinkageModule(changed?std::string_view(instrumented):disassembly,linkage,viewSemantic,linked,linkedIndices,
+            if(!projectSystemLinkageModule(changed?std::string_view(instrumented):disassembly,linkage,viewSemantic,linked,linkedIndices,
                 linkage==2?order:nullptr)){
                 if(requiresView)*requiresView=true;
                 return false;
@@ -839,7 +840,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool comparisonVariant=mode==ModuleVariant::MipMetadata&&comparisonMipVariant;
     const bool integerRegisterVariant=mode==ModuleVariant::IntegerAttachment&&
         instrumented.find("%asb.integer.output.")!=std::string::npos;
-    const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||
+    const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
         (mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
@@ -890,7 +891,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     IDxcBlob *containerRaw=nullptr;status=result->GetResult(&containerRaw);
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> container(containerRaw);
     if(FAILED(status)||!container||container->GetBufferSize()<32||container->GetBufferSize()>maxShaderBytes)return false;
-    if(capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage){
+    if(capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage){
         // The SDK's original validator checks SSA, DXIL resource operations
         // and shader metadata after component legalization. Never send a
         // rejected alternate to the Metal converter.
@@ -1256,7 +1257,7 @@ bool cacheableShaderVariant(ModuleVariant mode)
     case ModuleVariant::Atomic64:case ModuleVariant::DoubleLibrary:case ModuleVariant::WorkGraphRecords:case ModuleVariant::RasterSamples:
     case ModuleVariant::AttachmentOutputs:case ModuleVariant::IntegerAttachment:case ModuleVariant::ComputeLod:case ModuleVariant::GuardBand:
     case ModuleVariant::MipMetadata:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:
-    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:
+    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:case ModuleVariant::PrimitiveIdLinkage:
         return true;
     default:return false;
     }
@@ -3114,11 +3115,23 @@ bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,co
 }
 
 bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
-    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,bool adjacency,std::vector<std::uint8_t> &geometry)
+    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,bool adjacency,std::vector<std::uint8_t> &geometry,
+    std::vector<std::uint8_t> &projectedFragment)
 {
-    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE)return geometryStreamVariant(producer,adjacency?6:2,{},fragment,geometry);
-    if(topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)return geometryStreamVariant(producer,adjacency?7:3,{},fragment,geometry);
-    return false;
+    projectedFragment.clear();
+    const auto primitive=topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE?(adjacency?6u:2u):
+        topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE?(adjacency?7u:3u):0u;
+    if(!primitive||!geometryStreamVariant(producer,primitive,{},fragment,geometry))return false;
+    if(!fragment||!signatureSystemValue(*fragment,0x31475349u,7))return true;
+    std::string semantic="ASB_PRIMITIVE_ID";
+    while(signatureSemanticName(geometry,0x3147534fu,semantic)||signatureSemanticName(*fragment,0x31475349u,semantic))semantic+="X";
+    std::vector<std::uint8_t> projectedGeometry;UINT flags=0;
+    if(!shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,projectedGeometry,flags,
+        ModuleVariant::PrimitiveIdLinkage,2,nullptr,semantic)||
+       !shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
+        ModuleVariant::PrimitiveIdLinkage,1,nullptr,semantic))return false;
+    geometry=std::move(projectedGeometry);
+    return true;
 }
 
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
