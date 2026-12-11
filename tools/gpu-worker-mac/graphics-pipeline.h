@@ -58,6 +58,7 @@ struct NativeGraphicsPipeline {
 
     IRRuntimeGeometryPipelineConfig geometry{};
     std::uint32_t geometryInstances=1;
+    std::uint32_t geometryPatchWidth=0;
     std::uint32_t meshMaximumVertices=0,meshMaximumPrimitives=0,meshPrimitiveVertices=0,meshAmplificationBound=1;
     IRRuntimeTessellationPipelineConfig tessellation{};
     id<MTLBuffer> tessellatorTables=nil;

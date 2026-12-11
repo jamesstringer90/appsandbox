@@ -1365,7 +1365,8 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
         topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
         description.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     else return E_INVALIDARG;
-    const bool listRestart=description.topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH&&
+    const bool listRestart=(description.topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH||
+        (description.geometry&&!description.hull&&!description.domain))&&
         device.transport.listPrimitiveRestartSupported();
     if (listRestart || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
         topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ)

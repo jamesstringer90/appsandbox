@@ -263,6 +263,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     const bool tessellated = stages.hull && stages.domain;
     const bool geometry = stages.geometry != nullptr;
     const bool mesh = stages.mesh != nullptr;
+    const bool geometryPatches=geometry&&!tessellated&&d.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     const bool streamOutput = d.streamOutput.count != 0;
     const bool singleSampleOverride=singleSampleOutputlessOverride(d);
     const bool broadcast=(d.pipelineFlags&NativeSampleBroadcast)!=0;
@@ -278,7 +279,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
             d.streamOutput.signatureCount>128 || (d.streamOutput.rasterizedStream>3 && d.streamOutput.rasterizedStream!=UINT32_MAX))) ||
         (!mesh && stages.amplification) || d.elementCount > VertexInputElements || d.colorCount > 8 ||
         !d.sampleCount || !nativeSampleQuality(device.native(),d.sampleCount,d.sampleQuality) || d.topology > 4 ||
-        (!mesh && (!d.topology || (tessellated != (d.topology == 4)))) ||
+        (!mesh && (!d.topology || ((tessellated||geometryPatches) != (d.topology == 4)))) ||
         (d.fragmentOutputMask&~0x800000ffu) || !validDualSourceTargets(d) || !validStencilMask(d.depth.readMask)||
         !validStencilMask(d.depth.writeMask)||d.stripCut>2 || (d.depth.depthBounds&&!nativeFamily10Features(device.native())) || (d.raster.conservative&&!(d.pipelineFlags&(NativeConservativeRaster|NativeConservativeNoRaster))) ||
         ![device.native() supportsTextureSampleCount:outputSamples]||
@@ -358,9 +359,14 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(d.pipelineFlags&NativeConservativeCapture)NSLog(@"ASB capture GS compile=%u primitive=%u maximum=%u SO=%u",
         unsigned(!!gs),gs?gs->geometry.outputPrimitiveVertices:0u,gs?gs->geometry.maxPrimitives:0u,unsigned(gs&&gs->streamOutLibrary));
     if(geometry&&!gs)return nullptr;
+    if(geometryPatches){
+        const auto input=std::find(geometryPatchInputPrimitives.begin(),geometryPatchInputPrimitives.end(),gs->geometry.primitive);
+        if(!gs->geometry.primitive||input==geometryPatchInputPrimitives.end())return nullptr;
+        result->geometryPatchWidth=static_cast<std::uint32_t>(input-geometryPatchInputPrimitives.begin());
+    }
     if(gs)result->aliasedLineCoverage=lineOutput(gs->geometry.outputPrimitiveVertices);
     else if(!tessellated&&!mesh)result->aliasedLineCoverage=lineOutput(d.topology);
-    const bool geometryPassthrough=gs&&gs->geometry.passthrough&&!tessellated&&!streamOutput&&
+    const bool geometryPassthrough=gs&&gs->geometry.passthrough&&!tessellated&&!geometryPatches&&!streamOutput&&
         !(d.pipelineFlags&NativeVertexPassthroughGeometry);
     const bool emulatedGeometry=geometry&&!geometryPassthrough;
 

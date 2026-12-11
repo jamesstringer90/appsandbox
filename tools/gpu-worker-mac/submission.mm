@@ -1347,10 +1347,21 @@ void encodePrimitiveTopology(std::uint8_t &state,D3D_PRIMITIVE_TOPOLOGY topology
     state=static_cast<std::uint8_t>(nativePrimitiveType(topology));
 }
 
+D3D_PRIMITIVE_TOPOLOGY geometryInputTopology(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology) noexcept
+{
+    if(!pipeline.geometryPatchWidth||static_cast<std::uint32_t>(topology)!=
+        D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+pipeline.geometryPatchWidth-1)return topology;
+    constexpr D3D_PRIMITIVE_TOPOLOGY inputs[]={
+        D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,D3D_PRIMITIVE_TOPOLOGY_POINTLIST,D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ,D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ};
+    return inputs[pipeline.geometryPatchWidth];
+}
+
 std::uint32_t listPrimitiveWidth(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology) noexcept
 {
     if(!(pipeline.description.pipelineFlags&NativeListPrimitiveRestart))return 0;
-    switch(topology){
+    switch(geometryInputTopology(pipeline,topology)){
         case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:return 1;
         case D3D_PRIMITIVE_TOPOLOGY_LINELIST:return 2;
         case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:return 3;
@@ -5801,7 +5812,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 const bool disableGeometryCut=logicalCut&&
                     (drawPipeline->vertexPassthrough||drawPipeline->mode==GraphicsMode::Geometry)&&
-                    (!indexed||assemblePrimitives||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
+                    (!indexed||assemblePrimitives||drawPipeline->geometryPatchWidth||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
                      render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 const auto compilerCut=disableGeometryCut?0u:logicalCut;
                 if(compilerCut!=drawPipeline->description.stripCut){
@@ -5824,6 +5835,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool vertexUavStrip=!indexed&&!meshCommand&&!assemblePrimitives&&strip&&
                     !guardBand&&!fixedDepthBias&&drawPipeline->mode==GraphicsMode::Vertex&&drawPipeline->vertexUsesUav;
                 auto uncompactedPipeline=drawPipeline;
+                const auto inputTopology=geometryInputTopology(*drawPipeline,render.topology);
                 StreamOutputCompaction compactionPlan{};
                 bool compacted=false;
                 if(!indirectCommand&&!useIndirect&&!meshCommand&&
@@ -6093,7 +6105,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                         if(!meshGroupStatistics&&!deferredStatistics){
                             statisticsDraw={count,instances,dn.draw.StartVertexLocation,dn.draw.StartInstanceLocation,
-                                static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
+                                static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                             if(!(meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
                                 bytes>queue_.device.maxBufferLength)return {SubmissionStatus::UnsupportedCommand,0};
                         }
@@ -6234,7 +6246,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const bool patch = render.topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
                         render.topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
                     if ((mode == GraphicsMode::Vertex && !ordinary) ||
-                        (mode == GraphicsMode::Geometry && !ordinary && !adjacency) ||
+                        (mode == GraphicsMode::Geometry &&
+                            (drawPipeline->geometryPatchWidth ? inputTopology==render.topology : !ordinary&&!adjacency)) ||
                         (mode == GraphicsMode::Tessellation && !patch))
                         return {SubmissionStatus::UnsupportedCommand, 0};
                 }
@@ -6258,7 +6271,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             nativePrimitive=IRRuntimePrimitiveTypeLineWithAdj;
                         else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
                             nativePrimitive=IRRuntimePrimitiveTypeTriangleWithAdj;
-                    }else encodePrimitiveTopology(nativePrimitive,render.topology);
+                    }else encodePrimitiveTopology(nativePrimitive,inputTopology);
                 }
                 const auto primitive=static_cast<MTLPrimitiveType>(nativePrimitive);
                 IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
@@ -6461,7 +6474,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if(!predicate)break;
                     }
                     statisticsDraw={count,instances,static_cast<std::uint32_t>(di.draw.BaseVertexLocation),di.draw.StartInstanceLocation,
-                        static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
+                        static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                     StatisticsIndexRange range;
                     if(!resolveStatisticsIndices(render.index,di.draw.StartIndexLocation,count,range)||
                         !readStatisticsIndices(statisticsDraw,range)||!initializeDeferredStatistics()||
@@ -6554,7 +6567,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     statisticsDraw={drawCount,drawInstances,indexed?static_cast<std::uint32_t>(params.drawIndexed.baseVertexLocation):
                         params.draw.startVertexLocation,indexed?params.drawIndexed.startInstanceLocation:params.draw.startInstanceLocation,
-                        static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
+                        static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                     if(indexed){
                         auto view=render.index;
                         if(dynamicIndex)std::memcpy(&view,row+prepared.indexOffset,sizeof(view));

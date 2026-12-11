@@ -7655,6 +7655,31 @@ bool projectMeshOutputRowsModule(std::string_view original,std::string &variant,
     return true;
 }
 
+bool projectGeometryPatchInputModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);Fields models,model,entries,entry,props;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"gs\""||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],props)||props.size()%2)return false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=1)continue;
+        Fields geometry;std::uint32_t primitive=0;
+        constexpr std::uint32_t firstPatch=8;
+        if(!doc.get(props[i+1],geometry)||geometry.size()!=5||!value32(geometry[0],primitive)||primitive<firstPatch)
+            return false;
+        const auto width=primitive-firstPatch+1;
+        if(width>=geometryPatchInputPrimitives.size()||!geometryPatchInputPrimitives[width])return false;
+        geometry[0]="i32 "+std::to_string(geometryPatchInputPrimitives[width]);
+        doc.set(props[i+1],geometry);
+        if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+        for(const auto &line:doc.lines)variant+=line+"\n";
+        return true;
+    }
+    return false;
+}
+
 bool projectHullInputCountModule(std::string_view original,std::uint32_t count,std::string &variant)
 {
     variant.clear();if(!count||count>32)return false;

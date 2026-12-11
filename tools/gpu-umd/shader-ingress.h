@@ -113,6 +113,7 @@ std::uint32_t shaderHullInputCount(const std::vector<std::uint8_t> &hull);
 std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull);
 bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint32_t count,
     std::vector<std::uint8_t> &variant);
+bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant);
 bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
     std::uint32_t topology,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::vector<std::uint8_t> &variant);

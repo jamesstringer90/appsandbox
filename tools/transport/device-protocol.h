@@ -404,6 +404,7 @@ struct StreamOutputCaptureLayout {
     std::uint32_t payloadBytes[4]{},payloadOffsets[4]{},slotStreams[4]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
     std::uint32_t stride=0;
 };
+constexpr std::array<std::uint8_t,7> geometryPatchInputPrimitives{0,1,2,3,6,0,7};
 inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputCaptureLayout &layout)
 {
     layout={};

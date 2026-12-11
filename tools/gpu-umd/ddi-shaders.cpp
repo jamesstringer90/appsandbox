@@ -438,6 +438,18 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         if(FAILED(status))return status;
         *stageIds[i]=variants.ids[i];
     }
+    if(wire.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH&&wire.geometry&&!wire.hull&&!wire.domain){
+        const auto i=static_cast<unsigned>(ShaderStage::Geometry);
+        if(!stages[i].bytecode)return E_INVALIDARG;
+        const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];
+        std::vector<std::uint8_t> projected;
+        if(!shaderGeometryPatchInputVariant(source,projected))return E_NOTIMPL;
+        ObjectId id=0;
+        const auto status=transport.createShader(ShaderStage::Geometry,projected.data(),static_cast<UINT>(projected.size()),id);
+        if(FAILED(status))return status;
+        if(variants.ids[i])transport.release(variants.ids[i]);
+        variants.ids[i]=id;variants.code[i]=std::move(projected);wire.geometry=id;
+    }
     if(wire.geometry&&wire.hull&&wire.domain&&wire.streamOutput.count&&wire.streamOutput.rasterizedStream==UINT32_MAX){
         const auto i=static_cast<unsigned>(ShaderStage::Geometry);
         if(stages[i].bytecode){
