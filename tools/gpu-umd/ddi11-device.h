@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpupv-transport.h"
+#include <algorithm>
 #include <winternl.h>
 #pragma warning(push)
 #pragma warning(disable : 4201)
@@ -77,8 +78,13 @@ struct ResourceStorage : std::enable_shared_from_this<ResourceStorage> {
     D3DKMT_HANDLE allocation = 0;
     D3D10DDI_HRTRESOURCE runtime{};
     UINT usage = 0, mapFlags = 0, bindFlags = 0, miscFlags = 0, structureStride = 0;
-    bool ownsAllocation = false, mapActive = false;
-    UINT mappedSubresource = 0;
+    bool ownsAllocation = false;
+    std::vector<UINT> mappedSubresources;
+    bool mapActive(UINT subresource=UINT_MAX) const noexcept
+    {
+        return subresource==UINT_MAX ? !mappedSubresources.empty() :
+            std::find(mappedSubresources.begin(),mappedSubresources.end(),subresource)!=mappedSubresources.end();
+    }
     HRESULT allocate(const D3D11DDIARG_CREATERESOURCE &, D3D10DDI_HRTRESOURCE);
     HRESULT open(const D3D10DDIARG_OPENRESOURCE &, D3D10DDI_HRTRESOURCE);
     void releaseAllocation();

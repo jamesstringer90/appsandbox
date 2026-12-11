@@ -418,12 +418,14 @@ try {
 HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE &out)
 {
     out = {};
-    if (!mapped.allocation.cpu || mapActive || (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) return E_INVALIDARG;
+    if (!mapped.allocation.cpu || mapActive(subresource) || (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) return E_INVALIDARG;
     const bool read = type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE;
     const bool write = type != D3D10_DDI_MAP_READ;
     if ((read && !(mapFlags & D3D10_DDI_CPU_ACCESS_READ)) ||
         (write && !(mapFlags & D3D10_DDI_CPU_ACCESS_WRITE))) return E_INVALIDARG;
     if (buffer() && (subresource || description.width > UINT_MAX)) return E_INVALIDARG;
+    if (!buffer() && subresource>=UINT(description.mipLevels)*
+        (description.dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D?1u:description.depthOrArraySize)) return E_INVALIDARG;
     const bool noWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
     const bool dynamicBuffer = buffer() && usage == D3D10_DDI_USAGE_DYNAMIC;
     HRESULT status = S_OK;
@@ -443,22 +445,23 @@ HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D
         out = {static_cast<std::byte *>(mapped.allocation.cpu) + layout.offset,
             static_cast<UINT>(layout.rowPitch), static_cast<UINT>(imagePitch)};
     }
-    mapActive = true;
-    mappedSubresource = subresource;
+    try{mappedSubresources.push_back(subresource);}
+    catch(const std::bad_alloc &){out={};return E_OUTOFMEMORY;}
     return S_OK;
 }
 
 HRESULT ResourceStorage::unmap(UINT subresource)
 {
-    if (!mapActive || subresource != mappedSubresource) return E_INVALIDARG;
-    mapActive = false;
+    const auto found=std::find(mappedSubresources.begin(),mappedSubresources.end(),subresource);
+    if(found==mappedSubresources.end())return E_INVALIDARG;
+    mappedSubresources.erase(found);
     return S_OK;
 }
 
 HRESULT ResourceStorage::cpuBytes(UINT64 offset, UINT64 bytes, const void *&data) const
 {
     data = nullptr;
-    if (!buffer() || !mapped.allocation.cpu || mapActive || !bytes ||
+    if (!buffer() || !mapped.allocation.cpu || mapActive() || !bytes ||
         offset > description.width || bytes > description.width - offset) return E_INVALIDARG;
     data = static_cast<const std::byte *>(mapped.allocation.cpu) + offset;
     return S_OK;
@@ -475,7 +478,9 @@ HRESULT recordCopy(Device &device, const Resource &destination, UINT dstSubresou
     const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box)
 try {
     if (!destination || !source || destination->buffer() != source->buffer() ||
-        destination->mapActive || source->mapActive) return E_INVALIDARG;
+        destination->mapActive(dstSubresource) || source->mapActive(srcSubresource)) return E_INVALIDARG;
+    if(planarVideoPlanes(source->description.format)>1&&(source->mapActive()||destination->mapActive()))
+        return E_INVALIDARG;
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     auto status = device.keep(destination);
     if (SUCCEEDED(status)) status = device.keep(source);
@@ -702,7 +707,7 @@ void APIENTRY resolveResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destin
     auto &device = deviceFrom(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     const auto dst = resource(device, destination), src = resource(device, source);
-    if (!dst || !src || dst == src || dst->mapActive || src->mapActive) return device.error(E_INVALIDARG);
+    if (!dst || !src || dst == src || dst->mapActive() || src->mapActive()) return device.error(E_INVALIDARG);
     const auto &d = dst->description;
     const auto &s = src->description;
     if (d.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || s.dimension != d.dimension ||
@@ -745,7 +750,7 @@ void APIENTRY updateResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destina
     auto &device = deviceFrom(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     const auto dst = resource(device, destination);
-    if (!dst || !data || dst->mapActive || !dst->description.mipLevels || dst->description.sampleCount != 1)
+    if (!dst || !data || dst->mapActive(subresource) || !dst->description.mipLevels || dst->description.sampleCount != 1)
         return device.error(E_INVALIDARG);
     if (flags & ~(D3D11_1DDI_COPY_NO_OVERWRITE | D3D11_1DDI_COPY_DISCARD | D3D11_1DDI_COPY_TILEABLE))
         return device.error(DXGI_ERROR_UNSUPPORTED);
@@ -909,7 +914,7 @@ try {
     const bool scaled = args->SrcRight - args->SrcLeft != args->DstRight - args->DstLeft ||
         args->SrcBottom - args->SrcTop != args->DstBottom - args->DstTop;
     if (scaled || (args->Flags.Convert && src->description.format != dst->description.format)) {
-        if (!device.transport.colorBlitSupported() || src->mapActive || dst->mapActive) return DXGI_ERROR_UNSUPPORTED;
+        if (!device.transport.colorBlitSupported() || src->mapActive() || dst->mapActive()) return DXGI_ERROR_UNSUPPORTED;
         const D3D12_BOX sourceBox{args->SrcLeft,args->SrcTop,0,args->SrcRight,args->SrcBottom,1};
         const D3D12_BOX destinationBox{args->DstLeft,args->DstTop,0,args->DstRight,args->DstBottom,1};
         if (!validColorBlitRegion(src->description,args->SrcSubresource,sourceBox) ||
@@ -960,7 +965,7 @@ try {
     resources.reserve(args->Resources);
     for (UINT i = 0; i != args->Resources; ++i) {
         auto res = dxgiResource(device, args->pResources[i]);
-        if (!res || res->mapActive || !res->allocation || !res->ownsAllocation ||
+        if (!res || res->mapActive() || !res->allocation || !res->ownsAllocation ||
             !(res->bindFlags & D3D10_DDI_BIND_PRESENT) || res->mapped.object ||
             std::find(resources.begin(), resources.end(), res) != resources.end()) return E_INVALIDARG;
         if (!resources.empty() && std::memcmp(&res->description, &resources.front()->description, sizeof(TextureDescription)))

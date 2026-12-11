@@ -811,7 +811,7 @@ void APIENTRY generateMips(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW hand
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     if (!handle.pDrvPrivate) return device.error(E_INVALIDARG);
     const auto &view = *static_cast<const View *>(handle.pDrvPrivate);
-    if (!view || !view->resource || view->resource->mapActive) return device.error(E_INVALIDARG);
+    if (!view || !view->resource || view->resource->mapActive()) return device.error(E_INVALIDARG);
     const auto &res = view->resource;
     if (!(res->miscFlags & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP) ||
         (res->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) !=
@@ -905,7 +905,7 @@ void APIENTRY drawAuto(D3D10DDI_HDEVICE h)
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     const auto &binding = device.graphics->vertices[0];
     const auto &res = binding.resource;
-    if (!res || !res->buffer() || res->mapActive ||
+    if (!res || !res->buffer() || res->mapActive() ||
         !(res->bindFlags & D3D10_DDI_BIND_STREAM_OUTPUT)) return device.error(E_INVALIDARG);
     if (!res->streamCounter.object || !binding.stride || binding.offset >= res->description.width) return;
     try {
@@ -926,7 +926,7 @@ void APIENTRY executeIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, UIN
     auto &device = deviceFrom(h);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     const auto res = resource(device, buffer);
-    if (!res || !res->buffer() || res->mapActive || (offset & 3) || offset > res->description.width ||
+    if (!res || !res->buffer() || res->mapActive() || (offset & 3) || offset > res->description.width ||
         sizeof(Arguments) > res->description.width - offset) return device.error(E_INVALIDARG);
     try {
         auto status = device.graphics->prepare(Action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH);
