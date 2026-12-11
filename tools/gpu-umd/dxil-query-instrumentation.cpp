@@ -815,17 +815,19 @@ bool pruneVertexOutputModule(std::string_view original,std::string &variant)
     return pruneShaderOutputModule(original,false,0,variant,removed,nullptr,true);
 }
 
-bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t signedness,std::string &variant)
+bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t projection,std::string &variant)
 {
     variant.clear();
+    const auto signedness=projection&0xffffu,widths=projection>>16;
     ModuleText doc(original);Fields models,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",models)||models.size()!=1||
         !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
         !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
         !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
         signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
-    std::uint32_t changed=0;
+    std::uint32_t changed=0,projectedWidths=0;
     std::set<std::uint32_t> floatOutputs;
+    std::map<std::uint32_t,unsigned> signedOutputs;
     for(const auto &ref:outputs){
         Fields element,indices;
         std::uint32_t kind=0,component=0,slot=0;
@@ -833,44 +835,68 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t sign
         if(kind!=16)continue;
         if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
         const auto target=(signedness>>(2*slot))&3u;
-        if(!target)continue;
-        if(target>2||(component!=4&&component!=5&&component!=9))return false;
-        const auto type=target==1?5u:4u;
-        if(type==component)return false;
-        if(component==9){
-            std::uint32_t id=0;
-            if(!value32(element[0],id)||!floatOutputs.insert(id).second)return false;
+        const auto width=(widths>>(2*slot))&3u;
+        if(!target&&!width)continue;
+        if(target>2||width>2||(component!=4&&component!=5&&component!=9))return false;
+        const auto type=target?(target==1?5u:4u):component;
+        std::uint32_t id=0;
+        if(!value32(element[0],id))return false;
+        if(width){
+            if(type!=4||!signedOutputs.emplace(id,width==1?8u:16u).second)return false;
+            projectedWidths|=width<<(2*slot);
         }
+        if(!target)continue;
+        if(type==component)return false;
+        if(component==9&&!floatOutputs.insert(id).second)return false;
         element[2]="i8 "+std::to_string(type);doc.set(ref,element);
         changed|=target<<(2*slot);
     }
-    if(changed!=signedness)return false;
-    if(!floatOutputs.empty()){
+    if(changed!=signedness||projectedWidths!=widths)return false;
+    if(!floatOutputs.empty()||!signedOutputs.empty()){
         if(original.find("%asb.integer.output.")!=std::string_view::npos)return false;
         for(std::size_t i=0;i<doc.lines.size();++i){
             auto &line=doc.lines[i];
-            if(!begins(trim(line),"call void @dx.op.storeOutput.f32("))continue;
+            const auto code=trim(line);
+            const bool floating=begins(code,"call void @dx.op.storeOutput.f32(");
+            if(!floating&&!begins(code,"call void @dx.op.storeOutput.i32("))continue;
             const auto open=line.find('('),end=line.find(')',open);
             Fields args;std::uint32_t opcode=0,id=0;
             if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
                 args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
-            if(!floatOutputs.count(id))continue;
-            if(!begins(args[4],"float "))return false;
+            const bool bitcast=floatOutputs.count(id)!=0;
+            const auto clamp=signedOutputs.find(id);
+            if(!bitcast&&clamp==signedOutputs.end())continue;
+            if(floating!=bitcast||!begins(args[4],bitcast?"float ":"i32 "))return false;
             const auto name="%asb.integer.output."+std::to_string(i);
-            line="  "+name+" = bitcast "+args[4]+" to i32\n  call void @dx.op.storeOutput.i32("+
-                 args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", i32 "+name+")";
+            std::string prefix,value=args[4];
+            if(bitcast){
+                prefix="  "+name+" = bitcast "+value+" to i32\n";
+                value="i32 "+name;
+            }
+            if(clamp!=signedOutputs.end()){
+                const auto bound=1u<<(clamp->second-1);
+                prefix+="  "+name+".lower = call i32 @dx.op.binary.i32(i32 37, "+value+", i32 -"+std::to_string(bound)+")\n"+
+                    "  "+name+".upper = call i32 @dx.op.binary.i32(i32 38, i32 "+name+".lower, i32 "+std::to_string(bound-1)+")\n";
+                value="i32 "+name+".upper";
+            }
+            line=prefix+"  call void @dx.op.storeOutput.i32("+args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", "+value+")";
         }
     }
+    bool binaryDeclaration=signedOutputs.empty()||original.find("declare i32 @dx.op.binary.i32(")!=std::string_view::npos;
     bool declaration=floatOutputs.empty()||original.find("declare void @dx.op.storeOutput.i32(")!=std::string_view::npos;
     for(const auto &line:doc.lines){
         const auto code=trim(line);
+        if(!binaryDeclaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone\n";
+            binaryDeclaration=true;
+        }
         if(!declaration&&(begins(code,"attributes ")||begins(code,"!"))){
             variant+="declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind\n";
             declaration=true;
         }
         variant+=line;variant+='\n';
     }
-    return declaration;
+    return declaration&&binaryDeclaration;
 }
 
 bool projectFramebufferLogicModule(std::string_view original,std::uint32_t operation,

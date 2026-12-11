@@ -1918,10 +1918,14 @@ HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,con
 {
     variant.clear();
     if(description.colorCount>8)return E_INVALIDARG;
-    std::uint32_t types=0;
+    std::uint32_t types=0,narrowSigned=0;
     for(unsigned i=0;i<description.colorCount;++i){
         switch(description.colorFormats[i]){
         case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32B32A32_UINT:types|=1u<<(2*i);break;
+        case DXGI_FORMAT_R8_SINT:case DXGI_FORMAT_R8G8_SINT:case DXGI_FORMAT_R8G8B8A8_SINT:
+            narrowSigned|=1u<<(2*i);types|=2u<<(2*i);break;
+        case DXGI_FORMAT_R16_SINT:case DXGI_FORMAT_R16G16_SINT:case DXGI_FORMAT_R16G16B16A16_SINT:
+            narrowSigned|=2u<<(2*i);types|=2u<<(2*i);break;
         case DXGI_FORMAT_R32_SINT:case DXGI_FORMAT_R32G32_SINT:case DXGI_FORMAT_R32G32B32A32_SINT:types|=2u<<(2*i);break;
         default:break;
         }
@@ -1931,20 +1935,22 @@ HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,con
     if(!containerPart(dxil,0x3147534fu,part,length)||length<8)return S_FALSE;
     const auto count=readWord(part),first=readWord(part+4);
     if(first<8||first>length||count>(length-first)/32)return E_INVALIDARG;
-    std::uint32_t mismatch=0;
+    std::uint32_t mismatch=0,signedWidths=0;
     for(std::uint32_t i=0;i<count;++i){
         const auto *row=part+first+32*i;
         if(readWord(row+12)!=D3D_NAME_TARGET)continue;
         const auto slot=readWord(row+8),component=readWord(row+16),precision=readWord(row+28);
         if(slot>=8)return E_INVALIDARG;
         const auto type=(types>>(2*slot))&3u;
-        if(type&&((component==1||component==2)||(legacyRegisterOutput&&component==3))&&
-            type!=component&&!precision)mismatch|=type<<(2*slot);
+        if(type&&((component==1||component==2)||(legacyRegisterOutput&&component==3))&&!precision){
+            if(type!=component)mismatch|=type<<(2*slot);
+            signedWidths|=narrowSigned&(3u<<(2*slot));
+        }
     }
-    if(!mismatch)return S_FALSE;
+    if(!mismatch&&!signedWidths)return S_FALSE;
     UINT flags=0;
     return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,variant,flags,
-        ModuleVariant::IntegerAttachment,mismatch)?S_OK:E_NOTIMPL;
+        ModuleVariant::IntegerAttachment,mismatch|(signedWidths<<16))?S_OK:E_NOTIMPL;
 }
 
 HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &dxil,
