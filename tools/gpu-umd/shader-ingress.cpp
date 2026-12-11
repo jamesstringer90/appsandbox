@@ -756,8 +756,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         changed=variantFlags!=0;break;
     }
     case ModuleVariant::LineCoverage:{
-        const auto alpha=static_cast<AlphaLineCoverage>(samples&7u);
-        const bool logical=alpha==AlphaLineCoverage::LogicalColor||alpha==AlphaLineCoverage::LogicalOutputless;
+        const auto coverage=static_cast<LineCoverageMode>(samples&7u);
+        const bool logical=coverage==LineCoverageMode::LogicalColor||coverage==LineCoverageMode::LogicalOutputless;
         std::string samplePattern;
         if(logical){
             bool sampleFrequency=false;
@@ -765,9 +765,9 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
                 samplePattern,sampleFrequency))return false;
         }
         changed=projectLineCoverageModule(samplePattern.empty()?disassembly:std::string_view(samplePattern),semantic,
-            logical||alpha==AlphaLineCoverage::NativeOutputless||alpha==AlphaLineCoverage::NativeBroadcastColor,
-            alpha==AlphaLineCoverage::Native||alpha==AlphaLineCoverage::LogicalColor||alpha==AlphaLineCoverage::NativeBroadcastColor,
-            instrumented);break;
+            logical||coverage==LineCoverageMode::NativeOutputless||coverage==LineCoverageMode::NativeBroadcastColor,
+            coverage==LineCoverageMode::Native||coverage==LineCoverageMode::LogicalColor||coverage==LineCoverageMode::NativeBroadcastColor,
+            coverage==LineCoverageMode::Aliased,instrumented);break;
     }
     case ModuleVariant::ForcedTriangleCoverage:{
         bool sampleFrequency=false;
@@ -861,6 +861,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool meshOutputRows=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeMeshOutputRows);
     const bool atomicLibrary=mode==ModuleVariant::Atomic64&&samples!=0;
     const bool earlyTypedStores=mode==ModuleVariant::EarlyTypedUavStores;
+    const bool aliasedLine=mode==ModuleVariant::LineCoverage&&(samples&7u)==static_cast<UINT>(LineCoverageMode::Aliased);
     if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
         discardedUav||rovLoop||meshOutputRows||sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
         IDxcOptimizer *optimizerRaw=nullptr;status=factory(CLSID_DxcOptimizer,IID_PPV_ARGS(&optimizerRaw));
@@ -886,7 +887,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             meshOutputRows?optimizer->RunOptimizer(module.get(),meshOutputPasses,static_cast<UINT>(std::size(meshOutputPasses)),&optimizedRaw,nullptr):
             discardedUav?optimizer->RunOptimizer(module.get(),discardPasses+(rovLoop?0u:2u),static_cast<UINT>(std::size(discardPasses))-(rovLoop?0u:2u),&optimizedRaw,nullptr):
             rovLoop?optimizer->RunOptimizer(module.get(),rovPasses,static_cast<UINT>(std::size(rovPasses)),&optimizedRaw,nullptr):
-            (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||(mode==ModuleVariant::ForcedTriangleCoverage&&(samples&0x80000000u)))?
+            (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||aliasedLine||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||(mode==ModuleVariant::ForcedTriangleCoverage&&(samples&0x80000000u)))?
             optimizer->RunOptimizer(module.get(),metadataPasses,static_cast<UINT>(std::size(metadataPasses)),&optimizedRaw,nullptr):
             atomicLibrary?optimizer->RunOptimizer(module.get(),atomicLibraryPasses,static_cast<UINT>(std::size(atomicLibraryPasses)),&optimizedRaw,nullptr):
             (mode==ModuleVariant::Atomic64||mode==ModuleVariant::GeometryProjection)?optimizer->RunOptimizer(module.get(),atomicPasses,static_cast<UINT>(std::size(atomicPasses)),&optimizedRaw,nullptr):
@@ -2835,7 +2836,7 @@ int64_t asbCross(int2 a,int2 b)
             source+="float2 origin=asbViewports[viewport].zw+asbViewports[viewport].xy*0.5f;\n"
                 "float2 pa=origin+p.xy/p.w*extent*0.5f, pb=origin+q.xy/q.w*extent*0.5f;\n"
                 "float2 direction=normalize(delta), normal=float2(-direction.y,direction.x);\n"
-                "float axial=dot(abs(direction),float2(0.5f,0.5f));\n"
+                "float axial=dot(abs(direction),float2(0.5f,0.5f))+"+std::to_string(0.5f*(lineWidth-1.0f))+"f;\n"
                 "float radial=0.5f+dot(abs(normal),float2(0.5f,0.5f));\n"
                 "float lineLength=sqrt(length2)*0.5f;\n"
                 "offset=normal*radial*2.0f/extent;\n"
@@ -3170,7 +3171,7 @@ bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
 }
 
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
-    bool depthClip,float width,AlphaLineCoverage alpha,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
+    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
 {
     std::vector<RasterInputProjection> inputs;
     std::vector<RasterInputInterpolation> interpolation;
@@ -3179,12 +3180,12 @@ bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const s
     if(fragment&&!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,unused,flags,
         ModuleVariant::RasterInputPlan,1,nullptr,{},{},nullptr,nullptr,nullptr,&inputs,&interpolation))return false;
     std::string semantic;
-    if(alpha!=AlphaLineCoverage::None){
+    if(coverage!=LineCoverageMode::None){
         if(!fragment)return false;
         semantic="ASB_LINE_ENDPOINTS";
         while(signatureSemanticName(producer,0x3147534fu,semantic)||signatureSemanticName(*fragment,0x31475349u,semantic))semantic+='X';
         if(!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
-            ModuleVariant::LineCoverage,static_cast<UINT>(alpha)|(dynamicPattern?8u:0u),nullptr,semantic))return false;
+            ModuleVariant::LineCoverage,static_cast<UINT>(coverage)|(dynamicPattern?8u:0u),nullptr,semantic))return false;
     }else projectedFragment.clear();
     return geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,nullptr,&interpolation,true,depthClip,width,semantic);
 }

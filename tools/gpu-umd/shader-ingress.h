@@ -72,11 +72,11 @@ bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,s
 bool shaderComputeLodVariant(const void *dxil,UINT bytes,const std::vector<std::byte> &root,std::vector<std::uint8_t> &variant);
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
     const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0);
-enum class AlphaLineCoverage : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor };
+enum class LineCoverageMode : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor, Aliased };
 bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &,const std::vector<std::uint8_t> *,
     std::uint32_t,bool adjacency,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
-    bool depthClip,float width,AlphaLineCoverage alpha,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
+    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderEmptyFragment(std::vector<std::uint8_t> &fragment);
 bool shaderConservativeCaptureWire(const std::vector<std::uint8_t> &geometry,StreamOutputWire &wire,bool tokenOnly=false);
 bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &wire,

@@ -211,7 +211,7 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     const std::vector<std::uint8_t> *hull,const std::vector<std::uint8_t> *domain,
     const std::vector<std::uint8_t> *fragment,ObjectId &pipeline,ObjectId guardVertex=0,
     const std::vector<std::uint8_t> *geometryCode=nullptr,const std::vector<std::uint8_t> *vertexCode=nullptr,
-    std::uint32_t rootMetadata=0,const RasterReplayWire *replay=nullptr)
+    std::uint32_t rootMetadata=0,const RasterReplayWire *replay=nullptr,bool nativeLegacy=false)
 {
     const bool singleSampleOverride=singleSampleOutputlessOverride(wire);
     if(!(wire.pipelineFlags&NativeConservativeRaster)&&wire.blend.alphaToCoverage&&fragment&&shaderWritesCoverage(*fragment))wire.blend.alphaToCoverage=0;
@@ -276,26 +276,32 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
         (projectedAlphaLine||nativeOutputlessAlpha||broadcastAlphaLine||(!wire.raster.forcedSamples&&wire.sampleCount==1&&alphaColor))&&
         !wire.depthFormat&&!wire.depth.depthEnable&&!wire.depth.frontEnable&&!wire.depth.backEnable&&!wire.depth.depthBounds&&
         (!wire.blend.alphaToCoverage||nativeOutputlessAlpha||broadcastAlphaLine)&&!shaderWritesCoverage(*fragment);
-    if(lineSource&&(quadrilateral||alphaLine)&&!wire.geometry&&!wire.mesh&&!wire.streamOutput.count&&
+    const bool aliasedLine=nativeLegacy&&lineSource&&!quadrilateral&&!wire.raster.antialiasedLine&&fragment&&wire.fragment&&
+        !wire.raster.forcedSamples&&wire.sampleCount==1&&!wire.depthFormat&&!wire.blend.alphaToCoverage&&
+        !(wire.pipelineFlags&(NativeForcedRasterCoverage|NativeSampleBroadcast|NativeConservativeRaster))&&
+        !shaderWritesCoverage(*fragment)&&!shaderWritesClipDistance(*lineSource);
+    if(lineSource&&(quadrilateral||alphaLine||aliasedLine)&&!wire.geometry&&!wire.mesh&&!wire.streamOutput.count&&
         transport.lineExpansionSupported()&&!(wire.pipelineFlags&NativeViewMapping)){
         const auto *source=fragmentVariant.empty()?fragment:&fragmentVariant;
         std::vector<std::uint8_t> geometry,projected;
-        const auto width=alphaLine||wire.raster.multisample==2?1.0f:D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH;
-        const auto alpha=!alphaLine?AlphaLineCoverage::None:nativeOutputlessAlpha?AlphaLineCoverage::NativeOutputless:
-            broadcastAlphaLine?AlphaLineCoverage::NativeBroadcastColor:!projectedAlphaLine?AlphaLineCoverage::Native:
-            alphaColor?AlphaLineCoverage::LogicalColor:AlphaLineCoverage::LogicalOutputless;
-        if(shaderLineGeometryVariant(*lineSource,source,wire.raster.depthClip!=0,width,alpha,
+        const auto width=aliasedLine?1.0625f:alphaLine||wire.raster.multisample==2?1.0f:D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH;
+        auto coverage=LineCoverageMode::None;
+        if(aliasedLine)coverage=LineCoverageMode::Aliased;
+        else if(alphaLine)coverage=nativeOutputlessAlpha?LineCoverageMode::NativeOutputless:
+            broadcastAlphaLine?LineCoverageMode::NativeBroadcastColor:!projectedAlphaLine?LineCoverageMode::Native:
+            alphaColor?LineCoverageMode::LogicalColor:LineCoverageMode::LogicalOutputless;
+        if(shaderLineGeometryVariant(*lineSource,source,wire.raster.depthClip!=0,width,coverage,
             (wire.pipelineFlags&NativeRasterSamplePattern)!=0,geometry,projected)){
             ObjectId lineGeometry=0,lineFragment=0;
             auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),lineGeometry);
             if(SUCCEEDED(status)&&!projected.empty())status=transport.createShader(ShaderStage::Fragment,projected.data(),
-                static_cast<UINT>(projected.size()),lineFragment,alphaLine);
+                static_cast<UINT>(projected.size()),lineFragment,coverage!=LineCoverageMode::None);
             traceDdi("ShaderLineGeometryVariant",geometry.size(),lineGeometry,status);
             if(SUCCEEDED(status)){
                 if(lineFragment){
                     if(fragmentHelper)transport.release(fragmentHelper);
                     fragmentHelper=lineFragment;wire.fragment=lineFragment;fragmentVariant=std::move(projected);
-                    fragmentAfterCoverage=alphaLine;
+                    fragmentAfterCoverage=coverage!=LineCoverageMode::None;
                 }
                 helper=lineGeometry;wire.geometry=lineGeometry;wire.pipelineFlags|=NativeLineExpansion;
                 wire.raster.cullMode=D3D12_CULL_MODE_NONE;wire.raster.fillMode=D3D12_FILL_MODE_SOLID;wire.raster.frontCCW=0;
@@ -800,7 +806,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         traceDdi("ShaderGuardBandVariant",guardVariant.size(),guardVertex,status);
         if(FAILED(status))guardVertex=0;
     }
-    auto status=publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,rootMetadata);
+    auto status=publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,rootMetadata,nullptr,legacyRegisterOutput);
     if(guardVertex)transport.release(guardVertex);
     if(status==E_NOTIMPL&&vertex&&wire.vertex&&wire.geometry&&!wire.hull&&!wire.domain&&!wire.mesh&&!wire.streamOutput.count){
         const auto *geometry=code(ShaderStage::Geometry);

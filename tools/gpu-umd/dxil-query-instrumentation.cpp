@@ -1897,7 +1897,75 @@ void rawEmitLane(const RawCall &c,const RawOperation &op,unsigned lane,const std
 }
 } // namespace
 
-bool projectLineCoverageModule(std::string_view original,std::string_view lineSemantic,bool maskArea,bool modulateAlpha,std::string &variant)
+template<class Emit,class Load>
+static std::string aliasedLineMiss(Emit emit,Load load,std::uint32_t position,std::uint32_t endpoints)
+{
+    const auto op=[&](const char *instruction,const std::string &a,const std::string &b){
+        return emit(std::string(instruction)+" "+a+", "+b);
+    };
+    const auto select=[&](const char *type,const std::string &condition,const std::string &a,const std::string &b){
+        return emit("select i1 "+condition+", "+type+" "+a+", "+type+" "+b);
+    };
+    std::string valid="true";
+    const auto fixed=[&](const std::string &value){
+        const auto inRange=op("and i1",op("fcmp oge float",value,"-1.048576e+06"),op("fcmp ole float",value,"1.048576e+06"));
+        valid=op("and i1",valid,inRange);
+        const auto scaled=op("fmul float",select("float",inRange,value,"0.000000e+00"),"2.560000e+02");
+        const auto rounded=emit("call float @dx.op.unary.f32(i32 26, float "+scaled+")");
+        return emit("sext i32 "+emit("fptosi float "+rounded+" to i32")+" to i64");
+    };
+    const auto x=fixed(load(position,0)),y=fixed(load(position,1));
+    const auto ax=op("sub i64",fixed(load(endpoints,0)),x),ay=op("sub i64",fixed(load(endpoints,1)),y);
+    const auto bx=op("sub i64",fixed(load(endpoints,2)),x),by=op("sub i64",fixed(load(endpoints,3)),y);
+    const auto dx=op("sub i64",bx,ax),dy=op("sub i64",by,ay);
+    const auto abs=[&](const std::string &value){
+        return select("i64",op("icmp slt i64",value,"0"),op("sub i64","0",value),value);
+    };
+    const auto yMajor=op("icmp sgt i64",abs(dy),abs(dx));
+    const auto au=op("add i64",ax,ay),av=op("sub i64",ax,ay);
+    const auto bu=op("add i64",bx,by),bv=op("sub i64",bx,by);
+    const auto du=op("sub i64",bu,au),dv=op("sub i64",bv,av);
+    struct Fraction {std::string n,d;};
+    Fraction enter{"0","1"},exit{"1","1"};
+    const auto compare=[&](const char *predicate,const Fraction &a,const Fraction &b){
+        return op(predicate,op("mul i64",a.n,b.d),op("mul i64",b.n,a.d));
+    };
+    const auto restrictToAxis=[&](const std::string &origin,const std::string &delta,bool openLow){
+        const auto parallel=op("icmp eq i64",delta,"0");
+        const auto reversed=op("icmp slt i64",delta,"0");
+        const auto parallelInside=op("and i1",op(openLow?"icmp sgt i64":"icmp sge i64",origin,"-128"),
+            op(openLow?"icmp sle i64":"icmp slt i64",origin,"128"));
+        valid=op("and i1",valid,select("i1",parallel,parallelInside,"true"));
+        const auto denominator=abs(delta);
+        const Fraction first{select("i64",reversed,op("sub i64",origin,"128"),op("sub i64","-128",origin)),denominator};
+        const Fraction last{select("i64",reversed,op("add i64",origin,"128"),op("sub i64","128",origin)),denominator};
+        const auto takeFirst=select("i1",parallel,"false",compare("icmp sgt i64",first,enter));
+        const auto takeLast=select("i1",parallel,"false",compare("icmp slt i64",last,exit));
+        enter={select("i64",takeFirst,first.n,enter.n),select("i64",takeFirst,first.d,enter.d)};
+        exit={select("i64",takeLast,last.n,exit.n),select("i64",takeLast,last.d,exit.d)};
+    };
+    restrictToAxis(au,du,true);
+    restrictToAxis(av,dv,false);
+    const auto inDiamond=[&](const std::string &u,const std::string &v,const std::string &half){
+        const auto negativeHalf=op("sub i64","0",half);
+        const auto innerU=op("and i1",op("icmp sgt i64",u,negativeHalf),op("icmp sle i64",u,half));
+        const auto innerV=op("and i1",op("icmp sge i64",v,negativeHalf),op("icmp slt i64",v,half));
+        const auto rightCorner=op("and i1",op("icmp eq i64",u,half),op("icmp eq i64",v,half));
+        return op("or i1",op("and i1",innerU,innerV),op("and i1",rightCorner,yMajor));
+    };
+    const auto atEnter=[&](const std::string &origin,const std::string &delta){
+        return op("add i64",op("mul i64",origin,enter.d),op("mul i64",delta,enter.n));
+    };
+    const auto contact=inDiamond(atEnter(au,du),atEnter(av,dv),op("mul i64","128",enter.d));
+    const auto interval=compare("icmp slt i64",enter,exit);
+    const auto point=op("and i1",compare("icmp eq i64",enter,exit),contact);
+    const auto intersects=op("or i1",interval,point);
+    const auto stopsInside=inDiamond(bu,bv,"128");
+    const auto exits=op("and i1",op("and i1",valid,intersects),op("xor i1",stopsInside,"true"));
+    return op("xor i1",exits,"true");
+}
+
+bool projectLineCoverageModule(std::string_view original,std::string_view lineSemantic,bool maskArea,bool modulateAlpha,bool aliased,std::string &variant)
 {
     variant.clear();
     if(lineSemantic.empty())return false;
@@ -1906,6 +1974,10 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
     if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||
         model[0]!="!\"ps\""||!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
         entry.size()!=5)return false;
+    if(aliased&&entry[3]!="null"){
+        Fields resources;
+        if(!doc.get(entry[3],resources)||resources.size()!=4||resources[1]!="null")return false;
+    }
     if(entry[2]=="null")signatures={"null","null","null"};
     else if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     if((signatures[0]!="null"&&!doc.get(signatures[0],inputs))||
@@ -1915,7 +1987,7 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
         Fields row;std::uint32_t id=0,kind=0,interpolation=0,start=0,rows=0;
         if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||!value8(row[3],kind)||
             !value8(row[5],interpolation)||!value32(row[8],start)||!value32(row[6],rows))return false;
-        if(kind==12||kind==15||interpolation==6||interpolation==7)return false;
+        if(kind==12||kind==15||(aliased&&kind==13)||interpolation==6||interpolation==7)return false;
         inputId=std::max(inputId,id+1);
         if(start!=UINT32_MAX){if(start>=32||rows>32-start)return false;inputReg=std::max(inputReg,start+rows);}
         if(kind==3){
@@ -1977,49 +2049,53 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
         return emit("call float @dx.op.loadInput.f32(i32 4, i32 "+std::to_string(id)+", i32 0, i8 "+
             std::to_string(column)+", i32 undef)");
     };
-    const std::string zero="0.000000e+00",one="1.000000e+00",half="5.000000e-01";
-    const auto clamp=[&](const std::string &v){return nativeBinary(36,one,nativeBinary(35,zero,v));};
-    const auto divide=[&](const std::string &a,const std::string &b,const std::string &fallback){
-        const auto valid=emit("fcmp one float "+b+", "+zero);
-        const auto denominator=emit("select i1 "+valid+", float "+b+", float "+one);
-        return emit("select i1 "+valid+", float "+binary("fdiv",a,denominator)+", float "+fallback);
-    };
-    const auto x=binary("fsub",load(position,0),half),y=binary("fsub",load(position,1),half);
-    const auto ax=binary("fsub",load(endpoints,0),x),ay=binary("fsub",load(endpoints,1),y);
-    const auto bx=binary("fsub",load(endpoints,2),x),by=binary("fsub",load(endpoints,3),y);
-    const auto dx=binary("fsub",bx,ax),dy=binary("fsub",by,ay);
-    const auto length2=binary("fadd",binary("fmul",dx,dx),binary("fmul",dy,dy));
-    const auto positive=emit("fcmp ogt float "+length2+", "+zero);
-    const auto safeLength=emit("select i1 "+positive+", float "+length2+", float "+one);
-    const auto scale=binary("fmul",half,nativeUnary(25,safeLength));
-    const auto nx=binary("fsub",zero,binary("fmul",dy,scale)),ny=binary("fmul",dx,scale);
-    struct Point {std::string x,y;};
-    const std::array<Point,4> quad{{
-        {binary("fadd",ax,nx),binary("fadd",ay,ny)},
-        {binary("fadd",bx,nx),binary("fadd",by,ny)},
-        {binary("fsub",bx,nx),binary("fsub",by,ny)},
-        {binary("fsub",ax,nx),binary("fsub",ay,ny)}
-    }};
-    std::string integral=zero;
-    for(unsigned edge=0;edge<quad.size();++edge){
-        const auto &a=quad[edge],&b=quad[(edge+1)%quad.size()];
-        const auto edgeX=binary("fsub",b.x,a.x),edgeY=binary("fsub",b.y,a.y);
-        const auto ya=clamp(a.y),yb=clamp(b.y),clippedY=binary("fsub",yb,ya);
-        const auto ta=divide(binary("fsub",ya,a.y),edgeY,zero);
-        const auto tb=divide(binary("fsub",yb,a.y),edgeY,zero);
-        const auto xa=binary("fadd",a.x,binary("fmul",edgeX,ta));
-        const auto xb=binary("fadd",a.x,binary("fmul",edgeX,tb));
-        const auto lo=nativeBinary(36,xa,xb),hi=nativeBinary(35,xa,xb);
-        const auto ca=clamp(lo),cb=clamp(hi);
-        const auto trapezoid=binary("fmul",half,binary("fmul",binary("fadd",ca,cb),binary("fsub",cb,ca)));
-        const auto upper=nativeBinary(35,zero,binary("fsub",hi,nativeBinary(35,lo,one)));
-        const auto average=divide(binary("fadd",trapezoid,upper),binary("fsub",hi,lo),ca);
-        const auto active=emit("fcmp one float "+clippedY+", "+zero);
-        const auto contribution=emit("select i1 "+active+", float "+binary("fmul",clippedY,average)+", float "+zero);
-        integral=binary("fadd",integral,contribution);
+    std::string coverage,absent;
+    if(aliased)absent=aliasedLineMiss(emit,load,position,endpoints);
+    else {
+        const std::string zero="0.000000e+00",one="1.000000e+00",half="5.000000e-01";
+        const auto clamp=[&](const std::string &v){return nativeBinary(36,one,nativeBinary(35,zero,v));};
+        const auto divide=[&](const std::string &a,const std::string &b,const std::string &fallback){
+            const auto valid=emit("fcmp one float "+b+", "+zero);
+            const auto denominator=emit("select i1 "+valid+", float "+b+", float "+one);
+            return emit("select i1 "+valid+", float "+binary("fdiv",a,denominator)+", float "+fallback);
+        };
+        const auto x=binary("fsub",load(position,0),half),y=binary("fsub",load(position,1),half);
+        const auto ax=binary("fsub",load(endpoints,0),x),ay=binary("fsub",load(endpoints,1),y);
+        const auto bx=binary("fsub",load(endpoints,2),x),by=binary("fsub",load(endpoints,3),y);
+        const auto dx=binary("fsub",bx,ax),dy=binary("fsub",by,ay);
+        const auto length2=binary("fadd",binary("fmul",dx,dx),binary("fmul",dy,dy));
+        const auto positive=emit("fcmp ogt float "+length2+", "+zero);
+        const auto safeLength=emit("select i1 "+positive+", float "+length2+", float "+one);
+        const auto scale=binary("fmul",half,nativeUnary(25,safeLength));
+        const auto nx=binary("fsub",zero,binary("fmul",dy,scale)),ny=binary("fmul",dx,scale);
+        struct Point {std::string x,y;};
+        const std::array<Point,4> quad{{
+            {binary("fadd",ax,nx),binary("fadd",ay,ny)},
+            {binary("fadd",bx,nx),binary("fadd",by,ny)},
+            {binary("fsub",bx,nx),binary("fsub",by,ny)},
+            {binary("fsub",ax,nx),binary("fsub",ay,ny)}
+        }};
+        std::string integral=zero;
+        for(unsigned edge=0;edge<quad.size();++edge){
+            const auto &a=quad[edge],&b=quad[(edge+1)%quad.size()];
+            const auto edgeX=binary("fsub",b.x,a.x),edgeY=binary("fsub",b.y,a.y);
+            const auto ya=clamp(a.y),yb=clamp(b.y),clippedY=binary("fsub",yb,ya);
+            const auto ta=divide(binary("fsub",ya,a.y),edgeY,zero);
+            const auto tb=divide(binary("fsub",yb,a.y),edgeY,zero);
+            const auto xa=binary("fadd",a.x,binary("fmul",edgeX,ta));
+            const auto xb=binary("fadd",a.x,binary("fmul",edgeX,tb));
+            const auto lo=nativeBinary(36,xa,xb),hi=nativeBinary(35,xa,xb);
+            const auto ca=clamp(lo),cb=clamp(hi);
+            const auto trapezoid=binary("fmul",half,binary("fmul",binary("fadd",ca,cb),binary("fsub",cb,ca)));
+            const auto upper=nativeBinary(35,zero,binary("fsub",hi,nativeBinary(35,lo,one)));
+            const auto average=divide(binary("fadd",trapezoid,upper),binary("fsub",hi,lo),ca);
+            const auto active=emit("fcmp one float "+clippedY+", "+zero);
+            const auto contribution=emit("select i1 "+active+", float "+binary("fmul",clippedY,average)+", float "+zero);
+            integral=binary("fadd",integral,contribution);
+        }
+        coverage=emit("select i1 "+positive+", float "+clamp(nativeUnary(6,integral))+", float "+zero);
+        absent=emit("fcmp ole float "+coverage+", "+zero);
     }
-    const auto coverage=emit("select i1 "+positive+", float "+clamp(nativeUnary(6,integral))+", float "+zero);
-    const auto absent=emit("fcmp ole float "+coverage+", "+zero);
     prolog+="  call void @dx.op.discard(i32 82, i1 "+absent+")\n";
     const auto entryStart=entry[0].find('@');if(entryStart==std::string::npos)return false;
     const auto entryName=entry[0].substr(entryStart);
@@ -2061,7 +2137,7 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
                 if(original.find(name)==std::string_view::npos)variant+="declare "+std::string(declaration)+"\n";
             };
             declare("@dx.op.loadInput.f32(","float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) nounwind readnone");
-            declare("@dx.op.binary.f32(","float @dx.op.binary.f32(i32, float, float) nounwind readnone");
+            if(!aliased)declare("@dx.op.binary.f32(","float @dx.op.binary.f32(i32, float, float) nounwind readnone");
             declare("@dx.op.unary.f32(","float @dx.op.unary.f32(i32, float) nounwind readnone");
             declare("@dx.op.discard(","void @dx.op.discard(i32, i1) nounwind");
             declared=true;
