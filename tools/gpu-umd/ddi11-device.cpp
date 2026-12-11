@@ -671,6 +671,33 @@ BOOL APIENTRY flushDevice(D3D10DDI_HDEVICE handle, UINT, UINT flags)
     return SUCCEEDED(status);
 }
 
+void synchronizeResource(Device &device, D3D10DDI_HRESOURCE h, HANDLE token,
+    PFND3DDDI_SYNCTOKENCB callback)
+{
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!token || !device.context || (h.pDrvPrivate && !resource(device, h)))
+        return device.error(E_INVALIDARG);
+    if (!callback) return device.error(DXGI_ERROR_UNSUPPORTED);
+    auto status = device.flush();
+    if (SUCCEEDED(status)) {
+        const D3DDDICB_SYNCTOKEN args{token, 1, &device.context};
+        status = callback(device.runtime.handle, &args);
+    }
+    device.error(status);
+}
+
+void APIENTRY acquireResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, HANDLE token)
+{
+    auto &device = deviceFrom(handle);
+    synchronizeResource(device, h, token, device.kernel->pfnAcquireResourceCb);
+}
+
+void APIENTRY releaseResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, HANDLE token)
+{
+    auto &device = deviceFrom(handle);
+    synchronizeResource(device, h, token, device.kernel->pfnReleaseResourceCb);
+}
+
 void APIENTRY copyRegion(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination, UINT dstSubresource,
     UINT x, UINT y, UINT z, D3D10DDI_HRESOURCE source, UINT srcSubresource, const D3D10_DDI_BOX *box, UINT flags)
 {
@@ -824,6 +851,8 @@ void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnResourceUpdateSubresourceUP = updateResource;
     table.pfnDefaultConstantBufferUpdateSubresourceUP = updateResource;
     table.pfnFlush = flushDevice;
+    table.pfnAcquireResource = acquireResource;
+    table.pfnReleaseResource = releaseResource;
 }
 
 namespace {
