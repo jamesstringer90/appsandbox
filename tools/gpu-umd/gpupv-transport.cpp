@@ -903,7 +903,9 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     ObjectId compactGeometry,const ShaderOutputWire *marker,ObjectId compactVertex,ObjectId fixedDepthBiasFragment,const RasterReplayWire *replay,UINT streamCaptureVertices,ObjectId statisticsGeometry,ObjectId statisticsDomain)
 {
     pipeline = 0;
-    if(streamCaptureVertices?(!compactGeometry||marker||compactVertex||!streamOutputCaptureSupported()):
+    const bool rasterized=description.streamOutput.rasterizedStream!=UINT32_MAX;
+    if(streamCaptureVertices?(!compactGeometry||marker||bool(compactVertex)!=rasterized||
+        !streamOutputCaptureSupported(rasterized)):
         (compactGeometry&&!marker))return E_INVALIDARG;
     if(compactVertex&&!compactGeometry)return E_INVALIDARG;
     if(statisticsGeometry&&(!tessellationStatisticsCaptureSupported()||!description.hull||!description.domain||description.geometry||description.streamOutput.count))return E_INVALIDARG;

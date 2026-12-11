@@ -13,6 +13,11 @@ struct GraphicsShaderSources {
     std::shared_ptr<const ShaderSource> vertex, fragment, geometry, hull, domain, mesh, amplification,fixedDepthBiasFragment,statisticsGeometry{},statisticsDomain{};
     std::uint64_t statisticsGeometryId=0,statisticsDomainId=0;
 };
+struct StreamOutputCaptureSources {
+    std::shared_ptr<const ShaderSource> geometry,vertex;
+    std::uint64_t geometryId=0,vertexId=0;
+    std::uint32_t maxVertices=0;
+};
 enum class GraphicsCompanion : std::uint8_t { Strip, Statistics, StreamStatistics, CutDisabled, Cut16, Cut32, FixedDepthBias, LogicalVisibility, StreamStatisticsVisibility };
 struct NativeGraphicsPipeline {
     std::shared_ptr<NativeRootSignature> root,applicationRoot;
@@ -89,6 +94,7 @@ std::shared_ptr<NativeGraphicsPipeline> createConservativeReplayPipeline(const M
     const NativeGraphicsPipeline &capture,const RasterReplayWire &replay,
     std::shared_ptr<const ShaderSource> vertex,std::shared_ptr<const ShaderSource> fragment,std::uint32_t &error);
 std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice &device,
-    const GraphicsPipelineDescription &description, const GraphicsShaderSources &sources, std::shared_ptr<NativeRootSignature> root, std::uint32_t &error,bool captureStreamOutput=false);
+    const GraphicsPipelineDescription &description, const GraphicsShaderSources &sources,std::shared_ptr<NativeRootSignature> root,
+    std::uint32_t &error,bool captureStreamOutput=false,const StreamOutputCaptureSources &captureSources={});
 
 } // namespace asb

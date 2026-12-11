@@ -114,7 +114,10 @@ kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
         const uint rawBytes=min(*(device const uint*)a.source.counters[slot],a.source.lengths[slot]);
         valid=valid&&id<rawBytes/primitiveBytes;
     }
-    if(valid){
+    if(valid&&a.directCapture&&a.primitiveVertices>1){
+        const auto marker=*(device const uint*)(a.source.buffers[slot]+ulong(id)*a.sourceStride[slot]+a.markerOffset);
+        valid=(marker&7u)==a.markerValue&&(marker>>3)>=a.primitiveVertices&&id+1>=a.primitiveVertices;
+    }else if(valid){
         for(uint v=0;v<a.primitiveVertices;++v){
             const ulong offset=(ulong(id)*a.primitiveVertices+v)*a.sourceStride[slot]+a.markerOffset;
             if(*(device const uint*)(a.source.buffers[slot]+offset)!=(a.markerValue?a.markerValue:1u)){valid=false;break;}
@@ -157,9 +160,19 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
     const uint rank=ranks[id];
     if(rank==0xffffffffu||prefix+rank>=capacity)return;
     const uint target=prefix+rank;
+    const bool strip=a.directCapture&&a.primitiveVertices>1;
+    uint firstVertex=id*a.primitiveVertices;
+    bool swapWinding=false;
+    if(strip){
+        firstVertex=id+1-a.primitiveVertices;
+        const uint slot=a.markerSlot;
+        const uint marker=*(device const uint*)(a.source.buffers[slot]+ulong(id)*a.sourceStride[slot]+a.markerOffset);
+        swapWinding=a.primitiveVertices==3&&(((marker>>3)-3)&1u);
+    }
     for(uint s=0;s<4;++s)if((a.declaredMask&a.boundMask)&(1u<<s)){
         for(uint v=0;v<a.primitiveVertices;++v){
-            const ulong from=(ulong(id)*a.primitiveVertices+v)*a.sourceStride[s]+a.sourceOffsets[s];
+            const uint sourceVertex=swapWinding&&v?3-v:v;
+            const ulong from=(ulong(firstVertex)+sourceVertex)*a.sourceStride[s]+a.sourceOffsets[s];
             const ulong to=ulong(snapshot[s])+(ulong(target)*a.primitiveVertices+v)*a.destinationStride[s];
             device const uint* source=(device const uint*)(a.source.buffers[s]+from);
             device uint* dest=(device uint*)(a.destination.buffers[s]+to);
@@ -547,12 +560,12 @@ id<MTLComputePipelineState> newStreamOutputCapacityPipeline(id<MTLDevice> device
     return newQueryUtility(device,@"constrain_stream_output_capacity");
 }
 bool initializeStreamOutputCapture(id<MTLCommandBuffer> submission,id<MTLBuffer> scratch,std::uint32_t records,
-    std::uint32_t stride,id<MTLFence> fence,bool wait)
+    std::uint32_t stride,std::uint32_t instances,id<MTLFence> fence,bool wait)
 {
     const auto bytes=std::uint64_t(records)*stride;
     if(!scratch||!records||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
-        QueryCaptureDataOffset+bytes>scratch.length)return false;
-    const std::uint32_t header[4]={0,records,stride,0};
+        QueryCaptureDataOffset+bytes>scratch.length||(instances&&records%instances))return false;
+    const std::uint32_t header[4]={instances?records/instances:0,records,stride,instances};
     auto buffer=[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
     if(!buffer)return false;
     auto encoder=[submission blitCommandEncoder];

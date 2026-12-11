@@ -156,7 +156,10 @@ public:
     bool rayLocalMetadataSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureRayLocalMetadata)!=0;}
     bool geometryStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryStatisticsCapture)!=0;}
     bool tessellationStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationStatisticsCapture)!=0;}
-    bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
+    bool streamOutputCaptureSupported(bool rasterized=false) const noexcept {
+        return (extendedTransportFeatures_&(rasterized?ExtendedTransportFeatureRasterizedStreamOutputCapture:
+            ExtendedTransportFeatureStreamOutputCapture))!=0;
+    }
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
     bool nativeTextureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeTexture)!=0;}

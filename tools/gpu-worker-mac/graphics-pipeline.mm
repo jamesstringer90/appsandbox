@@ -837,9 +837,71 @@ std::shared_ptr<NativeGraphicsPipeline> NativeGraphicsPipeline::companion(Graphi
     return companions[index];
 }
 
+static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPipelineDescription &d,
+    const GraphicsShaderSources &stages,const NativeRootSignature &root,
+    const StreamOutputCaptureSources &sources,NativeGraphicsPipeline &pipeline)
+{
+    const bool rasterized=d.streamOutput.rasterizedStream!=UINT32_MAX;
+    if(!sources.geometry||sources.geometry->stage!=ShaderStage::Geometry||!d.geometry||d.hull||d.domain||
+        !stages.vertex||!root.queryRoot||!pipeline.streamOutputPrimitiveVertices||
+        (rasterized?(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex):
+            (sources.vertexId||pipeline.streamOutputPrimitiveVertices!=1)))return;
+    StreamOutputCaptureLayout layout{};
+    if(!streamOutputCaptureLayout(d.streamOutput,layout))return;
+
+    auto captureRoot=root.queryRoot;
+    auto description=d;
+    auto captureStages=stages;
+    description.geometry=sources.geometryId;captureStages.geometry=sources.geometry;
+    if(rasterized){
+        RootParameterWire output{};output.type=D3D12_ROOT_PARAMETER_TYPE_UAV;
+        output.visibility=D3D12_SHADER_VISIBILITY_GEOMETRY;
+        output.shaderRegister=1;output.registerSpace=UINT32_MAX-1;
+        output.flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        captureRoot=createRootCompanion(device,*captureRoot,output,D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS);
+        if(!captureRoot)return;
+        description.vertex=sources.vertexId;captureStages.vertex=sources.vertex;
+    }
+    std::uint32_t error=0;
+    auto capture=createGraphicsPipeline(device,description,captureStages,captureRoot,error,true);
+    if(!capture||capture->mode!=GraphicsMode::Geometry||!capture->meshDescriptor||
+        bool(capture->meshDescriptor.rasterizationEnabled)!=rasterized)return;
+    pipeline.streamCaptureVertices=sources.maxVertices;
+    pipeline.streamOutputCapture=std::move(capture);
+
+    const auto &vertex=captureStages.vertex;
+    if(vertex->queryBytecode.empty()||
+        (rasterized&&stages.fragment&&stages.fragment->queryBytecode.empty()))return;
+    const auto vertexQueryFlags=vertex->queryFlags;
+    auto countedVertex=std::make_shared<ShaderSource>(*vertex);
+    countedVertex->bytecode=countedVertex->queryBytecode;
+    countedVertex->queryBytecode.clear();countedVertex->queryFlags=0;
+    captureStages.vertex=std::move(countedVertex);
+    if(rasterized&&stages.fragment){
+        auto countedFragment=std::make_shared<ShaderSource>(*stages.fragment);
+        countedFragment->bytecode=countedFragment->queryBytecode;
+        countedFragment->attachmentBytecode=countedFragment->queryAttachmentBytecode;
+        countedFragment->queryBytecode.clear();countedFragment->queryFlags=0;
+        countedFragment->queryAttachmentBytecode={};
+        captureStages.fragment=std::move(countedFragment);
+    }
+    auto counted=createGraphicsPipeline(device,description,captureStages,captureRoot,error,true);
+    if(!counted)return;
+    counted->queryGeometryPrimitiveVertices=pipeline.streamOutputPrimitiveVertices;
+    counted->queryCapturesGeometryPrimitives=true;
+    if(rasterized){
+        counted->queryGeometryPositionMask=1u<<d.streamOutput.rasterizedStream;
+        counted->queryGeometryMaxVertices=sources.maxVertices;
+    }
+    counted->queryCapturesPosition=(vertexQueryFlags&QueryVariantCapturesPosition)!=0;
+    counted->queryCapturesIndexedPosition=(vertexQueryFlags&QueryVariantIndexedCapture)!=0;
+    pipeline.streamOutputCaptureStatistics=std::move(counted);
+}
+
 std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice &device,
     const GraphicsPipelineDescription &d,const GraphicsShaderSources &stages,
-    std::shared_ptr<NativeRootSignature> root,std::uint32_t &error,bool captureStreamOutput)
+    std::shared_ptr<NativeRootSignature> root,std::uint32_t &error,bool captureStreamOutput,
+    const StreamOutputCaptureSources &captureSources)
 {
     const bool requireLogicalQuery=(d.pipelineFlags&NativeLogicalVisibility)&&stages.fragment&&
         (stages.fragment->queryFlags&QueryVariantLogicalVisibility);
@@ -914,6 +976,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
     pipeline->queryTessellationProjection=stages.statisticsGeometry&&root->queryRoot&&
         (stages.statisticsGeometry->queryFlags&QueryVariantGeometryPositionMask)&&pipeline->mode==GraphicsMode::Tessellation;
     if(nativeRoot!=root)pipeline->applicationRoot=root;
+    if(captureSources.maxVertices)createStreamOutputCapture(device,d,stages,*root,captureSources,*pipeline);
     if(d.hull&&pipeline->mode==GraphicsMode::Tessellation){
         const auto *owner=&device;
         pipeline->patchVariantFactory=[owner,d,stages,root](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){
@@ -927,7 +990,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
     if(!strip&&!listNoCut&&!dynamicCut&&!root->queryRoot&&!stages.fixedDepthBiasFragment)return pipeline;
     const auto *owner=&device;
     const auto streamVertices=pipeline->streamOutputPrimitiveVertices;
-    pipeline->companionFactory=[owner,d,stages,root,nativeRoot,strip,listNoCut,dynamicCut,streamVertices](GraphicsCompanion kind)
+    pipeline->companionFactory=[owner,d,stages,root,nativeRoot,strip,listNoCut,dynamicCut,streamVertices,captureSources,captureStreamOutput](GraphicsCompanion kind)
         ->std::shared_ptr<NativeGraphicsPipeline>{
         std::uint32_t error=0;
         if(kind==GraphicsCompanion::FixedDepthBias){
@@ -949,7 +1012,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
             const auto cut=kind==GraphicsCompanion::CutDisabled?0u:kind==GraphicsCompanion::Cut16?1u:2u;
             if(cut==d.stripCut||(!dynamicCut&&(cut||!listNoCut)))return nullptr;
             auto projected=d;projected.stripCut=cut;projected.pipelineFlags&=~DynamicIndexStripCut;
-            return createGraphicsPipeline(*owner,projected,stages,root,error);
+            return createGraphicsPipeline(*owner,projected,stages,root,error,captureStreamOutput,captureSources);
         }
         if(!root->queryRoot)return nullptr;
         if(kind==GraphicsCompanion::StreamStatistics||kind==GraphicsCompanion::StreamStatisticsVisibility){

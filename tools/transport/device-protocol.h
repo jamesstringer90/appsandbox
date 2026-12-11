@@ -159,6 +159,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureNativeTexture=1ull<<16,
     ExtendedTransportFeatureMaskedDepthFragment=1ull<<17,
     ExtendedTransportFeatureVertexRasterDisabled=1ull<<18,
+    ExtendedTransportFeatureRasterizedStreamOutputCapture=1ull<<19,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -405,7 +406,8 @@ struct StreamOutputCaptureLayout {
 inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputCaptureLayout &layout)
 {
     layout={};
-    if(!wire.count||wire.count>31||wire.strideCount>4||wire.rasterizedStream!=UINT32_MAX)return false;
+    if(!wire.count||wire.count>31||wire.strideCount>4||
+        (wire.rasterizedStream>=4&&wire.rasterizedStream!=UINT32_MAX))return false;
     for(std::uint32_t i=0;i<wire.count;++i){
         const auto &entry=wire.entries[i];
         if(entry.stream>=4||entry.slot>=wire.strideCount||!entry.mask||entry.mask>15||

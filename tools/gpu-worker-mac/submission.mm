@@ -2920,7 +2920,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     struct VisibilityScratch {
         id<MTLBuffer> buffer=nil;
         ~VisibilityScratch(){[buffer release];}
-    } visibilityScratch,statisticsScratch,streamScratch;
+    } visibilityScratch,statisticsScratch,streamScratch,streamCaptureScratch;
     RenderState render;
     const BufferResource *heaps[2]{};
     ResourceAccessTable activeResources;
@@ -5819,7 +5819,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::uint32_t directRecords=0;
                 std::uint64_t directBytes=0;
                 bool directCapture=false;
-                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances==1&&count&&
+                const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
+                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||rasterizedStream)&&count&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
@@ -5830,8 +5831,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         uncompactedPipeline->streamCaptureVertices;
                     const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
                     if(primitives&&recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
-                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives){
-                        const auto records=primitives*recordsPerPrimitive;
+                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives/instances){
+                        const auto records=primitives*recordsPerPrimitive*instances;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
                         directCapture=true;
@@ -5839,6 +5840,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             uncompactedPipeline->streamOutputCaptureStatistics;
                     }
                 }
+                const bool rasterizedCapture=directCapture&&rasterizedStream;
+                if(rasterizedCapture&&(!streamCaptureScratch.buffer||streamCaptureScratch.buffer.length<directBytes)){
+                    [streamCaptureScratch.buffer release];
+                    streamCaptureScratch.buffer=[queue_.device newBufferWithLength:directBytes
+                        options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
+                    if(!streamCaptureScratch.buffer)return {SubmissionStatus::MetalFailure,0};
+                }
+                const auto streamCaptureAddress=rasterizedCapture?streamCaptureScratch.buffer.gpuAddress:0;
+                const auto sharedCaptureBytes=rasterizedCapture?0:directBytes;
                 const auto *boundGraphicsValues=&graphicsRoot.values;
                 std::vector<std::byte> companionGraphicsArguments,queryGraphicsArguments;
                 decltype(graphicsRoot)::CompanionArgument companionTools[3]{};
@@ -6075,7 +6085,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             GraphicsCompanion::StreamStatisticsVisibility:GraphicsCompanion::LogicalVisibility);
                         if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                     }
-                    if(!reserveStatisticsScratch(std::max(bytes,directBytes))||
+                    if(!reserveStatisticsScratch(std::max(bytes,sharedCaptureBytes))||
                         (!deferredStatistics&&!((meshCaptureStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                         concurrentStreamVisibility?resetStreamOutputScratch(submission,statisticsScratch.buffer,lifetime->orderingFence,priorGPU):
                         (statistics.empty()||meshGroupStatistics)?resetStatistics(submission,statisticsScratch.buffer,0,lifetime->orderingFence,priorGPU):
@@ -6084,6 +6094,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto statisticsAddress=statisticsScratch.buffer.gpuAddress;
                     decltype(graphicsRoot)::CompanionArgument statisticsTools[3]={{D3D12_ROOT_PARAMETER_TYPE_UAV,&statisticsAddress,sizeof(statisticsAddress)}};
                     unsigned statisticsToolCount=1;
+                    if(rasterizedCapture)statisticsTools[statisticsToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        &streamCaptureAddress,sizeof(streamCaptureAddress)};
                     if(countedLogicalVisibility){
                         if(!visibilityScratch.buffer)visibilityScratch.buffer=[queue_.device newBufferWithLength:8
                             options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
@@ -6105,14 +6117,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto address=streamQueryBuffer.gpuAddress;
                     decltype(graphicsRoot)::CompanionArgument tools[3]={{D3D12_ROOT_PARAMETER_TYPE_UAV,&address,sizeof(address)}};
                     unsigned toolCount=1;
+                    if(rasterizedCapture)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&streamCaptureAddress,sizeof(streamCaptureAddress)};
                     if(concurrentStreamVisibility)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&visibilityAddress,sizeof(visibilityAddress)};
                     if(rasterAddress)tools[toolCount++]=companionTools[0];
                     return graphicsRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
                 };
                 if(directCapture&&statistics.empty()){
-                    if(!streamScratch.buffer||streamScratch.buffer.length<directBytes){
+                    const auto scratchBytes=rasterizedCapture?QueryCaptureDataOffset:directBytes;
+                    if(!streamScratch.buffer||streamScratch.buffer.length<scratchBytes){
                         [streamScratch.buffer release];
-                        streamScratch.buffer=[queue_.device newBufferWithLength:directBytes
+                        streamScratch.buffer=[queue_.device newBufferWithLength:scratchBytes
                             options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
                     }
                     streamQueryBuffer=streamScratch.buffer;
@@ -6358,7 +6372,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     std::uint32_t stride=0;
                     if(!(indirectMeshStatistics?meshStatisticsSize(meshStatisticsDraw,bytes,stride):
                         meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
-                        !reserveStatisticsScratch(std::max(bytes,directBytes))||
+                        !reserveStatisticsScratch(std::max(bytes,sharedCaptureBytes))||
                         !((indirectMeshStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU)))return false;
                     if(combinedStreamStatistics||directCapture)streamQueryBuffer=statisticsScratch.buffer;
@@ -6556,8 +6570,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !resetStreamOutputScratch(submission,streamQueryBuffer,lifetime->orderingFence,true))
                     return {SubmissionStatus::MetalFailure,0};
                 PreparedStreamOutput streamState;
-                if(directCapture&&!initializeStreamOutputCapture(submission,streamQueryBuffer,directRecords,directLayout.stride,
-                    lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
+                auto captureBuffer=rasterizedCapture?streamCaptureScratch.buffer:streamQueryBuffer;
+                if(directCapture&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
+                    rasterizedCapture?instances:0u,lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
                 if(directCapture)priorGPU=waitNext=true;
                 if(streamOutput){
                     if(streamQueryDraw&&!streamQueryShader){
@@ -6813,6 +6828,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     [encoder useResource:visibilityScratch.buffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:MTLRenderStageFragment];
                 if(streamQueryShader)
                     [encoder useResource:streamQueryBuffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
+                if(rasterizedCapture)
+                    [encoder useResource:captureBuffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:MTLRenderStageMesh];
                 if(paddedIndex.buffer)[encoder useResource:paddedIndex.buffer usage:MTLResourceUsageRead stages:firstStages];
                 if(streamOutput){
                     [encoder useResource:streamState.sink usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
@@ -7044,16 +7061,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!context.streamOutputScan)context.streamOutputScan=newStreamOutputCompactionPipeline(queue_.device,false);
                     if(!context.streamOutputScatter)context.streamOutputScatter=newStreamOutputCompactionPipeline(queue_.device,true);
                     auto &resources=streamState.compactionResources;
-                    resources.push_back(streamQueryBuffer);
+                    resources.push_back(captureBuffer);
                     for(unsigned stream=0;stream<4;++stream){
                         StreamOutputCompaction plan{};
                         plan.destination=streamState.arguments;plan.boundMask=streamState.boundMask;
-                        plan.rawPrimitives=directRecords;plan.primitiveVertices=1;plan.markerValue=stream+1;plan.directCapture=1;
+                        plan.rawPrimitives=directRecords;plan.primitiveVertices=streamPrimitiveVertices;plan.markerValue=stream+1;plan.directCapture=1;
                         plan.markerSlot=UINT32_MAX;
                         for(unsigned slot=0;slot<4;++slot)if(directLayout.slotStreams[slot]==stream){
                             plan.declaredMask|=1u<<slot;
                             if(plan.markerSlot==UINT32_MAX)plan.markerSlot=slot;
-                            plan.source.buffers[slot]=streamQueryBuffer.gpuAddress+QueryCaptureDataOffset;
+                            plan.source.buffers[slot]=captureBuffer.gpuAddress+QueryCaptureDataOffset;
                             plan.sourceStride[slot]=directLayout.stride;
                             plan.sourceOffsets[slot]=directLayout.payloadOffsets[slot];
                             plan.payloadBytes[slot]=directLayout.payloadBytes[slot];

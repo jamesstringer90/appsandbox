@@ -623,7 +623,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         projectRasterInputModule(disassembly,*rasterInputs,instrumented,samples!=0));break;
     case ModuleVariant::FixedDepthBias:changed=projectFixedDepthBiasModule(disassembly,instrumented);break;
     case ModuleVariant::StreamOutputInstance:
-        changed=projectStreamOutputInstanceModule(disassembly,instrumented);
+        changed=samples?forwardStreamOutputInstanceModule(disassembly,instrumented):
+            projectStreamOutputInstanceModule(disassembly,instrumented);
         if(changed&&instrumented.empty()){if(cacheable)*cacheable=true;return true;}
         break;
     case ModuleVariant::StreamOutputMarker:changed=markStreamOutputModule(disassembly,instrumented,variantFlags);break;
@@ -3423,11 +3424,11 @@ bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::
         ModuleVariant::FixedDepthBias);
 }
 
-bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant,bool forward)
 {
     UINT flags=0;
     return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,
-        ModuleVariant::StreamOutputInstance);
+        ModuleVariant::StreamOutputInstance,forward?1u:0u);
 }
 
 bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,

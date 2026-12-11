@@ -1568,7 +1568,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
             reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -2297,7 +2297,10 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 markedId=args[1],packedMarker=args[2],instanceVertexId=args[3],streamCaptureVertices=args[5],guard,alternate,hasGuard,replay,replayVertex,hasReplay]{
                 PipelineResult result{owner,deviceId,{},{},{},{}};
                 std::uint32_t error = 0;
-                auto pipeline = createGraphicsPipeline(*owner, d, stages, rootObject, error);
+                const auto captureSources=!packedMarker&&streamCaptureVertices<=1024?
+                    StreamOutputCaptureSources{marked,instanceVertex,markedId,instanceVertexId,static_cast<std::uint32_t>(streamCaptureVertices)}:
+                    StreamOutputCaptureSources{};
+                auto pipeline = createGraphicsPipeline(*owner, d, stages, rootObject, error,false,captureSources);
                 if (!pipeline) {
                     std::fprintf(stderr,"Native graphics PSO failed: converter=0x%x topology=%u strip=%u samples=%u quality=%u forced=%u colorCount=%u color0=%u depthFormat=%u elements=%u conservative=%u depthBounds=%u\n",
                         error,d.topology,d.stripCut,d.sampleCount,d.sampleQuality,d.raster.forcedSamples,
@@ -2310,37 +2313,6 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     pipeline->conservativeRecordStride=replay.recordStride;
                     pipeline->conservativeReplay=createConservativeReplayPipeline(*owner,*pipeline,replay,replayVertex,stages.fragment,error);
                     if(!pipeline->conservativeReplay){result.reply=failure(notImplemented);result.reply.values[0]=error;return result;}
-                }
-                if(streamCaptureVertices&&streamCaptureVertices<=1024&&marked&&marked->stage==ShaderStage::Geometry&&
-                    !packedMarker&&!instanceVertexId&&!d.hull&&!d.domain&&d.geometry&&stages.vertex&&
-                    rootObject->queryRoot&&pipeline->streamOutputPrimitiveVertices==1){
-                    StreamOutputCaptureLayout layout{};
-                    if(streamOutputCaptureLayout(d.streamOutput,layout)){
-                        auto variantDescription=d;
-                        variantDescription.geometry=markedId;
-                        auto variantStages=stages;variantStages.geometry=marked;
-                        std::uint32_t variantError=0;
-                        auto capture=createGraphicsPipeline(*owner,variantDescription,variantStages,rootObject->queryRoot,variantError,true);
-                        if(capture&&capture->mode==GraphicsMode::Geometry&&capture->meshDescriptor&&
-                            !capture->meshDescriptor.rasterizationEnabled){
-                            pipeline->streamCaptureVertices=static_cast<std::uint32_t>(streamCaptureVertices);
-                            pipeline->streamOutputCapture=std::move(capture);
-                            if(!stages.vertex->queryBytecode.empty()){
-                                auto countedVertex=std::make_shared<ShaderSource>(*stages.vertex);
-                                countedVertex->bytecode=countedVertex->queryBytecode;
-                                countedVertex->queryBytecode.clear();countedVertex->queryFlags=0;
-                                variantStages.vertex=std::move(countedVertex);
-                                auto counted=createGraphicsPipeline(*owner,variantDescription,variantStages,rootObject->queryRoot,variantError,true);
-                                if(counted){
-                                    counted->queryGeometryPrimitiveVertices=1;
-                                    counted->queryCapturesGeometryPrimitives=true;
-                                    counted->queryCapturesPosition=(stages.vertex->queryFlags&QueryVariantCapturesPosition)!=0;
-                                    counted->queryCapturesIndexedPosition=(stages.vertex->queryFlags&QueryVariantIndexedCapture)!=0;
-                                    pipeline->streamOutputCaptureStatistics=std::move(counted);
-                                }
-                            }
-                        }
-                    }
                 }
                 if(markedId&&!streamCaptureVertices&&d.hull&&d.domain&&d.geometry&&d.streamOutput.count&&d.streamOutput.count<31&&
                     d.streamOutput.signatureCount<128&&d.streamOutput.strideCount<=4){

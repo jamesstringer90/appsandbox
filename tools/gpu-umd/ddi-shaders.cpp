@@ -254,7 +254,7 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
         if(shaderStreamOutputMarkerVariant(*geometryCode,marked,validity))
             transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
     }else if(wire.geometry&&!wire.hull&&!wire.domain&&geometryCode&&wire.streamOutput.count&&
-        wire.streamOutput.rasterizedStream==UINT32_MAX&&transport.streamOutputCaptureSupported()){
+        transport.streamOutputCaptureSupported(wire.streamOutput.rasterizedStream!=UINT32_MAX)){
         std::vector<std::uint8_t> captured;
         if(shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices)){
             const auto captureStatus=transport.createShader(ShaderStage::Geometry,captured.data(),
@@ -331,7 +331,15 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     }
     ObjectId compactVertex=0;
     bool ownsCompactVertex=false;
-    if(compactGeometry&&!streamCaptureVertices&&vertexCode&&(rootMetadata&DescriptorMetadataStreamOutputInstances)){
+    if(streamCaptureVertices&&wire.streamOutput.rasterizedStream!=UINT32_MAX){
+        std::vector<std::uint8_t> projected;
+        if(vertexCode&&shaderStreamOutputInstanceVariant(*vertexCode,projected,true))
+            ownsCompactVertex=SUCCEEDED(transport.createShader(ShaderStage::Vertex,projected.data(),
+                static_cast<UINT>(projected.size()),compactVertex));
+        if(!ownsCompactVertex){
+            transport.release(compactGeometry);compactGeometry=0;streamCaptureVertices=0;
+        }
+    }else if(compactGeometry&&!streamCaptureVertices&&vertexCode&&(rootMetadata&DescriptorMetadataStreamOutputInstances)){
         std::vector<std::uint8_t> projected;
         if(shaderStreamOutputInstanceVariant(*vertexCode,projected)){
             if(projected.empty())compactVertex=wire.vertex;

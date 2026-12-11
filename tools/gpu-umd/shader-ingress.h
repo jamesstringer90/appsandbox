@@ -117,7 +117,7 @@ bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,c
     std::uint32_t topology,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::vector<std::uint8_t> &variant);
 bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &variant);
-bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
+bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant,bool forward=false);
 bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
     std::vector<std::uint8_t> &variant,UINT &maxVertices);
 bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant);

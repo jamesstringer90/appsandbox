@@ -330,13 +330,42 @@ bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
     return true;
 }
 
+bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::uint32_t &id)
+{
+    Fields signatures,rows;
+    if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+    auto &signature=signatures[output?1:0];
+    if(signature!="null"&&!doc.get(signature,rows))return false;
+    std::uint32_t nextId=0,nextRow=0;
+    for(const auto &ref:rows){
+        Fields row;std::uint32_t element=0,start=0,count=0;
+        if(!doc.get(ref,row)||row.size()!=11||row[1]=="!\"ASB_STREAM_OUTPUT_INSTANCE\""||
+            !value32(row[0],element)||element==UINT32_MAX||!value32(row[6],count)||!value32(row[8],start))return false;
+        nextId=std::max(nextId,element+1);
+        if(start<32){
+            if(count>32-start)return false;
+            nextRow=std::max(nextRow,start+count);
+        }
+    }
+    if(nextRow>=32||nextId==UINT32_MAX)return false;
+    id=nextId;
+    rows.push_back(doc.add({"i32 "+std::to_string(id),"!\"ASB_STREAM_OUTPUT_INSTANCE\"","i8 5","i8 0",
+        doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(nextRow),"i8 0","null"}));
+    if(signature=="null")signature=doc.add(rows);else doc.set(signature,rows);
+    doc.set(entry[2],signatures);
+    return true;
+}
+
 bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture)
+    std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture,
+    std::uint32_t drawInstanceInput)
 {
     StreamOutputCaptureLayout layout{};
-    if(capture.verticesPerPrimitive!=1||!capture.instances||!capture.maxVertices||
+    const bool rasterized=wire.rasterizedStream!=UINT32_MAX;
+    if((!rasterized&&capture.verticesPerPrimitive!=1)||!capture.instances||!capture.maxVertices||
+        (capture.verticesPerPrimitive!=1&&(capture.streamMask&(capture.streamMask-1)))||
         !streamOutputCaptureLayout(wire,layout))return false;
-    if(capture.instances==1){
+    if(!rasterized&&capture.instances==1){
         std::uint32_t streams=0;
         for(auto stream:layout.slotStreams)if(stream<4)streams|=1u<<stream;
         if(!(streams&(streams-1))||!(capture.streamMask&(capture.streamMask-1)))return false;
@@ -419,18 +448,30 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         init+="  store i32 0, i32* "+name(j)+", align 4\n";
     }
     const auto maximum=std::to_string(capture.maxVertices);
+    const std::string handle=rasterized?"%asb.query.so.handle":"%asb.query.handle";
     const bool instanced=capture.instances>1;
     const std::string primitiveRange=instanced?"%asb.query.so.primitiveInRange":"%asb.query.so.inRange";
-    std::string header="  %asb.query.so.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
+    std::string header="  %asb.query.so.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle "+handle+", i32 "+
         std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
         "  %asb.query.so.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 1\n"+
         "  %asb.query.so.stride = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 2\n"+
         "  %asb.query.so.layout = icmp eq i32 %asb.query.so.stride, "+std::to_string(stride)+"\n"+
-        "  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n"+
-        "  %asb.query.so.primitives = udiv i32 %asb.query.so.capacity, "+
+        "  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n";
+    if(rasterized){
+        header+="  %asb.query.so.perDrawInstance = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 0\n"
+            "  %asb.query.so.drawInstances = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 3\n"
+            "  %asb.query.so.drawInstance = call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(drawInstanceInput)+
+            ", i32 0, i8 0, i32 0)\n"
+            "  %asb.query.so.drawValid = icmp ult i32 %asb.query.so.drawInstance, %asb.query.so.drawInstances\n"
+            "  %asb.query.so.drawLayout = and i1 %asb.query.so.drawValid, %asb.query.so.layout\n"
+            "  %asb.query.so.safeDraw = select i1 %asb.query.so.drawValid, i32 %asb.query.so.drawInstance, i32 0\n"
+            "  %asb.query.so.drawBase = mul i32 %asb.query.so.safeDraw, %asb.query.so.perDrawInstance\n";
+    }
+    header+="  %asb.query.so.primitives = udiv i32 "+std::string(rasterized?"%asb.query.so.perDrawInstance":"%asb.query.so.capacity")+", "+
             std::to_string(std::uint64_t(capture.instances)*capture.maxVertices)+"\n"+
         "  %asb.query.so.indexValid = icmp ult i32 %asb.query.so.primitive, %asb.query.so.primitives\n"+
-        "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, %asb.query.so.layout\n"+
+        "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, "+
+            (rasterized?"%asb.query.so.drawLayout":"%asb.query.so.layout")+"\n"+
         "  %asb.query.so.safePrimitive = select i1 "+primitiveRange+", i32 %asb.query.so.primitive, i32 0\n";
     if(instanced){
         const auto instances=std::to_string(capture.instances);
@@ -453,13 +494,14 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         op+="  "+stem+".bounded = icmp ult i32 "+stem+".emit, "+maximum+"\n";
         op+="  "+stem+".valid = and i1 "+stem+".bounded, %asb.query.so.inRange\n";
         op+="  "+stem+".safeEmit = select i1 "+stem+".valid, i32 "+stem+".emit, i32 0\n";
-        op+="  "+stem+".index = add i32 %asb.query.so.base, "+stem+".safeEmit\n";
-        op+="  "+stem+".bytes = mul i32 "+stem+".index, "+std::to_string(stride)+"\n";
+        op+="  "+stem+".local = add i32 %asb.query.so.base, "+stem+".safeEmit\n";
+        if(rasterized)op+="  "+stem+".index = add i32 "+stem+".local, %asb.query.so.drawBase\n";
+        op+="  "+stem+".bytes = mul i32 "+stem+(rasterized?".index":".local")+", "+std::to_string(stride)+"\n";
         const auto write=[&](std::uint32_t offset,const std::string &value){
             const auto address=stem+".address."+std::to_string(offset);
             op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+offset)+"\n";
             op+="  "+address+" = select i1 "+stem+".valid, i32 "+address+".raw, i32 "+std::to_string(QueryCaptureSinkOffset)+"\n";
-            op+="  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %asb.query.handle, i32 "+address+
+            op+="  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle "+handle+", i32 "+address+
                 ", i32 undef, i32 "+value+", i32 undef, i32 undef, i32 undef, i8 1)\n";
         };
         for(std::size_t j=0;j<components.size();++j){
@@ -468,11 +510,16 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
             op+="  "+value+" = load i32, i32* "+name(j)+", align 4\n";
             write(layout.payloadOffsets[c.slot]+c.offset,value);
         }
-        write(0,std::to_string(stream+1));
+        if(capture.verticesPerPrimitive==1)write(0,std::to_string(stream+1));
+        else{
+            op+="  "+stem+".strip = shl i32 %asb.query.so."+std::to_string(line)+".next, 3\n";
+            op+="  "+stem+".marker = or i32 "+stem+".strip, "+std::to_string(stream+1)+"\n";
+            write(0,stem+".marker");
+        }
     }
     for(auto &[line,op]:operations)capture.operations[line]+=std::move(op);
-    capture.rasterAllocations=allocations+init;
-    capture.rasterHeader=std::move(header);
+    capture.rasterAllocations+=allocations+init;
+    capture.rasterHeader+=header;
     capture.payload=true;
     return true;
 }
@@ -536,8 +583,8 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
             const auto name=slotName(stream,v,c);allocas+="  "+name+" = alloca i32, align 4\n";
             initializers+="  store i32 0, i32* "+name+", align 4\n";
         }
-    capture.rasterAllocations=allocas+initializers;
-    capture.rasterHeader="  %asb.query.gs.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
+    capture.rasterAllocations+=allocas+initializers;
+    capture.rasterHeader+="  %asb.query.gs.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
         std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
         "  %asb.query.gs.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.gs.header, 1\n"
         "  %asb.query.gs.stream = extractvalue %dx.types.ResRet.i32 %asb.query.gs.header, 2\n"
@@ -608,9 +655,49 @@ bool extendViewState(ModuleText &doc,std::uint32_t newInputs)
     packed+="]";doc.set(refs[0],{packed});return true;
 }
 
+bool findOrAddVertexSystemInputs(ModuleText &doc,Fields &entry,std::uint32_t *vertexId,std::uint32_t *instanceId)
+{
+    Fields signatures,inputs;
+    if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+    if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
+    std::uint32_t nextId=0,nextRow=0;
+    for(const auto &ref:inputs){
+        Fields row;std::uint32_t semantic=0,id=0,rows=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||
+            !value8(row[3],semantic)||!value32(row[6],rows)||!value32(row[8],start))return false;
+        nextId=std::max(nextId,id+1);
+        if(start<=UINT32_MAX-rows&&start<32)nextRow=std::max(nextRow,start+rows);
+        auto *system=semantic==1?vertexId:semantic==2?instanceId:nullptr;
+        if(system){
+            *system=id;
+            if(row[5]!="i8 0"){
+                row[5]="i8 0";
+                doc.set(ref,row);
+            }
+        }
+    }
+    bool added=false;
+    auto addSystem=[&](std::uint32_t &id,const char *name,std::uint32_t semantic){
+        if(id!=UINT32_MAX)return true;
+        if(nextRow>=32||nextId==UINT32_MAX)return false;
+        id=nextId++;const auto index=doc.add({"i32 0"});
+        inputs.push_back(doc.add({"i32 "+std::to_string(id),"!\""+std::string(name)+"\"","i8 5",
+            "i8 "+std::to_string(semantic),index,"i8 0","i32 1","i8 1","i32 "+std::to_string(nextRow++),"i8 0","null"}));
+        added=true;return true;
+    };
+    if((vertexId&&!addSystem(*vertexId,"SV_VertexID",1))||
+        (instanceId&&!addSystem(*instanceId,"SV_InstanceID",2)))return false;
+    if(added){
+        if(!extendViewState(doc,(nextRow-1)*4+1))return false;
+        if(signatures[0]=="null")signatures[0]=doc.add(inputs);else doc.set(signatures[0],inputs);
+        doc.set(entry[2],signatures);
+    }
+    return true;
+}
+
 bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size_t declaration,VertexCapture &capture)
 {
-    Fields signatures,inputs,outputs;
+    Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||signatures[1]=="null"||
         !doc.get(signatures[1],outputs))return false;
     for(const auto &ref:outputs){
@@ -622,35 +709,8 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
         if(semantic==6||semantic==7)return false;
         if(semantic==3){if(rows!=1||cols!=4||capture.positionId!=UINT32_MAX)return false;capture.positionId=id;}
     }
-    if(capture.positionId==UINT32_MAX)return false;
-    if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
-    std::uint32_t nextId=0,nextRow=0;
-    for(const auto &ref:inputs){
-        Fields row;std::uint32_t semantic=0,id=0,rows=0,start=0;
-        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||
-            !value8(row[3],semantic)||!value32(row[6],rows)||!value32(row[8],start))return false;
-        nextId=std::max(nextId,id+1);
-        if(start<=UINT32_MAX-rows&&start<32)nextRow=std::max(nextRow,start+rows);
-        if(semantic==1)capture.vertexId=id;
-        if(semantic==2)capture.instanceId=id;
-    }
-    bool added=false;
-    auto addSystem=[&](std::uint32_t &id,const char *name,std::uint32_t semantic){
-        if(id!=UINT32_MAX)return true;
-        if(nextRow>=32||nextId==UINT32_MAX)return false;
-        id=nextId++;const auto index=doc.add({"i32 0"});
-        // Original Microsoft PIX FindOrAddVSInSignatureElementForInstanceOrVertexID:
-        // U32, constant interpolation, one row/column at next free row.
-        inputs.push_back(doc.add({"i32 "+std::to_string(id),"!\""+std::string(name)+"\"","i8 5",
-            "i8 "+std::to_string(semantic),index,"i8 1","i32 1","i8 1","i32 "+std::to_string(nextRow++),"i8 0","null"}));
-        added=true;return true;
-    };
-    if(!addSystem(capture.vertexId,"SV_VertexID",1)||!addSystem(capture.instanceId,"SV_InstanceID",2))return false;
-    if(added){
-        if(!extendViewState(doc,(nextRow-1)*4+1))return false;
-        if(signatures[0]=="null")signatures[0]=doc.add(inputs);else doc.set(signatures[0],inputs);
-        doc.set(entry[2],signatures);
-    }
+    if(capture.positionId==UINT32_MAX||
+        !findOrAddVertexSystemInputs(doc,entry,&capture.vertexId,&capture.instanceId))return false;
     // Preserve original stores and capture the actual homogeneous
     // SV_Position values alongside them. No synthetic vertex positions.
     unsigned mask=0;
@@ -1112,6 +1172,9 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
     if(variantFlags)*variantFlags=0;
     const auto stageIndex=static_cast<std::uint32_t>(stage);
     if(stageIndex>=stageInfo.size()||original.empty()||original.find("%asb.query.")!=std::string_view::npos)return false;
+    const bool rasterizedStreamOutput=streamOutput&&streamOutput->rasterizedStream!=UINT32_MAX;
+    std::string limited;
+    if(streamOutput&&limitGeometryEmissionsModule(original,limited))original=limited;
     ModuleText doc(original);Fields modelName,model,entryNames,entry;
     if(doc.next>UINT32_MAX-32||!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
         !doc.get(modelName[0],model)||model.size()!=3||model[0]!="!\""+std::string(stageInfo[stageIndex].name)+"\"")return false;
@@ -1178,6 +1241,10 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         uavs.push_back(doc.add({"i32 "+std::to_string(id+1),"%struct.RWByteAddressBuffer* undef",
             "!\"ASB_LogicalVisibility\"","i32 -14","i32 0","i32 1","i32 11","i1 false","i1 false","i1 false","null"}));
         if(variantFlags)*variantFlags|=QueryVariantLogicalVisibility;
+    }else if(rasterizedStreamOutput){
+        if(id==UINT32_MAX)return false;
+        uavs.push_back(doc.add({"i32 "+std::to_string(id+1),"%struct.RWByteAddressBuffer* undef",
+            "!\"ASB_StreamOutputCapture\"","i32 -2","i32 1","i32 1","i32 11","i1 false","i1 false","i1 false","null"}));
     }
     if(resources[1]=="null")resources[1]=doc.add(uavs);else doc.set(resources[1],uavs);
     if(resourceNode.empty()){resourceNode=doc.add(resources);doc.set("!dx.resources",{resourceNode});}
@@ -1198,6 +1265,8 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         if(!found){props.insert(props.begin(),{"i32 0","i64 "+std::to_string(requiredFlags)});}
         if(entry[4]=="null")entry[4]=doc.add(props);else doc.set(entry[4],props);
     }
+    std::uint32_t drawInstanceInput=UINT32_MAX;
+    if(rasterizedStreamOutput&&!appendStreamOutputInstance(doc,entry,false,drawInstanceInput))return false;
     doc.set(entryNames[0],entry);
 
     VertexCapture capture;
@@ -1215,7 +1284,9 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
     }else if(stage==ShaderStage::Geometry){
         capturedStreams=captureGeometryStreams(doc,entry,insertion,declaration,streamCapture);
         if(streamOutput){
-            if(!capturedStreams||!captureGeometryStreamPayload(doc,entry,insertion,declaration,*streamOutput,streamCapture))return false;
+            if(!capturedStreams||!captureGeometryStreamPayload(doc,entry,insertion,declaration,*streamOutput,streamCapture,drawInstanceInput))return false;
+            if(rasterizedStreamOutput&&(!captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture)||
+                !(streamCapture.rasterMask&(1u<<streamOutput->rasterizedStream))))return false;
             if(variantFlags)*variantFlags=streamCapture.maxVertices;
         }else if(capturedStreams&&variantFlags){
             *variantFlags|=streamCapture.verticesPerPrimitive<<QueryVariantStreamPrimitiveShift;
@@ -1283,12 +1354,18 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
             prolog+="  %asb.query.visibility = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %asb.query.visibility.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })\n";
         }else prolog+="  %asb.query.visibility = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 "+std::to_string(id+1)+", i32 0, i1 false)\n";
         declare("@dx.op.unaryBits.i32","i32 @dx.op.unaryBits.i32(i32, i32)");
+    }else if(rasterizedStreamOutput){
+        if(minor>=6){
+            prolog+="  %asb.query.so.raw = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 1, i32 1, i32 -2, i8 1 }, i32 1, i1 false)\n"
+                "  %asb.query.so.handle = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %asb.query.so.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })\n";
+        }else prolog+="  %asb.query.so.handle = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 "+std::to_string(id+1)+", i32 1, i1 false)\n";
     }
     declare("@dx.op.atomicBinOp.i32","i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)");
     if(streamCapture.rasterMask||streamCapture.payload){
         if(streamCapture.payload){
             declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
             if(streamCapture.instances>1)declare("@dx.op.gsInstanceID.i32","i32 @dx.op.gsInstanceID.i32(i32)");
+            if(rasterizedStreamOutput)declare("@dx.op.loadInput.i32","i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)");
         }
         addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
         declare("@dx.op.bufferLoad.i32","%dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)");
@@ -8122,9 +8199,49 @@ bool projectStreamOutputInstanceModule(std::string_view original,std::string &va
     return typesWritten&&declarationsWritten;
 }
 
+bool forwardStreamOutputInstanceModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);
+    Fields entries,entry;
+    std::uint32_t instance=UINT32_MAX,output=0;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !findOrAddVertexSystemInputs(doc,entry,nullptr,&instance)||!appendStreamOutputInstance(doc,entry,true,output))return false;
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    std::string prefix="asb.so.instance.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    std::string declarations;
+    if(original.find("@dx.op.loadInput.i32(")==std::string_view::npos)
+        declarations+="declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)\n";
+    if(original.find("@dx.op.storeOutput.i32(")==std::string_view::npos)
+        declarations+="declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32)\n";
+    bool inEntry=false,declared=false,changed=false;
+    std::size_t serial=0;
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"define "))inEntry=text.find(symbol)!=std::string_view::npos;
+        if(text=="}")inEntry=false;
+        if(inEntry&&text=="ret void"){
+            const auto value="%"+prefix+std::to_string(serial++);
+            variant+="  "+value+" = call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(instance)+
+                ", i32 0, i8 0, i32 undef)\n  call void @dx.op.storeOutput.i32(i32 5, i32 "+std::to_string(output)+
+                ", i32 0, i8 0, i32 "+value+")\n";
+            changed=true;
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            variant+=declarations;declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return changed&&declared;
+}
+
 bool limitGeometryEmissionsModule(std::string_view original,std::string &variant)
 {
     variant.clear();
+    if(original.find("%asb.gs.limit.")!=std::string_view::npos||original.find("%asb.query.")!=std::string_view::npos)return false;
     ModuleText doc(original);
     Fields entries,entry;
     GeometryStreamCapture capture;
