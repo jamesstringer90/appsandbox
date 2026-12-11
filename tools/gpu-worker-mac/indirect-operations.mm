@@ -129,7 +129,7 @@ IndirectOperations::~IndirectOperations()
     for(auto pipeline:copyPipelines_)[pipeline release];
     [icbPipeline_ release];
     [library_ release];[atomicCopyLibrary_ release];
-    [indirectCountPipeline_ release];
+    [indirectCountPipeline_ release];[streamDrawPipeline_ release];
     [modernIndirectCountPipeline_ release];[modernPipeline_ release];
     [copyWordsPipeline_ release];
     for(auto pipeline:coherentCopyPipelines_)[pipeline release];
@@ -178,6 +178,25 @@ bool IndirectOperations::ensureModernPipeline(const MetalDevice &device,NSString
     [descriptor release];
     if(!pipeline&&error)NSLog(@"ASB native indirect utility pipeline: %@",error);
     return pipeline!=nil;
+}
+
+id<MTLBuffer> IndirectOperations::prepareStreamDraw(id<MTLCommandBuffer> submission,
+    const BufferResource &counter,std::uint64_t limit,std::uint32_t offset,std::uint32_t stride,
+    id<MTLFence> fence,bool wait)
+{
+    if(!counter.native||counter.length<8||(counter.baseOffset&7)||
+        counter.baseOffset>counter.native.length||8>counter.native.length-counter.baseOffset||
+        offset>limit||!stride||!ensurePipeline("prepare_stream_draw",streamDrawPipeline_))return nil;
+    auto arguments=[device_ newBufferWithLength:sizeof(D3D12_DRAW_ARGUMENTS) options:MTLResourceStorageModePrivate];
+    if(!arguments)return nil;
+    IndirectKernelEncoding encoder(submission,nullptr,fence,wait,streamDrawPipeline_,@"D3D11 stream-output draw arguments");
+    const std::uint32_t layout[]={offset,stride};
+    if(!encoder||!encoder.buffer(counter.native,counter.baseOffset,0)||!encoder.buffer(arguments,0,1)||
+        !encoder.bytes(&limit,sizeof(limit),2)||!encoder.bytes(layout,sizeof(layout),3)){
+        [arguments release];return nil;
+    }
+    encoder.dispatch(MTLSizeMake(1,1,1),MTLSizeMake(1,1,1));
+    return arguments;
 }
 
 id<MTLBuffer> IndirectOperations::capturePredicate(id<MTLCommandBuffer> submission,

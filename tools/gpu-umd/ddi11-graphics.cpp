@@ -899,6 +899,27 @@ void APIENTRY drawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, INT base)
     drawIndexedInstanced(h, count, 1, start, base, 0);
 }
 
+void APIENTRY drawAuto(D3D10DDI_HDEVICE h)
+{
+    auto &device = deviceFrom(h);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto &binding = device.graphics->vertices[0];
+    const auto &res = binding.resource;
+    if (!res || !res->buffer() || res->mapActive ||
+        !(res->bindFlags & D3D10_DDI_BIND_STREAM_OUTPUT)) return device.error(E_INVALIDARG);
+    if (!res->streamCounter.object || !binding.stride || binding.offset >= res->description.width) return;
+    try {
+        auto status = device.graphics->prepare(false);
+        if (SUCCEEDED(status)) status = device.keep(res);
+        if (FAILED(status)) return device.error(status);
+        auto &command = device.commands.reserveCommand<DrawAutoCommand>(CommandOpcode::DrawAuto);
+        command.buffer = res->identity;
+        command.counter = res->streamCounter.object;
+        command.offset = binding.offset;
+        command.stride = binding.stride;
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
 template<D3D12_INDIRECT_ARGUMENT_TYPE Action, class Arguments>
 void APIENTRY executeIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, UINT offset)
 {
@@ -1418,6 +1439,7 @@ void fillGraphicsFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnClearView = clearView;
     table.pfnGenMips = generateMips;
     table.pfnDraw = draw;
+    table.pfnDrawAuto = drawAuto;
     table.pfnDrawInstanced = drawInstanced;
     table.pfnDrawIndexed = drawIndexed;
     table.pfnDrawIndexedInstanced = drawIndexedInstanced;

@@ -2218,6 +2218,9 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
             switch(opcode){
             case CommandOpcode::ProcessVideoRgb:case CommandOpcode::DecodeAvc:case CommandOpcode::DecodeHevc:case CommandOpcode::DecodeVp9:case CommandOpcode::DecodeAv1:
                 policy.parallel=false;policy.modern=false;break;
+            case CommandOpcode::DrawAuto:
+                accountStatisticsDraws(1);
+                policy.modern=false;policy.serial=true;nativeWork=true;break;
             case CommandOpcode::GenerateMips:case CommandOpcode::ColorBlit:
                 policy.modern=false;policy.serial=true;nativeWork=true;break;
             case CommandOpcode::GDeflate:policy.modern=false;break;
@@ -5399,9 +5402,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             case CommandOpcode::Dispatch:
             case CommandOpcode::DispatchMesh:
             case CommandOpcode::ExecuteIndirect:
+            case CommandOpcode::DrawAuto:
             case CommandOpcode::DrawInstanced:
             case CommandOpcode::DrawIndexedInstanced: {
-                const bool indirectCommand = opcode == CommandOpcode::ExecuteIndirect;
+                const bool autoDraw=opcode==CommandOpcode::DrawAuto;
+                const bool indirectCommand=opcode==CommandOpcode::ExecuteIndirect||autoDraw;
                 bool indexed = opcode == CommandOpcode::DrawIndexedInstanced;
                 bool computeCommand = opcode == CommandOpcode::Dispatch;
                 bool meshCommand = opcode == CommandOpcode::DispatchMesh;
@@ -5415,7 +5420,23 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 BufferResource directResource{};
                 const bool predicatedDirect = capturedPredicate.buffer && !indirectCommand;
                 bool useIndirect = indirectCommand || predicatedDirect;
-                if (indirectCommand) {
+                if(autoDraw){
+                    if(modern)return fallbackModern();
+                    if(extent!=sizeof(DrawAutoCommand))return {SubmissionStatus::InvalidRecording,0};
+                    DrawAutoCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                    const auto source=buffers.find(command.buffer),counter=buffers.find(command.counter);
+                    if(source==buffers.end()||counter==buffers.end()||!command.stride||
+                        command.offset>source->second.length||!graphicsRoot.signature)
+                        return {SubmissionStatus::InvalidResource,0};
+                    directInput.buffer=indirect_->prepareStreamDraw(submission,counter->second,source->second.length,
+                        command.offset,command.stride,lifetime->orderingFence,priorGPU||waitNext);
+                    if(!directInput.buffer)return {SubmissionStatus::MetalFailure,0};
+                    directResource={directInput.buffer,0,sizeof(D3D12_DRAW_ARGUMENTS)};
+                    indirectBuffer=&directResource;
+                    execute.maxCount=execute.argumentCount=1;execute.stride=sizeof(D3D12_DRAW_ARGUMENTS);
+                    arguments={{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,0,0,0}};
+                    priorGPU=waitNext=true;
+                }else if (indirectCommand) {
                     if (extent < sizeof(execute)) return {SubmissionStatus::InvalidRecording, 0};
                     std::memcpy(&execute, cursor, sizeof(execute));
                     if (!execute.maxCount || !execute.argumentCount ||

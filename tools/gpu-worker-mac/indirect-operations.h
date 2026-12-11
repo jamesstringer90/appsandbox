@@ -70,6 +70,8 @@ public:
         std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
         bool fan,std::uint32_t firstVertex,
         id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &);
+    id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
+        std::uint32_t,std::uint32_t,id<MTLFence>,bool);
     id<MTLBuffer> capturePredicate(id<MTLCommandBuffer>, const BufferResource &, std::uint64_t offset,
         std::uint32_t operation, id<MTLFence>, bool wait);
     bool copyCoherentBuffer(const MetalDevice &,id<MTL4ComputeCommandEncoder>,id<MTL4ArgumentTable>,
@@ -95,7 +97,7 @@ private:
         NSUInteger,id<MTLBuffer> predicate,id<MTLFence>,bool wait);
     id<MTLDevice> device_;
     id<MTLLibrary> library_=nil,atomicCopyLibrary_=nil;
-    id<MTLComputePipelineState> indirectCountPipeline_=nil,copyWordsPipeline_=nil;
+    id<MTLComputePipelineState> indirectCountPipeline_=nil,copyWordsPipeline_=nil,streamDrawPipeline_=nil;
     id<MTLComputePipelineState> modernIndirectCountPipeline_=nil,modernPipeline_=nil;
     id<MTLComputePipelineState> coherentCopyPipelines_[2]{};
     id<MTLComputePipelineState> meshPipeline_=nil;

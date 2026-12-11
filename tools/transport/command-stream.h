@@ -89,6 +89,7 @@ enum class CommandOpcode : std::uint8_t {
     DecodeAv1 = 212,
     ColorBlit = 213,
     GenerateMips = 214,
+    DrawAuto = 215,
 };
 
 struct DecodeAvcCommand {
@@ -269,6 +270,12 @@ constexpr bool validIndirectExtent(std::uint32_t count,std::uint32_t stride,std:
     return count&&payload&&payload<=stride&&
         std::uint64_t(count-1)*stride+payload<=available;
 }
+struct DrawAutoCommand {
+    std::uint64_t header;
+    ObjectId buffer,counter;
+    std::uint32_t offset,stride;
+};
+static_assert(sizeof(DrawAutoCommand)==32);
 struct GenerateMipsCommand {
     std::uint64_t header;
     ViewDescription view;

@@ -21,6 +21,13 @@ struct PrepareArgs {
 static bool valid_compute_grid(uint x,uint y,uint z,uint limit) {
     return )metal" ASB_METAL_STRING(ASB_D3D12_VALID_COMPUTE_GRID(x,y,z,limit)) R"metal(;
 }
+kernel void prepare_stream_draw(device const ulong* filled [[buffer(0)]],
+    device uint4* arguments [[buffer(1)]],constant ulong& limit [[buffer(2)]],
+    constant uint2& layout [[buffer(3)]]) {
+    const ulong end=min(filled[0],limit);
+    const ulong vertices=end>layout.x&&layout.y?(end-layout.x)/layout.y:0;
+    arguments[0]=uint4(uint(min(vertices,ulong(0xffffffffu))),1,0,0);
+}
 kernel void prepare_product_bindings(device const uint* input [[buffer(0)]],
     device const uint* countBuffer [[buffer(1)]],
     device const uint* baseline [[buffer(2)]],

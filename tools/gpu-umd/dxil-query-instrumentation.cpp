@@ -6293,14 +6293,30 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
 {
     variant.clear();ModuleText doc(original);Fields entries,entry,signatures,elements;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5)return false;
+    bool frontFace=false;
     if(entry[2]!="null"){
         if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
         for(unsigned slot=0;slot<signatures.size();++slot){
             if((slot==0&&stage==ShaderStage::Vertex)||signatures[slot]=="null")continue;
             if(!doc.get(signatures[slot],elements))return false;
+            std::array<std::uint32_t,32> rowInterpolation{};
+            if(slot==0&&stage==ShaderStage::Fragment){
+                for(const auto &ref:elements){
+                    Fields field;std::uint32_t rows=0,reg=0,mode=0;
+                    if(!doc.get(ref,field)||field.size()!=11||!value8(field[5],mode)||
+                        !value32(field[6],rows)||!value32(field[8],reg))return false;
+                    if(!mode||reg==UINT32_MAX)continue;
+                    if(!rows||reg>=32||rows>32-reg)return false;
+                    for(unsigned i=0;i<rows;++i){
+                        if(rowInterpolation[reg+i]&&rowInterpolation[reg+i]!=mode)return false;
+                        rowInterpolation[reg+i]=mode;
+                    }
+                }
+            }
             for(const auto &ref:elements){
                 Fields field;std::uint32_t kind=0,rows=0,cols=0,reg=0,col=0;
                 if(!doc.get(ref,field)||field.size()!=11||!value8(field[3],kind))return false;
+                frontFace|=kind==13;
                 if(slot==1&&stage==ShaderStage::Fragment){
                     if(kind==17||kind==18||kind==19){
                         Fields indices;std::uint32_t index=0;
@@ -6312,16 +6328,43 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                     }
                     continue;
                 }
-                if(kind)continue;
+                if(kind&&kind!=6&&kind!=7)continue;
                 if(!value32(field[6],rows)||!value8(field[7],cols)||!value32(field[8],reg)||!value8(field[9],col)||
                     !rows||reg>=32||rows>32-reg||col>=4||!cols||cols>4-col)return false;
+                if(slot==0&&stage==ShaderStage::Fragment&&!kind){
+                    std::uint32_t mode=0,id=0,type=0;
+                    if(!value8(field[5],mode)||!value32(field[0],id)||!value8(field[2],type))return false;
+                    if(!mode){
+                        for(const auto &line:doc.lines){
+                            RawCall call;std::uint32_t input=0;
+                            if(rawCall(line,call)&&call.args.size()>1&&
+                                (begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+                                 begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+                                 begins(call.name,"@dx.op.attributeAtVertex."))&&value32(call.args[1],input)&&input==id)return false;
+                        }
+                        for(unsigned i=0;i<rows;++i){
+                            const auto existing=rowInterpolation[reg+i];
+                            if(existing&&mode&&existing!=mode)return false;
+                            if(existing)mode=existing;
+                        }
+                        if(!mode)mode=type==8||type==9||type==10?2u:1u;
+                        field[5]="i8 "+std::to_string(mode);
+                    }
+                }
                 Fields indices;
-                for(unsigned i=0;i<rows;++i)indices.push_back("i32 "+std::to_string(reg+i));
-                field[1]="!\"ASB_REGISTER_"+std::to_string(col)+"\"";
+                for(unsigned i=0;i<rows;++i)
+                    indices.push_back("i32 "+std::to_string(kind?(reg+i)*4+col:reg+i));
+                if(!kind)field[1]="!\"ASB_REGISTER_"+std::to_string(col)+"\"";
                 field[4]=doc.add(indices);
                 doc.set(ref,field);
             }
         }
+    }
+    if(frontFace){
+        Fields validator,version;std::uint32_t major=0,minor=0;
+        if(!doc.get("!dx.valver",validator)||validator.size()!=1||!doc.get(validator[0],version)||
+            version.size()!=2||!value32(version[0],major)||!value32(version[1],minor))return false;
+        if(major==1&&minor<2)doc.set("!dx.valver",{doc.add({"i32 1","i32 2"})});
     }
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;
