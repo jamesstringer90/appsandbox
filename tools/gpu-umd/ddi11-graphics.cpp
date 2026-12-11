@@ -779,7 +779,7 @@ void APIENTRY bindStreamTargets(D3D10DDI_HDEVICE h, UINT count, UINT clear,
             auto res = resource(device, buffers[i]);
             if (res) {
                 if (!res->buffer() || !(res->bindFlags & D3D10_DDI_BIND_STREAM_OUTPUT) || !res->gpuAddress ||
-                    (offsets[i] != UINT_MAX && (offsets[i] > res->description.width || offsets[i] % 4)))
+                    (offsets[i] != UINT_MAX && offsets[i] % 4))
                     return device.error(E_INVALIDARG);
                 if (!res->streamCounter.object) {
                     const auto status = device.transport.createMappedBuffer(sizeof(UINT64), res->streamCounter);
@@ -793,7 +793,8 @@ void APIENTRY bindStreamTargets(D3D10DDI_HDEVICE h, UINT count, UINT clear,
                         sizeof(ImmediateWriteCommand) + 2 * sizeof(ImmediateWriteEntry));
                     packet.count = 2;
                     auto *entries = reinterpret_cast<ImmediateWriteEntry *>(&packet + 1);
-                    entries[0] = {res->streamCounter.gpuAddress, offsets[i], 0};
+                    const auto filled = std::min<UINT64>(offsets[i], res->description.width);
+                    entries[0] = {res->streamCounter.gpuAddress, static_cast<UINT>(filled), 0};
                     entries[1] = {res->streamCounter.gpuAddress + 4, 0, 0};
                 }
             }
