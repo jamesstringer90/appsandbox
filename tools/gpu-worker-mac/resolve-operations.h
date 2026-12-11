@@ -23,6 +23,7 @@ public:
         id<MTLBuffer> decodedBuffer,NSUInteger bufferOffset,NSUInteger bufferPitch,
         MTLOrigin feedbackOrigin,MTLOrigin decodedOrigin,MTLSize size,std::uint32_t mip,
         const FeedbackMapLayout &,bool encode,id<MTLFence>,bool wait,id<MTLBuffer> predicate,NativeUtilityEncoding &,bool clear=false);
+    static bool supportsColorBlit(id<MTLTexture> source,id<MTLTexture> destination);
     bool blitColor(id<MTLCommandBuffer>,id<MTLTexture> source,NSUInteger sourceLevel,NSUInteger sourceSlice,
         id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
         const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,

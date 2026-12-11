@@ -690,7 +690,8 @@ bool GpuPvRpc::handleBlit(const AsbGpuControlMessage &message)
         struct ScopedTexture { id<MTLTexture> value; ~ScopedTexture() { [value release]; } };
         ScopedTexture source{import(blit.source)}, destination{import(blit.destination)};
         if (!source.value || !destination.value) return reject(notImplemented);
-        const auto result = queue->submitSurfaceBlit(source.value, destination.value, regions, waits);
+        const bool opaque=blit.source.format==88||blit.source.format==92||blit.source.format==93;
+        const auto result = queue->submitSurfaceBlit(source.value, destination.value, regions, waits,opaque);
         if (result.status != SubmissionStatus::Submitted)
             return reject(result.status == SubmissionStatus::UnsupportedCommand ? notImplemented : ASB_GPU_CONTROL_DEVICE_REMOVED);
         if (!queueBridge_->submitted(message.client, result.completion)) return false;

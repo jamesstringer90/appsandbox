@@ -368,20 +368,24 @@ id<MTLDepthStencilState> ResolvePipelines::depthStencil(std::uint32_t plane)
     [desc release];if(state)depth_.emplace(plane,state);return state;
 }
 
-bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> source,NSUInteger sourceLevel,
-    NSUInteger sourceSlice,id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
-    const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,
-    id<MTLFence> fence,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &storage)
+bool ResolvePipelines::supportsColorBlit(id<MTLTexture> source,id<MTLTexture> destination)
 {
     const auto supported=[](id<MTLTexture> texture) {
         return texture&&texture.sampleCount==1&&
             (texture.textureType==MTLTextureType2D||texture.textureType==MTLTextureType2DArray)&&
             !depthFormat(texture.pixelFormat)&&!stencilFormat(texture.pixelFormat)&&floatFormat(texture.pixelFormat);
     };
-    if(!supported(source)||!supported(destination)||source==destination||
-        sourceLevel>=source.mipmapLevelCount||sourceSlice>=source.arrayLength||
-        destinationLevel>=destination.mipmapLevelCount||destinationSlice>=destination.arrayLength||
-        !(source.usage&MTLTextureUsageShaderRead)||!(destination.usage&MTLTextureUsageRenderTarget))return false;
+    return supported(source)&&supported(destination)&&source!=destination&&
+        (source.usage&MTLTextureUsageShaderRead)&&(destination.usage&MTLTextureUsageRenderTarget);
+}
+
+bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> source,NSUInteger sourceLevel,
+    NSUInteger sourceSlice,id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
+    const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,
+    id<MTLFence> fence,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &storage)
+{
+    if(!supportsColorBlit(source,destination)||sourceLevel>=source.mipmapLevelCount||sourceSlice>=source.arrayLength||
+        destinationLevel>=destination.mipmapLevelCount||destinationSlice>=destination.arrayLength)return false;
     auto extent=[](NSUInteger value,NSUInteger mip){return std::max<NSUInteger>(1,value>>mip);};
     const auto valid=[&](const D3D12_BOX &box,id<MTLTexture> texture,NSUInteger level){
         return box.front==0&&box.back==1&&box.left<box.right&&box.top<box.bottom&&

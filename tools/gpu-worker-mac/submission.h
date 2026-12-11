@@ -235,7 +235,7 @@ public:
     SubmissionResult submit(std::vector<RecordingRange> recording,std::shared_ptr<SubmissionInputs> inputs);
     SubmissionResult submitWaits(const std::vector<NativeWait> &waits);
     SubmissionResult submitSurfaceBlit(id<MTLTexture> source, id<MTLTexture> destination,
-        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits);
+        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits,bool opaque);
     SubmissionResult submitSparseMappings(const std::function<void(id<MTL4CommandQueue>)> &encode,
         const std::vector<id<MTLAllocation>> &resources,const std::shared_ptr<MetalDevice> &,
         const std::vector<SparseResidencyOperation> &,NativeMemoryLeases);
@@ -276,8 +276,9 @@ private:
         const GraphicsPipelineTable &graphicsPipelines, const ViewTable &views, const QueryTable &queries,
         const SparseTable &sparse,const MappedTextureTable &mappedTextures);
     SubmissionResult submitWaitsNow(const std::vector<NativeWait> &waits);
-    SubmissionResult submitSurfaceBlitNow(id<MTLTexture> source, id<MTLTexture> destination,
-        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits);
+    struct RetainedSurfaces;
+    SubmissionResult submitSurfaceBlitNow(const std::shared_ptr<RetainedSurfaces> &surfaces,
+        const std::vector<NativeWait> &waits);
     SubmissionResult submitSparseMappingsNow(const std::function<void(id<MTL4CommandQueue>)> &encode,
         std::shared_ptr<void> lifetime,const std::shared_ptr<MetalDevice> &,
         const std::vector<SparseResidencyOperation> &);
@@ -300,6 +301,7 @@ private:
     std::size_t reservedPreparations_=0,activePreparations_=0;
     id<MTLCommandQueue> queue_;
     std::vector<std::unique_ptr<PreparationContext>> idleContexts_;
+    std::unique_ptr<ResolvePipelines> surfaceBlitPipelines_;
     id<MTLSharedEvent> completion_;
     id<MTLSharedEvent> execution_=nil;
     MTLSharedEventListener *completionListener_=nil;

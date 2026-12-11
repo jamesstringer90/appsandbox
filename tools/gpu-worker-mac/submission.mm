@@ -406,6 +406,7 @@ SubmissionQueue::~SubmissionQueue()
     if(preparation_)dispatch_release(preparation_);
     if(submission_)dispatch_release(submission_);
     idleContexts_.clear();
+    surfaceBlitPipelines_.reset();
     [completionListener_ release];
     [execution_ release];
     [completion_ release];
@@ -819,14 +820,18 @@ struct MappingLifetime {
     NativeMemoryLeases memory;
     ~MappingLifetime(){for(auto r:resources)[r release];}
 };
-struct RetainedSurfaces {
+}
+
+struct SubmissionQueue::RetainedSurfaces {
     id<MTLTexture> source, destination;
     std::vector<NativeBlitRegion> regions;
-    RetainedSurfaces(id<MTLTexture> s, id<MTLTexture> d, const std::vector<NativeBlitRegion> &r)
-        : source(s), destination(d), regions(r) { [source retain]; [destination retain]; }
-    ~RetainedSurfaces() { [source release]; [destination release]; }
+    bool opaque;
+    id<MTLFence> orderingFence=nil;
+    NativeTransientStorage storage;
+    RetainedSurfaces(id<MTLTexture> s, id<MTLTexture> d, const std::vector<NativeBlitRegion> &r,bool o)
+        : source(s), destination(d), regions(r),opaque(o) { [source retain]; [destination retain]; }
+    ~RetainedSurfaces() { [source release]; [destination release]; [orderingFence release]; }
 };
-}
 
 SubmissionResult SubmissionQueue::submitWaits(const std::vector<NativeWait> &waits)
 {
@@ -996,27 +1001,28 @@ SubmissionResult SubmissionQueue::submitSparseMappingsNow(const std::function<vo
 }
 
 SubmissionResult SubmissionQueue::submitSurfaceBlit(id<MTLTexture> source, id<MTLTexture> destination,
-    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits)
+    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits,bool opaque)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(aborted_)return {SubmissionStatus::MetalFailure,0};
-    if (!source || !destination || source.pixelFormat != destination.pixelFormat)
+    if (!source || !destination || (source.pixelFormat != destination.pixelFormat&&
+        !ResolvePipelines::supportsColorBlit(source,destination)))
         return {SubmissionStatus::UnsupportedCommand, 0};
     if (!validWaits(waits)) return {SubmissionStatus::InvalidResource, 0};
     try {
         auto held = std::make_shared<RetainedWaits>(waits);
-        auto surfaces = std::make_shared<RetainedSurfaces>(source, destination, regions);
+        auto surfaces = std::make_shared<RetainedSurfaces>(source, destination, regions,opaque);
         return defer([held]{return held->ready();}, [this, held, surfaces]{
-            return submitSurfaceBlitNow(surfaces->source, surfaces->destination, surfaces->regions, held->waits);
+            return submitSurfaceBlitNow(surfaces, held->waits);
         });
     } catch (const std::bad_alloc &) { return {SubmissionStatus::MetalFailure, 0}; }
 }
 
-SubmissionResult SubmissionQueue::submitSurfaceBlitNow(id<MTLTexture> source, id<MTLTexture> destination,
-    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits)
+SubmissionResult SubmissionQueue::submitSurfaceBlitNow(const std::shared_ptr<RetainedSurfaces> &surfaces,
+    const std::vector<NativeWait> &waits)
 {
-    if (!source || !destination || source.pixelFormat != destination.pixelFormat)
-        return {SubmissionStatus::UnsupportedCommand, 0};
+    const auto source=surfaces->source,destination=surfaces->destination;
+    const auto &regions=surfaces->regions;
     auto submission = [queue_ commandBuffer];
     if (!submission) return {SubmissionStatus::MetalFailure, 0};
     {
@@ -1025,6 +1031,28 @@ SubmissionResult SubmissionQueue::submitSurfaceBlitNow(id<MTLTexture> source, id
     }
     for (const auto &wait : waits) encodeWait(submission, wait.event, wait.value);
     if (!regions.empty()) {
+        if(source.pixelFormat!=destination.pixelFormat){
+            if(!surfaceBlitPipelines_)surfaceBlitPipelines_=std::make_unique<ResolvePipelines>(queue_.device);
+            surfaces->orderingFence=[queue_.device newFence];
+            if(!surfaces->orderingFence)return {SubmissionStatus::MetalFailure,0};
+            const auto box=[](MTLOrigin origin,MTLSize size,D3D12_BOX &out){
+                if(origin.z||size.depth!=1||origin.x>UINT32_MAX||origin.y>UINT32_MAX||
+                    size.width>UINT32_MAX-origin.x||size.height>UINT32_MAX-origin.y)return false;
+                out={static_cast<UINT>(origin.x),static_cast<UINT>(origin.y),0,
+                    static_cast<UINT>(origin.x+size.width),static_cast<UINT>(origin.y+size.height),1};
+                return true;
+            };
+            bool wait=false;
+            for(const auto &r:regions){
+                D3D12_BOX src{},dst{};
+                if(!box(r.source,r.size,src)||!box(r.destination,r.size,dst)||
+                    !surfaceBlitPipelines_->blitColor(submission,source,0,0,destination,0,0,src,dst,
+                        surfaces->opaque,surfaces->orderingFence,wait,nil,surfaces->storage))
+                    return {SubmissionStatus::UnsupportedCommand,0};
+                wait=true;
+            }
+            return commit(submission,surfaces);
+        }
         auto encoder = [submission blitCommandEncoder];
         if (!encoder) return {SubmissionStatus::MetalFailure, 0};
         for (const auto &r : regions)
