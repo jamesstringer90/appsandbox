@@ -40,7 +40,7 @@ class AsbD3DBackend
     HRESULT connection_status() const;
     bool queue_binding(uint64_t queue, AsbGpuQueueBinding &binding) const
     {
-        if (!queueProgress_)
+        if (!rpcTransport_ || !epoch_ || !client_ || !queue)
             return false;
         binding = {ASB_GPU_QUEUE_BINDING_MAGIC,   epoch_, client_, queue,
                    ASB_GPU_QUEUE_BINDING_VERSION, 0};
@@ -49,8 +49,7 @@ class AsbD3DBackend
     HRESULT create_shared_allocation(uint64_t device, uint64_t bytes, uint64_t type,
                                      AsbD3DSharedBuffer *allocation, AsbD3DReply *reply,
                                      bool alignedWriteBack, bool alignmentAnchor,
-                                     const AsbD3DTextureDesc *texture = nullptr, uint32_t rowPitch = 0,
-                                     uint32_t slicePitch = 0, uint64_t initial = 0, bool externalHeap = false, bool writeCombine = false);
+                                     bool externalHeap = false, bool writeCombine = false);
     HRESULT import_shared_aligned(uint64_t device, AsbD3DSharedBuffer *allocation, AsbD3DReply *reply);
     HRESULT free_shared_buffer(AsbD3DSharedBuffer *allocation, bool retired = false, uint64_t *releasedArenaBytes = nullptr);
     HRESULT trim_shared_buffer_arenas(uint64_t &releasedArenaBytes);
@@ -76,10 +75,6 @@ class AsbD3DBackend
     uint64_t epoch_ = 0, client_ = 0;
     std::atomic<bool> poisoned_{false};
     std::atomic<bool> clientRetired_{false}, cleanupInProgress_{false};
-    bool sharedBuffers_ = false;
-    bool queueProgress_ = false;
-    bool sharedBufferSlices_ = false;
-    bool bufferImportBatch_ = false;
     SRWLOCK poolInitLock_ = SRWLOCK_INIT;
     std::atomic<AsbD3DPoolClient *> pool_{nullptr};
 };

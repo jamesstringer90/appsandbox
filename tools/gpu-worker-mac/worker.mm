@@ -303,8 +303,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !std::strcmp(argv[1], ASB_GPU_RENDEZVOUS_VERSION_ARG))
         return std::fputs(ASB_GPU_RENDEZVOUS_VERSION_TEXT, stdout) < 0 ? 1 : 0;
     @autoreleasepool {
-        if (argc != 3 && (argc != 4 || std::strcmp(argv[3], "--secondary"))) {
-            std::fprintf(stderr, "usage: asb-metal-gpu-worker <ivshmem.bin> <primary-surfaces.bin> [--secondary]\n");
+        if (argc != 2 && (argc != 3 || std::strcmp(argv[2], "--secondary"))) {
+            std::fprintf(stderr, "usage: asb-metal-gpu-worker <primary-surfaces.bin> [--secondary]\n");
             return 2;
         }
         struct sigaction action{};
@@ -318,7 +318,7 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "Split Metal worker Mach rendezvous unavailable: %s\n", error);
             if (fatalMachError) return 1;
         }
-        const int poolFile = open(argv[2], O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        const int poolFile = open(argv[1], O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (poolFile < 0) {
             std::perror("open GPU-PV pool");
             return 1;
@@ -343,35 +343,31 @@ int main(int argc, char **argv)
         asb_gpu_barrier();
         std::uint32_t dataOffset = 0;
         if (header.magic != ASB_SURFACE_POOL_MAGIC || !header.epoch ||
+            header.version != ASB_STANDARD_SURFACE_VERSION || header.process_magic != ASB_PROCESS_POOL_MAGIC ||
             !asb_surface_pool_header_layout(&header, &dataOffset) || header.bytes > mappingBytes ||
-            !(header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES)) {
+            (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) != ASB_SURFACE_POOL_REQUIRED_FEATURES) {
             return 1;
         }
         const auto poolBytes=static_cast<std::size_t>(header.bytes);
-        std::shared_ptr<AsbGpuBudgetPage> budget;
-        if (header.features & ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT) {
-            if (poolBytes % ASB_GPU_BUDGET_PAGE_SIZE || mappingBytes-poolBytes!=ASB_GPU_BUDGET_PAGE_SIZE)
-                return 1;
-            auto *page=reinterpret_cast<AsbGpuBudgetPage *>(static_cast<std::byte *>(pool)+poolBytes);
-            if (page->magic!=ASB_GPU_BUDGET_MAGIC || page->epoch!=header.epoch ||
-                page->capacity!=poolBytes-dataOffset ||
-                __atomic_load_n(&page->committed,__ATOMIC_ACQUIRE)>page->capacity)
-                return 1;
-            budget=std::shared_ptr<AsbGpuBudgetPage>(poolOwner,page);
-        } else if (poolBytes!=mappingBytes) {
+        if (poolBytes % ASB_GPU_BUDGET_PAGE_SIZE || mappingBytes-poolBytes!=ASB_GPU_BUDGET_PAGE_SIZE)
             return 1;
-        }
-        const bool secondary = argc == 4;
+        auto *page=reinterpret_cast<AsbGpuBudgetPage *>(static_cast<std::byte *>(pool)+poolBytes);
+        if (page->magic!=ASB_GPU_BUDGET_MAGIC || page->epoch!=header.epoch ||
+            !page->capacity||page->capacity>poolBytes-dataOffset ||
+            __atomic_load_n(&page->committed,__ATOMIC_ACQUIRE)>page->capacity)
+            return 1;
+        auto budget=std::shared_ptr<AsbGpuBudgetPage>(poolOwner,page);
+        const bool secondary = argc == 3;
         if (secondary)
             asb::DeviceService::useSecondaryObjectNamespace();
-        int fd = openControl(argv[2], secondary);
+        int fd = openControl(argv[1], secondary);
         if (fd < 0) {
             std::perror("connect GPU-PV control");
             return 1;
         }
         auto channel = std::make_shared<ControlChannel>(fd);
         auto viewer=std::make_shared<asb::ViewerBridge>();
-        if(!viewer->open(argv[2],secondary)){
+        if(!viewer->open(argv[1],secondary)){
             std::fprintf(stderr,"Cannot open the native direct-viewer endpoint\n");
             viewer.reset();
         }
@@ -384,18 +380,12 @@ int main(int argc, char **argv)
             MACH_PORT_VALID(machInbox.name);
         AsbGpuControlMessage hello{ASB_GPU_CONTROL_MAGIC, ASB_GPU_CONTROL_VERSION,
             ASB_GPU_CONTROL_HELLO, header.epoch, 0, 0, 0, 0, ASB_GPU_RPC_MAGIC,
-            ASB_GPU_RPC_FEATURE | ASB_D3D_FEATURE_SURFACE_ADMISSION | ASB_D3D_FEATURE_SHARED_BUFFERS |
-                ASB_D3D_FEATURE_SHARED_BUFFER_SLICES |
-                ASB_D3D_FEATURE_QUEUE_PROGRESS | ASB_GPU_CONTROL_FEATURE_BLIT | ASB_GPU_CONTROL_FEATURE_MEMORY_INFO |
-                ASB_GPU_CONTROL_FEATURE_QUEUE_FAILURE |
-                ((header.features & ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING) ? ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING : 0) |
-                ((header.features & ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS) ? ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS : 0) |
-                ((header.features & ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT) ? ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT : 0) |
-                (budget ? ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT : 0) |
+            ASB_GPU_CONTROL_REQUIRED_FEATURES |
                 (clock ? ASB_GPU_CONTROL_FEATURE_CLOCK : 0) |
                 (externalHeap ? ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP : 0) |
                 ((header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY) ? ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY : 0) |
-                ((header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) ? ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION : 0)};
+                ((header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) ? ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION : 0) |
+                ((header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET) ? ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET : 0)};
         int status = 0;
         {
             auto wakePipe=std::make_shared<CompletionWakePipe>();
@@ -416,9 +406,15 @@ int main(int argc, char **argv)
             }
             const auto workingSet = device.recommendedMaxWorkingSetSize;
             [device release];
-            if (!secondary && poolBytes - dataOffset > workingSet) {
+            if (!secondary && (budget?budget->capacity:poolBytes-dataOffset) > workingSet) {
                 std::fprintf(stderr, "App Sandbox Metal GPU cannot accept the requested dedicated capacity\n");
                 return 1;
+            }
+            if (budget && (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET)) {
+                auto capacity=__atomic_load_n(&budget->shared_capacity,__ATOMIC_ACQUIRE);
+                const auto available=workingSet>budget->capacity?(workingSet-budget->capacity)&~UINT64_C(65535):0;
+                while(capacity>available &&
+                    !__atomic_compare_exchange_n(&budget->shared_capacity,&capacity,available,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
             }
             if (!channel->sendMessage(hello)) return 1;
             if (MACH_PORT_VALID(machInbox.name))

@@ -48,6 +48,9 @@ HRESULT GpuPvTransport::open()
     if (SUCCEEDED(status)) {
         if (!reply.values[0])
             return E_UNEXPECTED;
+        if ((reply.values[1]&RequiredTransportFeatures)!=RequiredTransportFeatures ||
+            (reply.values[5]&RequiredExtendedTransportFeatures)!=RequiredExtendedTransportFeatures)
+            return DXGI_ERROR_UNSUPPORTED;
         device_ = reply.values[0];
         transportFeatures_ = reply.values[1];
         extendedTransportFeatures_ = reply.values[5];
@@ -76,15 +79,13 @@ HRESULT GpuPvTransport::open()
 HRESULT GpuPvTransport::createQueue(std::uint64_t &queue,MappedBuffer &completion)
 {
     queue = 0;
-    if(transportFeatures_&TransportFeatureSharedQueueCompletion){
-        const auto status=createMappedBuffer(sizeof(QueueCompletionWire),completion);
-        if(FAILED(status)&&status!=E_OUTOFMEMORY&&status!=DXGI_ERROR_UNSUPPORTED)return status;
-        if(SUCCEEDED(status)){
-            if(reinterpret_cast<std::uintptr_t>(completion.allocation.cpu)%alignof(QueueCompletionWire)){
-                const auto released=releaseMappedBuffer(completion);
-                if(FAILED(released))return released;
-            }else std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
-        }
+    const auto mappedStatus=createMappedBuffer(sizeof(QueueCompletionWire),completion);
+    if(FAILED(mappedStatus)&&mappedStatus!=E_OUTOFMEMORY&&mappedStatus!=DXGI_ERROR_UNSUPPORTED)return mappedStatus;
+    if(SUCCEEDED(mappedStatus)){
+        if(reinterpret_cast<std::uintptr_t>(completion.allocation.cpu)%alignof(QueueCompletionWire)){
+            const auto released=releaseMappedBuffer(completion);
+            if(FAILED(released))return released;
+        }else std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
     }
     const std::uint64_t args[8] = {device_,completion.object};
     DeviceReply reply{};
@@ -113,14 +114,14 @@ HRESULT GpuPvTransport::createMappedBuffer(std::uint64_t length, MappedBuffer &b
 {
     if (!device_ || buffer.object || buffer.allocation.allocation || !length ||
         (externalHeap && (!alignGpuAddress || !externalHeapSupported())) ||
-        (writeCombine && (!alignGpuAddress || !writeCombineMappingSupported())))
+        (writeCombine && !alignGpuAddress))
         return E_INVALIDARG;
     AsbD3DReply reply{};
     const auto allocate=[&]{return transport_.create_shared_allocation(device_, length,
         ASB_D3D_BUFFER_CPU_READ_WRITE, &buffer.allocation, &reply, alignGpuAddress, alignGpuAddress,
-        nullptr, 0, 0, 0, externalHeap,writeCombine);};
+        externalHeap,writeCombine);};
     auto status = allocate();
-    if(status==E_OUTOFMEMORY&&(transportFeatures_&TransportFeatureMappedRetirement)){
+    if(status==E_OUTOFMEMORY){
         bool reclaimed=false;
         const auto collected=collectMappedRetirements(reclaimed);
         if(FAILED(collected))return collected;
@@ -174,7 +175,7 @@ HRESULT GpuPvTransport::releaseMappedBuffer(MappedBuffer &buffer)
         status = release(buffer.sparseHeap);
         buffer.sparseHeap = 0;
     }
-    if(buffer.object&&buffer.allocation.arena&&(transportFeatures_&TransportFeatureMappedRetirement)){
+    if(buffer.object&&buffer.allocation.arena){
         std::size_t examined=0;bool reclaimed=false;
         const auto batchStatus=retireMappedBatch(&buffer,examined,reclaimed);
         if(!buffer.object)return batchStatus;
@@ -296,8 +297,7 @@ HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std
         std::uint64_t releasedArenaBytes = 0;
         bool reclaimed = false;
         HRESULT collected = S_OK;
-        if (transportFeatures_ & TransportFeatureMappedRetirement)
-            collected = collectMappedRetirements(reclaimed, &releasedArenaBytes);
+        collected = collectMappedRetirements(reclaimed, &releasedArenaBytes);
         if (SUCCEEDED(collected))
             collected = transport_.trim_shared_buffer_arenas(releasedArenaBytes);
         if (FAILED(collected))
@@ -547,7 +547,7 @@ HRESULT GpuPvTransport::createRootSignature(const void *description, UINT bytes,
             (samplerFeedbackSupported()?(DescriptorMetadataViews|DescriptorMetadataSamplers|DescriptorMetadataFeedback):0u)|
             (viewInstancingSupported()?DescriptorMetadataViewRouting:0u)|
             (atomic64Supported()?DescriptorMetadataAtomic64:0u)|
-            (streamOutputInstancesSupported()?DescriptorMetadataStreamOutputInstances:0u)|
+            DescriptorMetadataStreamOutputInstances|
             (writableMultisampleSupported()?DescriptorMetadataWritableMultisample:0u)|
             (rayLocalMetadataSupported()?DescriptorMetadataRayLocal:0u) : 0u;
     const std::uint64_t args[8] = {device_,metadata,(transportFeatures_&TransportFeatureLargeSamplerHeaps)?samplerHeapCapacity_:0u};
@@ -566,7 +566,7 @@ HRESULT GpuPvTransport::createStateObject(const void *description,UINT bytes,Obj
     DeviceReply reply{};
     HRESULT status;
     if(bytes>ASB_GPU_RPC_DATA_CAP){
-        if(!description||!stateObjectRangesSupported()||bytes>ASB_D3D_BUFFER_MAX_BYTES)return E_INVALIDARG;
+        if(!description||bytes>ASB_D3D_BUFFER_MAX_BYTES)return E_INVALIDARG;
         MappedBuffer transfer{};
         status=createMappedBuffer(bytes,transfer);
         if(FAILED(status))return status;
@@ -796,7 +796,7 @@ HRESULT GpuPvTransport::publishShaderObject(ShaderStage stage,const void *native
             UINT flags=0;
             if(visibilityQuery){variant=*visibilityQuery;flags=QueryVariantLogicalVisibility;}
             if(visibilityQuery||ddi::shaderQueryVariant(nativeDxil,nativeBytes,stage,variant,flags,afterCoverage,capturePosition,
-                (transportFeatures_&TransportFeatureIndexedStatistics)!=0,meshStatisticsCaptureSupported(),geometryStatisticsCaptureSupported(),
+                true,meshStatisticsCaptureSupported(),geometryStatisticsCaptureSupported(),
                 meshCullStatisticsCaptureSupported())){
                 const std::uint64_t variantArgs[8]={device_,shader,flags};
                 DeviceReply variantReply{};
@@ -839,21 +839,13 @@ HRESULT GpuPvTransport::registerDescriptorHeap(ObjectId buffer, UINT type, UINT 
             (compactSparse?DescriptorHeapCompactSparse:0u),0};
         return call(DeviceOperation::RegisterDescriptorHeap,args,&backing,sizeof(backing),reply);
     }
-    const SparseDescriptorBackingWire backing{sparseCompanion};
-    return call(DeviceOperation::RegisterDescriptorHeap,args,compactSparse?&backing:nullptr,
-        compactSparse?sizeof(backing):0,reply);
-}
-
-HRESULT GpuPvTransport::publishTypedBufferViews(ObjectId buffer,UINT first,const ViewDescription *views,UINT count)
-{
-    if(!device_||!buffer||!views||!count||count>ASB_GPU_RPC_DATA_CAP/sizeof(ViewDescription))return E_INVALIDARG;
-    const std::uint64_t args[8]={device_,buffer,first,count};DeviceReply reply{};
-    return call(DeviceOperation::PublishTypedBufferViews,args,views,count*sizeof(ViewDescription),reply);
+    if(compactSparse||sparseCompanion)return E_INVALIDARG;
+    return call(DeviceOperation::RegisterDescriptorHeap,args,nullptr,0,reply);
 }
 
 HRESULT GpuPvTransport::publishTypedViewRanges(const void *bytes,UINT count)
 {
-    if(!device_||!typedViewRangesSupported()||!bytes||!count||count>ASB_GPU_RPC_DATA_CAP)return E_INVALIDARG;
+    if(!device_||!bytes||!count||count>ASB_GPU_RPC_DATA_CAP)return E_INVALIDARG;
     const std::uint64_t args[8]={device_,0,0,0,1};DeviceReply reply{};
     return call(DeviceOperation::PublishTypedBufferViews,args,bytes,count,reply);
 }
@@ -861,7 +853,7 @@ HRESULT GpuPvTransport::publishTypedViewRanges(const void *bytes,UINT count)
 HRESULT GpuPvTransport::setGraphicsPatchVariant(ObjectId pipeline,ObjectId hull,std::uint32_t inputCount,
     const ObjectId *viewHulls,std::uint32_t viewCount)
 {
-    if(!patchTopologySupported()||!pipeline||!inputCount||inputCount>32||
+    if(!pipeline||!inputCount||inputCount>32||
         (viewCount?(!viewInstancingSupported()||!viewHulls||viewCount>MaxViewInstances||hull):(!hull||viewHulls)))
         return E_INVALIDARG;
     const std::uint64_t args[8]={device_,pipeline,hull,inputCount};DeviceReply reply{};
@@ -872,12 +864,9 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     ObjectId compactGeometry,const ShaderOutputWire *marker,ObjectId compactVertex,ObjectId fixedDepthBiasFragment,const RasterReplayWire *replay,UINT streamCaptureVertices,ObjectId statisticsGeometry,ObjectId statisticsDomain)
 {
     pipeline = 0;
-    if((description.depth.readMask>0xffu||description.depth.writeMask>0xffu)&&!independentStencilSupported())
-        return DXGI_ERROR_UNSUPPORTED;
     if(streamCaptureVertices?(!compactGeometry||marker||compactVertex||!streamOutputCaptureSupported()):
-        (compactGeometry&&(!marker||!tessellationSOCompactionSupported())))return E_INVALIDARG;
-    if(compactVertex&&(!compactGeometry||!streamOutputInstancesSupported()))return E_INVALIDARG;
-    if(fixedDepthBiasFragment&&!fixedDepthBiasSupported())return E_INVALIDARG;
+        (compactGeometry&&!marker))return E_INVALIDARG;
+    if(compactVertex&&!compactGeometry)return E_INVALIDARG;
     if(statisticsGeometry&&(!tessellationStatisticsCaptureSupported()||!description.hull||!description.domain||description.geometry||description.streamOutput.count))return E_INVALIDARG;
     if(statisticsDomain&&!statisticsGeometry)return E_INVALIDARG;
     if((description.pipelineFlags&NativeLineExpansion)&&!lineExpansionSupported())return DXGI_ERROR_UNSUPPORTED;
@@ -905,14 +894,13 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     const std::uint64_t args[8] = {device_,compactGeometry,marker?(std::uint64_t(marker->reg)<<32)|marker->mask:0,compactVertex,fixedDepthBiasFragment,streamCaptureVertices,statisticsGeometry,statisticsDomain};
     DeviceReply reply{};
     const bool extended=description.pipelineFlags||description.floatDepthBias;
-    if(extended&&!dynamicRasterStateSupported())return DXGI_ERROR_UNSUPPORTED;
     const GuardBandPipelineWire guard{description,guardVertex};
     const bool alternate=guardVertex&&guardBandPipelineSupported();
     RasterReplayPipelineWire replayRequest{};
     if(replay){replayRequest.description=description;replayRequest.replay=*replay;}
     const auto result = call(DeviceOperation::CreateGraphicsPipeline, args,
         replay?static_cast<const void *>(&replayRequest):alternate?static_cast<const void *>(&guard):static_cast<const void *>(&description),
-        static_cast<UINT>(replay?sizeof(replayRequest):alternate?sizeof(guard):extended?sizeof(description):legacyGraphicsPipelineBytes), reply);
+        static_cast<UINT>(replay?sizeof(replayRequest):alternate?sizeof(guard):extended?sizeof(description):compactGraphicsPipelineBytes), reply);
     if (SUCCEEDED(result))
         pipeline = reply.values[0];
     return SUCCEEDED(result) && !pipeline ? E_UNEXPECTED : result;
@@ -1005,17 +993,14 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
 {
     recording = 0;
     const auto &chunks=stream.chunks();
-    const bool rangeTransport=(transportFeatures_&TransportFeatureRecordingRanges)!=0;
     std::size_t first=chunks.size(),last=chunks.size();
     std::size_t total=0;
     for(std::size_t i=0;i<chunks.size();++i){
-        if (!rangeTransport&&chunks[i].used>ASB_GPU_RPC_DATA_CAP)
-            return DXGI_ERROR_UNSUPPORTED;
         if(chunks[i].used>SIZE_MAX-total)return E_OUTOFMEMORY;
         total+=chunks[i].used;
         if(chunks[i].used){if(first==chunks.size())first=i;last=i;}
     }
-    if(rangeTransport&&total>ASB_GPU_RPC_DATA_CAP&&total<=ASB_D3D_BUFFER_MAX_BYTES){
+    if(total>ASB_GPU_RPC_DATA_CAP&&total<=ASB_D3D_BUFFER_MAX_BYTES){
         MappedBuffer transfer{};
         auto status=createMappedBuffer(total,transfer);
         if(SUCCEEDED(status)){
@@ -1037,9 +1022,8 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
         }
         if(status!=E_OUTOFMEMORY&&status!=DXGI_ERROR_UNSUPPORTED)return status;
     }
-    const bool inlinePayload=(transportFeatures_&TransportFeatureInlineRecording)!=0;
-    const auto *initial=inlinePayload&&first<chunks.size()&&chunks[first].used<=ASB_GPU_RPC_DATA_CAP?&chunks[first]:nullptr;
-    const bool closed=inlinePayload&&(first==chunks.size()||(first==last&&initial));
+    const auto *initial=first<chunks.size()&&chunks[first].used<=ASB_GPU_RPC_DATA_CAP?&chunks[first]:nullptr;
+    const bool closed=first==chunks.size()||(first==last&&initial);
     const std::uint64_t create[8] = {device_,closed?1u:0u};
     DeviceReply reply{};
     HRESULT status = call(DeviceOperation::CreateRecording, create,
@@ -1050,7 +1034,7 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
     if (!id)
         return E_UNEXPECTED;
     if(closed){recording=id;return S_OK;}
-    const auto *final=inlinePayload&&last<chunks.size()&&chunks[last].used<=ASB_GPU_RPC_DATA_CAP?&chunks[last]:nullptr;
+    const auto *final=last<chunks.size()&&chunks[last].used<=ASB_GPU_RPC_DATA_CAP?&chunks[last]:nullptr;
     const std::uint64_t args[8] = {id};
     for(std::size_t i=first;i<chunks.size();++i){
         const auto &chunk=chunks[i];
@@ -1101,7 +1085,7 @@ HRESULT GpuPvTransport::execute(std::uint64_t queue, const std::uint64_t *record
 HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *recordings,UINT count,std::uint64_t &completion)
 {
     completion=0;
-    if(!inlineExecutionSupported()||count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
+    if(count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
     if(count&&!recordings)return E_INVALIDARG;
     std::size_t total=std::size_t(count)*sizeof(ExecuteRecordingWire);
     for(UINT i=0;i<count;++i){
@@ -1184,7 +1168,6 @@ HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description
 HRESULT GpuPvTransport::importVideoBuffer(std::uint64_t gpuAddress, std::uint64_t bytes, ObjectId &buffer)
 {
     buffer = 0;
-    if (!videoCodecSupported()) return DXGI_ERROR_UNSUPPORTED;
     if (!gpuAddress || !bytes) return E_INVALIDARG;
     const std::uint64_t args[8] = {device_, gpuAddress, bytes};
     DeviceReply reply{};

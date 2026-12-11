@@ -58,7 +58,7 @@ struct ViewerBridge::Impl {
     ProcessIdentity identity;
     std::uint32_t pid=0;
     std::uint64_t key=0,generation=0,sequence=0,lastPublished=0;
-    bool greeted=false,sourceEvents=false;
+    bool greeted=false;
     AsbDirectFrame input{};
     std::size_t inputBytes=0,outputBytes=0;
     std::deque<AsbDirectFrame> outgoing;
@@ -77,7 +77,7 @@ struct ViewerBridge::Impl {
     ~Impl(){disconnect();if(listener>=0){close(listener);unlink(socketPath.c_str());}}
     void disconnect(){
         if(connection>=0)close(connection);
-        connection=-1;pid=0;key=0;greeted=sourceEvents=false;
+        connection=-1;pid=0;key=0;greeted=false;
         inputBytes=outputBytes=0;outgoing.clear();
         if(!lastFrameIntact())clearLast();
         active.reset();retired.clear();bootstrapGeneration.reset();bootstrap={};lastPublished=0;
@@ -85,7 +85,6 @@ struct ViewerBridge::Impl {
     bool checkSource(){
         if(!pid)return false;
         if(identity&&identity(pid)==key&&key)return true;
-        if(!sourceEvents){disconnect();return false;}
         AsbDirectFrame lost{};lost.magic=ASB_DIRECT_DISPLAY_MAGIC;
         lost.type=ASB_DIRECT_SOURCE_LOST;lost.sourcePid=pid;lost.generation=generation;
         if(outputBytes){disconnect();return false;}
@@ -159,8 +158,8 @@ struct ViewerBridge::Impl {
             inputBytes+=static_cast<std::size_t>(got);if(inputBytes!=sizeof(input))continue;
             inputBytes=0;
             if(input.magic!=ASB_DIRECT_DISPLAY_MAGIC||input.reserved){disconnect();return;}
-            if(input.type==ASB_DIRECT_HELLO&&!greeted&&input.sourcePid&&input.sequence<=ASB_DIRECT_SOURCE_EVENTS){
-                greeted=true;sourceEvents=input.sequence==ASB_DIRECT_SOURCE_EVENTS;pid=input.sourcePid;
+            if(input.type==ASB_DIRECT_HELLO&&!greeted&&input.sourcePid&&input.sequence==ASB_DIRECT_SOURCE_EVENTS){
+                greeted=true;pid=input.sourcePid;
                 key=identity?identity(pid):0;
                 checkSource();if(connection<0)return;
                 if(pid&&lastFrameIntact()&&lastFrame.sourcePid==pid&&lastKey==key){

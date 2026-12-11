@@ -30,7 +30,6 @@
 #define ASB_SURFACE_POOL_FEATURE_RG_SHARED 16u
 #define ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL 32u
 #define ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET 64u
-#define ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE 128u
 #define ASB_SURFACE_POOL_FEATURE_FP16 256u
 #define ASB_SURFACE_POOL_FEATURE_RGB10A2 512u
 #define ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP 1024u
@@ -42,6 +41,12 @@
 #define ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE 65536u
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
+#define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
+    ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
+    ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
+    ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT | ASB_SURFACE_POOL_FEATURE_FP16 | \
+    ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE)
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -99,30 +104,33 @@ typedef struct AsbSurfacePoolHeader {
     uint64_t process_magic;
     uint32_t process_offset, process_slots;
     uint32_t features;
-    uint32_t ready_adapters;
-    uint8_t reserved[8];
+    uint8_t reserved[12];
 } AsbSurfacePoolHeader;
 #define ASB_GPU_BUDGET_MAGIC UINT64_C(0x31544744425341)
 #define ASB_GPU_BUDGET_PAGE_SIZE UINT64_C(65536)
 typedef struct AsbGpuBudgetPage {
     uint64_t magic, epoch, capacity, committed;
     uint32_t ready_adapters, reserved;
+    uint64_t shared_capacity, shared_committed;
 } AsbGpuBudgetPage;
 #if defined(__ATOMIC_ACQ_REL)
-static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    uint64_t used = __atomic_load_n(&page->committed, __ATOMIC_RELAXED);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    uint64_t capacity = shared ? __atomic_load_n(&page->shared_capacity, __ATOMIC_ACQUIRE) : page->capacity;
+    uint64_t used = __atomic_load_n(committed, __ATOMIC_RELAXED);
     do {
-        if (used > page->capacity || bytes > page->capacity - used) {
+        if (used > capacity || bytes > capacity - used) {
             return 0;
         }
-    } while (!__atomic_compare_exchange_n(&page->committed, &used, used + bytes,
+    } while (!__atomic_compare_exchange_n(committed, &used, used + bytes,
                                           1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     return 1;
 }
-static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    __atomic_fetch_sub(&page->committed, bytes, __ATOMIC_ACQ_REL);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    __atomic_fetch_sub(committed, bytes, __ATOMIC_ACQ_REL);
 }
 #endif
 typedef struct AsbSurfacePoolEntry {
@@ -152,6 +160,14 @@ static inline int asb_surface_pool_layout(uint32_t slots, uint32_t *process_offs
     if (data_offset)
         *data_offset = (uint32_t)data;
     return 1;
+}
+static inline uint64_t asb_gpu_shared_memory_budget(uint64_t ram)
+{
+    const uint64_t sixteen_gib = UINT64_C(16) << 30;
+    const uint64_t beyond = ram > sixteen_gib ? ram - sixteen_gib : 0;
+    const uint64_t target = ram / 2 > beyond ? ram / 2 : beyond;
+    const uint64_t maximum = ram - ram / 5;
+    return (target < maximum ? target : maximum) & ~UINT64_C(65535);
 }
 static inline int asb_surface_pool_capacity(uint64_t dedicated, uint64_t system,
                                            uint32_t *slots, uint32_t *data_offset)

@@ -21,7 +21,6 @@ static volatile sig_atomic_t stopping;
 static char helper[PATH_MAX], qemu[PATH_MAX], worker[PATH_MAX];
 static const char helper_suffix[] = "/Contents/Helpers/asb-gpu-launch";
 static const char pool_name[] = "/gpupv-primary-surfaces.bin";
-static const char ivshmem_name[] = "/ivshmem.bin";
 static const char worker_env_arg[] = "--worker-exec";
 static char *base_environment[] = {
     "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8", NULL
@@ -187,15 +186,13 @@ static int file_in_pool(char *result, size_t size, const char *pool, const char 
     return written > 0 && (size_t)written < size;
 }
 
-static int worker_exec(const char *uid_string, const char *gid_string, char *ivshmem, char *pool)
+static int worker_exec(const char *uid_string, const char *gid_string, char *pool)
 {
     uint64_t uid, gid;
-    char log_path[PATH_MAX], expected_ivshmem[PATH_MAX];
+    char log_path[PATH_MAX];
     if (geteuid() || !number(uid_string, &uid) || !uid || uid > UINT32_MAX ||
         !number(gid_string, &gid) || gid > UINT32_MAX ||
-        !file_in_pool(log_path, sizeof(log_path), pool, "/gpu-worker.log") ||
-        !file_in_pool(expected_ivshmem, sizeof(expected_ivshmem), pool, ivshmem_name) ||
-        strcmp(ivshmem, expected_ivshmem))
+        !file_in_pool(log_path, sizeof(log_path), pool, "/gpu-worker.log"))
         return 2;
     struct passwd *pw = getpwuid((uid_t)uid);
     if (!pw || pw->pw_gid != (gid_t)gid ||
@@ -213,7 +210,7 @@ static int worker_exec(const char *uid_string, const char *gid_string, char *ivs
     close(fd);
     if (failed)
         return 2;
-    char *args[] = {worker, ivshmem, pool, NULL};
+    char *args[] = {worker, pool, NULL};
     execv(worker, args);
     perror("exec Metal GPU worker");
     return 2;
@@ -330,16 +327,14 @@ static bool watch_signals(int queue)
 }
 
 static int supervise(char *uid_string, char *gid_string, const char *epoch_string,
-    char *ivshmem, char *pool, char **qemu_args)
+    char *pool, char **qemu_args)
 {
     uint64_t uid, gid, prior_epoch;
-    char socket_path[PATH_MAX], expected_ivshmem[PATH_MAX];
+    char socket_path[PATH_MAX];
     pid_t parent = getppid();
     if (geteuid() || !number(uid_string, &uid) || !uid || uid > UINT32_MAX ||
         !number(gid_string, &gid) || gid > UINT32_MAX || !number(epoch_string, &prior_epoch) ||
-        !file_in_pool(socket_path, sizeof(socket_path), pool, "/gpu-control.sock") ||
-        !file_in_pool(expected_ivshmem, sizeof(expected_ivshmem), pool, ivshmem_name) ||
-        strcmp(ivshmem, expected_ivshmem) || parent <= 1)
+        !file_in_pool(socket_path, sizeof(socket_path), pool, "/gpu-control.sock") || parent <= 1)
         return 2;
     int queue = kqueue(), null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (queue < 0 || null_fd < 0 || !watch_exit(queue, parent) || !watch_signals(queue))
@@ -409,7 +404,7 @@ static int supervise(char *uid_string, char *gid_string, const char *epoch_strin
                 (MACH_PORT_VALID(direct) || !MACH_PORT_VALID(receive) || now >= deadline)) {
                 if (!MACH_PORT_VALID(direct))
                     fprintf(stderr, "AppSandbox GPU launcher: rendezvous unavailable; using ordinary GPU transport\n");
-                char *args[] = {helper, (char *)worker_env_arg, uid_string, gid_string, ivshmem, pool, NULL};
+                char *args[] = {helper, (char *)worker_env_arg, uid_string, gid_string, pool, NULL};
                 launch_attempted = true;
                 spawn_status = spawn(&worker_pid, helper, args, environment, null_fd, STDOUT_FILENO, STDERR_FILENO);
                 if (spawn_status)
@@ -465,9 +460,9 @@ int main(int argc, char **argv)
         return 2;
     if (argc == 2 && !strcmp(argv[1], "--probe"))
         return supported(qemu) && supported(worker) ? 0 : 1;
-    if (argc == 6 && !strcmp(argv[1], worker_env_arg))
-        return worker_exec(argv[2], argv[3], argv[4], argv[5]);
-    if (argc > 8 && !strcmp(argv[1], "--run") && !strcmp(argv[7], "--"))
-        return supervise(argv[2], argv[3], argv[4], argv[5], argv[6], argv+7);
+    if (argc == 5 && !strcmp(argv[1], worker_env_arg))
+        return worker_exec(argv[2], argv[3], argv[4]);
+    if (argc > 7 && !strcmp(argv[1], "--run") && !strcmp(argv[6], "--"))
+        return supervise(argv[2], argv[3], argv[4], argv[5], argv+6);
     return 2;
 }

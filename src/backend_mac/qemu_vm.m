@@ -23,11 +23,13 @@
 
 static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots) {
     uint32_t count, data;
+    const uint64_t limit = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
     if (!asb_surface_pool_capacity(dedicated, ram, &count, &data) ||
-        dedicated > UINT64_MAX - data)
+        data > limit || dedicated > limit - data)
         return 0;
     if (slots) *slots = count;
-    return dedicated + data;
+    const uint64_t local = dedicated + data;
+    return local + MIN(ram, limit - local);
 }
 
 @interface QemuVm ()
@@ -429,7 +431,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-size=%llu",
                     (unsigned long long)gpuPoolBytes],
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-slots=%u", gpuPoolSlots],
-                @"-global", @"asb-gpupv-global.x-dedicated-limit=on",
+                @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-dedicated-memory-size=%llu",
+                    (unsigned long long)((uint64_t)self.metalMemoryMb << 20)],
                 @"-global", @"asb-gpupv-adapter.x-driver-package=on",
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-umd-file=%@",
                     [self.gpuPayloadDirectory stringByAppendingPathComponent:@"gpu/asb_umd12.dll"]]]];
@@ -467,7 +470,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 [NSString stringWithFormat:@"%u", (unsigned)owner],
                 [NSString stringWithFormat:@"%u", (unsigned)group],
                 [NSString stringWithFormat:@"%llu", (unsigned long long)priorGpuEpoch],
-                ivsPath, gpuSurfacePath, @"--"];
+                gpuSurfacePath, @"--"];
             task.arguments = [prefix arrayByAddingObjectsFromArray:launchArgs];
         } else {
             task.arguments = launchArgs;
@@ -548,13 +551,13 @@ static uint64_t gpuPoolEpoch(NSString *path) {
         return NO;
     uint64_t bytes = metalPoolBytes((uint64_t)self.metalMemoryMb << 20,
         (uint64_t)self.ramMb << 20, NULL);
-    return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes) == self.metalEpoch;
+    return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) == self.metalEpoch;
 }
 
 - (void)awaitGpuStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
                deadline:(NSTimeInterval)deadline ready:(dispatch_block_t)ready {
     if (self.task != task || !task.isRunning || self.state != QemuVmStateStarting) return;
-    uint64_t readyEpoch = asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes);
+    uint64_t readyEpoch = asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20);
     if (readyEpoch && readyEpoch != epoch && [self sendMonitor:@"cont"]) {
         self.metalPoolPath = pool;
         self.metalEpoch = readyEpoch;

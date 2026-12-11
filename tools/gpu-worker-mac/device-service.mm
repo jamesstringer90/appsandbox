@@ -124,11 +124,7 @@ DeviceReply failure(std::uint32_t status)
 
 bool decodeTextureDescription(const void *input,std::size_t bytes,TextureDescription &description)
 {
-    // The base resource projection is unchanged. A newer guest adds an
-    // optional castable list; an already-mapped earlier split-driver DLL
-    // still sends the exact 40-byte base projection while Windows stages
-    // its replacement. This is the new protocol's version boundary only.
-    if (!input || (bytes!=BaseTextureDescriptionBytes && bytes!=CastableTextureDescriptionBytes && bytes!=sizeof(description))) return false;
+    if (!input || (bytes!=CastableTextureDescriptionBytes && bytes!=sizeof(description))) return false;
     description={};
     std::memcpy(&description,input,bytes);
     if(description.castableCount>std::size(description.castableFormats)||description.reserved)return false;
@@ -717,52 +713,6 @@ void DeviceService::collectRetiredSparseHeaps()
     collectPrivateArenas();
 }
 
-std::uint64_t DeviceService::allocatedBytes(std::unordered_set<const void *> &seen, bool backingAccounting) const
-{
-    std::uint64_t total = 0;
-    auto add = [&](id<MTLAllocation> allocation) {
-        if (!allocation || (backingAccounting && !seen.insert(static_cast<const void *>(allocation)).second)) return;
-        const std::uint64_t size = allocation.allocatedSize;
-        total = size > UINT64_MAX - total ? UINT64_MAX : total + size;
-    };
-    for (const auto &entry : buffers_) {
-        const auto &buffer = entry.second;
-        if (backingAccounting) {
-            if (!buffer.poolBacking) add(buffer.native.heap ? static_cast<id<MTLAllocation>>(buffer.native.heap) : buffer.native);
-        } else if (buffer.ownsAllocation) {
-            add(buffer.native);
-        }
-    }
-    for (const auto &entry : textures_) {
-        const auto &storage = entry.second;
-        if (backingAccounting) {
-            if (storage.poolBacking) continue;
-            auto allocation = backingAllocation(entry.first);
-            if (!allocation) allocation = storage.primary.heap ?: storage.primary.buffer.heap;
-            add(allocation);
-        } else if (storage.ownedHeap || !storage.primary.heap) {
-            add(backingAllocation(entry.first));
-        }
-    }
-    for(const auto &entry:viewBackings_)add(entry.second->ordinary);
-    for (const auto &entry : heaps_)
-        if (!backingAccounting || !externalHeaps_.count(entry.first)) add(entry.second.native);
-    for(const auto &arena:privateArenas_)add(arena->heap);
-    for(const auto &entry:retiredSparseHeaps_)
-        if (!backingAccounting || !externalHeaps_.count(entry.first)) add(entry.second.backing.native);
-    if (backingAccounting) {
-        for (const auto &entry : sparseResources_)
-            if (entry.second.residency) add(entry.second.residency->native);
-    }
-    roots_.forEach([&](const auto &root){if(root->staticSamplers)add(root->staticSamplers);});
-    for (const auto &entry : queries_){
-        if(entry.second->visibility)add(entry.second->visibility);
-        if(entry.second->statistics)add(entry.second->statistics);
-        if(entry.second->streamOutput)add(entry.second->streamOutput);
-    }
-    return total;
-}
-
 DeviceService::PooledViewTable::iterator DeviceService::erasePooledViewSource(PooledViewTable::iterator source)
 {
     pooledViewSlots_.erase({source->second.heap,source->second.slot});
@@ -1094,7 +1044,7 @@ DeviceReply DeviceService::releaseTransportAnchor(std::uint64_t parent)
 DeviceReply DeviceService::importVideoBuffer(std::uint64_t device, std::uint64_t address, std::uint64_t length,
     const DeviceService &source)
 {
-    if (!videoTransportSupported_ || !device_ || device != deviceId_ || !address || !length)
+    if (!device_ || device != deviceId_ || !address || !length)
         return failure(invalidArgument);
     if (!viewerKey_ || source.viewerKey_ != viewerKey_ || source.viewerPid_ != viewerPid_)
         return failure(ASB_GPU_CONTROL_ACCESS_DENIED);
@@ -1467,12 +1417,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             deviceId_ = allocateObjectId();
             reply.values[0] = deviceId_;
-            reply.values[1] = TransportFeatureInlineRecording|TransportFeatureRecordingRanges|TransportFeatureInlineExecuteRecordings|
-                TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|TransportFeatureIndependentStencil|TransportFeatureIndexedStatistics|
-                TransportFeatureMappedRetirement|TransportFeatureTriangleFan|TransportFeatureIndependentDevices|TransportFeatureDynamicRasterState|
-                TransportFeatureDeferredDescriptorMetadata;
+            reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
-            if(videoTransportSupported_)reply.values[1]|=TransportFeatureVideoCodec;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){
                 const auto alignment=[device_->native() minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatA8Unorm];
@@ -1482,8 +1428,6 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(nativeFamily10Features(device_->native()))reply.values[1]|=TransportFeatureSamplerCoordinates;
             if(![device_->native() supportsFamily:MTLGPUFamilyApple11]||nativeFamily10Features(device_->native()))
                 reply.values[1]|=TransportFeatureDescriptorMetadata|TransportFeatureSamplerMetadata|TransportFeatureCustomBorder|TransportFeaturePackedBorder|TransportFeaturePackedBorderGate;
-            reply.values[1]|=TransportFeatureTessellationSOCompaction|TransportFeaturePatchTopology|TransportFeatureStreamOutputInstances|TransportFeatureFixedDepthBias;
-            reply.values[1]|=TransportFeatureStructuredSrvViews|TransportFeatureStructuredSrvTriple;
             if([device_->native() supportsFamily:MTLGPUFamilyMetal4]&&
                 [device_->native() sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64]==SparsePageBytes){
                 reply.values[1]|=TransportFeatureSparseResidency|TransportFeatureCompactSparseDescriptors;
@@ -1547,7 +1491,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
-            reply.values[5]|=ExtendedTransportFeatureRasterInputProjection|ExtendedTransportFeatureStateObjectRanges;
+            reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
             if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture;
             break;
         }
@@ -1854,7 +1798,6 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         }
         case DeviceOperation::QueryVideoCodec:
         case DeviceOperation::OpenVideoCodec: {
-            if(!videoTransportSupported_)return failure(notImplemented);
             const bool query = operation == DeviceOperation::QueryVideoCodec;
             const auto mode = static_cast<VideoPacketMode>(args[1]);
             if (!device_ || args[0] != deviceId_ || args[1] > (query ? 0u : static_cast<std::uint64_t>(VideoPacketMode::DxvaAv1)) ||
@@ -2223,7 +2166,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 const auto identity=allocateObjectId();graphicsPipelines_.emplace(identity,std::move(group));reply.values[0]=identity;break;
             }
             if (!device_ || args[0] != deviceId_ ||
-                (inputBytes != sizeof(GraphicsPipelineDescription)&&inputBytes!=legacyGraphicsPipelineBytes&&inputBytes!=sizeof(GuardBandPipelineWire)&&inputBytes!=sizeof(RasterReplayPipelineWire)))
+                (inputBytes != sizeof(GraphicsPipelineDescription)&&inputBytes!=compactGraphicsPipelineBytes&&inputBytes!=sizeof(GuardBandPipelineWire)&&inputBytes!=sizeof(RasterReplayPipelineWire)))
                 return failure(invalidArgument);
             GraphicsPipelineDescription d{};
             std::memcpy(&d, input, std::min(inputBytes,sizeof(d)));
@@ -2668,15 +2611,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 std::memcpy(&backing,input,sizeof(backing));
                 if(backing.reserved||!(backing.flags&DescriptorHeapDeferredMetadata)||
                     (backing.flags&~(DescriptorHeapCompactSparse|DescriptorHeapDeferredMetadata)))return failure(invalidArgument);
-            }else if(inputBytes==sizeof(SparseDescriptorBackingWire)){
-                std::memcpy(&backing.companion,input,sizeof(SparseDescriptorBackingWire));
-                backing.flags=DescriptorHeapCompactSparse;
             }else if(inputBytes)return failure(invalidArgument);
             const bool compact=(backing.flags&DescriptorHeapCompactSparse)!=0;
             const bool deferred=(backing.flags&DescriptorHeapDeferredMetadata)!=0;
             if (found == buffers_.end() || args[1] > 1 || !args[2] || args[2] > UINT32_MAX || args[5]>1 || args[6]>1 || args[7]>1 ||
-                (deferred&&(args[1]!=0||!args[4]))||(!compact&&backing.companion)||
-                (compact&&(args[1]!=0||args[4]!=sizeof(DescriptorSparseViewMetadata)||args[2]>sparseCompanionRange))||
+                (deferred!=(args[1]==0&&args[4]!=0))||(!compact&&backing.companion)||
+                (compact&&(!deferred||args[1]!=0||args[4]!=sizeof(DescriptorSparseViewMetadata)||args[2]>sparseCompanionRange))||
                 (args[7]&&(args[1]!=0||!extendedViewMetadataStride(args[4])))||
                 (args[6]&&(!args[5]||args[4]!=sizeof(DescriptorFeedbackSamplerMetadata)))||
                 (args[5]&&(args[1]!=1||!samplerBorderMetadataStride(args[4])))||
@@ -2703,8 +2643,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(args[4]){
                 const bool companion=args[1]==1&&samplerBorderMetadataStride(args[4]);
                 const bool sparse=args[1]==0&&args[4]==sizeof(DescriptorSparseViewMetadata);
-                if((args[4]!=sizeof(DescriptorMipMetadata)&&
-                    !(args[1]==0&&extendedViewMetadataStride(args[4]))&&!companion)||
+                if((!(args[1]==0&&extendedViewMetadataStride(args[4]))&&!companion)||
                     heap.native.storageMode!=MTLStorageModeShared||!heap.native.contents)
                     return failure(invalidArgument);
                 const auto metaOffset=args[2]*24,metaBytes=args[2]*args[4]+(companion?samplerMetadataHeaderSize(args[6]!=0):0);
@@ -2749,12 +2688,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             break;
         }
         case DeviceOperation::PublishTypedBufferViews: {
-            if(!device_||args[0]!=deviceId_||args[4]>1)return failure(invalidArgument);
-            if(!args[4]){
-                const auto status=publishTypedBufferViews(args[1],args[2],args[3],input,inputBytes);
-                if(status)return failure(status);
-                break;
-            }
+            if(!device_||args[0]!=deviceId_||args[4]!=1)return failure(invalidArgument);
             if(args[1]||args[2]||args[3]||args[5]||args[6]||args[7]||!inputBytes)return failure(invalidArgument);
             auto *bytes=static_cast<const std::byte *>(input);
             std::size_t offset=0;
@@ -3128,11 +3062,6 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             return failure(invalidArgument);
         }
-        case DeviceOperation::ReleaseClient:
-            if (inputBytes)
-                return failure(invalidArgument);
-            releaseAll();
-            break;
         default:
             return failure(notImplemented);
         }

@@ -5,7 +5,7 @@
 #define ASB_DIRECT_FRAME 2u
 #define ASB_DIRECT_ACK 3u
 #define ASB_DIRECT_SOURCE_LOST 4u
-#define ASB_DIRECT_SOURCE_EVENTS 1u /* HELLO.sequence; legacy clients send zero. */
+#define ASB_DIRECT_SOURCE_EVENTS 1u
 #define ASB_DIRECT_SLOTS 3u
 #define ASB_GPU_DISPLAY_SOCKET_NAME "gpu-viewer.sock"
 #define ASB_DIRECT_MAX_STORAGE_BYTES (UINT64_C(3) * 256 * 1024 * 1024)

@@ -33,17 +33,20 @@ static inline uint64_t asb_gpu_pool_epoch(const char *path)
     return asb_gpu_read_pool_header(path, &header) ? header.epoch : 0;
 }
 
-static inline uint64_t asb_gpu_primary_ready_epoch(const char *path, uint64_t bytes)
+static inline uint64_t asb_gpu_primary_ready_epoch(const char *path, uint64_t bytes, uint64_t dedicated)
 {
     AsbSurfacePoolHeader header;
     uint32_t data;
     AsbGpuBudgetPage page;
     return asb_gpu_read_pool_header(path, &header) && header.bytes == bytes &&
+           header.version == ASB_STANDARD_SURFACE_VERSION && header.process_magic == ASB_PROCESS_POOL_MAGIC &&
+           (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) == ASB_SURFACE_POOL_REQUIRED_FEATURES &&
            asb_surface_pool_header_layout(&header, &data) &&
            bytes <= INT64_MAX - ASB_GPU_BUDGET_PAGE_SIZE &&
            asb_gpu_read_pool_data(path, bytes, bytes + ASB_GPU_BUDGET_PAGE_SIZE, &page, sizeof(page)) &&
            page.magic == ASB_GPU_BUDGET_MAGIC && page.epoch == header.epoch &&
-           page.capacity == bytes - data &&
+           page.capacity && page.capacity <= bytes - data &&
+           (!dedicated || page.capacity == dedicated) &&
            (page.ready_adapters & 1u) ? page.epoch : 0;
 }
 

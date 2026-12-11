@@ -1,20 +1,25 @@
 # Windows HLK results
 
-Tested December 9, 2026.
+Tested December 10, 2026.
 
 | Configuration | Value |
 |---|---|
-| App Sandbox driver | [c5307d3](https://github.com/jamesstringer90/appsandbox/commit/c5307d313872e49ebc1f7e2cacab25dc38ebb1fc) |
-| QEMU | [636370d](https://github.com/jamesstringer90/asb-qemu/commit/636370d798b6e6e2f1df893304d0c4ca0054374c) |
+| App Sandbox driver | [1a59d1b](https://github.com/jamesstringer90/appsandbox/commit/1a59d1b5a38356b69a2c1d81eb720bea58ccb616) |
+| QEMU | [7f70387](https://github.com/jamesstringer90/asb-qemu/commit/7f70387525ea2adf1058142812eb055ad5db373e) |
 | Mesa | [a082619](https://github.com/jamesstringer90/asb-mesa/commit/a0826191678c62200915f421bc752305467b7c63) |
 | Host | MacBook Pro, Apple M5 Max, macOS 27.2.1 (26B131) |
-| Guest | Windows 11 ARM64 26H2 (26300.9974) |
+| Guest | Windows 11 ARM64 26H2 (26300.10248) |
 | VM | 10 vCPUs, 16 GiB RAM, 8 GiB dedicated GPU memory |
 | Adapter | App Sandbox Metal GPU |
+| Display | 1920 × 1080, SDR |
+
+The release-tag build was qualified on 1,330 of the 1,398 graphics cases. The earlier complete qualification on the same driver and QEMU source revision, before rebuilding the published QEMU tag, is identified below. A redundant repeat was stopped after the host GPU worker exited; results from that disconnected run are excluded.
 
 ## D3D12 graphics
 
-**1,398 cases.** 1,144 (81.83%) passed, including 15 device-only cases. 91 (6.51%) failed, including 4 GPU faults, and 163 (11.66%) were skipped.
+**Published-tag build: 1,330 of 1,398 cases rerun.** 1,081 passed (including 15 device-only and 2 second-attempt passes), 87 failed, 162 skipped; 68 were not rerun. The initial run produced 1,079 passes, 89 failures and 162 skips. Both newly failing atomic cases passed independently on their second attempt without native GPU faults.
+
+**Earlier full same-source qualification ([126ed02](https://github.com/jamesstringer90/appsandbox/commit/126ed02375673096bc67c797e95500545d3b8b8a)):** 1,144 of 1,398 (81.83%) passed, 91 (6.51%) failed and 163 (11.66%) skipped. The 68 not rerun are marked individually with their earlier results.
 
 | Test | Result |
 |---|---|
@@ -912,8 +917,8 @@ Tested December 9, 2026.
 | `DxilConfTest::DynamicResourcesTest` | Passed |
 | `DxilConfTest::WaveSizeTest` | Passed |
 | `DxilConfTest::WaveSizeRangeTest` | Passed |
-| `DxilConfTest::Atomics64Test` | Passed |
-| `DxilConfTest::AtomicsTyped64Test` | Passed |
+| `DxilConfTest::Atomics64Test` | Passed (second attempt; initial GPU fault) |
+| `DxilConfTest::AtomicsTyped64Test` | Passed (second attempt; initial GPU fault) |
 | `DxilConfTest::AtomicsShared64Test` | Passed |
 | `DxilConfTest::AtomicsFloatTest` | Passed |
 | `DxilConfTest::AtomicsRawHeap64Test` | Passed |
@@ -1348,76 +1353,78 @@ Tested December 9, 2026.
 | `D3DConf_12_0_MeshShaders#1#0::MediumMesh` | Passed |
 | `D3DConf_12_0_MeshShaders#1#0::MediumMeshWithAmplification` | Passed |
 | `D3DConf_12_0_MeshShaders#1#0::LargeMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::LargeMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::MediumLineMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::MediumLineMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::NoPS` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::ViewInstancing` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::SmallViewInstancingWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::MediumViewInstancingWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::MediumMeshWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::MediumMeshWithAmplificationWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders#1#0::NoPSWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::SmallMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::SmallMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::LargeMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::LargeMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumLineMesh` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumLineMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::NoPS` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::ViewInstancing` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::SmallViewInstancingWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumViewInstancingWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithAmplificationWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders#1#1::NoPSWithStats` | Passed |
-| `D3DConf_12_0_MeshShaders2::SystemValuesToPS` | Passed |
-| `D3DConf_12_0_MeshShaders2::PrimitiveIDTest` | Passed |
-| `D3DConf_12_0_MeshShaders2::PrimitiveIDWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders2::RayQueryMesh` | Passed |
-| `D3DConf_12_0_MeshShaders2::RayQueryMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders2::GenericProgramRayQueryMesh` | Passed |
-| `D3DConf_12_0_MeshShaders2::GenericProgramRayQueryMeshWithAmplification` | Passed |
-| `D3DConf_12_0_MeshShaders3::VariableRateShading` | Skipped |
-| `D3DConf_12_0_MeshShaders4::MSPrimitivesPipelineStatisticIncludesCulledPrimitives_Capability` | Passed |
-| `D3DConf_12_SamplerFeedback::Clear_MinMip_DecodeToTexture` | Passed |
-| `D3DConf_12_SamplerFeedback::Clear_MinMip_DecodeToBuffer` | Passed |
-| `D3DConf_12_SamplerFeedback::Clear_Array_MinMip` | Passed |
-| `D3DConf_12_SamplerFeedback::Clear_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback::Clear_Array_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToTexture_PS` | Passed |
-| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToBuffer` | Passed |
-| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback::DecodeArray_MinMip` | Passed |
-| `D3DConf_12_SamplerFeedback::DecodeArray_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback::DecodeSubrectangles_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_PartialMipChain` | Passed |
-| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_FullMipChain_TextureEncode` | Passed |
-| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_FullMipChain_BufferEncode` | Passed |
-| `D3DConf_12_SamplerFeedback::EncodeDecodeTransitivity_MipRegionUsed` | Passed |
-| `D3DConf_12_SamplerFeedback2::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToTexture_CS` | Passed |
-| `D3DConf_12_IndependentDevices::Test` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet0` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet1` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet2` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet3` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet4` | Passed |
-| `D3DConf_12_LineRasterizationMode::Test#metadataSet5` | Passed |
-| `D3DConf_12_RenderTargetWriteMask::BasicWriteMaskTest` | Passed |
-| `D3DConf_12_RenderTargetWriteMask::SamePSOTest` | Passed |
-| `D3DConf_12_RenderTargetWriteMask::AlphaToCoverageTest` | Passed |
-| `D3DConf_12_RenderTargetWriteMask::GenericProgramBasicWriteMaskTest` | Passed |
-| `D3DConf_12_RenderTargetWriteMask::GenericProgramSameSOTest` | Passed |
-| `D3DConf_12_0_ResourceHeap::MultipleResourcesTest#0` | Passed |
-| `D3DConf_12_0_ResourceHeap::MultipleResourcesTest#1` | Passed |
-| `D3DConf_12_Raytracing_RayQuery::Basic` | Failed (GPU fault) |
-| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet0` | Failed (GPU fault) |
-| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet1` | Failed (GPU fault) |
-| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet2` | Failed |
+| `D3DConf_12_0_MeshShaders#1#0::LargeMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::MediumLineMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::MediumLineMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::NoPS` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::ViewInstancing` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::SmallViewInstancingWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::MediumViewInstancingWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::MediumMeshWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::MediumMeshWithAmplificationWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#0::NoPSWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::SmallMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::SmallMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::LargeMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::LargeMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumLineMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumLineMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::NoPS` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::ViewInstancing` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::SmallViewInstancingWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumViewInstancingWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::MediumMeshWithAmplificationWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders#1#1::NoPSWithStats` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::SystemValuesToPS` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::PrimitiveIDTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::PrimitiveIDWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::RayQueryMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::RayQueryMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::GenericProgramRayQueryMesh` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders2::GenericProgramRayQueryMeshWithAmplification` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_MeshShaders3::VariableRateShading` | Not rerun (earlier: Skipped) |
+| `D3DConf_12_0_MeshShaders4::MSPrimitivesPipelineStatisticIncludesCulledPrimitives_Capability` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::Clear_MinMip_DecodeToTexture` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::Clear_MinMip_DecodeToBuffer` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::Clear_Array_MinMip` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::Clear_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::Clear_Array_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToTexture_PS` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToBuffer` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::CreateMap_WriteFeedbackAndTranscode_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::DecodeArray_MinMip` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::DecodeArray_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::DecodeSubrectangles_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_PartialMipChain` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_FullMipChain_TextureEncode` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::EncodeAndDecode_MinMip_FullMipChain_BufferEncode` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback::EncodeDecodeTransitivity_MipRegionUsed` | Not rerun (earlier: Passed) |
+| `D3DConf_12_SamplerFeedback2::CreateMap_WriteFeedbackAndTranscode_MinMip_DecodeToTexture_CS` | Not rerun (earlier: Passed) |
+| `D3DConf_12_IndependentDevices::Test` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet0` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet1` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet2` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet3` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet4` | Not rerun (earlier: Passed) |
+| `D3DConf_12_LineRasterizationMode::Test#metadataSet5` | Not rerun (earlier: Passed) |
+| `D3DConf_12_RenderTargetWriteMask::BasicWriteMaskTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_RenderTargetWriteMask::SamePSOTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_RenderTargetWriteMask::AlphaToCoverageTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_RenderTargetWriteMask::GenericProgramBasicWriteMaskTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_RenderTargetWriteMask::GenericProgramSameSOTest` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_ResourceHeap::MultipleResourcesTest#0` | Not rerun (earlier: Passed) |
+| `D3DConf_12_0_ResourceHeap::MultipleResourcesTest#1` | Not rerun (earlier: Passed) |
+| `D3DConf_12_Raytracing_RayQuery::Basic` | Not rerun (earlier: Failed (GPU fault)) |
+| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet0` | Not rerun (earlier: Failed (GPU fault)) |
+| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet1` | Not rerun (earlier: Failed (GPU fault)) |
+| `D3DConf_12_Raytracing_RayQuery::SkipFlags#metadataSet2` | Not rerun (earlier: Failed) |
 
 ## Native D3D12 video
+
+Earlier complete same-source qualification; not rerun after rebuilding the published QEMU tag.
 
 **81 cases.** 45 (55.56%) passed, 3 (3.70%) failed and 33 (40.74%) were skipped.
 
@@ -1507,6 +1514,8 @@ Tested December 9, 2026.
 
 ## H.264 and HEVC encoder properties
 
+Earlier complete same-source qualification; not rerun after rebuilding the published QEMU tag.
+
 **39 cases.** 38 (97.44%) passed, 1 (2.56%) failed and 0 (0.00%) were skipped.
 
 | Test | Result |
@@ -1553,7 +1562,7 @@ Tested December 9, 2026.
 
 ## Earlier encoder quality results
 
-These 10 separate cases were last tested on earlier encoder builds.
+These 10 separate cases were last tested on earlier encoder builds and were not rerun on December 10, 2026.
 
 | Test | Result |
 |---|---|

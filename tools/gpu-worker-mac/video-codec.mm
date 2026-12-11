@@ -1359,7 +1359,7 @@ bool VideoCodec::codecProperties(const VideoCodecDescription &desc, const void *
 bool VideoCodec::supportsConfiguration(const VideoCodecDescription &desc, const void *config, std::size_t bytes)
 {
     if (desc.direction == VideoDirection::Encode) {
-        if (!config || (bytes != VideoEncoderConfiguration::legacyBytes && bytes != offsetof(VideoEncoderConfiguration, aspectWidth) &&
+        if (!config || (bytes != VideoEncoderConfiguration::baseBytes && bytes != offsetof(VideoEncoderConfiguration, aspectWidth) &&
             bytes != sizeof(VideoEncoderConfiguration)) ||
             !supports(desc, false)) return false;
         VideoEncoderConfiguration configuration{};
@@ -1507,7 +1507,7 @@ std::shared_ptr<VideoCodec> VideoCodec::open(const std::shared_ptr<MetalDevice> 
             desc.format != DXGI_FORMAT_NV12 || configBytes != 0 :
         dxvaVp9 ? !vp9Profile(desc) || configBytes != 0 : desc.direction == VideoDirection::Decode ?
             configBytes > 65536 || (configBytes && !config) :
-            configBytes && (!config || (configBytes != VideoEncoderConfiguration::legacyBytes &&
+            configBytes && (!config || (configBytes != VideoEncoderConfiguration::baseBytes &&
                 configBytes != offsetof(VideoEncoderConfiguration, aspectWidth) && configBytes != sizeof(VideoEncoderConfiguration))))))
         return {};
     std::vector<std::uint8_t> av1Configuration;

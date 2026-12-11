@@ -144,11 +144,6 @@ void APIENTRY closeCommandList(D3D12DDI_HCOMMANDLIST list)
         recording->error(E_INVALIDARG);
         return;
     }
-    // Bundles replay their closed chunks into the calling list; they are
-    // never directly submitted as independent command-list ranges.
-    if (recording->type!=D3D12DDI_COMMAND_LIST_TYPE_BUNDLE&&!recording->device->transport.inlineExecutionSupported())
-        recording->error(recording->device->transport.publishRecording(
-            recording->stream, recording->remote));
     traceDdi("CloseCommandList.exit", recording->generation, recording->remote, recording->failure);
 }
 
@@ -213,8 +208,7 @@ void APIENTRY setTopology(D3D12DDI_HCOMMANDLIST list, D3D12DDI_PRIMITIVE_TOPOLOG
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
             stream.IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
-            if(recording->device->transport.patchTopologySupported())
-                bindPatchTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
+            bindPatchTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
         });
 }
 
@@ -282,9 +276,6 @@ void APIENTRY setBlendFactor(D3D12DDI_HCOMMANDLIST h, const FLOAT color[4])
 void APIENTRY setStencilRefs(D3D12DDI_HCOMMANDLIST h,UINT front,UINT back)
 {
     if(auto *list=static_cast<CommandList *>(h.pDrvPrivate)){
-        if(front!=back&&!list->device->transport.independentStencilSupported()){
-            list->error(DXGI_ERROR_UNSUPPORTED);return;
-        }
         list->record([&](CommandStream &stream){stream.OMSetStencilRefs(front,back);});
     }
 }
@@ -306,14 +297,12 @@ void APIENTRY setViewInstanceMask(D3D12DDI_HCOMMANDLIST h,UINT mask)
 void APIENTRY setDepthBias(D3D12DDI_HCOMMANDLIST h,FLOAT bias,FLOAT clamp,FLOAT slope)
 {
     if(auto *list=static_cast<CommandList *>(h.pDrvPrivate)){
-        if(!list->device->transport.dynamicRasterStateSupported()){list->error(DXGI_ERROR_UNSUPPORTED);return;}
         list->record([&](CommandStream &stream){stream.RSSetDepthBias(bias,clamp,slope);});
     }
 }
 void APIENTRY setIndexStripCut(D3D12DDI_HCOMMANDLIST h,D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE cut)
 {
     if(auto *list=static_cast<CommandList *>(h.pDrvPrivate)){
-        if(!list->device->transport.dynamicRasterStateSupported()){list->error(DXGI_ERROR_UNSUPPORTED);return;}
         list->record([&](CommandStream &stream){stream.IASetIndexStripCut(static_cast<UINT>(cut));});
     }
 }
@@ -857,7 +846,6 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
     }
     std::lock_guard<std::mutex> queueLock(queue->execution);
     try {
-        const bool inlineSupported=device->transport.inlineExecutionSupported();
         std::vector<ObjectId> ids;
         std::vector<ObjectId> descriptorHeapIdentities;
         std::vector<std::shared_ptr<CommandPoolState>> pools;
@@ -866,7 +854,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         for (UINT i = 0; i < count; ++i) {
             auto *list = static_cast<CommandList *>(lists[i].pDrvPrivate);
             if (!list || list->device != device || !list->closed ||
-                list->type==D3D12DDI_COMMAND_LIST_TYPE_BUNDLE||(!inlineSupported&&!list->remote)||
+                list->type==D3D12DDI_COMMAND_LIST_TYPE_BUNDLE||
                 !list->pool || FAILED(list->failure)) {
                 device->error(E_INVALIDARG);
                 return;
@@ -898,7 +886,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         if(FAILED(published)){device->error(published);return;}
         std::uint64_t completion = 0;
         HRESULT status=S_FALSE;
-        if(inlineSupported&&count){
+        if(count){
             std::vector<GpuPvTransport::InlineRecording> recordings;
             recordings.reserve(count);
             for(UINT i=0;i<count;++i){
