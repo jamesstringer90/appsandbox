@@ -868,7 +868,13 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
     }
 
     if (failed_shares == 0 && video_dir[0] && !gpu_copy_cancelled(state)) {
-        const HRESULT status = provision_video_decoder(video_dir, FALSE);
+        HRESULT status = provision_video_decoder(video_dir, FALSE);
+        for (int attempt = 0; metal_dir[0] && status == DXGI_ERROR_NOT_FOUND &&
+                attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+            if (WaitForSingleObject(g_stop_event, 500) != WAIT_TIMEOUT || gpu_copy_cancelled(state))
+                break;
+            status = provision_video_decoder(video_dir, FALSE);
+        }
         if (FAILED(status)) {
             agent_log("GPU video codec registration failed (0x%08lx).", (unsigned long)status);
             failed_shares++;
