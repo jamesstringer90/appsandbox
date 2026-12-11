@@ -891,6 +891,13 @@ static bool applyBlendStateImpl(Descriptor *pipeline,const D3D12_BLEND_DESC &des
         if(source.logicOpEnable)target.logicOperation=static_cast<std::uint8_t>(metalLogicOperation(static_cast<std::uint32_t>(source.logicOp)));
         target.writeMask=static_cast<std::uint8_t>(metalColorWriteMask(static_cast<std::uint32_t>(source.renderTargetWriteMask)));
         if(opaque)target.writeMask&=~static_cast<std::uint8_t>(MTLColorWriteMaskAlpha);
+        if(format==MTLPixelFormatBGR5A1Unorm&&target.blend){
+            const auto readsAlpha=[](std::uint8_t factor){
+                return factor==MTLBlendFactorDestinationAlpha||factor==MTLBlendFactorOneMinusDestinationAlpha||
+                    factor==MTLBlendFactorSourceAlphaSaturated;
+            };
+            policy.requiresStoredAlpha|=readsAlpha(target.sourceRGB)||readsAlpha(target.destRGB);
+        }
     }
     pipeline.alphaToCoverageEnabled=decoded.alphaToCoverage;
     return applyAttachmentPolicyImpl(pipeline,policy);

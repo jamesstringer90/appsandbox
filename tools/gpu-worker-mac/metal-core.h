@@ -189,7 +189,7 @@ struct NativeAttachmentPolicy {
     };
     std::array<Target,8> targets{};
     std::uint8_t count=0;
-    bool dualSource=false;
+    bool dualSource=false,requiresStoredAlpha=false;
 };
 bool applyBlendState(MTLMeshRenderPipelineDescriptor *pipeline,
                      const D3D12_BLEND_DESC &description, unsigned int colorAttachmentCount,NativeAttachmentPolicy &,std::uint8_t opaqueAlphaTargets);

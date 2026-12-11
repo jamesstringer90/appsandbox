@@ -6604,7 +6604,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(modern&&!nativePipeline)return fallbackModern();
                 if(!modern)nativePipeline=drawPipeline->stateForPass(queue_.device,attachmentKey);
                 if(!nativePipeline)return {SubmissionStatus::MetalFailure,0};
-                const bool continuing=coalesce&&(modern?directRender.modernEncoder!=nil:directRender.encoder!=nil)&&
+                const bool continuing=coalesce&&!drawPipeline->attachmentPolicy.requiresStoredAlpha&&
+                    (modern?directRender.modernEncoder!=nil:directRender.encoder!=nil)&&
                     directRender.projection.identical(projection);
                 if(!continuing){
                     closeDirectRender();
