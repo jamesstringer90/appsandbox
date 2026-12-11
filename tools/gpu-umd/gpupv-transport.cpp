@@ -901,6 +901,7 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     if(statisticsGeometry&&(!tessellationStatisticsCaptureSupported()||!description.hull||!description.domain||description.geometry||description.streamOutput.count))return E_INVALIDARG;
     if(statisticsDomain&&!statisticsGeometry)return E_INVALIDARG;
     if((description.pipelineFlags&NativeFramebufferLogic)&&!framebufferLogicSupported())return DXGI_ERROR_UNSUPPORTED;
+    if((description.pipelineFlags&NativeVertexRasterDisabled)&&!vertexRasterDisabledSupported())return DXGI_ERROR_UNSUPPORTED;
     if((description.pipelineFlags&NativeSyntheticPixel)&&!(description.pipelineFlags&NativeConservativeRaster)&&
         !maskedDepthFragmentSupported())return DXGI_ERROR_UNSUPPORTED;
     if((description.pipelineFlags&NativeLineExpansion)&&!lineExpansionSupported())return DXGI_ERROR_UNSUPPORTED;

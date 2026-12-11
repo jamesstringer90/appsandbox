@@ -406,6 +406,21 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         if(FAILED(status))return status;
         *stageIds[i]=variants.ids[i];
     }
+    if(wire.pipelineFlags&NativeVertexRasterDisabled){
+        const auto i=static_cast<unsigned>(ShaderStage::Vertex);
+        if(stages[i].bytecode){
+            const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];
+            std::vector<std::uint8_t> projected;
+            if(shaderDiscardVertexOutputsVariant(source,projected)){
+                ObjectId id=0;
+                const auto status=transport.createShader(ShaderStage::Vertex,projected.data(),static_cast<UINT>(projected.size()),id);
+                traceDdi("ShaderDiscardVertexOutputsVariant",projected.size(),id,status);
+                if(FAILED(status))return status;
+                if(variants.ids[i])transport.release(variants.ids[i]);
+                variants.ids[i]=id;variants.code[i]=std::move(projected);wire.vertex=id;
+            }
+        }
+    }
     if(wire.fragment&&stages[static_cast<unsigned>(ShaderStage::Fragment)].bytecode){
         const auto i=static_cast<unsigned>(ShaderStage::Fragment);
         const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];

@@ -756,7 +756,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         variantFlags=sampleFrequency?1u:0u;break;
     }
     case ModuleVariant::RasterSamples:changed=specializeRasterSampleCountModule(disassembly,samples,instrumented);break;
-    case ModuleVariant::AttachmentOutputs:changed=pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
+    case ModuleVariant::AttachmentOutputs:changed=stage==ShaderStage::Vertex?pruneVertexOutputModule(disassembly,instrumented):
+        pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
     case ModuleVariant::IntegerAttachment:changed=projectIntegerAttachmentModule(disassembly,samples,instrumented);break;
     case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::ComputeLod:changed=samplers&&legalizeComputeLodModule(disassembly,*samplers,instrumented);break;
@@ -1493,6 +1494,8 @@ bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::DualSource);}
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed)
 {return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,removed,ModuleVariant::AttachmentOutputs,omitted);}
+bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+{UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::AttachmentOutputs);}
 bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,
     std::vector<std::uint8_t> &variant)
 {

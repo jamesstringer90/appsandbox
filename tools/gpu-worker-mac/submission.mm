@@ -5919,7 +5919,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !logicalStatistics.hull&&!logicalStatistics.domain&&!logicalStatistics.mesh&&!logicalStatistics.streamOutput.count;
                 const bool passthroughStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->mode==GraphicsMode::Geometry&&
                     drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor;
-                bool passthroughNoClip=passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled;
+                bool noClipStatistics=(passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled)||
+                    (!statistics.empty()&&drawPipeline->mode==GraphicsMode::Vertex&&
+                     (logicalStatistics.pipelineFlags&NativeVertexRasterDisabled));
                 const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&drawPipeline->mode==GraphicsMode::Geometry&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool syntheticTessellationStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->queryTessellationProjection&&
@@ -5992,9 +5994,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if(!directCapture)drawPipeline=drawPipeline->companion(GraphicsCompanion::Statistics);
                         if(drawPipeline&&passthroughStatistics&&!drawPipeline->queryCapturesPosition&&
                             !logicalStatistics.fragment&&!logicalStatistics.colorCount&&!logicalStatistics.depthFormat)
-                            passthroughNoClip=true;
+                            noClipStatistics=true;
                         if(!drawPipeline||((geometryStatistics||rasterGeometryStatistics)?!drawPipeline->queryCapturesGeometryPrimitives:
-                            !meshGroupStatistics&&!passthroughNoClip&&!drawPipeline->queryCapturesPosition))
+                            !meshGroupStatistics&&!noClipStatistics&&!drawPipeline->queryCapturesPosition))
                             return {SubmissionStatus::UnsupportedCommand,0};
                         if(meshGroupStatistics){
                             meshRasterStatistics=drawPipeline->meshDescriptor.rasterizationEnabled;
@@ -6300,7 +6302,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                     }
                     return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,logicalCut)&&
-                        (passthroughNoClip||draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
+                        (noClipStatistics||draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
                 };
                 auto initializeDeferredStatistics=[&]{
                     std::uint64_t bytes=0;
@@ -7030,7 +7032,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!statistics.empty()){
                     if((meshRasterStatistics||rasterGeometryStatistics)&&!clipMeshStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         meshStatisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
-                    if(!meshGroupStatistics&&!passthroughNoClip&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
+                    if(!meshGroupStatistics&&!noClipStatistics&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
                     for(const auto &active:statistics)

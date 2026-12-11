@@ -659,14 +659,14 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
 }
 }
 
-static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
-    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr)
+static bool pruneShaderOutputModule(std::string_view original,bool dualSource,
+    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr,bool vertex=false)
 {
     removedAspects=0;
     if(earlyDepthRequired)*earlyDepthRequired=false;
     ModuleText doc(original);Fields modelName,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
-       !doc.get(modelName[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+       !doc.get(modelName[0],model)||model.size()!=3||model[0]!=(vertex?"!\"vs\"":"!\"ps\"")||
        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
        signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
@@ -694,15 +694,15 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
             !value32(element[8],startRow)||
             (!value8(element[9],startCol)&&!(startRow==UINT32_MAX&&element[9]=="i8 -1"))||
             !rows||!cols||cols>4)return false;
-        bool drop=false;
+        bool drop=vertex;
         // SemanticKind::Target is 16 in Microsoft's DXIL metadata.
-        if(dualSource&&kind==16){
+        if(!vertex&&dualSource&&kind==16){
             Fields indices;std::uint32_t slot=0;
             if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
             drop=slot>=2;
-        }else if((omitted&FragmentOmitDepth)&&kind>=17&&kind<=19){
+        }else if(!vertex&&(omitted&FragmentOmitDepth)&&kind>=17&&kind<=19){
             drop=true;removedAspects|=FragmentOmitDepth;
-        }else if((omitted&FragmentOmitStencil)&&kind==20){
+        }else if(!vertex&&(omitted&FragmentOmitStencil)&&kind==20){
             drop=true;removedAspects|=FragmentOmitStencil;
         }
         if(startRow!=UINT32_MAX){
@@ -752,9 +752,6 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
         if(it->second.removed)line.clear();
         else if(it->second.id!=id)line.replace(first+1,next-first-1," i32 "+std::to_string(it->second.id));
     }
-    // ComputeViewIdState.cpp serializes PS state as input/output scalar
-    // counts followed by one output bit-vector per input and optionally
-    // one for ViewID. Preserve every dependency bit on a retained scalar.
     if(packedRemoved&&doc.has("!dx.viewIdState")){
         Fields viewNames,node;
         if(!doc.get("!dx.viewIdState",viewNames)||viewNames.size()!=1||!doc.get(viewNames[0],node)||node.size()!=1)return false;
@@ -798,18 +795,24 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
 
 bool pruneDualSourceModule(std::string_view original,std::string &variant)
 {
-    std::uint32_t removed=0;return pruneFragmentOutputModule(original,true,0,variant,removed);
+    std::uint32_t removed=0;return pruneShaderOutputModule(original,true,0,variant,removed);
 }
 
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed)
 {
-    return omitted&&!(omitted&~FragmentOmitMask)&&pruneFragmentOutputModule(original,false,omitted,variant,removed);
+    return omitted&&!(omitted&~FragmentOmitMask)&&pruneShaderOutputModule(original,false,omitted,variant,removed);
 }
 
 bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required)
 {
     std::uint32_t removed=0;
-    return pruneFragmentOutputModule(original,false,FragmentOmitMask,variant,removed,&required);
+    return pruneShaderOutputModule(original,false,FragmentOmitMask,variant,removed,&required);
+}
+
+bool pruneVertexOutputModule(std::string_view original,std::string &variant)
+{
+    std::uint32_t removed=0;
+    return pruneShaderOutputModule(original,false,0,variant,removed,nullptr,true);
 }
 
 bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t signedness,std::string &variant)

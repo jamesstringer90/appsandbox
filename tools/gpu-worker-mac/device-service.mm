@@ -1493,7 +1493,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             reply.values[0] = deviceId_;
             reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
             reply.values[5]|=ExtendedTransportFeatureColorBlit|ExtendedTransportFeatureFramebufferLogic|
-                ExtendedTransportFeatureMaskedDepthFragment;
+                ExtendedTransportFeatureMaskedDepthFragment|ExtendedTransportFeatureVertexRasterDisabled;
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){

@@ -1231,6 +1231,9 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
         (topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     const bool passthrough=(adjacency||streamStrip)&&!description.hull&&!description.domain;
     if (passthrough) description.pipelineFlags |= NativeVertexPassthroughGeometry;
+    if (!passthrough&&!description.fragment&&!description.geometry&&!description.hull&&!description.domain&&
+        !description.streamOutput.count&&!depth.depthEnable&&!depth.stencilEnable&&device.transport.vertexRasterDisabledSupported())
+        description.pipelineFlags |= NativeVertexRasterDisabled;
     std::array<std::byte, sizeof(description)> key{};
     std::memcpy(key.data(), &description, sizeof(description));
     const auto found = graphicsPipelines_.find(key);

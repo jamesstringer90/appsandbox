@@ -163,6 +163,7 @@ public:
     bool colorBlitSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureColorBlit)!=0;}
     bool framebufferLogicSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureFramebufferLogic)!=0;}
     bool maskedDepthFragmentSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMaskedDepthFragment)!=0;}
+    bool vertexRasterDisabledSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexRasterDisabled)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
                     UINT count, std::uint64_t &completion);
