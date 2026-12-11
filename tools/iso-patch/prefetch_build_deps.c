@@ -10,7 +10,6 @@
  *      Package name. Each stanza is stored verbatim so we can write
  *      it back into the synthetic Packages we ship.
  *   4. BFS the Depends:/Pre-Depends: closure from seed packages.
- *      Match source versions to the ISO; leave dependency resolution to APT.
  *   5. For each pkg in closure: WinHTTP-download the .deb, verify
  *      its SHA256 against the Packages metadata.
  *   6. Write synthetic Packages with the closure stanzas, but
@@ -36,7 +35,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -341,6 +339,10 @@ typedef struct pkg_record {
     size_t      depends_len;
     const char *predepends;
     size_t      predepends_len;
+    const char *breaks;
+    size_t      breaks_len;
+    const char *conflicts;
+    size_t      conflicts_len;
     const char *stanza_start;   /* first char of stanza in the buffer */
     size_t      stanza_len;     /* length of the stanza (no trailing blank) */
     int         in_closure;     /* set during BFS */
@@ -401,36 +403,181 @@ static pkg_record_t *lookup_source(pkg_table_t *t, const char *name, size_t len)
     return NULL;
 }
 
-static int mark_packages(pkg_table_t *t, pkg_table_t *installed, pkg_table_t *iso,
-                         const char *name, size_t len)
+typedef enum {
+    PKG_ANY, PKG_EQ, PKG_NE, PKG_LT, PKG_LE, PKG_GT, PKG_GE
+} pkg_relation_t;
+
+typedef struct {
+    pkg_relation_t relation;
+    const char *version;
+    size_t version_len;
+} pkg_constraint_t;
+
+static int version_digit(int c)
 {
-    if (lookup_pkg(installed, name, len)) return 0;
-    pkg_record_t *local = lookup_pkg(iso, name, len);
+    return c >= '0' && c <= '9';
+}
+
+static int version_order(int c)
+{
+    if (c == '~') return -1;
+    if (!c || version_digit(c)) return 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return c;
+    return c + 256;
+}
+
+static int version_part_compare(const char *a, size_t alen, const char *b, size_t blen)
+{
+    const char *ae = a + alen, *be = b + blen;
+    while (a < ae || b < be) {
+        while ((a < ae && !version_digit(*a)) || (b < be && !version_digit(*b))) {
+            int ac = version_order(a < ae ? (unsigned char)*a : 0);
+            int bc = version_order(b < be ? (unsigned char)*b : 0);
+            if (ac != bc) return ac < bc ? -1 : 1;
+            if (a < ae && !version_digit(*a)) a++;
+            if (b < be && !version_digit(*b)) b++;
+        }
+        while (a < ae && *a == '0') a++;
+        while (b < be && *b == '0') b++;
+        int diff = 0;
+        while (a < ae && b < be && version_digit(*a) && version_digit(*b)) {
+            if (!diff && *a != *b) diff = *a < *b ? -1 : 1;
+            a++; b++;
+        }
+        if (a < ae && version_digit(*a)) return 1;
+        if (b < be && version_digit(*b)) return -1;
+        if (diff) return diff;
+    }
+    return 0;
+}
+
+static int package_version_compare(const char *a, size_t alen, const char *b, size_t blen)
+{
+    const char *ac = memchr(a, ':', alen), *bc = memchr(b, ':', blen);
+    int result = version_part_compare(ac ? a : "0", ac ? (size_t)(ac - a) : 1,
+                                      bc ? b : "0", bc ? (size_t)(bc - b) : 1);
+    if (result) return result;
+    if (ac) { alen -= (size_t)(ac + 1 - a); a = ac + 1; }
+    if (bc) { blen -= (size_t)(bc + 1 - b); b = bc + 1; }
+    const char *ar = NULL, *br = NULL;
+    for (size_t i = 0; i < alen; i++) if (a[i] == '-') ar = a + i;
+    for (size_t i = 0; i < blen; i++) if (b[i] == '-') br = b + i;
+    result = version_part_compare(a, ar ? (size_t)(ar - a) : alen,
+                                  b, br ? (size_t)(br - b) : blen);
+    if (result) return result;
+    return version_part_compare(ar ? ar + 1 : "0", ar ? alen - (size_t)(ar + 1 - a) : 1,
+                                br ? br + 1 : "0", br ? blen - (size_t)(br + 1 - b) : 1);
+}
+
+static int package_satisfies(const pkg_record_t *r, const pkg_constraint_t *constraint)
+{
+    if (!constraint || constraint->relation == PKG_ANY) return 1;
+    if (!r->version || !r->version_len) return 0;
+    int cmp = package_version_compare(r->version, r->version_len,
+                                      constraint->version, constraint->version_len);
+    switch (constraint->relation) {
+    case PKG_EQ: return cmp == 0;
+    case PKG_NE: return cmp != 0;
+    case PKG_LT: return cmp < 0;
+    case PKG_LE: return cmp <= 0;
+    case PKG_GT: return cmp > 0;
+    case PKG_GE: return cmp >= 0;
+    default: return 0;
+    }
+}
+
+static int parse_package_constraint(const char *s, size_t len, pkg_constraint_t *constraint)
+{
+    memset(constraint, 0, sizeof(*constraint));
+    const char *open = memchr(s, '(', len);
+    if (!open) return 0;
+    const char *end = memchr(open + 1, ')', (size_t)(s + len - open - 1));
+    if (!end) return -1;
+    const char *p = open + 1;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p == end) return -1;
+    if (*p == '=') { constraint->relation = PKG_EQ; p++; }
+    else if (end - p >= 2 && p[0] == '<' && p[1] == '<') { constraint->relation = PKG_LT; p += 2; }
+    else if (end - p >= 2 && p[0] == '<' && p[1] == '=') { constraint->relation = PKG_LE; p += 2; }
+    else if (end - p >= 2 && p[0] == '>' && p[1] == '>') { constraint->relation = PKG_GT; p += 2; }
+    else if (end - p >= 2 && p[0] == '>' && p[1] == '=') { constraint->relation = PKG_GE; p += 2; }
+    else return -1;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (p == end) return -1;
+    constraint->version = p;
+    constraint->version_len = (size_t)(end - p);
+    return 0;
+}
+
+static int same_source_version(const pkg_record_t *a, const pkg_record_t *b)
+{
+    return name_eq(a->source, a->source_len, b->source, b->source_len) &&
+           a->source_version_len == b->source_version_len &&
+           memcmp(a->source_version, b->source_version, a->source_version_len) == 0;
+}
+
+static int mark_live_package(pkg_table_t *t, pkg_table_t *installed, pkg_record_t *r)
+{
+    if (r->in_closure) return 0;
+    r->in_closure = 1;
+    int added = 1;
+    for (pkg_record_t *member = installed->sources[hash_name(r->source, r->source_len)];
+         member; member = member->source_next) {
+        if (!name_eq(member->source, member->source_len, r->source, r->source_len) ||
+            same_source_version(member, r)) continue;
+        for (pkg_record_t *candidate = t->buckets[hash_name(member->name, member->name_len)];
+             candidate; candidate = candidate->bucket_next) {
+            if (!name_eq(candidate->name, candidate->name_len, member->name, member->name_len) ||
+                !same_source_version(candidate, r) || candidate->in_closure ||
+                package_version_compare(candidate->version, candidate->version_len,
+                                        member->version, member->version_len) <= 0) continue;
+            candidate->in_closure = 1;
+            added++;
+        }
+    }
+    return added;
+}
+
+static int mark_packages(pkg_table_t *t, pkg_table_t *installed, pkg_table_t *iso,
+                         const char *name, size_t len, const pkg_constraint_t *constraint)
+{
+    pkg_record_t *present = lookup_pkg(installed, name, len);
+    if (present && package_satisfies(present, constraint)) return 0;
+    pkg_record_t *local = NULL;
+    for (pkg_record_t *r = iso->buckets[hash_name(name, len)]; r; r = r->bucket_next) {
+        if (!name_eq(r->name, r->name_len, name, len) || !package_satisfies(r, constraint) ||
+            (present && package_version_compare(r->version, r->version_len,
+                                                present->version, present->version_len) < 0)) continue;
+        if (!local || package_version_compare(r->version, r->version_len,
+                                              local->version, local->version_len) > 0) local = r;
+    }
     if (local) {
         if (local->in_closure) return 0;
         local->in_closure = 1;
         return 1;
     }
-    int added = 0, matched = 0;
+    pkg_record_t *best = NULL, *preferred = NULL;
     for (pkg_record_t *r = t->buckets[hash_name(name, len)]; r; r = r->bucket_next) {
-        if (!name_eq(r->name, r->name_len, name, len)) continue;
+        if (!name_eq(r->name, r->name_len, name, len) || !package_satisfies(r, constraint) ||
+            (present && package_version_compare(r->version, r->version_len,
+                                                present->version, present->version_len) < 0)) continue;
         pkg_record_t *pin = lookup_source(installed, r->source, r->source_len);
         if (!pin) pin = lookup_source(iso, r->source, r->source_len);
-        if (pin && (pin->source_version_len != r->source_version_len ||
-                    memcmp(pin->source_version, r->source_version,
-                           r->source_version_len) != 0)) continue;
-        matched = 1;
-        if (!r->in_closure) {
-            r->in_closure = 1;
-            added++;
-        }
+        if (pin && same_source_version(pin, r) &&
+            (!preferred || package_version_compare(r->version, r->version_len,
+                                                   preferred->version, preferred->version_len) > 0)) preferred = r;
+        if (!best || package_version_compare(r->version, r->version_len,
+                                             best->version, best->version_len) > 0) best = r;
     }
-    if (!matched && lookup_pkg(t, name, len)) return -1;
-    return added;
+    if (preferred || best) return mark_live_package(t, installed, preferred ? preferred : best);
+    if (present || lookup_pkg(iso, name, len) || lookup_pkg(t, name, len)) return -1;
+    return 0;
 }
 
 static void index_package(pkg_table_t *t, pkg_record_t *r)
 {
+    if (!r->version || !r->version_len) return;
     if (r->status && (r->status_len < 13 ||
         memcmp(r->status + r->status_len - 13, " ok installed", 13) != 0)) return;
     r->source_version = r->version;
@@ -450,6 +597,7 @@ static void index_package(pkg_table_t *t, pkg_record_t *r)
             r->source_version_len = (size_t)(p - r->source_version);
         }
     }
+    if (!r->source_len || !r->source_version_len) return;
     size_t h = hash_name(r->name, r->name_len);
     for (pkg_record_t *p = t->buckets[h]; p; p = p->bucket_next) {
         if (r->filename && p->filename && r->sha256_hex && p->sha256_hex &&
@@ -563,6 +711,10 @@ static int parse_packages(pkg_table_t *t)
                             cur->depends = v; cur->depends_len = vl;
                         } else if (kl == 11 && memcmp(k, "Pre-Depends", 11) == 0) {
                             cur->predepends = v; cur->predepends_len = vl;
+                        } else if (kl == 6 && memcmp(k, "Breaks", 6) == 0) {
+                            cur->breaks = v; cur->breaks_len = vl;
+                        } else if (kl == 9 && memcmp(k, "Conflicts", 9) == 0) {
+                            cur->conflicts = v; cur->conflicts_len = vl;
                         }
                     }
                 }
@@ -585,9 +737,9 @@ static int parse_packages(pkg_table_t *t)
 static int bfs_add_deps(pkg_table_t *t, pkg_table_t *installed, pkg_table_t *iso,
                         pkg_record_t *r, int *added_count)
 {
-    const char *fields[2] = { r->depends, r->predepends };
-    size_t lens[2]        = { r->depends_len, r->predepends_len };
-    for (int fi = 0; fi < 2; fi++) {
+    const char *fields[] = { r->depends, r->predepends, r->breaks, r->conflicts };
+    size_t lens[] = { r->depends_len, r->predepends_len, r->breaks_len, r->conflicts_len };
+    for (size_t fi = 0; fi < ARRAYSIZE(fields); fi++) {
         const char *p = fields[fi];
         size_t n = lens[fi];
         if (!p || n == 0) continue;
@@ -601,7 +753,6 @@ static int bfs_add_deps(pkg_table_t *t, pkg_table_t *installed, pkg_table_t *iso
                 while (alen > 0 && (q[0] == ' ' || q[0] == '\t')) { q++; alen--; }
                 while (alen > 0 && (q[alen - 1] == ' ' || q[alen - 1] == '\t' ||
                                     q[alen - 1] == '\n')) alen--;
-                /* Strip version constraint "(...)" */
                 const char *paren = q;
                 while (paren < q + alen && *paren != ' ' && *paren != '\t' &&
                        *paren != '(' && *paren != ':') paren++;
@@ -616,10 +767,33 @@ static int bfs_add_deps(pkg_table_t *t, pkg_table_t *installed, pkg_table_t *iso
                         name_len = 0;
                 }
                 if (name_len > 0) {
-                    int added = mark_packages(t, installed, iso, q, name_len);
-                    if (added >= 0) {
+                    pkg_constraint_t constraint;
+                    if (parse_package_constraint(q, alen, &constraint) != 0) {
+                        log_err(L"prefetch: invalid dependency '%.*hs' for '%.*hs'",
+                                (int)alen, q, (int)r->name_len, r->name);
+                        return -1;
+                    }
+                    if (fi < 2) {
+                        int added = mark_packages(t, installed, iso, q, name_len, &constraint);
+                        if (added >= 0) {
+                            available = 1;
+                            *added_count += added;
+                        }
+                    } else {
+                        pkg_record_t *present = lookup_pkg(installed, q, name_len);
+                        if (present && constraint.relation != PKG_ANY && package_satisfies(present, &constraint)) {
+                            switch (constraint.relation) {
+                            case PKG_EQ: constraint.relation = PKG_NE; break;
+                            case PKG_LT: constraint.relation = PKG_GE; break;
+                            case PKG_LE: constraint.relation = PKG_GT; break;
+                            case PKG_GT: constraint.relation = PKG_LE; break;
+                            case PKG_GE: constraint.relation = PKG_LT; break;
+                            default: break;
+                            }
+                            int added = mark_packages(t, installed, iso, q, name_len, &constraint);
+                            if (added >= 0) *added_count += added;
+                        }
                         available = 1;
-                        *added_count += added;
                     }
                 } else {
                     available = 1;
@@ -781,7 +955,6 @@ int do_prefetch_build_deps(const wchar_t *codename,
 {
     const wchar_t *mirror = mirror_arg ? mirror_arg
                                        : L"https://archive.ubuntu.com/ubuntu";
-    wchar_t snapshot_mirror[128];
 
     /* Direct write to out_dir — no host cache, per-VM staging. */
     u_rmdir_recursive(out_dir);
@@ -798,17 +971,6 @@ int do_prefetch_build_deps(const wchar_t *codename,
     swprintf_s(path, MAX_PATH, L"%s\\casper\\minimal.squashfs", iso_root);
     sqfs_ctx_t *sq = sqfs_open(path);
     if (!sq) goto cleanup;
-    if (!mirror_arg) {
-        __time64_t built = sqfs_sb(sq)->mod_time;
-        struct tm utc;
-        wchar_t stamp[32];
-        if (built && !_gmtime64_s(&utc, &built) &&
-            wcsftime(stamp, ARRAYSIZE(stamp), L"%Y%m%dT%H%M%SZ", &utc)) {
-            swprintf_s(snapshot_mirror, ARRAYSIZE(snapshot_mirror),
-                       L"https://snapshot.ubuntu.com/ubuntu/%s", stamp);
-            mirror = snapshot_mirror;
-        }
-    }
     log_msg(L"prefetch: codename=%s kver=%s mirror=%s out=%s",
             codename, kernel_ver, mirror, out_dir);
     installed_packages_t ctx = { sq, &installed };
@@ -858,7 +1020,7 @@ int do_prefetch_build_deps(const wchar_t *codename,
     };
     int closure_count = 0;
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
-        int added = mark_packages(&T, &installed, &iso, seeds[i], strlen(seeds[i]));
+        int added = mark_packages(&T, &installed, &iso, seeds[i], strlen(seeds[i]), NULL);
         if (added < 0) {
             log_err(L"prefetch: no ISO-compatible package for '%hs'", seeds[i]);
             goto cleanup;
@@ -877,14 +1039,14 @@ int do_prefetch_build_deps(const wchar_t *codename,
         char kver_utf8[64];
         WideCharToMultiByte(CP_UTF8, 0, kernel_ver, -1, kver_utf8, sizeof(kver_utf8), NULL, NULL);
         snprintf(hdr, sizeof(hdr), "linux-headers-%s", kver_utf8);
-        int added = mark_packages(&T, &installed, &iso, hdr, strlen(hdr));
+        int added = mark_packages(&T, &installed, &iso, hdr, strlen(hdr), NULL);
         if (added < 0) goto cleanup;
         closure_count += added;
     }
 
     /* ---- 5. BFS until stable ---- */
     int total_added = closure_count;
-    for (int iter = 0; iter < 32; iter++) {
+    for (;;) {
         int added = 0;
         for (size_t i = 0; i < iso.n_records; i++) {
             pkg_record_t *r = &iso.records[i];
