@@ -650,6 +650,15 @@ void APIENTRY unmapResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT 
     device.error(res ? res->unmap(subresource) : E_INVALIDARG);
 }
 
+void APIENTRY setResourceMinLOD(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, FLOAT minLOD)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = resource(device, h);
+    if (!res || res->buffer() || res->description.sampleCount != 1) return;
+    res->minLOD = std::min<FLOAT>(std::max(0.0f, minLOD), res->description.mipLevels);
+}
+
 BOOL APIENTRY stagingBusy(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h)
 {
     auto &device = deviceFrom(handle);
@@ -834,6 +843,7 @@ void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnDestroyResource = destroyResource;
     table.pfnResourceMap = mapResource;
     table.pfnResourceUnmap = unmapResource;
+    table.pfnSetResourceMinLOD = setResourceMinLOD;
     table.pfnStagingResourceMap = mapResource;
     table.pfnStagingResourceUnmap = unmapResource;
     table.pfnDynamicIABufferMapNoOverwrite = mapResource;

@@ -1107,7 +1107,9 @@ NativeShader::~NativeShader()
 HRESULT NativeView::resolve()
 {
     if (!resource || !resource->identity) return E_INVALIDARG;
-    if (generation == resource->generation && record.view[0]) return S_OK;
+    const auto minLOD = description.kind == ViewKind::ShaderResource ? resource->minLOD : 0.0f;
+    if (generation == resource->generation && record.view[0] && description.minLOD == minLOD) return S_OK;
+    description.minLOD = minLOD;
     description.resource = resource->identity;
     const auto status = resource->device.transport.createView(description, record);
     if (SUCCEEDED(status)) generation = resource->generation;

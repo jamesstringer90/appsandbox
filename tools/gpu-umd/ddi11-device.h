@@ -78,6 +78,7 @@ struct ResourceStorage : std::enable_shared_from_this<ResourceStorage> {
     D3DKMT_HANDLE allocation = 0;
     D3D10DDI_HRTRESOURCE runtime{};
     UINT usage = 0, mapFlags = 0, bindFlags = 0, miscFlags = 0, structureStride = 0;
+    FLOAT minLOD = 0;
     bool ownsAllocation = false;
     std::vector<UINT> mappedSubresources;
     bool mapActive(UINT subresource=UINT_MAX) const noexcept
