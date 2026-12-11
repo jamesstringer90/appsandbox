@@ -6607,10 +6607,69 @@ bool shaderEntryPointName(std::string_view original,std::string &name)
     return !name.empty();
 }
 
-bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant)
+static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage);
+
+bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t &interfaceLayout)
 {
-    variant.clear();ModuleText doc(original);Fields entries,entry,signatures,elements;
+    variant.clear();interfaceLayout=0;ModuleText doc(original);Fields entries,entry,signatures,elements;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5)return false;
+    if(entry[3]!="null"){
+        Fields resources,cbuffers;
+        if(!doc.get(entry[3],resources)||resources.size()!=4)return false;
+        if(resources[2]!="null"){
+            if(!doc.get(resources[2],cbuffers))return false;
+            for(const auto &ref:cbuffers){
+                Fields field;std::uint32_t space=0,reg=0,count=0,bytes=0;
+                if(!doc.get(ref,field)||field.size()!=8||!value32(field[3],space)||!value32(field[4],reg)||
+                    !value32(field[5],count)||!value32(field[6],bytes))return false;
+                if(!space&&reg==14&&count==1&&bytes==253u*32u)interfaceLayout=1;
+            }
+            if(interfaceLayout){
+                for(const auto &ref:cbuffers){
+                    Fields field;std::uint32_t space=0,reg=0,count=0;
+                    if(!doc.get(ref,field)||!value32(field[3],space)||!value32(field[4],reg)||
+                        !value32(field[5],count))return false;
+                    if(space!=1)continue;
+                    if(reg||count!=14)return false;
+                    constexpr std::string_view suffix=" addrspace(2)* undef";
+                    const std::string_view type=field[1];
+                    if(type.size()<=suffix.size()||type.substr(type.size()-suffix.size())!=suffix)return false;
+                    const auto element=type.substr(0,type.size()-suffix.size());
+                    if(begins(element,"["))continue;
+                    if(!begins(element,"%"))return false;
+                    field[1]="["+std::to_string(count)+" x "+std::string(element)+"]"+std::string(suffix);
+                    doc.set(ref,field);
+                }
+            }
+        }
+        if(interfaceLayout&&resources[0]!="null"){
+            Fields srvs;std::vector<std::uint32_t> spaces;
+            if(!doc.get(resources[0],srvs))return false;
+            for(const auto &ref:srvs){
+                Fields field;std::uint32_t space=0,reg=0,count=0;
+                if(!doc.get(ref,field)||field.size()<6||!value32(field[3],space)||
+                    !value32(field[4],reg)||!value32(field[5],count))return false;
+                if(space){
+                    if(reg||count!=128)return false;
+                    spaces.push_back(space);
+                }
+            }
+            std::sort(spaces.begin(),spaces.end());
+            for(std::size_t i=0;i<spaces.size();++i)
+                if(spaces[i]!=i+1)return false;
+            if(spaces.size()>=UINT32_MAX)return false;
+            interfaceLayout+=static_cast<std::uint32_t>(spaces.size());
+        }
+    }
+    if(stage==ShaderStage::Compute&&!interfaceLayout)return true;
+    if(interfaceLayout){
+        for(auto &line:doc.lines){
+            if(!begins(line,"define internal void @dx.fb.")&&!begins(line,"define internal void @dx.label."))continue;
+            const auto brace=line.rfind('{');
+            if(brace==std::string::npos)return false;
+            line.insert(brace,"alwaysinline ");
+        }
+    }
     bool frontFace=false;
     if(entry[2]!="null"){
         if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
@@ -6678,6 +6737,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             }
         }
     }
+    if((stage==ShaderStage::Hull||stage==ShaderStage::Domain)&&!normalizeLegacyTessellationStage(doc,entry,stage))return false;
     if(frontFace){
         Fields validator,version;std::uint32_t major=0,minor=0;
         if(!doc.get("!dx.valver",validator)||validator.size()!=1||!doc.get(validator[0],version)||
@@ -6954,6 +7014,20 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         if(!line.empty()&&line.back()=='\n')line.pop_back();
     }
     return true;
+}
+
+static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage)
+{
+    Fields props,state;std::uint32_t domain=0;
+    const bool ds=stage==ShaderStage::Domain;
+    if(!doc.get(entry[4],props)||props.size()%2)return false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=(ds?2u:3u))continue;
+        if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
+        if(!ds&&state[6]=="float 0.000000e+00"){state[6]="float 6.400000e+01";doc.set(props[i+1],state);}
+    }
+    return normalizeLegacyTessellationPatchSignature(doc,entry,domain,ds);
 }
 
 bool projectDomainInputRowsModule(std::string_view original,std::string &variant)
@@ -7422,18 +7496,7 @@ bool projectCullDistanceModule(std::string_view original,ShaderStage stage,std::
     if(!refreshViewArrayIndexFlag(doc,entry,signatures))return false;
     doc.set(entries[0],entry);
     if(legacy){
-        if(stage==ShaderStage::Hull||stage==ShaderStage::Domain){
-            Fields props,state;std::uint32_t domain=0;
-            const bool ds=stage==ShaderStage::Domain;
-            if(!doc.get(entry[4],props)||props.size()%2)return false;
-            for(std::size_t i=0;i<props.size();i+=2){
-                std::uint32_t tag=0;if(!value32(props[i],tag))return false;
-                if(tag!=(ds?2u:3u))continue;
-                if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
-                if(!ds&&state[6]=="float 0.000000e+00"){state[6]="float 6.400000e+01";doc.set(props[i+1],state);}
-            }
-            if(!normalizeLegacyTessellationPatchSignature(doc,entry,domain,ds))return false;
-        }
+        if((stage==ShaderStage::Hull||stage==ShaderStage::Domain)&&!normalizeLegacyTessellationStage(doc,entry,stage))return false;
         if(!normalizeLegacyModule(doc))return false;
     }
     for(const auto &line:doc.lines)variant+=line+"\n";

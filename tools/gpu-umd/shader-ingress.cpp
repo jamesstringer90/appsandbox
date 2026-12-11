@@ -592,7 +592,12 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     bool comparisonMipVariant=false;
     switch(mode){
     case ModuleVariant::IngressProgram:case ModuleVariant::GeneratedSource:return false;
-    case ModuleVariant::LegacyRegisterLinkage:changed=projectLegacyRegisterLinkageModule(disassembly,stage,instrumented);break;
+    case ModuleVariant::LegacyRegisterLinkage:
+        changed=projectLegacyRegisterLinkageModule(disassembly,stage,instrumented,variantFlags);
+        if(changed&&stage==ShaderStage::Compute&&instrumented.empty()){
+            flags=UINT_MAX;if(cacheable)*cacheable=true;return false;
+        }
+        break;
     case ModuleVariant::PrimitiveIdLinkage:changed=projectSystemLinkageModule(disassembly,samples,semantic,instrumented,nullptr,nullptr,true)&&!instrumented.empty();break;
     case ModuleVariant::GeometryProjection:{
         if(!composition||composition->empty()||composition->size()>maxShaderBytes)return false;
@@ -860,11 +865,14 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         LPCWSTR recordPasses[]={L"-always-inline",L"-hlsl-dxilemit"};
         LPCWSTR atomicLibraryPasses[]={L"-always-inline",L"-strip-dead-prototypes",L"-hlsl-dxilemit"};
         LPCWSTR metadataPasses[]={L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
+        LPCWSTR interfacePasses[]={L"-always-inline",L"-globaldce",L"-globalopt",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR rovPasses[]={L"-loop-rotate",L"-instcombine",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR discardPasses[]={L"-loop-rotate",L"-instcombine",L"-always-inline",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshOutputPasses[]={L"-always-inline",L"-globaldce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshCullPasses[]={L"-mem2reg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
-        status=mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
+        status=mode==ModuleVariant::LegacyRegisterLinkage&&variantFlags?
+            optimizer->RunOptimizer(module.get(),interfacePasses,static_cast<UINT>(std::size(interfacePasses)),&optimizedRaw,nullptr):
+            mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
             meshOutputRows?optimizer->RunOptimizer(module.get(),meshOutputPasses,static_cast<UINT>(std::size(meshOutputPasses)),&optimizedRaw,nullptr):
             discardedUav?optimizer->RunOptimizer(module.get(),discardPasses+(rovLoop?0u:2u),static_cast<UINT>(std::size(discardPasses))-(rovLoop?0u:2u),&optimizedRaw,nullptr):
             rovLoop?optimizer->RunOptimizer(module.get(),rovPasses,static_cast<UINT>(std::size(rovPasses)),&optimizedRaw,nullptr):
@@ -1484,12 +1492,14 @@ HRESULT projectWorkGraphLibrary(std::vector<std::uint8_t> &dxil)
     return (flags&libraryRecordScanValid)?S_OK:E_FAIL;
 }
 
-HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage)
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout)
 {
-    if(stage==ShaderStage::Compute)return S_OK;
+    interfaceLayout=0;
     std::vector<std::uint8_t> variant;
     UINT flags=0;
-    if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage))return E_NOTIMPL;
+    if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,1))
+        return stage==ShaderStage::Compute&&flags==UINT_MAX?S_OK:E_NOTIMPL;
+    interfaceLayout=flags;
     dxil=std::move(variant);
     return S_OK;
 }

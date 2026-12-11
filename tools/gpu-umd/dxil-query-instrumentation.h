@@ -27,7 +27,7 @@ bool legalizePreservedDivisionMadModule(std::string_view original,std::string &v
 bool projectMeshCullDistanceModule(std::string_view original,ShaderStage stage,std::string_view semantic,std::string &variant);
 bool projectCullDistanceModule(std::string_view original,ShaderStage stage,std::string_view cull,std::string_view clip,std::string &variant,std::uint32_t linkage);
 bool shaderEntryPointName(std::string_view original,std::string &name);
-bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant);
+bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t &interfaceLayout);
 bool shaderSignatureOrder(std::string_view original,bool output,std::vector<std::uint32_t> &order);
 struct RasterInputInterpolation {
     std::string name;

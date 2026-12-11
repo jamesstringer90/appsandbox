@@ -9,6 +9,8 @@ namespace asb::ddi11 {
 namespace {
 
 constexpr UINT constantSlots = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+constexpr UINT interfaceSlots = D3D11_SHADER_MAX_INTERFACES;
+constexpr UINT interfaceBytes = interfaceSlots * 8 * sizeof(UINT);
 constexpr UINT resourceSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 constexpr UINT samplerSlots = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 constexpr UINT unorderedSlots = D3D11_1_UAV_SLOT_COUNT;
@@ -124,7 +126,7 @@ HRESULT compileShader(NativeShader &shader, const UINT *code,
     std::vector<std::uint8_t> dxil;
     status = ddi::shaderDxil(description, shader.stage, dxil);
     if (FAILED(status)) return status;
-    status = ddi::shaderLegacyRegisterLinkage(dxil, shader.stage);
+    status = ddi::shaderLegacyRegisterLinkage(dxil, shader.stage, shader.interfaceLayout);
     if (FAILED(status)) return status;
     shader.writesViewportIndex = ddi::shaderWritesViewportIndex(dxil);
     if (shader.stage == ShaderStage::Fragment) {
@@ -187,6 +189,71 @@ SIZE_T APIENTRY streamShaderSize(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATEGEOME
     return sizeof(Shader);
 }
 
+bool completeStreamOutputSignature(const UINT *code, std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> &output)
+{
+    if (!code || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(code[0]) != D3D10_SB_GEOMETRY_SHADER)
+        return false;
+    const UINT words = code[1];
+    if (words < 2 || words > ASB_GPU_RPC_DATA_CAP / sizeof(UINT)) return false;
+    UINT stream = 0;
+    for (UINT offset = 2; offset < words;) {
+        const UINT token = code[offset];
+        const auto opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
+        UINT length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+        if (opcode == D3D10_SB_OPCODE_CUSTOMDATA) {
+            if (words - offset < 2) return false;
+            length = code[offset + 1];
+            if (length < 2) return false;
+        }
+        if (!length || length > words - offset) return false;
+        const bool streamDecl = opcode == D3D11_SB_OPCODE_DCL_STREAM;
+        const bool systemValue = opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SIV;
+        if (streamDecl || systemValue || opcode == D3D10_SB_OPCODE_DCL_OUTPUT) {
+            const UINT end = offset + length;
+            UINT operand = offset + 1;
+            if (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token) || operand >= end) return false;
+            const UINT declaration = code[operand++];
+            const auto type = DECODE_D3D10_SB_OPERAND_TYPE(declaration);
+            if (type != (streamDecl ? D3D11_SB_OPERAND_TYPE_STREAM : D3D10_SB_OPERAND_TYPE_OUTPUT) ||
+                DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(declaration) != D3D10_SB_OPERAND_INDEX_1D ||
+                DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, declaration) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+                return false;
+            UINT extension = declaration;
+            while (DECODE_IS_D3D10_SB_OPERAND_EXTENDED(extension)) {
+                if (operand >= end) return false;
+                extension = code[operand++];
+            }
+            if (operand >= end) return false;
+            const UINT reg = code[operand++];
+            if (streamDecl) {
+                if (reg >= D3D11_SO_STREAM_COUNT || operand != end) return false;
+                stream = reg;
+            } else {
+                if (DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(declaration) != D3D10_SB_OPERAND_4_COMPONENT ||
+                    DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(declaration) != D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE ||
+                    reg >= D3D11_GS_OUTPUT_REGISTER_COUNT || end - operand != UINT(systemValue))
+                    return false;
+                const auto name = systemValue ? DECODE_D3D10_SB_NAME(code[operand]) : D3D10_SB_NAME_UNDEFINED;
+                UINT mask = DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(declaration) >> 4;
+                for (const auto &entry : output)
+                    if (entry.Stream == stream && entry.Register == reg) mask &= ~UINT(entry.Mask);
+                while (mask) {
+                    UINT first = 0;
+                    while (!(mask & (1u << first))) ++first;
+                    UINT part = 1u << first;
+                    for (UINT i = first + 1; i < 4 && (mask & (1u << i)); ++i) part |= 1u << i;
+                    output.push_back({name, reg, static_cast<BYTE>(part), static_cast<BYTE>(stream),
+                        systemValue ? D3D10_SB_REGISTER_COMPONENT_UNKNOWN : D3D10_SB_REGISTER_COMPONENT_UINT32,
+                        D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT});
+                    mask &= ~part;
+                }
+            }
+        }
+        offset += length;
+    }
+    return true;
+}
+
 void APIENTRY createStreamShader(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
     D3D10DDI_HSHADER handle, D3D10DDI_HRTSHADER, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *io)
 {
@@ -200,30 +267,85 @@ void APIENTRY createStreamShader(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATEGEO
         if (!args || !ddi::projectStreamOutput(shader->streamOutput, args->NumEntries,
             args->pOutputStreamDecl, args->NumStrides, args->BufferStridesInBytes, args->RasterizedStream))
             return device.error(E_INVALIDARG);
-        if (io) {
-            if (io->NumOutputSignatureEntries > std::size(shader->streamOutput.signature) ||
-                (io->NumOutputSignatureEntries && !io->pOutputSignature)) return device.error(E_INVALIDARG);
-            shader->streamOutput.signatureCount = io->NumOutputSignatureEntries;
-            for (UINT i = 0; i != io->NumOutputSignatureEntries; ++i) {
-                const auto &entry = io->pOutputSignature[i];
-                shader->streamOutput.signature[i] = {UINT(entry.SystemValue), entry.Register, entry.Mask, entry.Stream};
-            }
+        D3D11_1DDIARG_STAGE_IO_SIGNATURES signature = io ? *io : D3D11_1DDIARG_STAGE_IO_SIGNATURES{};
+        std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> output;
+        if (signature.NumOutputSignatureEntries > std::size(shader->streamOutput.signature) ||
+            (signature.NumOutputSignatureEntries && !signature.pOutputSignature)) return device.error(E_INVALIDARG);
+        if (signature.NumOutputSignatureEntries)
+            output.assign(signature.pOutputSignature, signature.pOutputSignature + signature.NumOutputSignatureEntries);
+        if (args->pShaderCode && !completeStreamOutputSignature(args->pShaderCode, output))
+            return device.error(E_INVALIDARG);
+        if (output.size() > std::size(shader->streamOutput.signature)) return device.error(E_INVALIDARG);
+        shader->streamOutput.signatureCount = static_cast<UINT>(output.size());
+        for (UINT i = 0; i != shader->streamOutput.signatureCount; ++i) {
+            const auto &entry = output[i];
+            shader->streamOutput.signature[i] = {UINT(entry.SystemValue), entry.Register, entry.Mask, entry.Stream};
         }
         if (args->pShaderCode) {
-            const auto status = compileShader(*shader, args->pShaderCode, io, nullptr);
+            signature.pOutputSignature = output.data();
+            signature.NumOutputSignatureEntries = shader->streamOutput.signatureCount;
+            const auto status = compileShader(*shader, args->pShaderCode, &signature, nullptr);
             if (FAILED(status)) return device.error(status);
         }
         value = std::move(shader);
     } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
 }
 
-template<ShaderStage Stage> void APIENTRY bindShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER shader)
+template<ShaderStage Stage> void bindShaderState(Device &device, D3D10DDI_HSHADER shader, UINT count,
+    const UINT *tables, const D3D11DDIARG_POINTERDATA *pointers)
 {
-    auto &device = deviceFrom(h);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     auto value = handleValue<Shader>(shader);
     if (value && (&value->device != &device || value->stage != Stage)) return device.error(E_INVALIDARG);
-    device.graphics->stages[stageIndex(Stage)].shader = std::move(value);
+    if (count > interfaceSlots || (count && (!value || !value->interfaceLayout || !tables || !pointers)))
+        return device.error(E_INVALIDARG);
+    auto &bindings = device.graphics->stages[stageIndex(Stage)];
+    Resource interfaceData;
+    try {
+        if (value && value->interfaceLayout && count) {
+            std::array<UINT, interfaceSlots * 8> data{};
+            for (UINT i = 0; i != count; ++i) {
+                if (pointers[i].uReserved) return device.error(E_INVALIDARG);
+                data[i * 4] = tables[i];
+                auto *location = data.data() + (interfaceSlots + i) * 4;
+                location[0] = pointers[i].uCBID;
+                location[1] = pointers[i].uCBOffset;
+                location[2] = pointers[i].uBaseSamp;
+                location[3] = pointers[i].uBaseTex;
+            }
+            if (bindings.interfaceData && std::memcmp(bindings.interfaceData->mapped.allocation.cpu,
+                data.data(), interfaceBytes) == 0) {
+                interfaceData = bindings.interfaceData;
+            } else {
+                interfaceData = std::make_shared<ResourceStorage>(device);
+                auto &resource = *interfaceData;
+                resource.description.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                resource.description.width = interfaceBytes;
+                resource.description.height = 1;
+                resource.description.depthOrArraySize = resource.description.mipLevels = 1;
+                resource.description.sampleCount = 1;
+                resource.description.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                const auto status = device.transport.createMappedBuffer(interfaceBytes, resource.mapped);
+                if (FAILED(status)) return device.error(status);
+                resource.identity = resource.mapped.object;
+                resource.gpuAddress = resource.mapped.gpuAddress;
+                std::memcpy(resource.mapped.allocation.cpu, data.data(), interfaceBytes);
+            }
+        }
+        bindings.shader = std::move(value);
+        bindings.interfaceData = std::move(interfaceData);
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
+}
+
+template<ShaderStage Stage> void APIENTRY bindShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER shader)
+{
+    bindShaderState<Stage>(deviceFrom(h), shader, 0, nullptr, nullptr);
+}
+
+template<ShaderStage Stage> void APIENTRY bindShaderWithIfaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER shader, UINT count,
+    const UINT *tables, const D3D11DDIARG_POINTERDATA *pointers)
+{
+    bindShaderState<Stage>(deviceFrom(h), shader, count, tables, pointers);
 }
 
 ViewDescription baseView(ViewKind kind, const Resource &res, D3D10DDIRESOURCE_TYPE dimension, DXGI_FORMAT format)
@@ -991,8 +1113,7 @@ GraphicsState::~GraphicsState()
 {
     for (const auto &entry : graphicsPipelines_) device.transport.release(entry.second);
     for (const auto &entry : computePipelines_) device.transport.release(entry.second);
-    if (graphicsRoot_) device.transport.release(graphicsRoot_);
-    if (computeRoot_) device.transport.release(computeRoot_);
+    for (const auto &entry : roots_) device.transport.release(entry.second.identity);
 }
 
 void GraphicsState::submitted(UINT64 completion)
@@ -1001,25 +1122,43 @@ void GraphicsState::submitted(UINT64 completion)
         if (!batch->completion && (batch->resourceUsed || batch->samplerUsed)) batch->completion = completion;
 }
 
-HRESULT GraphicsState::root(bool compute, ObjectId &result)
+HRESULT GraphicsState::root(bool compute, const RootBinding *&result)
 {
-    auto &identity = compute ? computeRoot_ : graphicsRoot_;
-    if (identity) { result = identity; return S_OK; }
     const auto count = compute ? 1u : static_cast<UINT>(graphicsStages.size());
+    std::array<UINT, 7> key{};
+    key[0] = compute;
+    for (UINT i = 0; i != count; ++i) {
+        const auto stage = compute ? ShaderStage::Compute : graphicsStages[i];
+        const auto &shader = stages[stageIndex(stage)].shader;
+        key[i + 1] = shader ? shader->interfaceLayout : 0;
+    }
+    if (const auto found = roots_.find(key); found != roots_.end()) { result = &found->second; return S_OK; }
     std::vector<RootParameterWire> parameters;
     std::vector<RootRangeWire> ranges;
     for (UINT i = 0; i != count; ++i) {
         const auto stage = compute ? ShaderStage::Compute : graphicsStages[i];
         const auto visible = visibility[stageIndex(stage)];
         const UINT first = static_cast<UINT>(ranges.size());
-        ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, constantSlots, 0, 0, 0, 0});
-        ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, resourceSlots, 0, 0, 0, constantSlots});
+        const UINT interfaceLayout = key[i + 1];
+        const UINT cbSlots = constantSlots + (interfaceLayout ? 1u : 0u);
+        ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, cbSlots, 0, 0, 0, 0});
+        ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, resourceSlots, 0, 0, 0, cbSlots});
         if (const auto uavs = uavSlots(stage))
-            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, uavs, 0, 0, 0, constantSlots + resourceSlots});
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, uavs, 0, 0, 0, cbSlots + resourceSlots});
+        if (interfaceLayout) {
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, constantSlots, 0, 1, 0, 0});
+            for (UINT space = 1; space < interfaceLayout; ++space)
+                ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, resourceSlots, 0, space, 0, cbSlots});
+        }
         parameters.push_back({D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, visible, first,
             static_cast<UINT>(ranges.size()) - first, 0, 0, 0, 0});
-        parameters.push_back({D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, visible, static_cast<UINT>(ranges.size()), 1, 0, 0, 0, 0});
+        parameters.push_back({D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, visible, static_cast<UINT>(ranges.size()),
+            interfaceLayout ? 3u : 1u, 0, 0, 0, 0});
         ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, samplerSlots, 0, 0, 0, 0});
+        if (interfaceLayout) {
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, samplerSlots, 0, 1, 0, 0});
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, samplerSlots, 0, 2, 0, 0});
+        }
     }
     RootSignatureHeader header{static_cast<UINT>(parameters.size()), static_cast<UINT>(ranges.size()), 0,
         compute ? 0u : UINT(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)};
@@ -1029,11 +1168,15 @@ HRESULT GraphicsState::root(bool compute, ObjectId &result)
     std::memcpy(bytes.data() + sizeof(header), parameters.data(), parameters.size() * sizeof(RootParameterWire));
     std::memcpy(bytes.data() + sizeof(header) + parameters.size() * sizeof(RootParameterWire),
         ranges.data(), ranges.size() * sizeof(RootRangeWire));
-    auto &wire = compute ? computeRootWire_ : graphicsRootWire_;
-    auto &metadata = compute ? computeRootMetadata_ : graphicsRootMetadata_;
-    const auto status = device.transport.createRootSignature(bytes.data(), static_cast<UINT>(bytes.size()), identity, &metadata);
-    if (SUCCEEDED(status)) wire = std::move(bytes);
-    result = identity;
+    RootBinding binding{};
+    const auto status = device.transport.createRootSignature(bytes.data(), static_cast<UINT>(bytes.size()),
+        binding.identity, &binding.metadata);
+    if (SUCCEEDED(status)) {
+        binding.wire = std::move(bytes);
+        const auto identity = binding.identity;
+        try { result = &roots_.emplace(key, std::move(binding)).first->second; }
+        catch (const std::bad_alloc &) { device.transport.release(identity); return E_OUTOFMEMORY; }
+    }
     return status;
 }
 
@@ -1054,7 +1197,7 @@ HRESULT GraphicsState::reserveDescriptors(UINT resourceCount, UINT samplerCount,
     if (!batch) {
         auto item = std::make_unique<DescriptorBatch>(device);
         constexpr UINT tableBatch = 16;
-        const UINT resourceCapacity = (static_cast<UINT>(graphicsStages.size()) * (constantSlots + resourceSlots) + unorderedSlots) * tableBatch;
+        const UINT resourceCapacity = (static_cast<UINT>(graphicsStages.size()) * (constantSlots + 1 + resourceSlots) + unorderedSlots) * tableBatch;
         const UINT samplerCapacity = static_cast<UINT>(graphicsStages.size()) * samplerSlots * tableBatch;
         status = ddi::initializeDescriptorHeapStorage(device.transport, D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             resourceCapacity, true, item->resources);
@@ -1090,7 +1233,12 @@ try {
 HRESULT GraphicsState::descriptors(bool compute)
 {
     const auto count = compute ? 1u : static_cast<UINT>(graphicsStages.size());
-    const UINT resourceCount = count * (constantSlots + resourceSlots) + unorderedSlots;
+    UINT resourceCount = count * (constantSlots + resourceSlots) + unorderedSlots;
+    for (UINT i = 0; i != count; ++i) {
+        const auto stage = compute ? ShaderStage::Compute : graphicsStages[i];
+        const auto &shader = stages[stageIndex(stage)].shader;
+        if (shader && shader->interfaceLayout) ++resourceCount;
+    }
     const UINT samplerCount = count * samplerSlots;
     DescriptorBatch *batch = nullptr;
     auto status = reserveDescriptors(resourceCount, samplerCount, batch);
@@ -1101,7 +1249,8 @@ HRESULT GraphicsState::descriptors(bool compute)
         const auto stage = compute ? ShaderStage::Compute : graphicsStages[i];
         const auto &bindings = stages[stageIndex(stage)];
         const UINT base = batch->resourceUsed;
-        const UINT stageResources = constantSlots + resourceSlots + uavSlots(stage);
+        const UINT cbSlots = constantSlots + (bindings.shader && bindings.shader->interfaceLayout ? 1u : 0u);
+        const UINT stageResources = cbSlots + resourceSlots + uavSlots(stage);
         const UINT samplerBase = batch->samplerUsed;
         batch->resourceUsed += stageResources;
         batch->samplerUsed += samplerSlots;
@@ -1120,6 +1269,13 @@ HRESULT GraphicsState::descriptors(bool compute)
             status = device.keep(binding.resource);
             if (FAILED(status)) return status;
         }
+        if (cbSlots > constantSlots) {
+            if (!bindings.interfaceData || !bindings.interfaceData->gpuAddress) return E_INVALIDARG;
+            const std::uint64_t record[]{bindings.interfaceData->gpuAddress, 0, interfaceBytes};
+            std::memcpy(records + constantSlots * stride, record, sizeof(record));
+            status = device.keep(bindings.interfaceData);
+            if (FAILED(status)) return status;
+        }
         const auto publish = [&](const View &view, UINT slot) -> HRESULT {
             if (!view) return S_OK;
             auto result = view->resolve();
@@ -1130,11 +1286,11 @@ HRESULT GraphicsState::descriptors(bool compute)
             return result;
         };
         for (UINT slot = 0; slot != resourceSlots; ++slot) {
-            status = publish(bindings.views[slot], constantSlots + slot);
+            status = publish(bindings.views[slot], cbSlots + slot);
             if (FAILED(status)) return status;
         }
         for (UINT slot = 0; slot != uavSlots(stage); ++slot) {
-            status = publish(bindings.uavs[slot], constantSlots + resourceSlots + slot);
+            status = publish(bindings.uavs[slot], cbSlots + resourceSlots + slot);
             if (FAILED(status)) return status;
         }
         for (UINT slot = 0; slot != samplerSlots; ++slot)
@@ -1152,15 +1308,16 @@ HRESULT GraphicsState::descriptors(bool compute)
     return S_OK;
 }
 
-HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &result)
+HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, ObjectId &result)
 {
+    const auto rootIdentity = rootBinding.identity;
     if (compute) {
         const auto &shader = stages[stageIndex(ShaderStage::Compute)].shader;
         if (!shader) return E_INVALIDARG;
         const auto found = computePipelines_.find(shader->identity);
         if (found != computePipelines_.end()) { result = found->second; return S_OK; }
         auto status = ddi::publishComputePipelineShared(device.transport, shader->bytecode, rootIdentity,
-            computeRootWire_, computeRootMetadata_, result);
+            rootBinding.wire, rootBinding.metadata, result);
         if (SUCCEEDED(status)) {
             try { computePipelines_.emplace(shader->identity, result); }
             catch (const std::bad_alloc &) { device.transport.release(result); return E_OUTOFMEMORY; }
@@ -1254,8 +1411,8 @@ HRESULT GraphicsState::pipeline(bool compute, ObjectId rootIdentity, ObjectId &r
             inputs[stageIndex(ShaderStage::Fragment)]={&projectedFragment,false};
         }
     }
-    const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, graphicsRootWire_,
-        graphicsRootMetadata_, inputs, result);
+    const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, rootBinding.wire,
+        rootBinding.metadata, inputs, result);
     if (SUCCEEDED(status)) {
         try { graphicsPipelines_.emplace(key, result); }
         catch (const std::bad_alloc &) { device.transport.release(result); return E_OUTOFMEMORY; }
@@ -1362,10 +1519,12 @@ HRESULT GraphicsState::rasterBindings()
 
 HRESULT GraphicsState::prepare(bool compute)
 {
-    ObjectId rootIdentity = 0, pipelineIdentity = 0;
-    auto status = root(compute, rootIdentity);
-    if (SUCCEEDED(status)) status = pipeline(compute, rootIdentity, pipelineIdentity);
+    const RootBinding *rootBinding = nullptr;
+    ObjectId pipelineIdentity = 0;
+    auto status = root(compute, rootBinding);
+    if (SUCCEEDED(status)) status = pipeline(compute, *rootBinding, pipelineIdentity);
     if (FAILED(status)) return status;
+    const auto rootIdentity = rootBinding->identity;
     device.commands.SetPipelineState(pipelineIdentity);
     if (compute) device.commands.SetComputeRootSignature(rootIdentity);
     else device.commands.SetGraphicsRootSignature(rootIdentity);
@@ -1388,11 +1547,17 @@ void fillGraphicsFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnCreateComputeShader = createComputeShader;
     table.pfnDestroyShader = destroyState<Shader, D3D10DDI_HSHADER>;
     table.pfnVsSetShader = bindShader<ShaderStage::Vertex>;
+    table.pfnVsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Vertex>;
     table.pfnPsSetShader = bindShader<ShaderStage::Fragment>;
+    table.pfnPsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Fragment>;
     table.pfnGsSetShader = bindShader<ShaderStage::Geometry>;
+    table.pfnGsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Geometry>;
     table.pfnHsSetShader = bindShader<ShaderStage::Hull>;
+    table.pfnHsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Hull>;
     table.pfnDsSetShader = bindShader<ShaderStage::Domain>;
+    table.pfnDsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Domain>;
     table.pfnCsSetShader = bindShader<ShaderStage::Compute>;
+    table.pfnCsSetShaderWithIfaces = bindShaderWithIfaces<ShaderStage::Compute>;
     table.pfnCalcPrivateShaderResourceViewSize = stateSize<View, D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW>;
     table.pfnCreateShaderResourceView = createSRV;
     table.pfnDestroyShaderResourceView = destroyState<View, D3D10DDI_HSHADERRESOURCEVIEW>;

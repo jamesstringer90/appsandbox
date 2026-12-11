@@ -38,7 +38,7 @@ private:
 // Microsoft's system converter; no independent shader translator is used.
 HRESULT shaderDxil(const D3D12DDIARG_CREATE_SHADER_0026 &description,
     ShaderStage stage, std::vector<std::uint8_t> &dxil);
-HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage);
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout);
 HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring &output);
 HRESULT shaderProgramDxil(const UINT *,ShaderStage &,std::vector<std::uint8_t> &,
     std::vector<ShaderOutputWire> &,std::string *entryName);

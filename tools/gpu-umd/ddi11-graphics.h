@@ -14,7 +14,7 @@ struct NativeShader {
     Device &device;
     ShaderStage stage{};
     ObjectId identity = 0;
-    UINT outputMask = 0;
+    UINT outputMask = 0, interfaceLayout = 0;
     bool writesViewportIndex = false;
     std::vector<std::uint8_t> bytecode;
     StreamOutputWire streamOutput{};
@@ -39,6 +39,7 @@ struct ConstantBinding {
 
 struct ShaderBindings {
     Shader shader;
+    Resource interfaceData;
     std::array<View, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
     std::array<ConstantBinding, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constants{};
     std::array<NativeSampler, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT> samplers{};
@@ -85,15 +86,18 @@ public:
 private:
     struct DescriptorBatch;
     std::vector<std::unique_ptr<DescriptorBatch>> batches_;
-    ObjectId graphicsRoot_ = 0, computeRoot_ = 0;
-    std::vector<std::byte> graphicsRootWire_, computeRootWire_;
-    std::uint32_t graphicsRootMetadata_ = 0, computeRootMetadata_ = 0;
+    struct RootBinding {
+        ObjectId identity = 0;
+        std::vector<std::byte> wire;
+        std::uint32_t metadata = 0;
+    };
+    std::map<std::array<UINT, 7>, RootBinding> roots_;
     std::map<std::array<std::byte, sizeof(GraphicsPipelineDescription)>, ObjectId> graphicsPipelines_;
     std::map<ObjectId, ObjectId> computePipelines_;
-    HRESULT root(bool compute, ObjectId &);
+    HRESULT root(bool compute, const RootBinding *&);
     HRESULT descriptors(bool compute);
     HRESULT reserveDescriptors(UINT resources, UINT samplers, DescriptorBatch *&);
-    HRESULT pipeline(bool compute, ObjectId root, ObjectId &);
+    HRESULT pipeline(bool compute, const RootBinding &, ObjectId &);
     HRESULT rasterBindings();
 };
 
