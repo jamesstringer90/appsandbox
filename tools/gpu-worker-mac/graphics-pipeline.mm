@@ -322,7 +322,9 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         }
         if (i<nativeColorCount&&(r.flags & 0xc0))
             integerTargets |= static_cast<std::uint8_t>(1u << i);
-        if(i<nativeColorCount&&rgb96TextureFormat(d.colorFormats[i]))
+        if(i<nativeColorCount&&(rgb96TextureFormat(d.colorFormats[i])||
+            d.colorFormats[i]==DXGI_FORMAT_B8G8R8X8_UNORM||
+            d.colorFormats[i]==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
             opaqueAlphaTargets|=static_cast<std::uint8_t>(1u<<i);
     }
     auto depthFormat = MTLPixelFormatInvalid;

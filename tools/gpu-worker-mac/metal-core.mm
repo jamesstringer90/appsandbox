@@ -872,15 +872,25 @@ static bool applyBlendStateImpl(Descriptor *pipeline,const D3D12_BLEND_DESC &des
             (source.blendEnable||decoded.independentBlend||!nativeLogicOperations()))return false;
         auto &target=policy.targets[i];
         target.blend=source.blendEnable;target.logic=source.logicOpEnable;
-        target.sourceRGB=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.srcBlend),false));
-        target.destRGB=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.destBlend),false));
+        const auto format=pipeline.colorAttachments[i].pixelFormat;
+        const bool opaque=(opaqueAlphaTargets&(1u<<i))!=0;
+        const bool opaqueUnorm=opaque&&(format==MTLPixelFormatBGRA8Unorm||format==MTLPixelFormatBGRA8Unorm_sRGB);
+        const auto rgbFactor=[&](std::uint32_t factor){
+            if(opaqueUnorm){
+                if(factor==D3D12_BLEND_DEST_ALPHA)return MTLBlendFactorOne;
+                if(factor==D3D12_BLEND_INV_DEST_ALPHA||factor==D3D12_BLEND_SRC_ALPHA_SAT)return MTLBlendFactorZero;
+            }
+            return metalBlendFactor(factor,false);
+        };
+        target.sourceRGB=static_cast<std::uint8_t>(rgbFactor(source.srcBlend));
+        target.destRGB=static_cast<std::uint8_t>(rgbFactor(source.destBlend));
         target.rgbOperation=static_cast<std::uint8_t>(metalBlendOperation(static_cast<std::uint32_t>(source.blendOp)));
         target.sourceAlpha=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.srcBlendAlpha),true));
         target.destAlpha=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.destBlendAlpha),true));
         target.alphaOperation=static_cast<std::uint8_t>(metalBlendOperation(static_cast<std::uint32_t>(source.blendOpAlpha)));
         if(source.logicOpEnable)target.logicOperation=static_cast<std::uint8_t>(metalLogicOperation(static_cast<std::uint32_t>(source.logicOp)));
         target.writeMask=static_cast<std::uint8_t>(metalColorWriteMask(static_cast<std::uint32_t>(source.renderTargetWriteMask)));
-        if(opaqueAlphaTargets&(1u<<i))target.writeMask&=~static_cast<std::uint8_t>(MTLColorWriteMaskAlpha);
+        if(opaque)target.writeMask&=~static_cast<std::uint8_t>(MTLColorWriteMaskAlpha);
     }
     pipeline.alphaToCoverageEnabled=decoded.alphaToCoverage;
     return applyAttachmentPolicyImpl(pipeline,policy);
