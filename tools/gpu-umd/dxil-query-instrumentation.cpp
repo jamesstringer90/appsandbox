@@ -9471,11 +9471,11 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(!clamp.empty())actual=binary(35,actual,clamp);
             if(!resourceMin.empty()&&!comparisonLevelZero)actual=binary(35,actual,resourceMin);
             f.sampleLod=actual;
+            const auto roundedLod=op("fmul","float",unary(26,op("fmul","float",actual,"2.560000e+02")),"3.906250e-03");
             f.linear=op("or","i1",anisotropic,
-                select(op("fcmp ogt","float",actual,sparseZero),"i1",testBit(sampler.filter,16),testBit(sampler.filter,4)));
-            actual=fclamp(actual,sparseZero,fi(maxLevel));
+                select(op("fcmp ogt","float",comparisonPrecision?roundedLod:actual,sparseZero),"i1",testBit(sampler.filter,16),testBit(sampler.filter,4)));
             const auto idealLevel=fclamp(ideal,sparseZero,fi(maxLevel));
-            const auto fixed=op("fmul","float",unary(26,op("fmul","float",actual,"2.560000e+02")),"3.906250e-03");
+            const auto fixed=fclamp(roundedLod,sparseZero,fi(maxLevel));
             f.fixedLod=fixed;
             const auto low=uf(unary(27,fixed));
             f.highMip=imin(uf(unary(28,fixed)),maxLevel);
