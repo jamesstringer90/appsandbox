@@ -31,7 +31,12 @@ static_assert(sizeof(SparseRootRange)==24);
 
 NSRange indirectRootBindingRange(const IndirectArgument &,const NativeRootSignature &,std::size_t rootBytes);
 
+struct IndirectCaptureLayout {
+    std::uint32_t vertices,records,stride;
+};
+
 struct PreparedIndirect {
+    static constexpr NSUInteger meshRecordBytes=64,captureHeaderOffset=48;
     id<MTLBuffer> buffer = nil;
     id<MTLIndirectCommandBuffer> commands = nil;
     id<MTLBuffer> meshArguments = nil;
@@ -61,7 +66,8 @@ public:
         NativeIndirectEncoding *native=nullptr);
     bool prepareMeshCommands(id<MTLCommandBuffer>, PreparedIndirect &, std::uint32_t count,
         const IRRuntimeDrawInfo &, std::uint32_t minimumVertices,
-        std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &,id<MTLFence>);
+        std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &,id<MTLFence>,
+        IndirectCaptureLayout capture);
     bool encodeIndexedCommands(id<MTLCommandBuffer>, PreparedIndirect &, std::uint32_t count,
         MTLPrimitiveType, const BufferResource * const heaps[2],
         const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,
@@ -70,7 +76,7 @@ public:
         std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
         std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
         PrimitiveAssemblyMode mode,bool projectAdjacency,std::uint32_t firstVertex,
-        id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &);
+        id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &,IndirectCaptureLayout capture);
     id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
         std::uint32_t,std::uint32_t,id<MTLFence>,bool);
     id<MTLBuffer> capturePredicate(id<MTLCommandBuffer>, const BufferResource &, std::uint64_t offset,
@@ -91,7 +97,6 @@ private:
     bool ensurePipeline(const char *name, id<MTLComputePipelineState> &pipeline,
         MTLFunctionConstantValues *constants = nil);
     bool ensureModernPipeline(const MetalDevice &,NSString *,id<MTLComputePipelineState> &);
-    bool ensureMeshPipeline();
     id<MTLBuffer> effectiveCount(id<MTLCommandBuffer>, const ExecuteIndirectCommand &,
         const BufferResource *counter, id<MTLBuffer> predicate, id<MTLFence>, bool wait,NativeIndirectEncoding *native=nullptr);
     bool copyPredicatedWords(id<MTLCommandBuffer>,id<MTLBuffer>,NSUInteger,id<MTLBuffer>,NSUInteger,

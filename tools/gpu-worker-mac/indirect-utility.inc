@@ -159,6 +159,13 @@ kernel void encode_indexed_icb(device ICBContainer &container [[buffer(0)]],
     }
 }
 
+struct CaptureLayout { uint vertices,records,stride; };
+static uint4 stream_capture_header(CaptureLayout layout,uint primitives,uint instances)
+{
+    const uint perInstance=min(primitives,layout.records/layout.vertices)*layout.vertices;
+    const uint draws=perInstance?min(instances,1u+(layout.records-1u)/perInstance):0;
+    return uint4(perInstance,layout.records,layout.stride,draws);
+}
 struct PrimitiveAssemblyArgs {
     uint count,instances,baseVertex,baseInstance;
     uint elementBytes,stripCut;
@@ -166,6 +173,7 @@ struct PrimitiveAssemblyArgs {
     uint meshStride;
     uint blockCount,predicated,mode,firstVertex;
     ulong sourceOffset,sourceLength;
+    CaptureLayout capture;
 };
 enum : uint { AssemblyFan=1,AssemblyList=2 };
 static bool assembly_uses_segment_prefix(constant PrimitiveAssemblyArgs& a)
@@ -319,6 +327,7 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
         draw[0]=count;draw[1]=a.instances;draw[2]=0;draw[3]=a.baseVertex;draw[4]=a.baseInstance;
         draw[8]=a.meshStride?(count/a.meshStride+uint(count%a.meshStride!=0)):0;
         draw[9]=a.instances;draw[10]=1;
+        if(a.capture.vertices)reinterpret_cast<device uint4*>(draw+12)[0]=stream_capture_header(a.capture,prefixes[a.blockCount-1].x,a.instances);
     }
 }
 )metal"

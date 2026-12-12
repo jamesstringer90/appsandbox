@@ -5861,7 +5861,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
                 const auto capturePrimitives=uncompactedPipeline->streamCaptureVertices?
                     graphicsInputPrimitiveCount({count,1,0,0,static_cast<std::uint32_t>(render.topology),0}):0u;
-                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||uncompactedPipeline->streamCaptureInstances||!capturePrimitives)&&count&&
+                const bool indirectCapture=useIndirect&&!rasterizedStream&&
+                    uncompactedPipeline->requiresStreamOutputCapture&&uncompactedPipeline->streamCaptureInstances&&
+                    (uncompactedPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry)&&
+                    uncompactedPipeline->geometryInstances==1&&
+                    uncompactedPipeline->streamCaptureVertices==uncompactedPipeline->streamOutputPrimitiveVertices;
+                const bool directInputCapture=!indirectCommand&&!useIndirect&&instances&&count&&
+                    (instances==1||uncompactedPipeline->streamCaptureInstances||!capturePrimitives);
+                if(!compacted&&!meshCommand&&(directInputCapture||indirectCapture)&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
@@ -5869,10 +5876,22 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto recordsPerPrimitive=std::uint64_t(uncompactedPipeline->geometryInstances)*
                         uncompactedPipeline->streamCaptureVertices;
                     const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
+                    std::uint64_t primitives=capturePrimitives;
+                    if(indirectCapture&&recordsPerPrimitive){
+                        const auto &output=uncompactedPipeline->description.streamOutput;
+                        primitives=UINT64_MAX;
+                        for(unsigned slot=0;slot<4;++slot){
+                            if(directLayout.slotStreams[slot]==UINT32_MAX)continue;
+                            const auto &target=render.streamOutput[slot];
+                            const auto available=target.address?target.length/output.strides[slot]/recordsPerPrimitive:0;
+                            primitives=std::min<std::uint64_t>(primitives,available);
+                        }
+                    }
+                    const auto draws=indirectCapture?1u:instances;
                     if(recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
-                        (capturePrimitives?recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/capturePrimitives/instances:
+                        (primitives?recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives/draws:
                             uncompactedPipeline->requiresStreamOutputCapture)){
-                        const auto records=capturePrimitives*recordsPerPrimitive*instances;
+                        const auto records=primitives*recordsPerPrimitive*draws;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
                         directCapture=true;
@@ -5882,6 +5901,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture)
                     return {SubmissionStatus::UnsupportedCommand,0};
+                const IndirectCaptureLayout indirectLayout{indirectCapture?uncompactedPipeline->streamCaptureVertices:0u,
+                    directRecords,directLayout.stride};
                 const bool rasterizedCapture=directCapture&&rasterizedStream;
                 if(rasterizedCapture&&(!streamCaptureScratch.buffer||streamCaptureScratch.buffer.length<directBytes)){
                     [streamCaptureScratch.buffer release];
@@ -6476,7 +6497,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     closeDirectRender();
                     if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,cut,
                         vertices,drawCount,drawInstances,baseVertex,baseInstance,assembledUniforms.objectThreadgroupVertexStride,
-                        mode,projectAdjacency,firstVertex,predicate,lifetime->orderingFence,priorGPU,out))return false;
+                        mode,projectAdjacency,firstVertex,predicate,lifetime->orderingFence,priorGPU,out,indirectLayout))return false;
                     assembledUniforms.indexBuffer=out.indices.gpuAddress;
                     priorGPU=waitNext=true;return true;
                 };
@@ -6547,7 +6568,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             if (indexed && !dynamicIndex)
                                 uniforms.indexBuffer=indexResource->native.gpuAddress+indexOffset;
                             if (!indirect_->prepareMeshCommands(submission,prepared,execute.maxCount,uniforms,
-                                minimumVertices,overlap,ranges,lifetime->orderingFence))
+                                minimumVertices,overlap,ranges,lifetime->orderingFence,indirectLayout))
                                 return {SubmissionStatus::UnsupportedCommand,0};
                         } else if (!indirect_->encodeIndexedCommands(submission,prepared,execute.maxCount,
                             primitive,heaps,ranges,lifetime->orderingFence))
@@ -6643,7 +6664,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 PreparedStreamOutput streamState;
                 auto captureBuffer=rasterizedCapture?streamCaptureScratch.buffer:streamQueryBuffer;
                 if(directCapture&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
-                    uncompactedPipeline->streamCaptureInstances?instances:0u,lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
+                    uncompactedPipeline->streamCaptureInstances&&!indirectCapture?instances:0u,lifetime->orderingFence,priorGPU||indirectCapture,
+                    indirectCapture?(indirectAssembly?drawAssembly.arguments:prepared.meshArguments):nil,
+                    (indirectAssembly?0:std::uint64_t(streamDraw)*PreparedIndirect::meshRecordBytes)+PreparedIndirect::captureHeaderOffset))return {SubmissionStatus::MetalFailure,0};
                 if(directCapture)priorGPU=waitNext=true;
                 if(streamOutput){
                     if(streamQueryDraw&&!streamQueryShader){
@@ -7027,7 +7050,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         const auto end=streamOutput?streamDraw+1:execute.maxCount;
                         for (std::uint32_t i=first;i<end;++i) {
                             const auto offset=prepared.stride*i;
-                            const auto meshOffset=std::uint64_t(i)*64;
+                            const auto meshOffset=std::uint64_t(i)*PreparedIndirect::meshRecordBytes;
                             const auto rootOffset=offset+prepared.rootOffset;
                             [encoder setObjectBuffer:prepared.buffer offset:rootOffset atIndex:kIRArgumentBufferBindPoint];
                             [encoder setMeshBuffer:prepared.buffer offset:rootOffset atIndex:kIRArgumentBufferBindPoint];

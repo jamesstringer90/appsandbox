@@ -67,7 +67,7 @@ struct StreamOutputCompaction {
     std::uint32_t skippedWords[4][4];
 };
 bool initializeStreamOutputCapture(id<MTLCommandBuffer>,id<MTLBuffer>,std::uint32_t records,std::uint32_t stride,
-    std::uint32_t instances,id<MTLFence>,bool wait);
+    std::uint32_t instances,id<MTLFence>,bool wait,id<MTLBuffer> indirect,NSUInteger offset);
 id<MTLComputePipelineState> newStreamOutputCompactionPipeline(id<MTLDevice>,bool scatter);
 bool compactStreamOutput(id<MTLCommandBuffer>,id<MTLComputePipelineState> scan,id<MTLComputePipelineState> scatter,
     StreamOutputCompaction,id<MTLBuffer> snapshot,const std::vector<id<MTLResource>> &,id<MTLFence>);

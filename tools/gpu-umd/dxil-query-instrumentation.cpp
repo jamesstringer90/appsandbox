@@ -470,9 +470,12 @@ bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
             "  %asb.query.so.drawValid = icmp ult i32 %asb.query.so.drawInstance, %asb.query.so.drawInstances\n"
             "  %asb.query.so.drawLayout = and i1 %asb.query.so.drawValid, %asb.query.so.layout\n"
             "  %asb.query.so.safeDraw = select i1 %asb.query.so.drawValid, i32 %asb.query.so.drawInstance, i32 0\n"
-            "  %asb.query.so.drawBase = mul i32 %asb.query.so.safeDraw, %asb.query.so.perDrawInstance\n";
+            "  %asb.query.so.drawBase = mul i32 %asb.query.so.safeDraw, %asb.query.so.perDrawInstance\n"
+            "  %asb.query.so.remaining = sub i32 %asb.query.so.capacity, %asb.query.so.drawBase\n"
+            "  %asb.query.so.partial = icmp ult i32 %asb.query.so.remaining, %asb.query.so.perDrawInstance\n"
+            "  %asb.query.so.drawLimit = select i1 %asb.query.so.partial, i32 %asb.query.so.remaining, i32 %asb.query.so.perDrawInstance\n";
     }
-    header+="  %asb.query.so.primitives = udiv i32 "+std::string(drawInstanced?"%asb.query.so.perDrawInstance":"%asb.query.so.capacity")+", "+
+    header+="  %asb.query.so.primitives = udiv i32 "+std::string(drawInstanced?"%asb.query.so.drawLimit":"%asb.query.so.capacity")+", "+
             std::to_string(std::uint64_t(capture.instances)*capture.maxVertices)+"\n"+
         "  %asb.query.so.indexValid = icmp ult i32 %asb.query.so.primitive, %asb.query.so.primitives\n"+
         "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, "+

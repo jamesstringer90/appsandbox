@@ -564,18 +564,19 @@ id<MTLComputePipelineState> newStreamOutputCapacityPipeline(id<MTLDevice> device
     return newQueryUtility(device,@"constrain_stream_output_capacity");
 }
 bool initializeStreamOutputCapture(id<MTLCommandBuffer> submission,id<MTLBuffer> scratch,std::uint32_t records,
-    std::uint32_t stride,std::uint32_t instances,id<MTLFence> fence,bool wait)
+    std::uint32_t stride,std::uint32_t instances,id<MTLFence> fence,bool wait,id<MTLBuffer> indirect,NSUInteger offset)
 {
     const auto bytes=std::uint64_t(records)*stride;
     if(!scratch||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
         QueryCaptureDataOffset+bytes>scratch.length||(instances&&records%instances))return false;
     const std::uint32_t header[4]={instances?records/instances:0,records,stride,instances};
-    auto buffer=[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
+    if(indirect&&(offset>indirect.length||sizeof(header)>indirect.length-offset))return false;
+    auto buffer=indirect?[indirect retain]:[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
     if(!buffer)return false;
     auto encoder=[submission blitCommandEncoder];
     if(!encoder){[buffer release];return false;}
     if(wait)[encoder waitForFence:fence];
-    [encoder copyFromBuffer:buffer sourceOffset:0 toBuffer:scratch destinationOffset:QueryCaptureHeaderOffset size:sizeof(header)];
+    [encoder copyFromBuffer:buffer sourceOffset:indirect?offset:0 toBuffer:scratch destinationOffset:QueryCaptureHeaderOffset size:sizeof(header)];
     if(bytes)[encoder fillBuffer:scratch range:NSMakeRange(QueryCaptureDataOffset,bytes) value:0];
     [encoder updateFence:fence];[encoder endEncoding];[buffer release];
     return true;

@@ -9,13 +9,11 @@
 
 namespace asb {
 namespace {
-constexpr const char *meshSource =
-#include "mesh-argument-utility.inc"
-;
 #define ASB_METAL_STRING_IMPL(x) #x
 #define ASB_METAL_STRING(x) ASB_METAL_STRING_IMPL(x)
 constexpr const char *utilitySource =
 #include "indirect-utility.inc"
+#include "mesh-argument-utility.inc"
 ;
 #undef ASB_METAL_STRING
 #undef ASB_METAL_STRING_IMPL
@@ -525,23 +523,12 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
         MTLSizeMake(std::min<NSUInteger>(pipeline.maxTotalThreadsPerThreadgroup,64),1,1));
     return true;
 }
-bool IndirectOperations::ensureMeshPipeline()
-{
-    if(meshPipeline_)return true;
-    NSError *error=nil;
-    auto library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:meshSource] options:nil error:&error];
-    auto kernel=[library newFunctionWithName:@"convert_mesh_arguments"];
-    if(kernel)meshPipeline_=[device_ newComputePipelineStateWithFunction:kernel error:&error];
-    [kernel release];[library release];
-    if(!meshPipeline_)NSLog(@"ASB mesh argument conversion pipeline: %@",error);
-    return meshPipeline_!=nil;
-}
 
 bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
     std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
     std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
     PrimitiveAssemblyMode mode,bool projectAdjacency,std::uint32_t firstVertex,
-    id<MTLBuffer> predicate,id<MTLFence> fence,bool wait,PreparedPrimitiveAssembly &out)
+    id<MTLBuffer> predicate,id<MTLFence> fence,bool wait,PreparedPrimitiveAssembly &out,IndirectCaptureLayout capture)
 {
     const bool list=mode==PrimitiveAssemblyMode::List,fan=mode==PrimitiveAssemblyMode::Fan;
     const bool adjacency=vertices==6&&!list;
@@ -565,7 +552,7 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
     if(width<2)return false;
     const auto groups=(std::uint64_t(count)+width-1)/width;
     out.indices=[device_ newBufferWithLength:std::max<std::uint64_t>(4,maxIndices*4) options:MTLResourceStorageModePrivate];
-    out.arguments=[device_ newBufferWithLength:48 options:MTLResourceStorageModePrivate];
+    out.arguments=[device_ newBufferWithLength:PreparedIndirect::meshRecordBytes options:MTLResourceStorageModePrivate];
     if(!out.indices||!out.arguments)return false;
     struct Levels {
         std::vector<std::pair<id<MTLBuffer>,NSUInteger>> buffers;
@@ -589,10 +576,11 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
         std::uint32_t meshStride,blockCount,predicated;
         std::uint32_t mode,firstVertex;
         std::uint64_t sourceOffset,sourceLength;
+        IndirectCaptureLayout capture;
     } args{count,instances,static_cast<std::uint32_t>(baseVertex),baseInstance,elementBytes,cut,
         static_cast<std::uint16_t>(vertices),static_cast<std::uint16_t>(outputVertices),meshStride,
-        static_cast<std::uint32_t>(groups),predicate?1u:0u,static_cast<std::uint32_t>(mode),firstVertex,offset,length};
-    static_assert(sizeof(Args)==64);
+        static_cast<std::uint32_t>(groups),predicate?1u:0u,static_cast<std::uint32_t>(mode),firstVertex,offset,length,capture};
+    static_assert(sizeof(Args)==80);
     auto encoder=[submission computeCommandEncoder];if(!encoder)return false;
     encoder.label=@"D3D12 native primitive assembly";
     if(wait)[encoder waitForFence:fence];
@@ -652,15 +640,16 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
 
 bool IndirectOperations::prepareMeshCommands(id<MTLCommandBuffer> submission,PreparedIndirect &prepared,
     std::uint32_t count,const IRRuntimeDrawInfo &uniforms,std::uint32_t minimumVertices,
-    std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,id<MTLFence> fence)
+    std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,id<MTLFence> fence,
+    IndirectCaptureLayout capture)
 {
     static_assert(sizeof(IRRuntimeDrawInfo)==24);
     static_assert(offsetof(IRRuntimeDrawInfo,gsInstanceCount)==10);
     static_assert(offsetof(IRRuntimeDrawInfo,indexBuffer)==16);
-    constexpr NSUInteger meshRecordBytes=64;
+    constexpr auto meshRecordBytes=PreparedIndirect::meshRecordBytes;
     if(!prepared.buffer||!count||!uniforms.objectThreadgroupVertexStride||!minimumVertices||
        ranges.size()>UINT32_MAX||count>device_.maxBufferLength/meshRecordBytes||
-       !ensureMeshPipeline())return false;
+       !ensurePipeline("convert_mesh_arguments",meshPipeline_))return false;
     prepared.meshArguments=[device_ newBufferWithLength:meshRecordBytes*count
         options:MTLResourceStorageModePrivate];
     RetainedBuffer uniformBuffer{[device_ newBufferWithBytes:&uniforms length:sizeof(uniforms)
@@ -672,9 +661,9 @@ bool IndirectOperations::prepareMeshCommands(id<MTLCommandBuffer> submission,Pre
     RetainedBuffer rangeBuffer{[device_ newBufferWithBytes:addresses.data() length:addresses.size()*sizeof(Range)
         options:MTLResourceStorageModeShared]};
     if(!prepared.meshArguments||!uniformBuffer.buffer||!rangeBuffer.buffer)return false;
-    const std::uint32_t layout[6]={static_cast<std::uint32_t>(prepared.stride/4),
+    const std::uint32_t layout[]={static_cast<std::uint32_t>(prepared.stride/4),
         prepared.dynamicIndex?1u:0u,static_cast<std::uint32_t>(prepared.indexOffset/4),
-        static_cast<std::uint32_t>(ranges.size()),minimumVertices,overlap};
+        static_cast<std::uint32_t>(ranges.size()),minimumVertices,overlap,capture.vertices,capture.records,capture.stride};
     auto encoder=[submission computeCommandEncoder];
     if(!encoder)return false;
     encoder.label=@"D3D12 indirect mesh dispatch argument conversion";

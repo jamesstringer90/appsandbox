@@ -5,10 +5,14 @@ struct MeshRecord {
     uint threadgroupsPerGrid[3];
     uint pad;
     uint uniforms[6];
-    uint unused[6];
+    uint unused[2];
+    uint4 captureHeader;
 };
 struct AddressRange { ulong address,length; };
-struct Layout { uint strideWords, dynamicIndex, indexWord, rangeCount, minimumVertices, overlap; };
+struct Layout {
+    uint strideWords, dynamicIndex, indexWord, rangeCount, minimumVertices, overlap;
+    CaptureLayout capture;
+};
 
 kernel void convert_mesh_arguments(constant uint* draws [[buffer(0)]],
     constant uint* uniforms [[buffer(1)]], device MeshRecord* output [[buffer(2)]],
@@ -43,6 +47,10 @@ kernel void convert_mesh_arguments(constant uint* draws [[buffer(0)]],
                 dst.uniforms[4]=uint(address);dst.uniforms[5]=uint(address>>32);
             }
         }
+    }
+    if(layout.capture.vertices){
+        const uint primitives=valid?(draw[0]-layout.overlap)/(layout.minimumVertices-layout.overlap):0;
+        dst.captureHeader=stream_capture_header(layout.capture,primitives,draw[1]);
     }
     if(!valid){
         dst.threadgroupsPerGrid[0]=dst.threadgroupsPerGrid[1]=dst.threadgroupsPerGrid[2]=0;
