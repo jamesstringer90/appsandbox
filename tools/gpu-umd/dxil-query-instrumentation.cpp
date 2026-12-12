@@ -9598,23 +9598,25 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         declarations.insert("declare float @dx.op.unary.f32(i32, float)");
         return c;
     };
-    auto cubeVector=[&](auto &emit,const std::string &face,const std::string &u,const std::string &v){
+    auto cubeVector=[&](auto &emit,const std::string &face,const std::string &u,const std::string &v,const std::string &major=std::string{}){
         auto neg=[&](const std::string &x){return emit("fsub float -0.000000e+00, "+x);};
         auto choose=[&](unsigned i,const std::string &a,const std::string &b){
             return emit("select i1 "+emit("icmp eq i32 "+face+", "+std::to_string(i))+", float "+a+", float "+b);
         };
         const auto nu=neg(u),nv=neg(v);
-        const std::string minusOne="-1.000000e+00";
+        const auto &axis=major.empty()?sparseOne:major;
+        const auto negative=major.empty()?std::string("-1.000000e+00"):neg(major);
         return std::array<std::string,3>{
-            choose(0,sparseOne,choose(1,minusOne,choose(5,nu,u))),
-            choose(2,sparseOne,choose(3,minusOne,nv)),
-            choose(0,nu,choose(1,u,choose(2,v,choose(3,nv,choose(4,sparseOne,minusOne)))))};
+            choose(0,axis,choose(1,negative,choose(5,nu,u))),
+            choose(2,axis,choose(3,negative,nv)),
+            choose(0,nu,choose(1,u,choose(2,v,choose(3,nv,choose(4,axis,negative)))))};
     };
-    auto comparisonGradients=[&](auto &emit,const Fields &args,std::uint32_t opcode,std::uint32_t kind,
+    auto samplingGradients=[&](auto &emit,const Fields &args,std::uint32_t opcode,std::uint32_t kind,
         std::array<std::string,2> &uv,std::array<std::string,2> &dx,std::array<std::string,2> &dy,
         CubeFaceProjection &cubeState){
         const bool cube=kind==5||kind==9,oneD=kind==1||kind==6;
-        if(args.size()!=(opcode==254?18u:opcode==81?7u:opcode==64?12u:13u)||
+        const auto count=opcode==254?18u:opcode==81?7u:opcode==60?11u:opcode==63?17u:opcode==61||opcode==64?12u:13u;
+        if(args.size()!=count||
             !(kind==1||kind==2||kind==5||kind==6||kind==7||kind==9||(opcode==81&&kind==4))||
             (opcode==254&&kind==9))return false;
         const auto farg=[&](std::size_t i){return args[i].substr(6);};
@@ -9626,8 +9628,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;
             std::array<std::string,3> gx,gy;
             for(unsigned i=0;i<3;++i){
-                gx[i]=opcode==254?farg(11+i):unary(83,farg(3+i));
-                gy[i]=opcode==254?farg(14+i):unary(84,farg(3+i));
+                gx[i]=opcode==254?farg(11+i):opcode==63?farg(10+i):unary(83,farg(3+i));
+                gy[i]=opcode==254?farg(14+i):opcode==63?farg(13+i):unary(84,farg(3+i));
             }
             const auto x=cubeAxes(emit,cubeState.face,gx),y=cubeAxes(emit,cubeState.face,gy);
             const auto square=emit("fmul float "+cubeState.major+", "+cubeState.major);
@@ -10195,7 +10197,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 };
                 auto uv=std::array<std::string,2>{farg(3),farg(4)};
                 CubeFaceProjection cubeState;
-                if(cube&&!comparison){cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;}
+                if(cube&&!comparison&&(explicitLevel||gatherStatus)){cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;}
                 const auto dims=dimensions("0");
                 const auto extents=std::array<std::string,2>{dim(dims,0),dim(dims,1)};
                 const auto levels=dim(dims,3);
@@ -10206,24 +10208,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto floorMin=unary(27,resourceMin);
                 active=op("and","i1",active,op("fcmp ole","float",gatherStatus||opcode==65?floorMin:resourceMin,gatherStatus||opcode==65?sparseZero:maxLevel));
                 std::array<std::string,2> dx{sparseZero,sparseZero},dy{sparseZero,sparseZero};
-                if(comparison){
-                    if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+                if(comparison||(cube&&!explicitLevel&&!gatherStatus)){
+                    if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
                 }else if(!explicitLevel&&!gatherStatus){
-                    if(cube){
-                        std::array<std::string,3> gradientX,gradientY;
-                        for(unsigned q=0;q<3;++q){
-                            gradientX[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
-                            gradientY[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
-                        }
-                        const auto gx=cubeAxes(emit,cubeState.face,gradientX),gy=cubeAxes(emit,cubeState.face,gradientY);
-                        const auto square=op("fmul","float",cubeState.major,cubeState.major);
-                        auto transform=[&](const std::array<std::string,3> &g,unsigned q){
-                            const auto numerator=op("fsub","float",op("fmul","float",cubeState.major,g[q]),
-                                op("fmul","float",cubeState.numerator[q],g[2]));
-                            return op("fmul","float",op("fdiv","float",numerator,square),sparseHalf);
-                        };
-                        for(unsigned q=0;q<2;++q){dx[q]=transform(gx,q);dy[q]=transform(gy,q);}
-                    }else if(opcode==63){dx={farg(10),farg(11)};dy={farg(13),farg(14)};}
+                    if(opcode==63){dx={farg(10),farg(11)};dy={farg(13),farg(14)};}
                     else{
                         dx={unary(83,uv[0]),unary(83,uv[1])};
                         dy={unary(84,uv[0]),unary(84,uv[1])};
@@ -10364,7 +10352,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto levels=dim(3);
                 std::array<std::string,2> uv,dx,dy;
                 CubeFaceProjection cubeState;
-                if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+                if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
                 if(kind==4){
                     const auto depth=fi(dim(2));
                     std::array<std::string,3> x{op("fmul","float",dx[0],fi(extents[0])),op("fmul","float",dx[1],fi(extents[1])),
@@ -10449,7 +10437,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             std::array<std::string,2> uv,dx,dy;
             CubeFaceProjection cubeState;
-            if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+            if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
             const auto clamp=comparisonClamp(emit,args,opcode);
             const auto maxMip=fi(op("sub","i32",levels,"1"));
             auto active=op("and","i1",state.valid,op("icmp ne","i32",levels,"0"));
@@ -10915,11 +10903,12 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 loadName="@dx.op.textureLoad."+suffix;
             }
         }else if(!range)continue;
-        const bool cubeComparison=(comparisonZero||comparisonImplicit)&&(resource.kind==5||resource.kind==9)&&
-            pointReduction&&range->unclampedViewSpace!=UINT32_MAX&&companionCount;
+        const bool cube=(resource.kind==5||resource.kind==9);
+        const bool cubeSample=cube&&opcode>=60&&opcode<=65&&customBorder&&pointReduction&&
+            range->unclampedViewSpace!=UINT32_MAX&&sampleRange->packedBorder&&companionCount;
         if((comparisonZero||comparisonImplicit)&&(!customBorder||!sampleBinding->resource.comparisonSampler||
             sampleRange->stride!=sizeof(DescriptorFeedbackSamplerMetadata)||
-            (!cubeComparison&&resource.kind!=1&&resource.kind!=2&&resource.kind!=6&&resource.kind!=7)||
+            (!cubeSample&&resource.kind!=1&&resource.kind!=2&&resource.kind!=6&&resource.kind!=7)||
             (call.type!="%dx.types.ResRet.f32"&&call.type!="%dx.types.ResRet.f16")))continue;
         const auto *metadataRange=sampleRange?sampleRange:range;
         const auto base="%"+prefix+std::to_string(serial++)+".";
@@ -11007,16 +10996,16 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             (component=="float"||component=="half");
         const auto farg=[&](unsigned i){return args[i].substr(6);};
         const auto clampIndex=opcode==60?10u:opcode==61||opcode==64?11u:opcode==63?16u:0u;
-        const auto sampleClamp=(planarSample||cubeComparison)&&clampIndex&&args[clampIndex]!="float undef"?farg(clampIndex):std::string{};
+        const auto sampleClamp=(planarSample||cubeSample)&&clampIndex&&args[clampIndex]!="float undef"?farg(clampIndex):std::string{};
         std::array<std::string,2> uv,dx{sparseZero,sparseZero},dy=dx;
         CubeFaceProjection projectedCube;
-        if(cubeComparison){
-            if(comparisonZero){
+        if(cube&&(cubeSample||staticReduction||(pointReduction&&customBorder))){
+            if(comparisonZero||explicitLod){
                 projectedCube=cubeProjection(emit,{farg(3),farg(4),farg(5)});
                 uv=projectedCube.uv;
             }else{
-                if(!comparisonGradients(emit,args,opcode,resource.kind,uv,dx,dy,projectedCube))return false;
-                comparisonDerivativeLayout|=threadedDerivatives;
+                if(!samplingGradients(emit,args,opcode,resource.kind,uv,dx,dy,projectedCube))return false;
+                comparisonDerivativeLayout|=threadedDerivatives&&opcode!=63;
             }
         }else if(planarSample){
             uv={farg(3),oneD?sparseHalf:farg(4)};
@@ -11031,7 +11020,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         auto filteredMipSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
             const std::string &reference={},const std::string &border={},const std::string &samplerFlags={}){
             const bool array=resource.kind==6||resource.kind==7;
-            if((!planarSample&&!cubeComparison)||values.empty())return true;
+            if((!planarSample&&!cubeSample)||values.empty())return true;
             const auto offset=[&](unsigned q){return args[7+q]=="i32 undef"?std::string("0"):args[7+q].substr(4);};
             const std::array<std::string,2> offsets{offset(0),oneD?"0":offset(1)};
             const bool hasOffset=offsets[0]!="0"||offsets[1]!="0";
@@ -11048,8 +11037,16 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto mask=0x1feu|addressMask|(1u<<20);
             const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
             std::string active;
-            if(cubeComparison){
-                active=op("icmp ne","i32",op("and","i32",samplerFlags,std::to_string(SamplerMetadataUnclampedMip)),"0");
+            if(cubeSample){
+                const auto flags=comparison?samplerFlags:extract(emit,read(emit,metadata,metadata.address,1),0);
+                active=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataUnclampedMip)),"0");
+                if(!comparison){
+                    const auto ordinary=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(0x1eau|(1u<<20))),"0");
+                    const auto linear=op("icmp ne","i32",op("and","i32",state.filter,"20"),"0");
+                    auto unrestricted=op("and","i1",op("fcmp ole","float",state.minLod,sparseZero),op("fcmp oge","float",state.maxLod,maxMip));
+                    unrestricted=op("and","i1",unrestricted,op("fcmp oeq","float",state.bias,sparseZero));
+                    active=op("and","i1",op("and","i1",ordinary,linear),op("or","i1",active,unrestricted));
+                }
                 active=op("and","i1",active,op("icmp ult","i32",metadata.slot,std::to_string(companionCount)));
             }else{
                 active=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask)),std::to_string(wrap));
@@ -11072,14 +11069,14 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
             active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
             active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
-            if(!hasOffset&&!cubeComparison)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
+            if(!hasOffset&&!cubeSample)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
             const auto start=base+"point",done=base+"point.done";
             replacement+="  br i1 "+active+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
             const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
             auto dim=[&](unsigned i){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(i));};
             const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
             state.filter=op("and","i32",state.filter,std::to_string(addressMask|0x15u));
-            const auto lod=explicitLod?requestedLod:comparisonZero?state.bias:std::string{};
+            const auto lod=explicitLod?(cubeSample?op("fadd","float",requestedLod,state.bias):requestedLod):comparisonZero?state.bias:std::string{};
             auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,lod,opcode==61?farg(10):"",
                 sampleClamp,minimum,false,false,false,true);
             footprint.direction={sparseZero,sparseZero};
@@ -11089,13 +11086,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             std::string cubeView,cubeSampler;
             auto tapStart=start;
-            if(cubeComparison){
+            if(cubeSample){
                 const auto last=select(op("icmp eq","i32",footprint.mipCount,"2"),"i32",footprint.highMip,footprint.firstMip);
                 const auto extent=emit("uitofp i32 "+op("lshr","i32",extents[0],last)+" to float");
                 auto margin=[&](const std::string &coord){return binary(36,coord,op("fsub","float",sparseOne,coord));};
                 const auto distance=op("fmul","float",extent,binary(36,margin(uv[0]),margin(uv[1])));
                 const auto edge=op("and","i1",footprint.linear,op("fcmp olt","float",distance,sparseHalf));
-                const auto correct=op("or","i1",edge,op("fcmp ogt","float",minimum,sparseZero));
+                const auto correct=comparison?op("or","i1",edge,op("fcmp ogt","float",minimum,sparseZero)):edge;
                 tapStart=base+"cube.taps";
                 replacement+="  br i1 "+correct+", label "+tapStart+", label "+done+"\n"+tapStart.substr(1)+":\n";
                 cubeView=unclampedHandle(emit,bound->second,*range);
@@ -11125,14 +11122,18 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto contributes=op("fcmp ogt","float",weight,sparseZero);
             const auto loaded=base+"texel";
             RawCall fetch=call;
-            if(cubeComparison){
+            if(cubeSample){
                 std::array<std::string,2> center;
+                const auto extent=emit("uitofp i32 "+tap.extent[0]+" to float");
+                const auto inner=op("fsub","float",sparseOne,op("fdiv","float",sparseOne,extent));
+                auto major=sparseOne;
                 for(unsigned q=0;q<2;++q){
                     const auto texel=op("fadd","float",emit("sitofp i32 "+tap.coordinate[q]+" to float"),sparseHalf);
-                    const auto extent=emit("uitofp i32 "+tap.extent[q]+" to float");
-                    center[q]=op("fsub","float",op("fdiv","float",op("fmul","float",texel,"2.000000e+00"),extent),sparseOne);
+                    const auto position=op("fsub","float",op("fdiv","float",op("fmul","float",texel,"2.000000e+00"),extent),sparseOne);
+                    center[q]=binary(36,sparseOne,binary(35,"-1.000000e+00",position));
+                    major=select(op("icmp uge","i32",tap.coordinate[q],tap.extent[q]),"float",inner,major);
                 }
-                const auto direction=cubeVector(emit,tap.face,center[0],center[1]);
+                const auto direction=cubeVector(emit,tap.face,center[0],center[1],major);
                 fetch.name=component=="half"?"@dx.op.sampleLevel.f16":"@dx.op.sampleLevel.f32";
                 Fields tapArgs={"i32 62","%dx.types.Handle "+cubeView,"%dx.types.Handle "+cubeSampler,
                     "float "+direction[0],"float "+direction[1],"float "+direction[2],args[6],
@@ -11181,7 +11182,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             auto &block=finalBlocks.at(blocks.at(lineIndex));
             for(auto &item:values){
                 const auto type=item.first==4?std::string("i1"):component;
-                const auto interior=cubeComparison?"[ "+item.second+", "+start+" ], ":std::string{};
+                const auto interior=cubeSample?"[ "+item.second+", "+start+" ], ":std::string{};
                 item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], "+interior+"[ "+projected.at(item.first)+", "+finish+" ]");
             }
             block=done;
@@ -11208,7 +11209,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             borderColor=select(normalized,"float",clampUnit(borderColor),borderColor);
             auto result=native;
             const auto &sourceBlock=blocks.at(lineIndex);
-            if(cubeComparison){
+            if(cubeSample){
                 finalBlocks.try_emplace(sourceBlock,sourceBlock.second);
             }else{
                 const auto normal=base+"comparison.normal",adjust=base+"comparison.adjust",join=base+"comparison.join";
@@ -11332,7 +11333,6 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 loop=base+"reduction.loop",done=base+"reduction.done";
             const bool halfResult=call.type=="%dx.types.ResRet.f16";
             const std::string resultType=halfResult?"half":"float";
-            const bool cube=resource.kind==5||resource.kind==9;
             const bool explicitMip=!staticState&&(cube||resource.kind==4)&&range->unclampedViewSpace!=UINT32_MAX;
             const auto hasOffset=[](const std::string &arg){return arg!="i32 undef"&&arg!="i32 0";};
             const bool volumeOffset=explicitMip&&!cube&&std::any_of(args.begin()+7,args.begin()+10,hasOffset);
@@ -11402,11 +11402,11 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             reductionEnabled=op("and","i1",reductionEnabled,op("fcmp ole","float",viewMin,viewMax));
             const bool planar=resource.kind==2||resource.kind==7;
             const unsigned dimensions=(resource.kind==1||resource.kind==6)?1u:(planar?2u:3u);
-            std::array<std::string,3> dx{zero,zero,zero},dy{zero,zero,zero};
+            std::array<std::string,3> gradientX{zero,zero,zero},gradientY{zero,zero,zero};
             std::array<std::string,2> direction{zero,zero};
-            if(!explicitLod)for(unsigned q=0;q<dimensions;++q){
-                dx[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
-                dy[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
+            if(!explicitLod&&!cube)for(unsigned q=0;q<dimensions;++q){
+                gradientX[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
+                gradientY[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
             }
             replacement+="  br i1 "+reductionEnabled+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
             std::string ideal=explicitLod?requestedLod:zero,tapCount="1";
@@ -11416,28 +11416,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 for(unsigned q=0;q<(cube?2u:dimensions);++q)
                     extent[q]=fi(emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(q)));
                 if(planar||cube){
-                    std::array<std::string,2> x{dx[0],dx[1]},y{dy[0],dy[1]};
-                    if(cube){
-                        std::array<std::string,3> coord{farg(3),farg(4),farg(5)};
-                        const auto ax=unary(6,coord[0]),ay=unary(6,coord[1]),az=unary(6,coord[2]);
-                        const auto zMajor=op("and","i1",op("fcmp oge","float",az,ax),op("fcmp oge","float",az,ay));
-                        const auto yMajor=op("fcmp oge","float",ay,ax);
-                        const auto majorMetric=select(zMajor,"float",coord[2],select(yMajor,"float",coord[1],coord[0]));
-                        const auto a=unary(6,majorMetric),safe=select(op("fcmp ogt","float",a,zero),"float",a,one);
-                        const auto negative=op("fcmp olt","float",majorMetric,zero);
-                        auto projected=[&](const std::array<std::string,3> &d){
-                            const auto dm=select(zMajor,"float",d[2],select(yMajor,"float",d[1],d[0]));
-                            const auto da=select(negative,"float",sub(zero,dm),dm);
-                            const auto u=select(zMajor,"float",coord[0],select(yMajor,"float",coord[0],coord[1]));
-                            const auto v=select(zMajor,"float",coord[1],coord[2]);
-                            const auto du=select(zMajor,"float",d[0],select(yMajor,"float",d[0],d[1]));
-                            const auto dv=select(zMajor,"float",d[1],d[2]);
-                            return std::array<std::string,2>{div(sub(mul(safe,du),mul(u,da)),mul(safe,safe)),
-                                div(sub(mul(safe,dv),mul(v,da)),mul(safe,safe))};
-                        };
-                        x=projected(dx);y=projected(dy);
-                        extent[0]=mul(extent[0],half);extent[1]=mul(extent[1],half);
-                    }
+                    const auto x=cube?dx:std::array<std::string,2>{gradientX[0],gradientX[1]};
+                    const auto y=cube?dy:std::array<std::string,2>{gradientY[0],gradientY[1]};
                     const auto maxAniso=fi(emit("call i32 @dx.op.binary.i32(i32 37, i32 1, i32 "+
                         op("and","i32",op("lshr","i32",filter,"15"),"31")+")"));
                     const auto footprint=samplingFootprint2D(emit,x,y,{extent[0],extent[1]},cube?one:maxAniso);
@@ -11449,7 +11429,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }else{
                     std::string xx=zero,yy=zero,xy=zero;
                     for(unsigned q=0;q<dimensions;++q){
-                        const auto x=mul(dx[q],extent[q]),y=mul(dy[q],extent[q]);
+                        const auto x=mul(gradientX[q],extent[q]),y=mul(gradientY[q],extent[q]);
                         xx=add(xx,mul(x,x));yy=add(yy,mul(y,y));xy=add(xy,mul(x,y));
                     }
                     auto majorMetric=binary(35,xx,yy);
