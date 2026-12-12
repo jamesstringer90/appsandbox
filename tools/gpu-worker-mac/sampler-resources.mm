@@ -232,7 +232,7 @@ bool customBorderCompanion(const D3D12_SAMPLER_DESC &description,std::uint32_t f
     }
     if(flags)return false;
     const bool comparison=(filter&0x180u)==0x80u;
-    if(!comparison&&(filter&~0x15u))return false;
+    if(!comparison&&(filter&~0x15u)&&filter!=0x54&&filter!=0x55)return false;
     const auto &color=description.BorderColor;
     const bool black=color[0]==0&&color[1]==0&&color[2]==0;
     const bool white=color[0]==1&&color[1]==1&&color[2]==1&&color[3]==1;
