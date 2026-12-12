@@ -11018,6 +11018,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto mask=0x1feu|addressMask|(1u<<20);
             const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
             auto active=emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(mask))+", "+std::to_string(wrap));
+            if(!comparison){
+                const auto reduction=op("and","i32",state.filter,std::to_string((mask&~0x80u)|1u));
+                active=op("or","i1",active,op("icmp eq","i32",reduction,std::to_string(wrap|0x100u)));
+            }
             if(borderOffset){
                 auto usesBorder=[&](unsigned shift){
                     return emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(7u<<shift))+", "+std::to_string(4u<<shift));
