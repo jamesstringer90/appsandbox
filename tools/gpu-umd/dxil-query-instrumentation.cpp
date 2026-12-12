@@ -11359,7 +11359,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
         }
         auto filteredMipSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
-            const std::string &reference={},const std::string &border={},const std::string &samplerFlags={}){
+            const std::string &reference={},const std::string &border={},const std::string &samplerFlags={},const std::string &customBorderColor={}){
             const bool array=resource.kind==6||resource.kind==7;
             if((!planarSample&&!cubeSample)||values.empty())return true;
             const auto offset=[&](unsigned q){return args[7+q]=="i32 undef"?std::string("0"):args[7+q].substr(4);};
@@ -11416,10 +11416,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     active=emit("or i1 "+active+", "+emit("and i1 "+address+", "+point));
                 }
             }
+            if(!hasOffset&&!cubeSample)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
+            if(comparisonImplicit&&!cubeSample){
+                const auto modes=op("and","i32",state.filter,"20");
+                const auto mixed=op("or","i1",op("icmp eq","i32",modes,"4"),op("icmp eq","i32",modes,"16"));
+                active=op("or","i1",active,op("and","i1",customBorderColor,mixed));
+            }
             active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
             active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
             active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
-            if(!hasOffset&&!cubeSample)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
             const auto start=base+"point",done=base+"point.done";
             replacement+="  br i1 "+active+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
             const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
@@ -11518,7 +11523,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 if(component=="half")value=emit("fpext half "+value+" to float");
                 if(comparison){
-                    if(borderOffset)value=select(tap.valid,"float",value,border);
+                    if(comparisonImplicit&&!cubeSample)value=select(tap.valid,"float",value,border);
                     value=compareDepth(function,reference,value);
                 }
                 const auto weighted=select(contributes,"float",op("fmul","float",value,weight),sparseZero);
@@ -11637,7 +11642,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const std::string type=halfResult?"half":"float";
             if(halfResult)result=emit("fptrunc float "+result+" to half");
             std::map<unsigned,std::string> values{{0,result}};
-            if(!filteredMipSample(values,compareFunction,reference,borderColor,flags))return false;
+            if(!filteredMipSample(values,compareFunction,reference,borderColor,flags,custom))return false;
             result=values.at(0);
             for(const auto &use:sampleUses.at(lineIndex))if(use.lane<4)
                 doc.lines[use.line]="  "+use.result+" = select i1 true, "+type+" "+result+", "+type+" "+result;
