@@ -461,7 +461,8 @@ bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
         "  %asb.query.so.stride = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 2\n"+
         "  %asb.query.so.layout = icmp eq i32 %asb.query.so.stride, "+std::to_string(stride)+"\n"+
         "  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n";
-    if(rasterized){
+    const bool drawInstanced=drawInstanceInput!=UINT32_MAX;
+    if(drawInstanced){
         header+="  %asb.query.so.perDrawInstance = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 0\n"
             "  %asb.query.so.drawInstances = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 3\n"
             "  %asb.query.so.drawInstance = call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(drawInstanceInput)+
@@ -471,11 +472,11 @@ bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
             "  %asb.query.so.safeDraw = select i1 %asb.query.so.drawValid, i32 %asb.query.so.drawInstance, i32 0\n"
             "  %asb.query.so.drawBase = mul i32 %asb.query.so.safeDraw, %asb.query.so.perDrawInstance\n";
     }
-    header+="  %asb.query.so.primitives = udiv i32 "+std::string(rasterized?"%asb.query.so.perDrawInstance":"%asb.query.so.capacity")+", "+
+    header+="  %asb.query.so.primitives = udiv i32 "+std::string(drawInstanced?"%asb.query.so.perDrawInstance":"%asb.query.so.capacity")+", "+
             std::to_string(std::uint64_t(capture.instances)*capture.maxVertices)+"\n"+
         "  %asb.query.so.indexValid = icmp ult i32 %asb.query.so.primitive, %asb.query.so.primitives\n"+
         "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, "+
-            (rasterized?"%asb.query.so.drawLayout":"%asb.query.so.layout")+"\n"+
+            (drawInstanced?"%asb.query.so.drawLayout":"%asb.query.so.layout")+"\n"+
         "  %asb.query.so.safePrimitive = select i1 "+primitiveRange+", i32 %asb.query.so.primitive, i32 0\n";
     if(instanced){
         const auto instances=std::to_string(capture.instances);
@@ -499,8 +500,8 @@ bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
         op+="  "+stem+".valid = and i1 "+stem+".bounded, %asb.query.so.inRange\n";
         op+="  "+stem+".safeEmit = select i1 "+stem+".valid, i32 "+stem+".emit, i32 0\n";
         op+="  "+stem+".local = add i32 %asb.query.so.base, "+stem+".safeEmit\n";
-        if(rasterized)op+="  "+stem+".index = add i32 "+stem+".local, %asb.query.so.drawBase\n";
-        op+="  "+stem+".bytes = mul i32 "+stem+(rasterized?".index":".local")+", "+std::to_string(stride)+"\n";
+        if(drawInstanced)op+="  "+stem+".index = add i32 "+stem+".local, %asb.query.so.drawBase\n";
+        op+="  "+stem+".bytes = mul i32 "+stem+(drawInstanced?".index":".local")+", "+std::to_string(stride)+"\n";
         const auto write=[&](std::uint32_t offset,const std::string &value){
             const auto address=stem+".address."+std::to_string(offset);
             op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+offset)+"\n";
@@ -1168,7 +1169,7 @@ bool projectFramebufferLogicModule(std::string_view original,std::uint32_t opera
 }
 
 bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::string &instrumented,std::uint32_t *variantFlags,
-    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture)
+    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture,bool captureDrawInstance)
 {
     instrumented.clear();
     if(!logicalMask.empty()&&(stage!=ShaderStage::Fragment||!afterCoverage))return false;
@@ -1271,7 +1272,7 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         if(entry[4]=="null")entry[4]=doc.add(props);else doc.set(entry[4],props);
     }
     std::uint32_t drawInstanceInput=UINT32_MAX;
-    if(rasterizedStreamOutput&&!appendStreamOutputInstance(doc,entry,false,drawInstanceInput))return false;
+    if((rasterizedStreamOutput||captureDrawInstance)&&!appendStreamOutputInstance(doc,entry,false,drawInstanceInput))return false;
     doc.set(entryNames[0],entry);
 
     VertexCapture capture;
@@ -1370,7 +1371,7 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         if(streamCapture.payload){
             declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
             if(streamCapture.instances>1)declare("@dx.op.gsInstanceID.i32","i32 @dx.op.gsInstanceID.i32(i32)");
-            if(rasterizedStreamOutput)declare("@dx.op.loadInput.i32","i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)");
+            if(drawInstanceInput!=UINT32_MAX)declare("@dx.op.loadInput.i32","i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)");
         }
         addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
         declare("@dx.op.bufferLoad.i32","%dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)");
@@ -2319,6 +2320,163 @@ static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative)
         }
     }
     return true;
+}
+
+bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant)
+{
+    variant.clear();
+    const auto reg=layout&31u,lanes=(layout>>5)&7u,offset=(layout&0x7fffffffu)>>9;
+    const bool instance=(layout&256u)!=0,second=(layout>>31)!=0;
+    const auto vertexFetchSpace=vertexFetchSpaces[second?1:0];
+    ModuleText doc(original);
+    Fields models,model,entries,entry,signatures,inputs;
+    std::uint32_t minor=0;
+    if(!lanes||lanes>4||!doc.get("!dx.shaderModel",models)||models.size()!=1||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"vs\""||!value32(model[2],minor)||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+        inputs.size()!=VertexInputElements)return false;
+    std::uint32_t inputId=UINT32_MAX,vertexId=UINT32_MAX;
+    for(auto &ref:inputs){
+        Fields row;std::uint32_t kind=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value8(row[3],kind)||!value32(row[8],start))return false;
+        if(kind){
+            if(!second||kind!=1||vertexId!=UINT32_MAX||!value32(row[0],vertexId))return false;
+            continue;
+        }
+        if(start!=reg)continue;
+        if(inputId!=UINT32_MAX||!value32(row[0],inputId)||row[6]!="i32 1"||row[9]!="i8 0")return false;
+        const bool instanceId=instance||second;
+        ref=doc.add({row[0],instanceId?"!\"SV_InstanceID\"":"!\"SV_VertexID\"","i8 5",instanceId?"i8 2":"i8 1",
+            doc.add({"i32 0"}),"i8 0","i32 1","i8 1",row[8],"i8 0","null"});
+    }
+    const auto at=entry[0].find('@');
+    if(inputId==UINT32_MAX||at==std::string::npos||(second&&(instance||vertexId==UINT32_MAX)))return false;
+    signatures[0]=doc.add(inputs);doc.set(entry[2],signatures);
+    std::string prefix="asb.fetch.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    const auto var="%"+prefix;
+    std::string types,declarations,prolog,data;
+    if(!driverConstantLoad(doc,entry,original,prefix,second?"ASB_VertexFetch1":"ASB_VertexFetch",vertexFetchSpace,4,minor,
+        types,declarations,prolog,data))return false;
+    Fields resources,srvs,properties;
+    if(!doc.get(entry[3],resources)||resources.size()!=4||(resources[0]!="null"&&!doc.get(resources[0],srvs)))return false;
+    std::uint32_t srv=0;
+    for(const auto &ref:srvs){
+        Fields row;std::uint32_t id=0,space=0;
+        if(!doc.get(ref,row)||row.size()!=9||!value32(row[0],id)||id==UINT32_MAX||
+            !value32(row[3],space)||space==vertexFetchSpace)return false;
+        srv=std::max(srv,id+1);
+    }
+    const auto space=std::to_string(static_cast<std::int32_t>(vertexFetchSpace));
+    srvs.push_back(doc.add({"i32 "+std::to_string(srv),"%struct.ByteAddressBuffer* undef",second?"!\"ASB_VertexBuffer1\"":"!\"ASB_VertexBuffer\"",
+        "i32 "+space,"i32 0","i32 1","i32 11","i32 0","null"}));
+    resources[0]=doc.add(srvs);doc.set(entry[3],resources);
+    if(entry[4]!="null"&&!doc.get(entry[4],properties))return false;
+    if(properties.size()%2)return false;
+    bool hasFlags=false;
+    for(std::size_t i=0;i<properties.size();i+=2){
+        if(properties[i]!="i32 0")continue;
+        std::uint64_t flags=0;
+        if(!value64(properties[i+1],flags))return false;
+        properties[i+1]="i64 "+std::to_string(flags|16u);hasFlags=true;
+    }
+    if(!hasFlags)properties.insert(properties.begin(),{"i32 0","i64 16"});
+    entry[4]=doc.add(properties);doc.set(entries[0],entry);
+    const auto symbol=entry[0].substr(at)+"(";
+    std::size_t insertion=SIZE_MAX;
+    bool inEntry=false;
+    unsigned used=0;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        auto &line=doc.lines[i];
+        const auto code=rawCode(line);
+        if(begins(code,"!dx.viewIdState = ")){line.clear();continue;}
+        if(begins(code,"define ")){
+            inEntry=code.find(symbol)!=std::string_view::npos;
+            if(inEntry)insertion=i+1;
+            continue;
+        }
+        if(code=="}"){inEntry=false;continue;}
+        RawCall call;
+        if(!rawCall(line,call)||!begins(call.name,"@dx.op.loadInput."))continue;
+        std::uint32_t id=0,col=0;
+        if(call.args.size()!=5||!value32(call.args[1],id))return false;
+        if(id!=inputId)continue;
+        if(!inEntry||call.result.empty()||call.args[2]!="i32 0"||!value8(call.args[3],col)||col>=4||
+            (call.type!="i32"&&call.type!="float"))return false;
+        used|=1u<<col;
+        const auto value=col<lanes?var+"value"+std::to_string(col):col!=3?"0":call.type=="float"?"1065353216":"1";
+        line="  "+call.result+(call.type=="float"?" = bitcast i32 "+value+" to float":" = add i32 "+value+", 0");
+    }
+    if(!used||insertion>=doc.lines.size())return false;
+    if(original.find("%struct.ByteAddressBuffer = type")==std::string_view::npos)
+        types+="%struct.ByteAddressBuffer = type { i32 }\n";
+    if(original.find("%dx.types.ResRet.i32 = type")==std::string_view::npos)
+        types+="%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }\n";
+    if(original.find("@dx.op.loadInput.i32(")==std::string_view::npos)
+        declarations+="declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)\n";
+    if(minor>=2&&original.find("@dx.op.rawBufferLoad.i32(")==std::string_view::npos)
+        declarations+="declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32)\n";
+    if(minor<2&&original.find("@dx.op.bufferLoad.i32(")==std::string_view::npos)
+        declarations+="declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)\n";
+    const auto emit=[&](const std::string &name,const std::string &operation){
+        prolog+="  "+var+name+" = "+operation+"\n";return var+name;
+    };
+    const auto size=emit("size","extractvalue %dx.types.CBufRet.i32 "+data+", 0");
+    const auto stride=emit("stride","extractvalue %dx.types.CBufRet.i32 "+data+", 1");
+    const auto base=emit("base","extractvalue %dx.types.CBufRet.i32 "+data+", 2");
+    auto index=emit("id","call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(second?vertexId:inputId)+", i32 0, i8 0, i32 undef)");
+    if(instance){
+        const auto step=emit("step","extractvalue %dx.types.CBufRet.i32 "+data+", 3");
+        const auto fixed=emit("fixed","icmp eq i32 "+step+", 0");
+        const auto divisor=emit("divisor","select i1 "+fixed+", i32 1, i32 "+step);
+        const auto quotient=emit("instance","udiv i32 "+index+", "+divisor);
+        index=emit("relative","select i1 "+fixed+", i32 0, i32 "+quotient);
+    }
+    const auto vertex=emit("vertex","add i32 "+index+", "+base);
+    const auto extent=std::to_string(offset+lanes*4);
+    const auto enough=emit("enough","icmp uge i32 "+size+", "+extent);
+    const auto remain=emit("remaining","sub i32 "+size+", "+extent);
+    const auto fixed=emit("constant","icmp eq i32 "+stride+", 0");
+    const auto divisor=emit("divisor.stride","select i1 "+fixed+", i32 1, i32 "+stride);
+    const auto last=emit("last","udiv i32 "+remain+", "+divisor);
+    const auto fits=emit("fits","icmp ule i32 "+vertex+", "+last);
+    const auto validIndex=emit("in.range","or i1 "+fixed+", "+fits);
+    const auto valid=emit("valid","and i1 "+enough+", "+validIndex);
+    prolog+="  br i1 "+valid+", label "+var+"read, label "+var+"join\n"+prefix+"read:\n";
+    std::string buffer;
+    if(minor>=6){
+        const auto handle=emit("binding","call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 "+space+", i8 0 }, i32 0, i1 false)");
+        buffer=emit("buffer","call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle "+handle+", %dx.types.ResourceProperties { i32 11, i32 0 })");
+    }else buffer=emit("buffer","call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 "+std::to_string(srv)+", i32 0, i1 false)");
+    const auto start=emit("start","mul i32 "+vertex+", "+stride);
+    std::string merges;
+    for(unsigned c=0;c<lanes;++c){
+        if(!(used&(1u<<c)))continue;
+        const auto n=std::to_string(c);
+        const auto address=emit("address"+n,"add i32 "+start+", "+std::to_string(offset+4*c));
+        const auto loaded=emit("load"+n,minor>=2?
+            "call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "+buffer+", i32 "+address+", i32 undef, i8 1, i32 4)":
+            "call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle "+buffer+", i32 "+address+", i32 undef)");
+        const auto bits=emit("bits"+n,"extractvalue %dx.types.ResRet.i32 "+loaded+", 0");
+        merges+="  "+var+"value"+n+" = phi i32 [ 0, "+var+"begin ], [ "+bits+", "+var+"read ]\n";
+    }
+    while(insertion<doc.lines.size()&&rawCode(doc.lines[insertion]).empty())++insertion;
+    if(insertion==doc.lines.size())return false;
+    auto &first=doc.lines[insertion];
+    const auto label=rawCode(first);
+    if(label.back()!=':'&&!begins(entry[0],"void ()* @"))return false;
+    const auto target=label.back()==':'?std::string(label.substr(0,label.size()-1)):"0";
+    first=prefix+"begin:\n"+prolog+"  br label "+var+"join\n"+prefix+"join:\n"+merges+"  br label %"+target+"\n"+first;
+    if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+    bool typesWritten=false,declarationsWritten=false;
+    for(const auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(!typesWritten&&(begins(code,"define ")||begins(code,"declare ")||begins(code,"@"))){variant+=types;typesWritten=true;}
+        if(!declarationsWritten&&(begins(code,"attributes ")||begins(code,"!"))){variant+=declarations;declarationsWritten=true;}
+        variant+=line+"\n";
+    }
+    return typesWritten&&declarationsWritten;
 }
 
 bool pruneVertexInputModule(std::string_view original,std::string &variant)

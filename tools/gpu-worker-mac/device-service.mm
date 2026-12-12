@@ -1567,8 +1567,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
-            reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection;
+            reply.values[5]|=(RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping)|ExtendedTransportFeatureVertexFetch;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -2242,9 +2242,10 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     const auto &child=graphicsPipelines_.lookup(request.pipelines[i]);
                     if(!child||child->viewInstancing.count||
                         !(child->description.pipelineFlags&NativeViewMapping))return failure(invalidArgument);
-                    if(!i){group->root=child->root;group->description=child->description;group->mode=child->mode;
+                    const auto &layout=child->root->vertexFetch.original?child->root->vertexFetch.original:child->root;
+                    if(!i){group->root=layout;group->description=child->description;group->mode=child->mode;
                         group->vertexPassthrough=child->vertexPassthrough;}
-                    else if(group->root!=child->root||group->mode!=child->mode||group->vertexPassthrough!=child->vertexPassthrough||
+                    else if(group->root!=layout||group->mode!=child->mode||group->vertexPassthrough!=child->vertexPassthrough||
                         std::memcmp(reinterpret_cast<const std::byte *>(&group->description)+offsetof(GraphicsPipelineDescription,topology),
                             reinterpret_cast<const std::byte *>(&child->description)+offsetof(GraphicsPipelineDescription,topology),
                             sizeof(GraphicsPipelineDescription)-offsetof(GraphicsPipelineDescription,topology)))return failure(invalidArgument);
@@ -2298,13 +2299,16 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 (hasReplay&&(!replayVertex||replayVertex->stage!=ShaderStage::Vertex||
                     !replay.elementCount||replay.elementCount>VertexInputElements||replay.recordStride%4||
                     (bool(replay.recordStride)!=bool(d.pipelineFlags&NativeConservativeSidecar)))))return failure(invalidArgument);
-            auto work=[owner=device_,deviceId=deviceId_,d,stages,rootObject=root,marked,instanceVertex,
+            auto work=[owner=device_,deviceId=deviceId_,d,stages,baseRoot=root,marked,instanceVertex,
                 markedId=args[1],packedMarker=args[2],instanceVertexId=args[3],streamCaptureVertices=args[5],guard,alternate,hasGuard,replay,replayVertex,hasReplay]{
                 PipelineResult result{owner,deviceId,{},{},{},{}};
                 std::uint32_t error = 0;
                 const auto captureSources=!packedMarker&&streamCaptureVertices<=1024?
                     StreamOutputCaptureSources{marked,instanceVertex,markedId,instanceVertexId,static_cast<std::uint32_t>(streamCaptureVertices)}:
                     StreamOutputCaptureSources{};
+                const auto rootObject=(d.pipelineFlags&NativeVertexFetch)?
+                    createVertexFetchRoot(*owner,baseRoot,d):baseRoot;
+                if(!rootObject){result.reply=failure(notImplemented);return result;}
                 auto pipeline = createGraphicsPipeline(*owner, d, stages, rootObject, error,false,captureSources);
                 if (!pipeline) {
                     std::fprintf(stderr,"Native graphics PSO failed: converter=0x%x topology=%u strip=%u samples=%u quality=%u forced=%u colorCount=%u color0=%u depthFormat=%u elements=%u conservative=%u depthBounds=%u\n",

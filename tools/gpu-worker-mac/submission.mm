@@ -5773,7 +5773,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             return {SubmissionStatus::InvalidResource,0};
                 }
                 const auto &applicationRoot=graphicsPipeline->applicationRoot?graphicsPipeline->applicationRoot:graphicsPipeline->root;
-                if(!graphicsRoot.matchesPipelineLayout(*applicationRoot))return {SubmissionStatus::InvalidResource,0};
+                const auto &fetch=applicationRoot->vertexFetch;
+                const auto &boundRoot=fetch.original?fetch.original:applicationRoot;
+                if(!graphicsRoot.matchesPipelineLayout(*boundRoot))return {SubmissionStatus::InvalidResource,0};
                 const bool strip=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
                 const bool fan=render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
@@ -5795,14 +5797,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 RasterCache rasterProjection{};projectRasterState(render,rasterProjection);
                 if(graphicsPipeline->description.pipelineFlags&NativeViewShaderRouting){
                     const auto projection=projectRenderPass(render,*graphicsPipeline,rasterProjection);
-                    const auto offset=applicationRoot->viewRoutingOffset;
+                    const auto offset=boundRoot->viewRoutingOffset;
                     const std::uint32_t routing[2]={static_cast<std::uint32_t>(std::max<NSUInteger>(1,projection.layers)),rasterProjection.viewportCount};
                     if(offset>graphicsRoot.values.size()||sizeof(routing)>graphicsRoot.values.size()-offset)return {SubmissionStatus::InvalidResource,0};
                     std::memcpy(graphicsRoot.values.data()+offset,routing,sizeof(routing));
                 }
-                if(!prepareShaderViews(graphicsRoot,*applicationRoot,heaps,graphicsPipeline->usesAtomic64))return {SubmissionStatus::MetalFailure,0};
+                if(!prepareShaderViews(graphicsRoot,*boundRoot,heaps,graphicsPipeline->usesAtomic64))return {SubmissionStatus::MetalFailure,0};
                 if(graphicsPipeline->usesInlineRaytracing)addAccelerationStructureAccesses();
-                if(useIndirect)addIndirectAddressAccesses(arguments,*applicationRoot);
+                if(useIndirect)addIndirectAddressAccesses(arguments,*boundRoot);
                 for(const auto *view:render.colors)
                     if(view&&(!prepareMapped(view->description.resource,true)||!prepareViewBacking(*view,true)))
                         return {SubmissionStatus::MetalFailure,0};
@@ -5859,7 +5861,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
                 const auto capturePrimitives=uncompactedPipeline->streamCaptureVertices?
                     graphicsInputPrimitiveCount({count,1,0,0,static_cast<std::uint32_t>(render.topology),0}):0u;
-                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||rasterizedStream||!capturePrimitives)&&count&&
+                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||uncompactedPipeline->streamCaptureInstances||!capturePrimitives)&&count&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
@@ -5889,7 +5891,39 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 const auto streamCaptureAddress=rasterizedCapture?streamCaptureScratch.buffer.gpuAddress:0;
                 const auto sharedCaptureBytes=rasterizedCapture?0:directBytes;
-                const auto *boundGraphicsValues=&graphicsRoot.values;
+                IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
+                for (unsigned i = 0; !meshCommand && i < VertexInputSlots; ++i) {
+                    const auto &v = render.vertices[i];
+                    if (v.BufferLocation && v.SizeInBytes) {
+                        NSUInteger offset = 0;
+                        const auto *buffer = addresses.resolve( v.BufferLocation, v.SizeInBytes, offset);
+                        if (!buffer) return {SubmissionStatus::InvalidResource, 0};
+                        addShaderAccess(buffer->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
+                        auto length=v.SizeInBytes;
+                        const auto mask=drawPipeline->vertexAlignmentMask[i];
+                        if((length&mask)&&!(v.StrideInBytes&mask))length&=~mask;
+                        vertexBuffers[i] = {v.BufferLocation, length, v.StrideInBytes};
+                    }
+                }
+                std::optional<RootState> fetchRoot;
+                if(fetch.original){
+                    std::array<std::array<std::uint32_t,4>,vertexFetchSpaces.size()> constants{};
+                    RootState::CompanionArgument tools[2*vertexFetchSpaces.size()]{};
+                    for(std::uint32_t i=0;i<fetch.count;++i){
+                        const auto &binding=fetch.bindings[i];
+                        const auto &v=vertexBuffers[binding.slot];
+                        const auto base=binding.classification?(indexed?di.draw.StartInstanceLocation:dn.draw.StartInstanceLocation):
+                            (indexed?static_cast<std::uint32_t>(di.draw.BaseVertexLocation):dn.draw.StartVertexLocation);
+                        constants[i]={v.length,v.stride,base,binding.stepRate};
+                        tools[2*i]={D3D12_ROOT_PARAMETER_TYPE_SRV,&v.addr,sizeof(v.addr)};
+                        tools[2*i+1]={D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,constants[i].data(),sizeof(constants[i])};
+                    }
+                    fetchRoot.emplace().signature=applicationRoot;
+                    if(!graphicsRoot.companionArguments(*applicationRoot,tools,2*fetch.count,fetchRoot->values))
+                        return {SubmissionStatus::InvalidResource,0};
+                }
+                const auto &drawRoot=fetchRoot?*fetchRoot:graphicsRoot;
+                const auto *boundGraphicsValues=&drawRoot.values;
                 std::vector<std::byte> companionGraphicsArguments,queryGraphicsArguments;
                 decltype(graphicsRoot)::CompanionArgument companionTools[3]{};
                 std::size_t companionToolCount=0;
@@ -5998,7 +6032,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 if(sidecarAddress)companionTools[companionToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&sidecarAddress,sizeof(sidecarAddress)};
                 if(companionToolCount){
-                    if(!graphicsRoot.companionArguments(*drawPipeline->root,companionTools,companionToolCount,
+                    if(!drawRoot.companionArguments(*drawPipeline->root,companionTools,companionToolCount,
                         companionGraphicsArguments))return {SubmissionStatus::InvalidResource,0};
                     boundGraphicsValues=&companionGraphicsArguments;
                 }
@@ -6145,7 +6179,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         statisticsTools[statisticsToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&visibilityAddress,sizeof(visibilityAddress)};
                     }
                     if(rasterAddress)statisticsTools[statisticsToolCount++]=companionTools[0];
-                    if(!graphicsRoot.companionArguments(*drawPipeline->root,statisticsTools,statisticsToolCount,queryGraphicsArguments))
+                    if(!drawRoot.companionArguments(*drawPipeline->root,statisticsTools,statisticsToolCount,queryGraphicsArguments))
                         return {SubmissionStatus::MetalFailure,0};
                     boundGraphicsValues=&queryGraphicsArguments;priorGPU=true;waitNext=true;
                 }
@@ -6160,7 +6194,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(rasterizedCapture)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&streamCaptureAddress,sizeof(streamCaptureAddress)};
                     if(concurrentStreamVisibility)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&visibilityAddress,sizeof(visibilityAddress)};
                     if(rasterAddress)tools[toolCount++]=companionTools[0];
-                    return graphicsRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
+                    return drawRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
                 };
                 if(directCapture&&statistics.empty()){
                     const auto scratchBytes=rasterizedCapture?QueryCaptureDataOffset:directBytes;
@@ -6284,17 +6318,6 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::uint8_t nativePrimitive=MTLPrimitiveTypeTriangle;
                 if(!meshCommand)encodePrimitiveTopology(nativePrimitive,assembledTopology);
                 const auto primitive=static_cast<MTLPrimitiveType>(nativePrimitive);
-                IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
-                for (unsigned i = 0; !meshCommand && i < VertexInputSlots; ++i) {
-                    const auto &v = render.vertices[i];
-                    if (v.BufferLocation && v.SizeInBytes) {
-                        NSUInteger offset = 0;
-                        const auto *buffer = addresses.resolve( v.BufferLocation, v.SizeInBytes, offset);
-                        if (!buffer) return {SubmissionStatus::InvalidResource, 0};
-                        addShaderAccess(buffer->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
-                        vertexBuffers[i] = {v.BufferLocation, v.SizeInBytes, v.StrideInBytes};
-                    }
-                }
                 if(dynamicIndex&&(!indexed||(strip&&!indirectAssembly&&!emulatedMesh)))
                     return {SubmissionStatus::UnsupportedCommand,0};
                 const BufferResource *indexResource = nullptr;
@@ -6620,7 +6643,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 PreparedStreamOutput streamState;
                 auto captureBuffer=rasterizedCapture?streamCaptureScratch.buffer:streamQueryBuffer;
                 if(directCapture&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
-                    rasterizedCapture?instances:0u,lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
+                    uncompactedPipeline->streamCaptureInstances?instances:0u,lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
                 if(directCapture)priorGPU=waitNext=true;
                 if(streamOutput){
                     if(streamQueryDraw&&!streamQueryShader){
@@ -6832,7 +6855,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                         modernResource(buffer);
                     }
-                    const auto &samplerRoot=boundGraphicsValues==&graphicsRoot.values?graphicsRoot.signature:drawPipeline->root;
+                    const auto &samplerRoot=boundGraphicsValues==&drawRoot.values?drawRoot.signature:drawPipeline->root;
                     modernResource(samplerRoot->staticSamplers);
                     if(samplerRoot!=drawPipeline->root)lifetime->boundRoots.push_back(samplerRoot);
                     std::uint64_t address=0;
@@ -6908,7 +6931,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     directRender.heaps[i]=buffer;directRender.heapOffsets[i]=offset;
                 }
-                const auto &samplerRoot=boundGraphicsValues==&graphicsRoot.values?graphicsRoot.signature:drawPipeline->root;
+                const auto &samplerRoot=boundGraphicsValues==&drawRoot.values?drawRoot.signature:drawPipeline->root;
                 if (samplerRoot->staticSamplers){
                     [encoder useResource:samplerRoot->staticSamplers usage:MTLResourceUsageRead stages:stages];
                     if(samplerRoot!=drawPipeline->root)lifetime->boundRoots.push_back(samplerRoot);

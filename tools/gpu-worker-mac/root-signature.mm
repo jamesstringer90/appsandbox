@@ -196,12 +196,57 @@ std::shared_ptr<NativeRootSignature> createRootCompanion(const MetalDevice &devi
         if(result&&base.atomic64Lock){
             result->atomic64Lock=[base.atomic64Lock retain];result->atomic64LockOffset=base.atomic64LockOffset;
         }
-        if(result&&(base.descriptorMetadata&DescriptorMetadataSparse)){
+        if(result&&(base.vertexFetch.original||(parameter.registerSpace==vertexFetchSpaces[0]&&parameter.visibility==D3D12_SHADER_VISIBILITY_VERTEX))){
+            result->vertexFetch=base.vertexFetch;
+            result->publicArgumentBytes=base.publicArgumentBytes;
+            result->publicStaticSamplerOffset=base.publicStaticSamplerOffset;
+            result->descriptorMetadata=base.descriptorMetadata;
+            result->metadataArguments=base.metadataArguments;
+            result->viewRoutingOffset=base.viewRoutingOffset;
+            result->streamOutputInstanceOffset=base.streamOutputInstanceOffset;
+            result->borderFlagOffset=base.borderFlagOffset;
+        }else if(result&&(base.descriptorMetadata&DescriptorMetadataSparse)){
             result->descriptorMetadata|=DescriptorMetadataSparse;
             result->metadataArguments=base.metadataArguments;
         }
         return result;
     }catch(const std::bad_alloc &){return nullptr;}
+}
+
+static constexpr std::uint32_t denyFlags=D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS|
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS|
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS|
+    D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+
+static std::shared_ptr<NativeRootSignature> createQueryRoot(const MetalDevice &device,const NativeRootSignature &root)
+{
+    RootParameterWire tool{};tool.type=D3D12_ROOT_PARAMETER_TYPE_UAV;tool.visibility=D3D12_SHADER_VISIBILITY_ALL;
+    tool.registerSpace=UINT32_MAX-1;tool.flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    return createRootCompanion(device,root,tool,denyFlags);
+}
+
+std::shared_ptr<NativeRootSignature> createVertexFetchRoot(const MetalDevice &device,
+    const std::shared_ptr<NativeRootSignature> &root,const GraphicsPipelineDescription &d)
+{
+    auto result=root;
+    for(std::uint32_t i=0;i<vertexFetchCount(d);++i){
+        const auto &element=d.elements[VertexInputElements-1-i];
+        RootParameterWire buffer{};buffer.type=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        buffer.visibility=D3D12_SHADER_VISIBILITY_VERTEX;buffer.registerSpace=vertexFetchSpaces[i];
+        buffer.flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        auto address=createRootCompanion(device,*result,buffer,D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS);
+        if(!address)return nullptr;
+        RootParameterWire constants{};constants.type=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        constants.visibility=D3D12_SHADER_VISIBILITY_VERTEX;constants.registerSpace=vertexFetchSpaces[i];constants.constants=4;
+        result=createRootCompanion(device,*address,constants,0);
+        if(!result)return nullptr;
+        result->vertexFetch.original=root;
+        result->vertexFetch.bindings[i]={element.slot,element.classification,element.stepRate,
+            address->arguments.back().offset,result->arguments.back().offset};
+        result->vertexFetch.count=i+1;
+    }
+    if(root->queryRoot)result->queryRoot=createQueryRoot(device,*result);
+    return result;
 }
 
 static std::shared_ptr<NativeRootSignature> createRootSignatureProjected(const MetalDevice &device,
@@ -219,10 +264,6 @@ static std::shared_ptr<NativeRootSignature> createRootSignatureProjected(const M
         descriptorMetadata&=DescriptorMetadataViews|DescriptorMetadataSamplers|DescriptorMetadataBorder|
             DescriptorMetadataFeedback|DescriptorMetadataPackedBorder;
     }
-    constexpr std::uint32_t denyFlags=D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS|
-        D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS|
-        D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS|
-        D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS|D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
     std::vector<std::byte> metadataWire;
     if(descriptorMetadata){
         RootSignatureHeader original{};std::memcpy(&original,data,sizeof(original));
@@ -503,11 +544,7 @@ static std::shared_ptr<NativeRootSignature> createRootSignatureProjected(const M
     // parameter, descriptor and static sampler in the application root.
     // Clear deny-stage flags only in the companion; original app shaders
     // cannot gain resource access because their original code is unchanged.
-    if(!local){
-        RootParameterWire tool{};tool.type=D3D12_ROOT_PARAMETER_TYPE_UAV;tool.visibility=D3D12_SHADER_VISIBILITY_ALL;
-        tool.registerSpace=UINT32_MAX-1;tool.flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-        root->queryRoot=createRootCompanion(device,*root,tool,denyFlags);
-    }
+    if(!local)root->queryRoot=createQueryRoot(device,*root);
     return root;
 }
 

@@ -90,6 +90,7 @@ bool hoistInputDerivativeModule(std::string_view original,std::string &variant);
 bool pruneDualSourceModule(std::string_view original,std::string &variant);
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed);
 bool pruneVertexInputModule(std::string_view original,std::string &variant);
+bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant);
 bool pruneVertexOutputModule(std::string_view original,std::string &variant);
 bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required);
 bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t projection,std::string &variant);
@@ -120,5 +121,5 @@ bool projectEarlyTypedUavStoresModule(std::string_view original,std::uint64_t sl
 bool specializeRasterSampleCountModule(std::string_view original,std::uint32_t samples,std::string &variant);
 bool composeGeometryProjectionModule(std::string_view application,std::string_view projection,std::string &variant);
 bool instrumentQueryModule(std::string_view original, ShaderStage stage,std::string &instrumented,
-    std::uint32_t *variantFlags=nullptr,bool afterCoverage=false,bool capturePosition=true,std::string_view logicalMask={},std::string_view logicalVisibleSlot={},std::string_view logicalAliveSlot={},bool indexedCapture=false,bool meshCapture=false,bool geometryCapture=false,const StreamOutputWire *streamOutput=nullptr,bool meshCullCapture=false);
+    std::uint32_t *variantFlags=nullptr,bool afterCoverage=false,bool capturePosition=true,std::string_view logicalMask={},std::string_view logicalVisibleSlot={},std::string_view logicalAliveSlot={},bool indexedCapture=false,bool meshCapture=false,bool geometryCapture=false,const StreamOutputWire *streamOutput=nullptr,bool meshCullCapture=false,bool captureDrawInstance=false);
 }

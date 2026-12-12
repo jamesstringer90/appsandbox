@@ -66,6 +66,8 @@ HRESULT shaderViewInstanceVariant(const void *dxil,UINT bytes,ShaderStage stage,
     std::vector<std::uint32_t> *signatureOrder=nullptr);
 bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_t> &variant);
 bool shaderPruneVertexInputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
+bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTransport &transport,
+    GraphicsPipelineDescription &wire,std::vector<std::uint8_t> &variant);
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);
@@ -128,7 +130,7 @@ bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::
 bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant,bool forward=false);
 bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
-    std::vector<std::uint8_t> &variant,UINT &maxVertices);
+    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance);
 bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,ShaderOutputWire &marker);
 bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,

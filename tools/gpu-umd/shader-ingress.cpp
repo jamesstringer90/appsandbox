@@ -615,7 +615,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(!textView.empty()&&textView.back()=='\0')textView.remove_suffix(1);
         changed=composeGeometryProjectionModule(disassembly,textView,instrumented);break;
     }
-    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0);break;
+    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0,(samples&64u)!=0);break;
     case ModuleVariant::RasterInputPlan:return rasterInputs&&rasterInterpolation&&
         rasterInputProjectionPlan(disassembly,*rasterInputs,*rasterInterpolation,samples==1,samples==2);
     case ModuleVariant::RasterInput:changed=rasterInputs&&(samples>=2?
@@ -635,7 +635,9 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         }
         break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
-    case ModuleVariant::VertexInputs:changed=pruneVertexInputModule(disassembly,instrumented);break;
+    case ModuleVariant::VertexInputs:
+        changed=samples?projectVertexFetchModule(disassembly,samples,instrumented):pruneVertexInputModule(disassembly,instrumented);
+        break;
     case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,samples,instrumented);break;
     case ModuleVariant::DomainInputRows:changed=projectDomainInputRowsModule(disassembly,instrumented);break;
     case ModuleVariant::GuardBand:changed=guardBandPositionModule(disassembly,instrumented);break;
@@ -1546,6 +1548,59 @@ bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,s
 {return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,removed,ModuleVariant::AttachmentOutputs,omitted);}
 bool shaderPruneVertexInputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::VertexInputs);}
+bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTransport &transport,
+    GraphicsPipelineDescription &wire,std::vector<std::uint8_t> &variant)
+{
+    if(wire.elementCount!=VertexInputElements)return false;
+    std::array<VertexElementWire,VertexInputElements> elements;
+    std::copy_n(wire.elements,elements.size(),elements.begin());
+    const bool append=std::any_of(elements.begin(),elements.end(),[](const auto &v){return v.offset==UINT_MAX;});
+    std::array<UINT,VertexInputSlots> slotEnd{};
+    const bool capture=wire.streamOutput.count&&(wire.streamOutput.rasterizedStream!=UINT32_MAX||
+        (wire.streamOutput.requiresCapture()&&transport.instancedStreamOutputCaptureSupported()));
+    UINT layout=0,otherLayout=0;
+    auto selected=elements.end(),other=elements.end();
+    for(auto it=elements.begin();it!=elements.end();++it){
+        auto &element=*it;
+        if(element.slot>=VertexInputSlots||element.classification>1||element.inputRegister>=VertexInputElements)return false;
+        if(append){
+            FormatInfo info{};
+            if(FAILED(transport.queryFormatInfo(element.format,info))||!info.vertexFormatBytes)return false;
+            auto &end=slotEnd[element.slot];
+            if(element.offset==UINT_MAX)element.offset=end;
+            if(element.offset>UINT_MAX-info.vertexFormatBytes)return false;
+            end=std::max(end,element.offset+info.vertexFormatBytes);
+        }
+        if(element.offset%4||element.offset>(UINT_MAX>>10))continue;
+        UINT lanes=0;
+        switch(element.format){
+        case DXGI_FORMAT_R32_FLOAT:case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32_SINT:lanes=1;break;
+        case DXGI_FORMAT_R32G32_FLOAT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32_SINT:lanes=2;break;
+        case DXGI_FORMAT_R32G32B32_FLOAT:case DXGI_FORMAT_R32G32B32_UINT:case DXGI_FORMAT_R32G32B32_SINT:lanes=3;break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:case DXGI_FORMAT_R32G32B32A32_UINT:case DXGI_FORMAT_R32G32B32A32_SINT:lanes=4;break;
+        default:continue;
+        }
+        if(capture&&selected!=elements.end()&&selected->classification&&!element.classification)continue;
+        other=selected;otherLayout=layout;
+        selected=it;
+        layout=element.inputRegister|(lanes<<5)|(element.classification<<8)|(element.offset<<9);
+    }
+    UINT flags=0;
+    if(selected==elements.end()||!shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,
+        variant,flags,ModuleVariant::VertexInputs,layout))return false;
+    std::rotate(selected,selected+1,elements.end());
+    if(capture&&other!=elements.end()&&!elements.back().classification){
+        std::vector<std::uint8_t> paired;
+        if(shaderModuleVariant(variant.data(),static_cast<UINT>(variant.size()),ShaderStage::Vertex,
+            paired,flags,ModuleVariant::VertexInputs,otherLayout|0x80000000u)){
+            variant=std::move(paired);
+            std::rotate(other,other+1,elements.end()-1);
+            wire.pipelineFlags|=NativeVertexFetchPair;
+        }
+    }
+    std::copy(elements.begin(),elements.end(),wire.elements);
+    return true;
+}
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::AttachmentOutputs);}
 bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,
@@ -3504,10 +3559,10 @@ bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,s
 }
 
 bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
-    std::vector<std::uint8_t> &variant,UINT &maxVertices)
+    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance)
 {
     return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,maxVertices,
-        ModuleVariant::Query,0,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
+        ModuleVariant::Query,captureDrawInstance?64u:0u,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
 }
 
 bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant)

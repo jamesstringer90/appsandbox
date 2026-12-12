@@ -49,8 +49,9 @@ kernel void prepare_product_bindings(device const uint* input [[buffer(0)]],
     for (uint i = 0; i < args.patchCount; ++i) {
         const Patch patch = patches[i];
         if(patch.kind==1)dst[patch.outputWord]=threadIndex;
-        else if(!patch.kind){
+        else if(!patch.kind||patch.kind==4){
             for(uint j=0;j<patch.count;++j)dst[patch.outputWord+j]=src[patch.inputWord+j];
+            if(patch.kind==4&&!(dst[patch.outputWord]|dst[patch.outputWord+1]))dst[patch.outputWord+2]=0;
         }else{
             const ulong address=ulong(src[patch.inputWord])|(ulong(src[patch.inputWord+1])<<32);
             uint lo=0,hi=args.sparseRangeCount;

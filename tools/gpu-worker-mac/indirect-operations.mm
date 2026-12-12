@@ -404,6 +404,12 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
     out.vertexOffset = align256(out.rootOffset + rootBytes.size());
     out.stride = align256(out.vertexOffset + vertexSize);
     if (out.stride / 4 > UINT32_MAX || out.stride > device_.maxBufferLength / c.maxCount) return false;
+    for(std::uint32_t i=0;i<root.vertexFetch.count;++i){
+        const auto &fetch=root.vertexFetch.bindings[i];
+        if(fetch.slot>=vertexSize/sizeof(IRRuntimeVertexBuffer)||fetch.classification>1||
+            fetch.bufferOffset%4||fetch.bufferOffset>rootBytes.size()||24>rootBytes.size()-fetch.bufferOffset||
+            fetch.constantsOffset!=fetch.bufferOffset+8)return false;
+    }
     std::vector<std::byte> baseline(out.stride);
     if (!rootBytes.empty()) std::memcpy(baseline.data() + out.rootOffset, rootBytes.data(), rootBytes.size());
     if (vertexSize) std::memcpy(baseline.data() + out.vertexOffset, vertexBytes, vertexSize);
@@ -452,10 +458,22 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
         if (args.actionWords) {
             args.actionWord = words;
             if (&a != &arguments.back() || args.actionWords > args.strideWords - words) return false;
+            for(std::uint32_t i=0;i<root.vertexFetch.count;++i){
+                const auto &fetch=root.vertexFetch.bindings[i];
+                if(a.type!=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW&&a.type!=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)return false;
+                patches.push_back({words+args.actionWords-2+fetch.classification,
+                    static_cast<std::uint32_t>((out.rootOffset+fetch.constantsOffset)/4+2),1,0});
+            }
             words += args.actionWords;
         } else {
             if (consumed > args.strideWords - words) return false;
             patches.push_back({words, destination, increment?1u:consumed, increment?1u:0u});
+            if(a.type==D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW){
+                for(std::uint32_t i=0;i<root.vertexFetch.count;++i){
+                    const auto &fetch=root.vertexFetch.bindings[i];
+                    if(a.index==fetch.slot)patches.push_back({words,static_cast<std::uint32_t>((out.rootOffset+fetch.bufferOffset)/4),4,4});
+                }
+            }
             if(a.type==D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW||a.type==D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW){
                 for(const auto &mapping:root.metadataArguments)if(mapping.source==a.index){
                     const auto &hidden=root.arguments[mapping.target];
@@ -476,7 +494,7 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
     RetainedBuffer effective{effectiveCount(submission,c,counter,predicate,fence,wait,native)};
     if(!effective.buffer)return false;
     args.patchCount = static_cast<std::uint32_t>(patches.size());
-    if(std::any_of(patches.begin(),patches.end(),[](const auto &patch){return patch.kind>=2;})){
+    if(std::any_of(patches.begin(),patches.end(),[](const auto &patch){return patch.kind==2||patch.kind==3;})){
         if(sparseRanges.size()>UINT32_MAX)return false;
         args.sparseRangeCount=static_cast<std::uint32_t>(sparseRanges.size());
     }

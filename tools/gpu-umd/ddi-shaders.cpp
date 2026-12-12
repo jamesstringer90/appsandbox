@@ -235,6 +235,7 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     if(!(wire.pipelineFlags&NativeConservativeRaster)&&wire.blend.alphaToCoverage&&fragment&&shaderWritesCoverage(*fragment))wire.blend.alphaToCoverage=0;
     ObjectId helper=0,compactGeometry=0;
     UINT streamCaptureVertices=0;
+    std::vector<std::uint8_t> instanceVertex;
     const bool capturePatch=requiresPatchStreamCapture(wire);
     ShaderOutputWire validity{};
     if(wire.streamOutput.count&&wire.hull&&wire.domain&&!wire.geometry){
@@ -257,7 +258,15 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     }else if(wire.geometry&&((!wire.hull&&!wire.domain)||capturePatch)&&geometryCode&&wire.streamOutput.count&&
         transport.streamOutputCaptureSupported(wire.streamOutput.rasterizedStream!=UINT32_MAX)){
         std::vector<std::uint8_t> captured;
-        if(shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices)){
+        const bool rasterized=wire.streamOutput.rasterizedStream!=UINT32_MAX;
+        const bool forward=vertexCode&&(rasterized||(!capturePatch&&wire.streamOutput.requiresCapture()&&
+            transport.instancedStreamOutputCaptureSupported()))&&shaderStreamOutputInstanceVariant(*vertexCode,instanceVertex,true);
+        bool ready=forward&&shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices,true);
+        if(!ready&&!rasterized){
+            instanceVertex.clear();
+            ready=shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices,false);
+        }
+        if(ready){
             const auto captureStatus=transport.createShader(ShaderStage::Geometry,captured.data(),
                 static_cast<UINT>(captured.size()),compactGeometry);
             traceDdi("ShaderStreamOutputCaptureVariant",captured.size(),compactGeometry,captureStatus);
@@ -332,11 +341,9 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     }
     ObjectId compactVertex=0;
     bool ownsCompactVertex=false;
-    if(streamCaptureVertices&&wire.streamOutput.rasterizedStream!=UINT32_MAX){
-        std::vector<std::uint8_t> projected;
-        if(vertexCode&&shaderStreamOutputInstanceVariant(*vertexCode,projected,true))
-            ownsCompactVertex=SUCCEEDED(transport.createShader(ShaderStage::Vertex,projected.data(),
-                static_cast<UINT>(projected.size()),compactVertex));
+    if(streamCaptureVertices&&!instanceVertex.empty()){
+        ownsCompactVertex=SUCCEEDED(transport.createShader(ShaderStage::Vertex,instanceVertex.data(),
+            static_cast<UINT>(instanceVertex.size()),compactVertex));
         if(!ownsCompactVertex){
             transport.release(compactGeometry);compactGeometry=0;streamCaptureVertices=0;
         }
@@ -417,10 +424,13 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     auto &geometryInput=stages[static_cast<unsigned>(ShaderStage::Geometry)];
     auto &vertexInput=stages[static_cast<unsigned>(ShaderStage::Vertex)];
     std::vector<std::uint8_t> prunedVertex;
-    if(wire.elementCount==VertexInputElements&&vertexInput.bytecode&&
-        shaderPruneVertexInputsVariant(*vertexInput.bytecode,prunedVertex)){
-        vertexInput.bytecode=&prunedVertex;
-        wire.vertex=0;
+    if(wire.elementCount==VertexInputElements&&vertexInput.bytecode){
+        if(shaderPruneVertexInputsVariant(*vertexInput.bytecode,prunedVertex))vertexInput.bytecode=&prunedVertex;
+        else if(transport.vertexFetchSupported()&&shaderVertexFetchVariant(*vertexInput.bytecode,transport,wire,prunedVertex)){
+            wire.pipelineFlags|=NativeVertexFetch;
+            vertexInput.bytecode=&prunedVertex;
+        }
+        if(vertexInput.bytecode==&prunedVertex)wire.vertex=0;
     }
     std::vector<std::uint8_t> passthroughGeometry,passthroughFragment;
     if(!stages[static_cast<unsigned>(ShaderStage::Hull)].bytecode&&!stages[static_cast<unsigned>(ShaderStage::Domain)].bytecode&&

@@ -308,6 +308,14 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     }
     result->root = std::move(root);
     result->description = d;
+    for(std::uint32_t i=0;i<d.elementCount;++i){
+        const auto &element=d.elements[i];
+        if(element.slot>=VertexInputSlots||element.format>=192)return nullptr;
+        const auto bytes=formatRecord(static_cast<DXGI_FORMAT>(element.format)).ordinaryCastClass;
+        if(!bytes)return nullptr;
+        result->vertexAlignmentMask[element.slot]|=bytes|(element.offset==UINT32_MAX?0u:element.offset);
+    }
+    for(auto &mask:result->vertexAlignmentMask)mask=mask?((mask&-mask)-1u):0u;
     auto blend = blendDescription(d.blend);
     std::uint8_t integerTargets = 0,opaqueAlphaTargets=0;
     const bool dual=dualSource(d.blend.targets[0]);
@@ -859,7 +867,7 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     const bool projected=requiresPatchStreamCapture(d);
     if(!sources.geometry||sources.geometry->stage!=ShaderStage::Geometry||!d.geometry||((d.hull||d.domain)&&!projected)||
         !stages.vertex||!root.queryRoot||!pipeline.streamOutputPrimitiveVertices||
-        (rasterized?(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex):sources.vertexId!=0))return;
+        (rasterized&&!sources.vertexId)||(sources.vertexId&&(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex||projected)))return;
     StreamOutputCaptureLayout layout{};
     if(!streamOutputCaptureLayout(d.streamOutput,layout))return;
 
@@ -874,6 +882,8 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
         output.flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
         captureRoot=createRootCompanion(device,*captureRoot,output,D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS);
         if(!captureRoot)return;
+    }
+    if(sources.vertexId){
         description.vertex=sources.vertexId;captureStages.vertex=sources.vertex;
     }
     std::uint32_t error=0;
@@ -886,6 +896,7 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
         pipeline.geometryPatchWidth=capture->geometryPatchWidth;
         pipeline.trianglePassthrough=capture->trianglePassthrough;
     }
+    pipeline.streamCaptureInstances=sources.vertexId!=0;
     pipeline.streamCaptureVertices=sources.maxVertices;
     pipeline.streamOutputCapture=std::move(capture);
 
