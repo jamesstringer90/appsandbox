@@ -443,7 +443,7 @@ void APIENTRY createSRV(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATESHADERR
         description.firstMip = args->TexCube.MostDetailedMip;
         description.mipCount = args->TexCube.MipLevels;
         description.firstSlice = args->TexCube.First2DArrayFace;
-        description.sliceCount = args->TexCube.NumCubes * 6;
+        description.sliceCount = args->TexCube.NumCubes;
         break;
     default: return createView(device, view.pDrvPrivate, {}, {});
     }
