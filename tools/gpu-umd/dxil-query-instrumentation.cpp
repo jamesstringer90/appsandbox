@@ -11072,7 +11072,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
             active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
             active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
-            if(!hasOffset)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
+            if(!hasOffset&&!cubeComparison)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
             const auto start=base+"point",done=base+"point.done";
             replacement+="  br i1 "+active+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
             const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
@@ -11088,7 +11088,16 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 footprint.total=op("mul","i32",footprint.tapStride,footprint.mipCount);
             }
             std::string cubeView,cubeSampler;
+            auto tapStart=start;
             if(cubeComparison){
+                const auto last=select(op("icmp eq","i32",footprint.mipCount,"2"),"i32",footprint.highMip,footprint.firstMip);
+                const auto extent=emit("uitofp i32 "+op("lshr","i32",extents[0],last)+" to float");
+                auto margin=[&](const std::string &coord){return binary(36,coord,op("fsub","float",sparseOne,coord));};
+                const auto distance=op("fmul","float",extent,binary(36,margin(uv[0]),margin(uv[1])));
+                const auto edge=op("and","i1",footprint.linear,op("fcmp olt","float",distance,sparseHalf));
+                const auto correct=op("or","i1",edge,op("fcmp ogt","float",minimum,sparseZero));
+                tapStart=base+"cube.taps";
+                replacement+="  br i1 "+correct+", label "+tapStart+", label "+done+"\n"+tapStart.substr(1)+":\n";
                 cubeView=unclampedHandle(emit,bound->second,*range);
                 const auto reg=sampleRange->table*companionCount;
                 cubeSampler=companionHandle(emit,samplerCompanionSpace,reg,companionCount,
@@ -11098,14 +11107,14 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto loop=base+"tap",iterator=base+"tap.index",next=base+"tap.next";
             const auto mipFraction=unary(22,footprint.fixedLod);
             replacement+="  br label "+loop+"\n"+loop.substr(1)+":\n";
-            replacement+="  "+iterator+" = phi i32 [ 0, "+start+" ], [ "+next+", "+loop+" ]\n";
+            replacement+="  "+iterator+" = phi i32 [ 0, "+tapStart+" ], [ "+next+", "+loop+" ]\n";
             std::map<unsigned,std::string> accum,projected;
             for(const auto &item:values){
                 const auto lane=item.first;
                 const auto stem=base+"tap."+std::to_string(lane);
                 accum[lane]=stem+".accum";projected[lane]=stem+".value";
                 const auto initial=lane==4?std::string("i1 [ true"):"float [ "+sparseZero;
-                replacement+="  "+accum[lane]+" = phi "+initial+", "+start+" ], [ "+projected[lane]+", "+loop+" ]\n";
+                replacement+="  "+accum[lane]+" = phi "+initial+", "+tapStart+" ], [ "+projected[lane]+", "+loop+" ]\n";
             }
             const auto tap=filterTap(emit,state,footprint,extents,uv,offsets,iterator,false,projectedCube.face,true);
             const auto upper=op("icmp uge","i32",iterator,footprint.tapStride);
@@ -11172,7 +11181,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             auto &block=finalBlocks.at(blocks.at(lineIndex));
             for(auto &item:values){
                 const auto type=item.first==4?std::string("i1"):component;
-                item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], [ "+projected.at(item.first)+", "+finish+" ]");
+                const auto interior=cubeComparison?"[ "+item.second+", "+start+" ], ":std::string{};
+                item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], "+interior+"[ "+projected.at(item.first)+", "+finish+" ]");
             }
             block=done;
             return true;
