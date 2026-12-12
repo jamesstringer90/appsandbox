@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "https://github.com/jamesstringer90/asb-d3d12-ubuntu-umd.git",
-  "revision": "f46482d6dc38855bd34966cca5bc50437dea1964",
-  "appSandboxRevision": "12ab96f786a64e32df5ae947e7cbaa972bd0c182",
+  "revision": "491f70e051abfb1dce9d9168c14cf5cac71ff269",
+  "appSandboxRevision": "66cbc8881528fc9ce2d790b6215fa9c3313bbe19",
   "target": "ubuntu-26.04-arm64",
   "wdkPackages": [
     "63c939fb5a79295bf40e941db592681272219b04edff095fe2f3d123e5579a90",
@@ -91,8 +91,8 @@
     "vendor/microsoft-gdeflate/tilestream.hlsl": "acc24fd1140eea8d14a17e15101ce0d0fe6e2e362e701c5d77df7a0d78cd713b"
   },
   "binaries": {
-    "asb_umd12.so": "32c0cda8ba34fbe9208b7b8c659373de2070946924e461c8f7a0cae9af8d0fd7",
-    "libdxcompiler.so": "040a43d7267602141c89d7af25fc9d53e13fce2378b1b2f37669231147c20eee",
+    "asb_umd12.so": "158f17720757649dbd640fea4f2a5a9b280b10de9b2e51fcbb66c119cab60f37",
+    "libdxcompiler.so": "342276889246f10d95ca36f9dde1fc97aa65dc0d8403d5ceb085485ef3946321",
     "libdxcore.so": "07162c7a3c365521e686738ce47bb37e64002c3441e9c1050efa2f8789b9a739"
   }
 }
