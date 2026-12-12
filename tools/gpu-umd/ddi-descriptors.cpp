@@ -10,6 +10,34 @@
 namespace asb::ddi {
 namespace {
 
+UINT borderRange(UINT format)
+{
+    switch(format){
+    case DXGI_FORMAT_R16G16B16A16_SNORM:case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R16G16_SNORM:case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R16_SNORM:case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_BC4_SNORM:case DXGI_FORMAT_BC5_SNORM:
+        return DescriptorViewSNorm;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R16G16_UNORM:case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:case DXGI_FORMAT_R16_UNORM:case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_A8_UNORM:case DXGI_FORMAT_R1_UNORM:
+    case DXGI_FORMAT_R8G8_B8G8_UNORM:case DXGI_FORMAT_G8R8_G8B8_UNORM:
+    case DXGI_FORMAT_BC1_UNORM:case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM:case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_UNORM:case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_B5G6R5_UNORM:case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_BC7_UNORM:case DXGI_FORMAT_BC7_UNORM_SRGB:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return DescriptorViewUNorm;
+    default:return 0;
+    }
+}
+
 bool arbitraryBorder(UINT flags,bool split)
 {
     return (flags&SamplerMetadataCustomBorder)&&(!split||!(flags&SamplerMetadataPackedOpaqueBlack));
@@ -384,6 +412,7 @@ void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT
         }
         if(extendedViewMetadataStride(heap.metadataStride)){
             DescriptorViewMetadata extended{mip,view.components,view.format};
+            if(mip.mipCount)extended.components=(view.components&~(DescriptorViewUNorm|DescriptorViewSNorm))|borderRange(view.format);
             bufferTripleMetadata(view,words,extended);
             if(samplerFeedbackFormat(view.format)&&view.kind==ViewKind::UnorderedAccess){
                 extended={};

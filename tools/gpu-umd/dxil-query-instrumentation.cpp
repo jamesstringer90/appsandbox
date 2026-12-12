@@ -10895,8 +10895,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(!access(emit,bound->second,*range,view))return false;
             const auto viewData=read(emit,view,view.address,15);
             const auto present=op("icmp ne","i32",extract(emit,viewData,1),"0");
-            const auto format=extract(emit,viewData,3);
-            auto normalized=op("or","i1",op("icmp eq","i32",format,"56"),op("icmp eq","i32",format,"46"));
+            const auto normalized=op("icmp ne","i32",op("and","i32",extract(emit,viewData,2),std::to_string(DescriptorViewUNorm)),"0");
             auto clampUnit=[&](const std::string &value){return binary(36,sparseOne,binary(35,sparseZero,value));};
             const auto referenceValue=args[10].substr(6);
             const auto reference=select(normalized,"float",clampUnit(referenceValue),referenceValue);
@@ -11341,6 +11340,17 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     stencil=formats({22,47});
                     unsigned8=formats({30,50,62,22,47});unsigned16=formats({12,36,57});
                     signed8=formats({32,52,64});signed16=formats({14,38,59});packed=formats({25});
+                }else{
+                    const auto rangeBits=emit("and i32 "+swizzle+", "+std::to_string(DescriptorViewUNorm|DescriptorViewSNorm));
+                    const auto normalized=emit("icmp ne i32 "+rangeBits+", 0");
+                    const auto signedRange=emit("icmp eq i32 "+rangeBits+", "+std::to_string(DescriptorViewSNorm));
+                    const auto lower=emit("select i1 "+signedRange+", float -1.000000e+00, float 0.000000e+00");
+                    for(auto &value:color){
+                        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+lower+", float "+value+")");
+                        const auto clamped=emit("call float @dx.op.binary.f32(i32 36, float 1.000000e+00, float "+low+")");
+                        value=emit("select i1 "+normalized+", float "+clamped+", float "+value);
+                    }
+                    declarations.insert("declare float @dx.op.binary.f32(i32, float, float)");
                 }
                 const auto validSlot=emit("and i1 "+metadata.valid+", "+emit("icmp ult i32 "+metadata.slot+", "+std::to_string(companionCount)));
                 const auto safeSlot=emit("select i1 "+validSlot+", i32 "+metadata.slot+", i32 0");
