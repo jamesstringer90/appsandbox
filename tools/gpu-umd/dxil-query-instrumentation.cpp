@@ -7335,6 +7335,21 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             line.insert(brace,"alwaysinline ");
         }
     }
+    if(entry[4]!="null"){
+        Fields props;
+        if(!doc.get(entry[4],props)||props.size()%2)return false;
+        for(std::size_t i=0;i<props.size();i+=2){
+            if(props[i]!="i32 0")continue;
+            std::uint64_t flags=0;
+            if(!value64(props[i+1],flags))return false;
+            constexpr auto lowPrecisionPresent=UINT64_C(1)<<5;
+            if(flags&lowPrecisionPresent){
+                props[i+1]="i64 "+std::to_string(flags&~lowPrecisionPresent);
+                doc.set(entry[4],props);
+            }
+            break;
+        }
+    }
     bool frontFace=false;
     if(entry[2]!="null"){
         if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;

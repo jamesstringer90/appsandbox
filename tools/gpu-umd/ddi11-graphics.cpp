@@ -85,6 +85,11 @@ HRESULT copySignature(const D3D11_1DDIARG_SIGNATURE_ENTRY2 *source, UINT count,
         const auto &entry = source[i];
         destination[i] = {entry.SystemValue, entry.Register, entry.Mask, entry.Stream,
             entry.RegisterComponentType, entry.MinPrecision};
+        if (entry.SystemValue == D3D10_SB_NAME_POSITION ||
+            (entry.SystemValue == D3D10_SB_NAME_UNDEFINED &&
+                (entry.RegisterComponentType == D3D10_SB_REGISTER_COMPONENT_SINT32 ||
+                 entry.RegisterComponentType == D3D10_SB_REGISTER_COMPONENT_UINT32)))
+            destination[i].MinPrecision = D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT;
     }
     return S_OK;
 }
