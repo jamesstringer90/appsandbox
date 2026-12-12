@@ -1949,12 +1949,14 @@ HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,con
     std::uint32_t types=0,narrowSigned=0;
     for(unsigned i=0;i<description.colorCount;++i){
         switch(description.colorFormats[i]){
-        case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32B32A32_UINT:types|=1u<<(2*i);break;
+        case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32B32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:types|=1u<<(2*i);break;
         case DXGI_FORMAT_R8_SINT:case DXGI_FORMAT_R8G8_SINT:case DXGI_FORMAT_R8G8B8A8_SINT:
             narrowSigned|=1u<<(2*i);types|=2u<<(2*i);break;
         case DXGI_FORMAT_R16_SINT:case DXGI_FORMAT_R16G16_SINT:case DXGI_FORMAT_R16G16B16A16_SINT:
             narrowSigned|=2u<<(2*i);types|=2u<<(2*i);break;
-        case DXGI_FORMAT_R32_SINT:case DXGI_FORMAT_R32G32_SINT:case DXGI_FORMAT_R32G32B32A32_SINT:types|=2u<<(2*i);break;
+        case DXGI_FORMAT_R32_SINT:case DXGI_FORMAT_R32G32_SINT:case DXGI_FORMAT_R32G32B32_SINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:types|=2u<<(2*i);break;
         default:break;
         }
     }
