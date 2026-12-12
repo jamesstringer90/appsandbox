@@ -30,6 +30,7 @@ void DXGIInfoMap::init(id<MTLDevice> device,bool)
     const bool apple9=[device supportsFamily:MTLGPUFamilyApple9];
     const bool bc=device.supportsBCTextureCompression;
     asb_apply_format_table(dxgi_info,apple9,bc);
+    if(device.supports32BitFloatFiltering)dxgi_info[DXGI_FORMAT_R32_FLOAT].flags|=0x800u;
     for(auto &row:dxgi_info){
         if(row.primaryPixelFormat&&!(row.flags&0x0du))
             row.textureBufferAlignment=static_cast<std::uint32_t>(

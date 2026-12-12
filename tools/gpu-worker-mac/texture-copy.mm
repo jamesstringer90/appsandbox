@@ -454,9 +454,13 @@ SubmissionStatus encodeMipGeneration(id<MTLCommandBuffer> submission,const Metal
     id<MTLTexture> texture,std::uint32_t format,id<MTLFence> fence,bool wait,IndirectOperations &indirect,
     id<MTLBuffer> predicate,NativeMemoryLeases &memory)
 {
-    if(!texture||format>=192||texture.sampleCount!=1||!texture.mipmapLevelCount||
-        !(texture.usage&MTLTextureUsageRenderTarget)||!(texture.usage&MTLTextureUsageShaderRead))
+    if(!texture||format>=192||texture.sampleCount!=1||!texture.mipmapLevelCount||!(texture.usage&MTLTextureUsageShaderRead))
         return SubmissionStatus::InvalidResource;
+    id<MTLTexture> parent=nil;
+    if(!(texture.usage&MTLTextureUsageRenderTarget)){
+        parent=texture.parentTexture;
+        if(!parent||!(parent.usage&MTLTextureUsageRenderTarget))return SubmissionStatus::InvalidResource;
+    }
     if(texture.mipmapLevelCount==1)return SubmissionStatus::Submitted;
     const auto &row=formatRecord(static_cast<DXGI_FORMAT>(format));
     if((row.flags&0xc0)||(row.flags&0x1800)!=0x1800||row.isBlockCompressed()||!row.ordinaryCastClass)
@@ -465,7 +469,14 @@ SubmissionStatus encodeMipGeneration(id<MTLCommandBuffer> submission,const Metal
     const auto slices=type==MTLTextureTypeCube||type==MTLTextureTypeCubeArray?texture.arrayLength*6:texture.arrayLength;
     if(type!=MTLTextureType2D&&type!=MTLTextureType2DArray&&type!=MTLTextureType3D&&
         type!=MTLTextureTypeCube&&type!=MTLTextureTypeCubeArray)return SubmissionStatus::UnsupportedCommand;
-    struct OwnedTexture {id<MTLTexture> value=nil;~OwnedTexture(){[value release];}} scratch;
+    struct OwnedTexture {id<MTLTexture> value=nil;~OwnedTexture(){[value release];}} storageView,scratch;
+    if(parent){
+        storageView.value=newNativeTextureView(parent,texture.pixelFormat,type,
+            NSMakeRange(texture.parentRelativeLevel,texture.mipmapLevelCount),
+            NSMakeRange(texture.parentRelativeSlice,slices),MTLTextureSwizzleChannelsDefault);
+        texture=storageView.value;
+        if(!texture||!(texture.usage&MTLTextureUsageRenderTarget))return SubmissionStatus::InvalidResource;
+    }
     auto target=texture;
     if(predicate){
         auto *descriptor=[MTLTextureDescriptor new];
