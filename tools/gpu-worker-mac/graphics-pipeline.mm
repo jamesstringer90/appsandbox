@@ -680,7 +680,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     result->fillMode = metalTriangleFillMode(static_cast<std::uint32_t>(d.raster.fillMode));
     result->cullMode = metalCullMode(static_cast<std::uint32_t>(d.raster.cullMode));
     result->winding = d.raster.frontCCW ? MTLWindingCounterClockwise : MTLWindingClockwise;
-    result->depthClip = d.raster.depthClip&&!(d.pipelineFlags&NativeConservativeRaster) ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+    const bool clippedAliasedLine=(d.pipelineFlags&NativeLineExpansion)&&!d.raster.multisample&&!d.raster.antialiasedLine;
+    result->depthClip = d.raster.depthClip&&!clippedAliasedLine&&!(d.pipelineFlags&NativeConservativeRaster) ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
     return result;
 }
 
