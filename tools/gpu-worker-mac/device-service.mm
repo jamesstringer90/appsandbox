@@ -1775,6 +1775,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 packed=args[2]>=2&&packedBorderCompanions(description,flags,packedTransparent,companion);
                 custom=packed||(args[2]&&customBorderCompanion(description,flags,primary,companion,metadata));
                 if(packed)metadata=SamplerMetadataCustomBorder|SamplerMetadataPackedOpaqueBlack;
+                if(!custom&&args[2]==3&&!flags&&description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR){
+                    companion=description;
+                    companion.MipLODBias=0;companion.MinLOD=0;companion.MaxLOD=std::numeric_limits<float>::max();
+                    metadata=SamplerMetadataVolumeMipBlend;
+                    custom=true;
+                }
             }
             const auto sampler=getSampler(primary);
             if(!sampler)return failure(notImplemented);

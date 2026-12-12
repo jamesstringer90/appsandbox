@@ -11246,7 +11246,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 loop=base+"reduction.loop",done=base+"reduction.done";
             const bool halfResult=call.type=="%dx.types.ResRet.f16";
             const std::string resultType=halfResult?"half":"float";
-            if(staticState)replacement+="  br label "+prepare+"\n";
+            const bool volume=!staticState&&resource.kind==4&&range->unclampedViewSpace!=UINT32_MAX;
+            if(staticState||volume)replacement+="  br label "+prepare+"\n";
             else{
                 const auto reductionActive=emit("icmp ne i32 "+emit("and i32 "+flagValue+", 4")+", 0");
                 replacement+="  br i1 "+reductionActive+", label "+prepare+", label "+done+"\n";
@@ -11286,10 +11287,16 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto viewMin=emit("bitcast i32 "+extract(emit,vm,0)+" to float");
             const auto mipCount=extract(emit,vm,1),components=extract(emit,vm,2);
             const auto viewMax=fi(op("sub","i32",mipCount,"1"));
+            std::string volumeBlend;
             auto reductionEnabled=resourceMetadata.valid;
             if(!staticState){
                 reductionEnabled=op("and","i1",metadata.valid,reductionEnabled);
-                reductionEnabled=op("and","i1",reductionEnabled,testBit(stateFlags,SamplerMetadataPointMipReduction));
+                auto enabled=testBit(stateFlags,SamplerMetadataPointMipReduction);
+                if(volume){
+                    volumeBlend=op("and","i1",testBit(stateFlags,SamplerMetadataVolumeMipBlend),op("fcmp ogt","float",viewMin,zero));
+                    enabled=op("or","i1",enabled,volumeBlend);
+                }
+                reductionEnabled=op("and","i1",reductionEnabled,enabled);
             }
             reductionEnabled=op("and","i1",reductionEnabled,op("icmp ne","i32",mipCount,"0"));
             auto fallbackValues=merged;
@@ -11361,7 +11368,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         const auto eigen=mul(half,add(add(xx,yy),unary(24,add(mul(delta,delta),mul("4.000000e+00",mul(xy,xy))))));
                         const auto nondegenerate=op("fcmp ogt","float",sub(mul(xx,yy),mul(xy,xy)),zero);
                         const auto finite=emit("call i1 @dx.op.isSpecialFloat.f32(i32 10, float "+eigen+")");
-                        majorMetric=select(op("and","i1",nondegenerate,finite),"float",eigen,majorMetric);
+                        const auto useEigen=op("and","i1",nondegenerate,finite);
+                        majorMetric=select(volume?op("and","i1",useEigen,emit("xor i1 "+volumeBlend+", true")):useEigen,"float",eigen,majorMetric);
                     }
                     ideal=unary(23,unary(24,majorMetric));
                 }
@@ -11373,7 +11381,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(clampIndex!=UINT32_MAX&&farg(clampIndex)!="undef")lod=binary(35,lod,farg(clampIndex));
             lod=binary(36,viewMax,binary(35,viewMin,binary(35,zero,lod)));
             const auto fixed=mul(unary(26,mul(lod,"2.560000e+02")),"3.906250e-03");
-            const auto selectedMip=binary(36,viewMax,unary(27,add(fixed,half)));
+            auto selectedMip=binary(36,viewMax,unary(27,add(fixed,half)));
+            std::string volumeWeight;
+            if(volume){
+                const auto lower=unary(27,fixed);
+                volumeWeight=sub(fixed,lower);
+                selectedMip=select(volumeBlend,"float",lower,selectedMip);
+                const auto interpolate=op("and","i1",volumeBlend,op("fcmp ogt","float",volumeWeight,zero));
+                tapCount=select(interpolate,"i32","2","1");
+            }
             std::string firstSampler,otherSampler;
             if(staticState){
                 const auto reg=staticState->packedStaticRegister;
@@ -11430,7 +11446,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             tapArgs[0]="i32 62";tapArgs[2]="%dx.types.Handle "+firstSampler;
             if(planar&&!explicitLod)for(unsigned q=0;q<2;++q)
                 tapArgs[3+q]="float "+add(farg(3+q),mul(distance,direction[q]));
-            tapArgs.push_back("float "+selectedMip);
+            tapArgs.push_back("float "+(volume?add(selectedMip,fi(iterator)):selectedMip));
             const auto first=base+"reduction.first",other=base+"reduction.other";
             replacement+=rawRender(tap,tapArgs,first,false);
             if(otherSampler!=firstSampler){
@@ -11444,6 +11460,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 auto value=sampleComponent(first,lane);
                 std::string reduced;
                 if(lane==4){
+                    if(volume)value=select(volumeBlend,type,sampleComponent(other,lane),value);
                     reduced=op("and","i1",accum[lane],value);
                 }else{
                     if(otherSampler!=firstSampler){
@@ -11459,11 +11476,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                             auto borderValue=select(op("fcmp uno","float",low,high),"float",low,clamped);
                             if(halfResult)borderValue=emit("fptrunc float "+borderValue+" to half");
                             value=select(arbitrary,type,borderValue,opaqueValue);
+                            if(volume)value=select(volumeBlend,type,otherValue,value);
                         }else value=opaqueValue;
                     }
                     const auto a=halfResult?emit("fpext half "+accum[lane]+" to float"):accum[lane];
                     const auto b=halfResult?emit("fpext half "+value+" to float"):value;
                     reduced=select(maximumReduction,"float",binary(35,a,b),binary(36,a,b));
+                    if(volume)reduced=select(volumeBlend,"float",add(mul(a,sub(one,volumeWeight)),mul(b,volumeWeight)),reduced);
                     if(halfResult)reduced=emit("fptrunc float "+reduced+" to half");
                 }
                 replacement+="  "+values[lane]+" = select i1 "+firstIteration+", "+type+" "+value+", "+type+" "+reduced+"\n";
@@ -11473,7 +11492,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             replacement+="  br i1 "+more+", label "+loop+", label "+done+"\n"+done.substr(1)+":\n";
             for(auto &item:merged){
                 const auto type=item.first==4?std::string("i1"):resultType;
-                const auto normalIncoming=staticState?std::string{}:"[ "+item.second+", "+normalBlock+" ], ";
+                const auto normalIncoming=staticState||volume?std::string{}:"[ "+item.second+", "+normalBlock+" ], ";
                 item.second=emit("phi "+type+" "+normalIncoming+"[ "+fallbackValues.at(item.first)+", "+prepare+" ], [ "+
                     values.at(item.first)+", "+loop+" ]");
             }
