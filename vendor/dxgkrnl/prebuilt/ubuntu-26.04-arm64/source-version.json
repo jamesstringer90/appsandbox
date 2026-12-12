@@ -9,12 +9,12 @@
     {
       "kernel": "7.0.0-30-generic",
       "file": "prebuilt/ubuntu-26.04-arm64/7.0.0-30-generic/dxgkrnl.ko.zst",
-      "sha256": "adc433a6f521c060b43d549cd55ed61e25e330b51ddc854c572707cdd3eed5f6"
+      "sha256": "01bf56348cf6144e70df174da94f69713931efec1a74c49ecfd1a1b05944f7b5"
     },
     {
       "kernel": "7.0.0-48-generic",
       "file": "prebuilt/ubuntu-26.04-arm64/7.0.0-48-generic/dxgkrnl.ko.zst",
-      "sha256": "ec3e511b6d914242f13f6216f9aff30f031c29aecf5fc4eb812f9b2f95575d91"
+      "sha256": "1250e30247996faa8b51015a17837bac3e1883d4db06ee154a450cfacb845e37"
     }
   ]
 }
