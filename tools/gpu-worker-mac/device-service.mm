@@ -1782,7 +1782,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     companion.MaxLOD=std::numeric_limits<float>::max();
                     metadata|=SamplerMetadataUnclampedMip;
                     custom=true;
-                }else if(!custom&&args[2]==3&&!flags&&(description.Filter==D3D12_FILTER_MIN_MAG_MIP_POINT||
+                }else if(!custom&&args[2]==3&&!flags&&((std::uint32_t(description.Filter)&~0x14u)==0||
                     description.Filter==D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT||description.Filter==D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_POINT||
                     description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR||description.Filter==D3D12_FILTER_MIN_MAG_MIP_LINEAR)){
                     metadata=SamplerMetadataUnclampedMip;

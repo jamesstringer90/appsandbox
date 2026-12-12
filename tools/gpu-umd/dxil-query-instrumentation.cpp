@@ -11467,7 +11467,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             lod=binary(35,minimum,binary(36,maximum,lod));
             const auto clampIndex=opcode==60?10u:opcode==61?11u:opcode==63?16u:UINT32_MAX;
             if(clampIndex!=UINT32_MAX&&farg(clampIndex)!="undef")lod=binary(35,lod,farg(clampIndex));
-            lod=binary(36,viewMax,binary(35,viewMin,binary(35,zero,lod)));
+            const auto filterLod=binary(35,viewMin,binary(35,zero,lod));
+            lod=binary(36,viewMax,filterLod);
             const auto fixed=mul(unary(26,mul(lod,"2.560000e+02")),"3.906250e-03");
             auto selectedMip=binary(36,viewMax,unary(27,add(fixed,half)));
             std::string mipFraction;
@@ -11538,7 +11539,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(volumeOffset){
                 const auto level=emit("fptoui float "+tapMip+" to i32");
                 const auto size=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+tapResource+", i32 "+level+")");
-                const auto point=op("icmp eq","i32",op("and","i32",filter,"20"),"0");
+                const auto filterBit=select(op("fcmp ogt","float",filterLod,zero),"i32","16","4");
+                const auto point=op("icmp eq","i32",op("and","i32",filter,filterBit),"0");
                 for(unsigned axis=0;axis<3;++axis)if(hasOffset(args[7+axis])){
                     const auto extent=fi(emit("extractvalue %dx.types.Dimensions "+size+", "+std::to_string(axis)));
                     const auto offset=emit("sitofp "+args[7+axis]+" to float");
@@ -11549,7 +11551,12 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
             }
-            tapArgs.push_back("float "+tapMip);
+            auto sampleLod=tapMip;
+            if(explicitMip&&!cube){
+                const auto mixed=op("xor","i1",testBit(filter,16),testBit(filter,4));
+                sampleLod=select(op("and","i1",clampedSample,mixed),"float",filterLod,tapMip);
+            }
+            tapArgs.push_back("float "+sampleLod);
             const auto first=base+"reduction.first",other=base+"reduction.other";
             replacement+=rawRender(tap,tapArgs,first,false);
             if(otherSampler!=firstSampler){
