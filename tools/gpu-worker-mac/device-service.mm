@@ -1775,7 +1775,14 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 packed=args[2]>=2&&packedBorderCompanions(description,flags,packedTransparent,companion);
                 custom=packed||(args[2]&&customBorderCompanion(description,flags,primary,companion,metadata));
                 if(packed)metadata=SamplerMetadataCustomBorder|SamplerMetadataPackedOpaqueBlack;
-                if(!custom&&args[2]==3&&!flags&&(description.Filter==D3D12_FILTER_MIN_MAG_MIP_POINT||
+                if(!custom&&args[2]==3&&!flags&&(std::uint32_t(description.Filter)&~0x15u)==0x80u){
+                    companion.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;
+                    companion.AddressU=companion.AddressV=companion.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    companion.MaxAnisotropy=1;companion.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
+                    companion.MaxLOD=std::numeric_limits<float>::max();
+                    metadata|=SamplerMetadataUnclampedMip;
+                    custom=true;
+                }else if(!custom&&args[2]==3&&!flags&&(description.Filter==D3D12_FILTER_MIN_MAG_MIP_POINT||
                     description.Filter==D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT||description.Filter==D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_POINT||
                     description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR||description.Filter==D3D12_FILTER_MIN_MAG_MIP_LINEAR)){
                     metadata=SamplerMetadataUnclampedMip;
