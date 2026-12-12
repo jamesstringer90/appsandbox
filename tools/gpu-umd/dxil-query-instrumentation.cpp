@@ -11036,7 +11036,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto addressMask=(7u<<9)|(oneD?0u:7u<<12);
             const auto mask=0x1feu|addressMask|(1u<<20);
             const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
-            std::string active;
+            std::string active,reduce,reduceMax;
             if(cubeSample){
                 const auto flags=comparison?samplerFlags:extract(emit,read(emit,metadata,metadata.address,1),0);
                 active=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataUnclampedMip)),"0");
@@ -11049,12 +11049,21 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 active=op("and","i1",active,op("icmp ult","i32",metadata.slot,std::to_string(companionCount)));
             }else{
-                active=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask)),std::to_string(wrap));
-                const auto trilinear=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask|1u)),std::to_string(wrap|0x15u));
-                active=op("or","i1",active,trilinear);
+                const auto wrappedMask=hasOffset?mask&~0x14u:mask;
+                active=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(wrappedMask)),std::to_string(wrap));
+                if(!hasOffset){
+                    const auto trilinear=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask|1u)),std::to_string(wrap|0x15u));
+                    active=op("or","i1",active,trilinear);
+                }
                 if(!comparison){
-                    const auto reduction=op("and","i32",state.filter,std::to_string((mask&~0x80u)|1u));
-                    active=op("or","i1",active,op("icmp eq","i32",reduction,std::to_string(wrap|0x100u)));
+                    const auto reductionMask=(wrappedMask&~0x80u)|(hasOffset?0u:1u);
+                    const auto reduction=op("and","i32",state.filter,std::to_string(reductionMask));
+                    const auto enabled=op("icmp eq","i32",reduction,std::to_string(wrap|0x100u));
+                    active=op("or","i1",active,enabled);
+                    if(hasOffset){
+                        reduce=enabled;
+                        reduceMax=op("icmp ne","i32",op("and","i32",state.filter,"128"),"0");
+                    }
                 }
                 if(borderOffset){
                     auto usesBorder=[&](unsigned shift){
@@ -11076,7 +11085,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             auto dim=[&](unsigned i){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(i));};
             const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
             state.filter=op("and","i32",state.filter,std::to_string(addressMask|0x15u));
-            const auto lod=explicitLod?(cubeSample?op("fadd","float",requestedLod,state.bias):requestedLod):comparisonZero?state.bias:std::string{};
+            const auto lod=explicitLod?op("fadd","float",requestedLod,state.bias):comparisonZero?state.bias:std::string{};
             auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,lod,opcode==61?farg(10):"",
                 sampleClamp,minimum,false,false,false,true);
             footprint.direction={sparseZero,sparseZero};
@@ -11121,6 +11130,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 op("fsub","float",sparseOne,mipFraction)),sparseOne);
             weight=op("fmul","float",weight,select(footprint.linear,"float",tap.weight,sparseOne));
             const auto contributes=op("fcmp ogt","float",weight,sparseZero);
+            const auto first=reduce.empty()?std::string{}:op("icmp eq","i32",iterator,"0");
             const auto loaded=base+"texel";
             RawCall fetch=call;
             if(cubeSample){
@@ -11171,7 +11181,14 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     value=compareDepth(function,reference,value);
                 }
                 const auto weighted=select(contributes,"float",op("fmul","float",value,weight),sparseZero);
-                replacement+="  "+projected[lane]+" = fadd float "+accum[lane]+", "+weighted+"\n";
+                if(reduce.empty())replacement+="  "+projected[lane]+" = fadd float "+accum[lane]+", "+weighted+"\n";
+                else{
+                    const auto &prior=accum[lane];
+                    const auto extreme=select(reduceMax,"float",binary(35,prior,value),binary(36,prior,value));
+                    const auto reduced=select(first,"float",value,select(contributes,"float",extreme,prior));
+                    const auto sum=op("fadd","float",prior,weighted);
+                    replacement+="  "+projected[lane]+" = select i1 "+reduce+", float "+reduced+", float "+sum+"\n";
+                }
             }
             replacement+="  "+next+" = add i32 "+iterator+", 1\n";
             const auto more=op("icmp ult","i32",next,footprint.total);
