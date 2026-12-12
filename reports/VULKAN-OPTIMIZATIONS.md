@@ -276,3 +276,11 @@ In the market from +87 to +105 seconds, 849 of 3,459 encoder CPU samples in the 
 In the +91 to +101 second market window, time spent servicing ExecuteRecordings without GPU work pending or running fell from 9.77 to 8.61 ms per frame. NVIDIA graphics activity rose from 41.7% to 43.7%. The slowest three seconds improved from 39.6 to 41.1 FPS. Frames over 33.33 ms fell from nine to one, and the 99th percentile fell from 34.8 to 31.9 ms. The 95th percentile increased from 27.8 to 30.2 ms. The window had 6,599 and 6,721 draws or dispatches per frame. Both runs used the same temporary counters, five ETW sessions with zero lost events, and NVIDIA metrics throughout.
 
 Of 43 targeted cases, 42 passed. The tier 3 tiled resource case skipped as in the earlier Vulkan baseline.
+
+### Decode another command list while the previous batch is encoding
+
+For eligible direct draws, the worker can continue decoding one more list while the previous encoder is busy. A barrier separates the lists and the decoder resets bindings at the same boundary. The worker still submits in order. It flushes at the next boundary even if encoding is still in progress.
+
+In the market window from +91 to +101 seconds, captures 249 and 251 averaged 6,583 and 6,616 draws or dispatches per frame. Batches per frame fell from 68.0 to 45.7 and time waiting for the encoder fell from 1.79 to 1.09 ms. Worker time per frame fell from 16.20 to 15.26 ms. Time with no game work pending on the GPU during worker execution fell only slightly, from 8.40 to 8.25 ms.
+
+The slowest three seconds improved from **40.4 to 42.4 FPS**. The 99th percentile frame interval fell from 34.2 to 31.0 ms and frames over 33.33 ms fell from seven to zero in the ten-second window. These are single runs. The guest UMD changed from revision 60 to 61 between runs, and capture 251 recorded additional command counters. All 68 targeted cases passed.

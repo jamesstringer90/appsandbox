@@ -12,6 +12,7 @@
 #include <vulkan/vulkan_win32.h>
 #include "raytracing-geometry.h"
 #include <DirectXPackedVector.h>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <functional>
@@ -7078,6 +7079,14 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             (query.index != PipelineStats || appendSpan(MeshStats, query.firstMesh));
     };
     std::vector<DrawStorage> available;
+    bool combined = false;
+    const auto directBatch = [&] {
+        return pending.dispatches.size() >= 2 && capture == SIZE_MAX && writes.empty() &&
+            resolvedQueries.empty() && pending.builds.empty() && pending.queries.empty() &&
+            std::all_of(pending.dispatches.begin(), pending.dispatches.end(), [](const auto &dispatch) {
+                return dispatch.draw && !dispatch.indirect.arguments;
+            });
+    };
     const auto submit = [&](bool parallel) -> DeviceReply {
         const auto prepared = prepareBatch(queue, batch, encoder);
         if (prepared.status) return prepared;
@@ -7085,11 +7094,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             available.swap(encoder.recycled);
             encoder.recycled.clear();
         }
-        if (!parallel || pending.dispatches.size() < 2 || capture != SIZE_MAX || !writes.empty() ||
-            !resolvedQueries.empty() || !pending.builds.empty() || !pending.queries.empty() ||
-            !std::all_of(pending.dispatches.begin(), pending.dispatches.end(), [](const auto &dispatch) {
-                return dispatch.draw && !dispatch.indirect.arguments;
-            })) return encodeBatch(queue, batch);
+        if (!parallel || !directBatch()) return encodeBatch(queue, batch);
         encoder.recycled.reserve(pending.dispatches.size());
         encoder.recording.emplace(std::move(batch));
         const auto encode = [this, &queue, &encoder] { return encodeBatch(queue, *encoder.recording, &encoder.recycled); };
@@ -7115,6 +7120,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
         const auto submitted = submit(!wait);
         if (submitted.status) return submitted;
         batch = {};
+        combined = false;
         if (!wait) {
             batch.updates = std::move(encoder.updates);
             batch.offsets.swap(encoder.offsets);
@@ -7635,8 +7641,15 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             return failure(E_INVALIDARG);
         if (range.beginList) {
             if (!pending.dispatches.empty() && activeQueries.empty() && capture == SIZE_MAX) {
-                const auto submitted = flushBatch(false);
-                if (submitted.status) return submitted;
+                if (!combined && encoder.encoded.valid() &&
+                    samplers.size() + fallbackSamplerCount <= samplerBudget &&
+                    encoder.encoded.wait_for(std::chrono::seconds(0)) == std::future_status::timeout && directBatch()) {
+                    copies.emplace_back();
+                    combined = true;
+                } else {
+                    const auto submitted = flushBatch(false);
+                    if (submitted.status) return submitted;
+                }
             }
             pipeline.reset();
             graph.reset();
