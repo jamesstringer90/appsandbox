@@ -9487,8 +9487,17 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto idealLevel=fclamp(ideal,sparseZero,fi(maxLevel));
             const auto fixed=fclamp(roundedLod,sparseZero,fi(maxLevel));
             f.fixedLod=fixed;
-            const auto low=uf(unary(27,fixed));
-            f.highMip=imin(uf(unary(28,fixed)),maxLevel);
+            auto linearLod=fixed;
+            if(!comparisonPrecision&&!clamp.empty()){
+                const auto bounded=fclamp(actual,sparseZero,fi(maxLevel));
+                const auto bits=emit("bitcast float "+bounded+" to i32");
+                const auto halfLsb=op("and","i32",op("lshr","i32",bits,"13"),"1");
+                const auto rounded=op("add","i32",bits,op("add","i32",halfLsb,"4095"));
+                const auto halfLod=emit("bitcast i32 "+op("and","i32",rounded,"-8192")+" to float");
+                linearLod=op("fmul","float",unary(27,op("fmul","float",halfLod,"6.400000e+01")),"1.562500e-02");
+            }
+            const auto low=uf(unary(27,linearLod));
+            f.highMip=imin(uf(unary(28,linearLod)),maxLevel);
             const auto nearest=imin(uf(unary(27,op("fadd","float",fixed,sparseHalf))),maxLevel);
             f.firstMip=minMap?uf(unary(27,idealLevel)):select(mipLinear,"i32",low,nearest);
             f.mipCount=minMap?"1":select(op("and","i1",mipLinear,op("icmp ne","i32",low,f.highMip)),"i32","2","1");
