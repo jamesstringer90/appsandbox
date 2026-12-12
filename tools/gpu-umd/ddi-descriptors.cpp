@@ -290,6 +290,8 @@ void writeNativeSamplerRecord(DescriptorHeap &heap, UINT slot, const NativeSampl
         const bool point=value.valid&&!(flags&SamplerNonNormalized)&&!(filter&~0x1d4u)&&!pointMipReductionFilter(filter)&&(filter&0x180u)!=0x80u&&
             projected.MinLOD<=0&&projected.MaxLOD>=D3D12_REQ_MIP_LEVELS&&projected.MipLODBias==0;
         DescriptorSamplerMetadata sampler{(point?SamplerMetadataPointMip:0u)|borderFlags,0};
+        if(value.valid&&(filter&~1u)==D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT)
+            sampler.flags|=static_cast<UINT>(projected.ComparisonFunc)<<SamplerMetadataComparisonShift;
         if(heap.borderMetadata()){
             auto *old=reinterpret_cast<DescriptorBorderMetadata *>(metadata);
             const LONG delta=LONG(arbitraryBorder(sampler.flags,heap.packedBorderGate))-LONG(arbitraryBorder(old->sampler.flags,heap.packedBorderGate));
