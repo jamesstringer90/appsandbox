@@ -21,19 +21,23 @@ codesign --force --sign - "$resources/metal-gpu/asb-metal-gpu-worker"
 codesign --force --sign - "$helpers/asb-gpu-launch"
 
 rm -rf "$resources/linux-gpu"
-linux_gpu="${ASB_LINUX_GPU_PAYLOAD_DIR:-$SRCROOT/tools/linux/dist/linux-gpu}"
-if [ -d "$linux_gpu" ]; then
-    python3 "$SRCROOT/tools/gpu-umd/linux-build.py" verify "$linux_gpu/driver"
-    mkdir -p "$resources/linux-gpu/driver"
-    for file in asb_umd12.so libdxcompiler.so libdxcore.so; do
-        test -f "$linux_gpu/driver/$file" && test ! -L "$linux_gpu/driver/$file" && test -s "$linux_gpu/driver/$file" || {
-            echo "Invalid Ubuntu GPU driver payload file: $file" >&2
-            exit 1
-        }
-        install -m 755 "$linux_gpu/driver/$file" "$resources/linux-gpu/driver/$file"
-    done
-    install -m 644 "$linux_gpu/driver/source-version.json" "$resources/linux-gpu/driver/source-version.json"
-elif [ "${CONFIGURATION:-}" = Release ]; then
-    echo "Missing Ubuntu ARM64 GPU driver payload; stage tools/linux/dist/linux-gpu using make install-gpu-umd on ARM64 Linux." >&2
-    exit 1
-fi
+driver="$SRCROOT/vendor/d3d12-ubuntu-umd/prebuilt/ubuntu-26.04-arm64"
+manifest="$driver/source-version.json"
+destination="$resources/linux-gpu/driver"
+(
+    cd "$SRCROOT"
+    /usr/bin/jq -er --slurpfile pins tools/gpu-umd/build-inputs.json '
+        select(.target == "ubuntu-26.04-arm64" and .wdkPackages == [$pins[0].headerPackages[].Hash | ascii_downcase]) |
+        .sources | to_entries[] | "\(.value)  \(.key)"' "$manifest" | shasum -a 256 -c -s
+) || { echo "Ubuntu GPU driver is stale. Rebuild asb-d3d12-ubuntu-umd against these sources." >&2; exit 1; }
+mkdir -p "$destination"
+for file in asb_umd12.so libdxcompiler.so libdxcore.so; do
+    test -f "$driver/$file" && test ! -L "$driver/$file" && test -s "$driver/$file" || exit 1
+    install -m 755 "$driver/$file" "$destination/$file"
+    expected=$(/usr/bin/jq -er --arg file "$file" '.binaries[$file]' "$manifest")
+    test "$(shasum -a 256 < "$destination/$file" | awk '{print $1}')" = "$expected" || {
+        echo "Invalid prebuilt Ubuntu GPU library: $file" >&2
+        exit 1
+    }
+done
+install -m 644 "$manifest" "$destination/source-version.json"

@@ -23,14 +23,5 @@
       "Prefix": "build/native/bin/",
       "Pattern": "^(arm64|x64)/dxcompiler\\.dll$"
     }
-  ],
-  "linuxDxg": {
-    "repository": "https://codeload.github.com/microsoft/libdxg/tar.gz",
-    "revision": "5c28ebb4ead460c23ec5e87decb7d1af7285bb59",
-    "sha256": "f7223bd894c58ed72d36fe606ea45655f5a80e5062e6defc47f09ecfa87d89a5"
-  },
-  "linuxDxc": {
-    "repository": "https://github.com/microsoft/DirectXShaderCompiler.git",
-    "revision": "01b62ad47db7dee3dd33f90e7339cf9e860b3f93"
-  }
+  ]
 }
