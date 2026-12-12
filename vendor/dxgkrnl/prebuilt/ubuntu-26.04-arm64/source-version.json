@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/jamesstringer90/asb-dxgkrnl.git",
+  "branch": "wip-ubuntu-on-mac",
+  "revision": "afca5ac974e173f70b0ccdac5504928aa78c8bbc",
+  "upstreamTag": "linux-msft-wsl-6.18.58.1",
+  "moduleVersion": "2.0.11.20261211",
+  "target": "ubuntu-26.04-arm64",
+  "modules": [
+    {
+      "kernel": "7.0.0-30-generic",
+      "file": "prebuilt/ubuntu-26.04-arm64/7.0.0-30-generic/dxgkrnl.ko.zst",
+      "sha256": "adc433a6f521c060b43d549cd55ed61e25e330b51ddc854c572707cdd3eed5f6"
+    },
+    {
+      "kernel": "7.0.0-48-generic",
+      "file": "prebuilt/ubuntu-26.04-arm64/7.0.0-48-generic/dxgkrnl.ko.zst",
+      "sha256": "ec3e511b6d914242f13f6216f9aff30f031c29aecf5fc4eb812f9b2f95575d91"
+    }
+  ]
+}
