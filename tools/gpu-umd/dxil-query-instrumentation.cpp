@@ -10878,7 +10878,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             return emit("uitofp i1 "+result+" to float");
         };
-        auto wrappedPointSample=[&](std::map<unsigned,std::string> &values){
+        auto pointSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
+            const std::string &reference={},const std::string &border={}){
             const bool oneD=resource.kind==1||resource.kind==6,array=resource.kind==6||resource.kind==7;
             if(!customBorder||sampleRange->stride!=sizeof(DescriptorFeedbackSamplerMetadata)||
                 !(oneD||resource.kind==2||resource.kind==7)||opcode<60||opcode>65||
@@ -10887,6 +10888,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const std::array<std::string,2> offsets{offset(0),oneD?"0":offset(1)};
             const bool hasOffset=offsets[0]!="0"||offsets[1]!="0";
             const bool comparison=comparisonZero||comparisonImplicit;
+            const bool borderOffset=comparisonImplicit&&hasOffset;
             const auto farg=[&](unsigned i){return args[i].substr(6);};
             auto unary=[&](unsigned code,const std::string &value){
                 return emit("call float @dx.op.unary.f32(i32 "+std::to_string(code)+", float "+value+")");
@@ -10901,9 +10903,19 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto minimum=emit("bitcast i32 "+extract(emit,vm,0)+" to float");
             const auto levels=extract(emit,vm,1);
             const auto maxMip=emit("uitofp i32 "+emit("sub i32 "+levels+", 1")+" to float");
-            const auto mask=0x1feu|(7u<<9)|(oneD?0u:7u<<12)|(1u<<20);
+            const auto addressMask=(7u<<9)|(oneD?0u:7u<<12);
+            const auto mask=0x1feu|addressMask|(1u<<20);
             const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
             auto active=emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(mask))+", "+std::to_string(wrap));
+            if(borderOffset){
+                auto usesBorder=[&](unsigned shift){
+                    return emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(7u<<shift))+", "+std::to_string(4u<<shift));
+                };
+                auto address=usesBorder(9);
+                if(!oneD)address=emit("or i1 "+address+", "+usesBorder(12));
+                const auto point=emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(mask&~addressMask))+", 128");
+                active=emit("or i1 "+active+", "+emit("and i1 "+address+", "+point));
+            }
             active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
             active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
             active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
@@ -10923,7 +10935,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
             const auto clampIndex=opcode==60?10u:opcode==61||opcode==64?11u:opcode==63?16u:0u;
             const auto clamp=clampIndex&&args[clampIndex]!="float undef"?farg(clampIndex):std::string{};
-            state.filter=emit("or i32 "+emit("and i32 "+state.filter+", 1")+", "+std::to_string(wrap));
+            if(borderOffset)state.filter=emit("and i32 "+state.filter+", "+std::to_string(addressMask|1u));
+            else state.filter=emit("or i32 "+emit("and i32 "+state.filter+", 1")+", "+std::to_string(wrap));
             const auto lod=explicitLod?requestedLod:comparisonZero?state.bias:std::string{};
             auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,lod,opcode==61?farg(10):"",
                 clamp,minimum,false,false,false,true);
@@ -10948,11 +10961,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 for(const auto &item:values){
                     auto value=sampleComponent(loaded,item.first);
                     if(comparison){
-                        const auto flags=extract(emit,read(emit,metadata,metadata.address,1),0);
-                        const auto function=emit("and i32 "+emit("lshr i32 "+flags+", "+std::to_string(SamplerMetadataComparisonShift))+", 15");
-                        const auto normalized=emit("icmp ne i32 "+emit("and i32 "+extract(emit,vm,2)+", "+std::to_string(DescriptorViewUNorm))+", 0");
-                        const auto reference=emit("select i1 "+normalized+", float "+binary(36,sparseOne,binary(35,sparseZero,farg(10)))+", float "+farg(10));
                         if(component=="half")value=emit("fpext half "+value+" to float");
+                        if(borderOffset)value=emit("select i1 "+tap.valid+", float "+value+", float "+border);
                         value=compareDepth(function,reference,value);
                         if(component=="half")value=emit("fptrunc float "+value+" to half");
                     }
@@ -11010,7 +11020,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             auto binary=[&](unsigned operation,const std::string &a,const std::string &b){
                 return emit("call float @dx.op.binary.f32(i32 "+std::to_string(operation)+", float "+a+", float "+b+")");
             };
-            const auto flags=extract(emit,read(emit,metadata,metadata.address,1),0);
+            const auto samplerData=read(emit,metadata,metadata.address,7);
+            const auto flags=extract(emit,samplerData,0);
             const auto custom=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataComparisonBorder)),"0");
             replacement+=rawRender(call,args,call.result,true);
             auto native=emit("extractvalue "+call.type+" "+call.result+", 0");
@@ -11021,15 +11032,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 if(!comparisonGradients(emit,args,opcode,resource.kind,uv,dx,dy,cube))return false;
                 comparisonDerivativeLayout|=threadedDerivatives;
             }
-            const auto normal=base+"comparison.normal",adjust=base+"comparison.adjust",join=base+"comparison.join";
-            const auto active=op("and","i1",custom,metadata.valid);
-            replacement+="  br i1 "+active+", label "+adjust+", label "+normal+"\n"+adjust.substr(1)+":\n";
-            const auto nativeWhite=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataWhiteBorder)),"0");
             const auto compareFunction=op("and","i32",op("lshr","i32",flags,std::to_string(SamplerMetadataComparisonShift)),"15");
-            const auto colorAddress=select(metadata.valid,"i32",op("add","i32",metadata.address,"8"),"-1");
-            auto borderColor=emit("bitcast i32 "+extract(emit,read(emit,metadata,colorAddress,1),0)+" to float");
-            SamplingState state;
-            if(!samplingState(emit,*sampleBinding,sampleRange,state))return false;
+            auto borderColor=emit("bitcast i32 "+extract(emit,samplerData,2)+" to float");
             MetadataAccess view;
             if(!access(emit,bound->second,*range,view))return false;
             const auto viewData=read(emit,view,view.address,15);
@@ -11039,6 +11043,12 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto referenceValue=args[10].substr(6);
             const auto reference=select(normalized,"float",clampUnit(referenceValue),referenceValue);
             borderColor=select(normalized,"float",clampUnit(borderColor),borderColor);
+            const auto normal=base+"comparison.normal",adjust=base+"comparison.adjust",join=base+"comparison.join";
+            const auto active=op("and","i1",custom,metadata.valid);
+            replacement+="  br i1 "+active+", label "+adjust+", label "+normal+"\n"+adjust.substr(1)+":\n";
+            const auto nativeWhite=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataWhiteBorder)),"0");
+            SamplingState state;
+            if(!samplingState(emit,*sampleBinding,sampleRange,state))return false;
             const auto nativeColor=select(nativeWhite,"float",sparseOne,sparseZero);
             auto compare=[&](const std::string &color){return compareDepth(compareFunction,reference,color);};
             const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
@@ -11112,7 +11122,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(halfResult)result=emit("fptrunc float "+result+" to half");
             finalBlocks[blocks.at(lineIndex)]=join;
             std::map<unsigned,std::string> values{{0,result}};
-            if(!wrappedPointSample(values))return false;
+            if(!pointSample(values,compareFunction,reference,borderColor))return false;
             result=values.at(0);
             for(const auto &use:sampleUses.at(lineIndex))if(use.lane<4)
                 doc.lines[use.line]="  "+use.result+" = select i1 true, "+type+" "+result+", "+type+" "+result;
@@ -11668,7 +11678,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             finalBlocks[block]=viewJoin;
         }
-        if(!wrappedPointSample(merged))return false;
+        if(!pointSample(merged))return false;
         if(!merged.empty())for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
             const auto &value=merged.at(use.lane);
             if(use.lane==4)rewriteStatus(use,value);
