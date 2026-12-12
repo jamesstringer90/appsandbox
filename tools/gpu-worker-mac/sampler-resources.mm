@@ -236,7 +236,14 @@ bool customBorderCompanion(const D3D12_SAMPLER_DESC &description,std::uint32_t f
     const auto mode=filter&0x7fu;
     if(!comparison&&(mode&~0x15u)&&mode!=0x54&&mode!=0x55)return false;
     const auto &color=description.BorderColor;
-    if(reduction&&mode&&!std::all_of(color,color+4,[](float value){return value>=0.0f&&value<=1.0f;}))return false;
+    if(reduction&&mode&&!std::all_of(color,color+4,[](float value){return value>=0.0f&&value<=1.0f;})){
+        if(mode&0x41u)return false;
+        companion=description;
+        for(auto *address:{&companion.AddressU,&companion.AddressV,&companion.AddressW})
+            if(*address==D3D12_TEXTURE_ADDRESS_MODE_BORDER)*address=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        metadata=SamplerMetadataCustomBorder|SamplerMetadataEdgeReduction;
+        return true;
+    }
     const bool black=color[0]==0&&color[1]==0&&color[2]==0;
     const bool white=color[0]==1&&color[1]==1&&color[2]==1&&color[3]==1;
     if(white||(black&&(color[3]==0||color[3]==1)))return false;

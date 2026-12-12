@@ -298,6 +298,7 @@ inline std::uint32_t samplerFeedbackFilterAddress(std::uint32_t filter,std::uint
 }
 constexpr std::uint32_t DescriptorMetadataViews=1u,DescriptorMetadataSamplers=2u,DescriptorMetadataBorder=4u,DescriptorMetadataFeedback=8u,DescriptorMetadataViewRouting=32u,DescriptorMetadataAtomic64=64u,DescriptorMetadataStreamOutputInstances=128u,DescriptorMetadataWritableMultisample=256u,DescriptorMetadataPackedBorder=512u,DescriptorMetadataPackedStaticBorder=1024u,DescriptorMetadataPointMipReduction=2048u,DescriptorMetadataUnclampedViews=4096u;
 constexpr std::uint32_t SamplerMetadataPointMip=1u,SamplerMetadataCustomBorder=2u,SamplerMetadataWhiteBorder=4u,SamplerMetadataUintBorder=8u,SamplerMetadataPackedOpaqueBlack=16u,SamplerMetadataPointMipReduction=32u,SamplerMetadataComparisonBorder=64u,SamplerMetadataReductionBorder=128u;
+constexpr std::uint32_t SamplerMetadataEdgeReduction=1u<<12;
 constexpr std::uint32_t SamplerMetadataComparisonShift=8u;
 constexpr std::uint32_t DescriptorMetadataSparse=16u;
 constexpr std::uint32_t DescriptorMetadataStructuredTriple=8192u,DescriptorMetadataRayLocal=16384u;
