@@ -305,14 +305,16 @@ try {
                 upload->gpuAddress = upload->mapped.gpuAddress;
             }
         } else {
-            if (linearDepthFormat(description.format)) {
+            const bool depth = (description.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+                linearDepthFormat(description.format);
+            if (depth) {
                 upload->description.flags = 0;
                 upload->usage = D3D10_DDI_USAGE_STAGING;
             }
             status = device.transport.queryLinearTextureLayout(upload->description, upload->linear);
             if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(upload->linear.bytes, upload->mapped);
             if (SUCCEEDED(status)) {
-                if (linearDepthFormat(description.format)) upload->identity = upload->mapped.object;
+                if (depth) upload->identity = upload->mapped.object;
                 else status = device.transport.createLinearTexture(upload->mapped.object, 0,
                     description, upload->identity, upload->linear);
             }
