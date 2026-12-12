@@ -296,11 +296,17 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     const auto pipelineLevel=[&]{
         std::lock_guard<std::mutex> guard(adapter->queryMutex);
         auto &transport=adapter->queryTransport;
-        if(FAILED(transport.open())||!projectionAvailable())return D3D12DDI_3DPIPELINELEVEL_11_0;
-        if(!transport.sparseResidencySupported()||!transport.pointMipReductionSupported())return D3D12DDI_3DPIPELINELEVEL_11_1;
+        if(FAILED(transport.open()))return D3D12DDI_3DPIPELINELEVEL_11_0;
         bool unified=false,tiled=false;std::uint64_t maximum=0,features=0;
-        constexpr auto required=NativeFeatureDxilShaders|NativeFeatureSparseResources|NativeFeatureSamplerReduction;
-        if(FAILED(transport.queryDeviceInfo(unified,maximum,tiled,&features))||(features&required)!=required||
+        const bool projected=projectionAvailable();
+        if(FAILED(transport.queryDeviceInfo(unified,maximum,tiled,&features)))
+            return projected?D3D12DDI_3DPIPELINELEVEL_11_1:D3D12DDI_3DPIPELINELEVEL_11_0;
+        constexpr auto native=NativeFeatureTargetIndependentRasterization|NativeFeatureLogicOperation;
+        if(!projected&&(!transport.sampleBroadcastSupported()||(features&native)!=native))
+            return D3D12DDI_3DPIPELINELEVEL_11_0;
+        if(!transport.tiledResourcesTier2(features)||!(features&NativeFeatureSamplerReduction)||
+            !(features&(NativeFeatureDxilShaders|NativeFeatureShaderModel60))||
+            (!(features&NativeFeaturePointMipReduction)&&!transport.pointMipReductionSupported())||
             !typedUavFormatsAvailable())return D3D12DDI_3DPIPELINELEVEL_11_1;
         return D3D12DDI_3DPIPELINELEVEL_12_0;
     };
@@ -410,7 +416,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         traceDdi("NativeRenderPassTier",UINT(value.RenderPassTier),caps->DataSize);
         if(features&NativeFeatureSparseResources){
             std::lock_guard<std::mutex> guard(adapter->queryMutex);
-            value.TiledResourcesTier=adapter->queryTransport.sparseResidencySupported()?
+            value.TiledResourcesTier=adapter->queryTransport.tiledResourcesTier2(features)?
                 D3D12DDI_TILED_RESOURCES_TIER_2:D3D12DDI_TILED_RESOURCES_TIER_1;
         }
         value.OutputMergerLogicOp=(features&NativeFeatureLogicOperation)!=0;
@@ -539,21 +545,21 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         return storeCaps(*caps,D3D12DDI_OPTIONS_DATA_0118{FALSE});
 #endif
     case D3D12DDICAPS_TYPE_SHADER_MODEL_6_8_OPTIONS_0110: {
-        std::lock_guard<std::mutex> guard(adapter->queryMutex);
-        const auto status=adapter->queryTransport.open();
+        std::uint64_t features=0;const auto status=nativeFeatures(features);
         if(FAILED(status))return status;
-        const BOOL supported=adapter->queryTransport.interface110Supported();
-        const BOOL comparison=supported&&adapter->queryTransport.sparseResidencySupported()&&
-            adapter->queryTransport.samplerFeedbackSupported()&&adapter->queryTransport.samplerMetadataSupported();
+        std::lock_guard<std::mutex> guard(adapter->queryMutex);
+        const BOOL supported=adapter->queryTransport.interface110Supported()&&
+            (features&(NativeFeatureDxilShaders|NativeFeatureShaderModel67));
+        const BOOL comparison=supported&&adapter->queryTransport.samplerFeedbackSupported()&&
+            ((features&NativeFeatureSparseResidency)||
+             (adapter->queryTransport.sparseResidencySupported()&&adapter->queryTransport.samplerMetadataSupported()));
         return storeCaps(*caps,D3D12DDI_SHADER_MODEL_6_8_OPTIONS_0110{comparison,supported});
     }
     case D3D12DDICAPS_TYPE_SHADER: {
         std::uint64_t features=0;const auto status=nativeFeatures(features);
         if(FAILED(status))return status;
         D3D12DDI_SHADER_CAPS_0084 value{};
-        if(features&NativeFeatureDxilShaders){
-            value.MinPrecision=D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
-            value.ShaderSpecifiedStencilRef=TRUE;
+        if(features&(NativeFeatureDxilShaders|NativeFeatureShaderModel60)){
             {
                 std::lock_guard<std::mutex> guard(adapter->queryMutex);
                 value.TypedUAVLoadAdditionalFormats=typedUavFormatsAvailable();
@@ -561,14 +567,23 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
             value.WaveOps=TRUE;
             value.WaveLaneCountMin=value.WaveLaneCountMax=32;
             value.TotalLaneCount=1024;
-            value.Int64Ops=TRUE;
-            value.DoubleOps=(features&NativeFeatureDoubleArithmetic)!=0;
-            value.Native16BitOps=TRUE;
+        }
+        if(features&NativeFeatureDxilShaders)value.MinPrecision=D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
+        if(features&NativeFeatureMeshShaders)
             value.DerivativesInMeshAndAmplificationShaders=(features&NativeFeatureMeshDerivatives)!=0;
+        if(features&(NativeFeatureDxilShaders|NativeFeatureShaderModel66)){
             value.AtomicInt64OnTypedResource=(features&NativeFeatureAtomic64Typed)!=0;
             value.AtomicInt64OnGroupShared=(features&NativeFeatureAtomic64Group)!=0;
             value.AtomicInt64OnDescriptorHeapResource=(features&NativeFeatureAtomic64Heap)!=0;
         }
+        if (adapter->queryTransport.waveWidth()) {
+            value.WaveLaneCountMin = value.WaveLaneCountMax = adapter->queryTransport.waveWidth();
+            value.TotalLaneCount = adapter->queryTransport.totalLanes();
+        }
+        value.Native16BitOps=(features&(NativeFeatureDxilShaders|NativeFeatureArithmetic16))!=0;
+        value.Int64Ops=(features&(NativeFeatureDxilShaders|NativeFeatureInt64Arithmetic))!=0;
+        value.DoubleOps=(features&NativeFeatureDoubleArithmetic)!=0;
+        value.ShaderSpecifiedStencilRef=(features&(NativeFeatureDxilShaders|NativeFeatureStencilExport))!=0;
         value.ROVs=(features&NativeFeatureRasterOrderGroups)!=0;
         traceDdi("NativeShaderCaps",features,(std::uint64_t(value.WaveLaneCountMin)<<32)|value.WaveLaneCountMax);
         return storeCaps(*caps,value);
@@ -582,8 +597,11 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         std::uint64_t features=0;const auto status=nativeFeatures(features);
         if(FAILED(status))return status;
         std::lock_guard<std::mutex> guard(adapter->queryMutex);
-        const UINT count=(features&NativeFeatureDxilShaders)?
-            static_cast<UINT>(std::size(shaderModels)-(adapter->queryTransport.interface110Supported()?0:1)):1;
+        const UINT count=(features&(NativeFeatureDxilShaders|NativeFeatureShaderModel67))?
+            static_cast<UINT>(std::size(shaderModels)-(adapter->queryTransport.interface110Supported()?0:1)):
+            (features&NativeFeatureShaderModel66)?8:
+            (features&NativeFeatureShaderModel65)?7:(features&NativeFeatureShaderModel64)?6:
+            (features&NativeFeatureArithmetic16)?4:(features&NativeFeatureShaderModel61)?3:(features&NativeFeatureShaderModel60)?2:1;
         if (!value.pShaderModelsSupported) {
             *value.pNumShaderModelsSupported = count;
             return S_OK;

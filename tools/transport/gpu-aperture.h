@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "backend-wire.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -58,4 +59,22 @@ static inline void asb_gpu_write(volatile void *dst, const void *src, size_t n)
 #endif
     for (size_t i = 0; i < n; ++i)
         d[i] = s[i];
+}
+
+static inline int asb_gpu_read_surface_pool(const void *pool, size_t mapped_bytes,
+                                           AsbSurfacePoolHeader *header, uint32_t *data_offset)
+{
+    if (!pool || mapped_bytes < sizeof(*header))
+        return 0;
+    asb_gpu_read(header, pool, sizeof(*header));
+    asb_gpu_barrier();
+    return asb_surface_pool_valid(header, mapped_bytes, data_offset);
+}
+
+static inline void asb_gpu_rpc_publish_reply(void *address, uint64_t sequence, const AsbD3DReply *reply)
+{
+    memcpy((uint8_t *)address + offsetof(AsbGpuRpcFrame, reply), reply, sizeof(*reply));
+    asb_gpu_barrier();
+    ((volatile AsbGpuRpcFrame *)address)->completed = sequence;
+    asb_gpu_barrier();
 }

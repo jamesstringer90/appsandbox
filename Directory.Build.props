@@ -49,11 +49,14 @@
     <ApiValidator_Enable>false</ApiValidator_Enable>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft' Or ('$(MSBuildProjectName)' == 'AppSandboxCore' And '$(Platform)' == 'x64')">
     <AsbGpuInputsRoot>$(MSBuildThisFileDirectory).build\gpu-build-inputs</AsbGpuInputsRoot>
-    <AsbRestoreGpuHeaders Condition="'$(AsbWdkIncludeRoot)' == ''">-Headers</AsbRestoreGpuHeaders>
     <AsbRestoreGpuDxc Condition="'$(AsbDxcBinRoot)' == ''">-Dxc</AsbRestoreGpuDxc>
-    <AsbWdkIncludeRoot Condition="'$(AsbWdkIncludeRoot)' == ''">$(AsbGpuInputsRoot)\headers</AsbWdkIncludeRoot>
     <AsbDxcBinRoot Condition="'$(AsbDxcBinRoot)' == ''">$(AsbGpuInputsRoot)\compiler</AsbDxcBinRoot>
+    <AsbRestoreGpuVulkan Condition="'$(MSBuildProjectName)' == 'AppSandboxCore'">-Vulkan</AsbRestoreGpuVulkan>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+    <AsbRestoreGpuHeaders Condition="'$(AsbWdkIncludeRoot)' == ''">-Headers</AsbRestoreGpuHeaders>
+    <AsbWdkIncludeRoot Condition="'$(AsbWdkIncludeRoot)' == ''">$(AsbGpuInputsRoot)\headers</AsbWdkIncludeRoot>
   </PropertyGroup>
 </Project>

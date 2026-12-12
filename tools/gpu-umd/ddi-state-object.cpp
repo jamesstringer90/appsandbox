@@ -658,7 +658,7 @@ HRESULT projectStateObject(Device &device,const D3D12DDIARG_CREATE_STATE_OBJECT_
         std::vector<std::uint8_t> variant;
         const auto projected=shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),ShaderStage::Compute,
             root->wire,root->descriptorMetadata&metadataKinds,device.transport.customBorderSupported(),
-            device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),variant,
+            device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),device.transport.computeLodSupported(),variant,
             partner?&partner->wire:nullptr,partner?partner->descriptorMetadata&metadataKinds:0u);
         traceDdi("ShaderRayMetadataVariant",code.size(),variant.size(),projected?S_OK:S_FALSE);
         if(projected)code=std::move(variant);

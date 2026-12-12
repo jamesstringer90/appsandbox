@@ -47,6 +47,9 @@
 #include "ui.h"
 #include "resource.h"
 #include "gpu_broker.h"
+#ifdef ASB_VULKAN_WORKER
+#include "gpu_hdv.h"
+#endif
 #include "agent_overlay.h"
 #include "asb_events.h"
 #include "headless_vm.h"
@@ -260,6 +263,12 @@ struct VmDisplayIdd {
     BOOL                    shared_offered;
     BOOL                    shared_rejected;
     BOOL                    shared_ready;
+#ifdef ASB_VULKAN_WORKER
+    AsbGpuBroker           *hdv_worker;
+    LUID                    hdv_adapter;
+    DisplayGpuPacket        hdv_caps;
+    UINT64                  hdv_offers[DISPLAY_GPU_SLOTS];
+#endif
     BOOL                    shared_disabled;
     BOOL                    shared_resize;
     BOOL                    shared_refresh;
@@ -1503,17 +1512,22 @@ static HRESULT idd_shared_unlock(VmDisplayIdd *d, IddSharedSlot *slot)
     return hr;
 }
 
+static void idd_shared_slot_release(IddSharedSlot *slot)
+{
+    if (slot->srv) ID3D11ShaderResourceView_Release(slot->srv);
+    if (slot->mutex) IDXGIKeyedMutex_Release(slot->mutex);
+    if (slot->fence) ID3D11Fence_Release(slot->fence);
+    if (slot->texture) ID3D11Texture2D_Release(slot->texture);
+    ZeroMemory(slot, sizeof(*slot));
+}
+
 static void idd_shared_release(VmDisplayIdd *d)
 {
     UINT i;
     for (i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
         IddSharedSlot *slot = &d->shared_slots[i];
         idd_shared_unlock(d, slot);
-        if (slot->srv) slot->srv->lpVtbl->Release(slot->srv);
-        if (slot->mutex) slot->mutex->lpVtbl->Release(slot->mutex);
-        if (slot->fence) ID3D11Fence_Release(slot->fence);
-        if (slot->texture) slot->texture->lpVtbl->Release(slot->texture);
-        ZeroMemory(slot, sizeof(*slot));
+        idd_shared_slot_release(slot);
     }
     d->shared_front = -1;
     d->shared_pending = -1;
@@ -1531,11 +1545,20 @@ static void idd_shared_release(VmDisplayIdd *d)
     if (d->shared_wake) SetEvent(d->shared_wake);
 }
 
+static void idd_shutdown_frame(VmDisplayIdd *d)
+{
+    if (d->frame_socket == INVALID_SOCKET) return;
+    shutdown(d->frame_socket, SD_BOTH);
+#ifdef ASB_VULKAN_WORKER
+    if (d->hdv_worker) SetEvent(asb_gpu_broker_display_event(d->hdv_worker));
+#endif
+}
+
 static void idd_shared_fail(VmDisplayIdd *d)
 {
     d->shared_disabled = TRUE;
     idd_shared_release(d);
-    if (d->frame_socket != INVALID_SOCKET) shutdown(d->frame_socket, SD_BOTH);
+    idd_shutdown_frame(d);
 }
 
 static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
@@ -1722,6 +1745,206 @@ static BOOL idd_send_gpu(SOCKET s, const DisplayGpuPacket *packet)
     return TRUE;
 }
 
+#ifdef ASB_VULKAN_WORKER
+static HRESULT idd_shared_direct(VmDisplayIdd *d, SOCKET socket, const DisplayGpuPacket *caps)
+{
+    ID3D11Device5 *device = NULL;
+    ID3D11DeviceContext4 *context = NULL;
+    IddSharedSlot slots[DISPLAY_GPU_SLOTS] = {0};
+    HANDLE handles[DISPLAY_GPU_FENCE_SLOTS] = {0};
+    D3D11_TEXTURE2D_DESC desc = {0};
+    HRESULT hr = E_ABORT;
+    if (caps->status) return (HRESULT)caps->status;
+    if (!caps->process_id || !caps->width || caps->width > DISPLAY_MAX_WIDTH ||
+        !caps->height || caps->height > DISPLAY_MAX_HEIGHT ||
+        (caps->format != DXGI_FORMAT_B8G8R8A8_UNORM && caps->format != DXGI_FORMAT_R16G16B16A16_FLOAT))
+        return E_INVALIDARG;
+    EnterCriticalSection(&d->frame_cs);
+    if (!d->stop && !d->shared_disabled && !d->shared_ready && d->device && d->ctx &&
+        d->shared_thread && d->shared_fence_event && d->frame_socket == socket) {
+        hr = ID3D11Device_QueryInterface(d->device, &IID_ID3D11Device5, (void **)&device);
+        if (SUCCEEDED(hr))
+            hr = ID3D11DeviceContext_QueryInterface(d->ctx, &IID_ID3D11DeviceContext4, (void **)&context);
+    }
+    LeaveCriticalSection(&d->frame_cs);
+    desc.Width = caps->width;
+    desc.Height = caps->height;
+    desc.Format = (DXGI_FORMAT)caps->format;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    for (UINT i = 0; hr == S_OK && i < DISPLAY_GPU_SLOTS; ++i) {
+        IddSharedSlot *slot = &slots[i];
+        IDXGIResource1 *resource = NULL;
+        hr = ID3D11Device5_CreateTexture2D(device, &desc, NULL, &slot->texture);
+        if (SUCCEEDED(hr))
+            hr = ID3D11Device5_CreateShaderResourceView(device, (ID3D11Resource *)slot->texture, NULL, &slot->srv);
+        if (SUCCEEDED(hr))
+            hr = ID3D11Texture2D_QueryInterface(slot->texture, &IID_IDXGIResource1, (void **)&resource);
+        if (SUCCEEDED(hr))
+            hr = IDXGIResource1_CreateSharedHandle(resource, NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                  NULL, &handles[i]);
+        if (resource) IDXGIResource1_Release(resource);
+        if (SUCCEEDED(hr))
+            hr = ID3D11Device5_CreateFence(device, 0, D3D11_FENCE_FLAG_SHARED, &IID_ID3D11Fence, (void **)&slot->fence);
+        if (SUCCEEDED(hr))
+            hr = ID3D11Fence_CreateSharedHandle(slot->fence, NULL, GENERIC_ALL, NULL, &handles[i + DISPLAY_GPU_SLOTS]);
+        slot->fence_value = 1;
+    }
+    if (device) ID3D11Device5_Release(device);
+    if (hr == S_OK) {
+        AsbGpuDisplayReply reply = {0};
+        CopyMemory(reply.handles, handles, sizeof(handles));
+        hr = asb_gpu_broker_display(d->hdv_worker, caps, &reply);
+    }
+    for (UINT i = 0; i < DISPLAY_GPU_FENCE_SLOTS; ++i)
+        if (handles[i]) CloseHandle(handles[i]);
+    if (hr == S_OK) {
+        EnterCriticalSection(&d->frame_cs);
+        if (d->stop || d->frame_socket != socket || d->shared_disabled || d->shared_ready ||
+            d->shared_session != caps->session) hr = E_ABORT;
+        else {
+            CopyMemory(d->shared_slots, slots, sizeof(slots));
+            ZeroMemory(slots, sizeof(slots));
+            d->shared_context = context;
+            context = NULL;
+            d->shared_width = caps->width;
+            d->shared_height = caps->height;
+            d->shared_format = desc.Format;
+            d->shared_ready = TRUE;
+            SetEvent(d->shared_wake);
+        }
+        LeaveCriticalSection(&d->frame_cs);
+    }
+    if (context) ID3D11DeviceContext4_Release(context);
+    for (UINT i = 0; i < DISPLAY_GPU_SLOTS; ++i) idd_shared_slot_release(&slots[i]);
+    if (hr != S_OK)
+        ui_log(L"[%s] Vulkan direct display unavailable (0x%08X).", d->vm_name, hr);
+    else
+        ui_log(L"[%s] Shared DXGI textures and fences with Vulkan worker (%ux%u, format=%u).",
+               d->vm_name, caps->width, caps->height, caps->format);
+    return hr;
+}
+
+static void idd_hdv_cancel_offers(VmDisplayIdd *d, UINT64 unsent)
+{
+    DisplayGpuPacket packet = d->hdv_caps;
+    AsbGpuDisplayReply reply = {0};
+    packet.type = DISPLAY_GPU_QUERY;
+    packet.slot = DISPLAY_GPU_SLOTS;
+    packet.handle = unsent;
+    packet.reserved = packet.status = 0;
+    asb_gpu_broker_display(d->hdv_worker, &packet, &reply);
+}
+
+static BOOL idd_hdv_reject_offers(VmDisplayIdd *d, HRESULT hr)
+{
+    const BOOL scRGB = d->hdv_caps.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!scRGB) idd_hdv_cancel_offers(d, 0);
+    ZeroMemory(d->hdv_offers, sizeof(d->hdv_offers));
+    ZeroMemory(&d->hdv_caps, sizeof(d->hdv_caps));
+    EnterCriticalSection(&d->frame_cs);
+    d->shared_rejected = TRUE;
+    if (scRGB) idd_shared_release(d);
+    d->shared_resize = FALSE;
+    d->shared_refresh = FALSE;
+    d->shared_refresh_rate = 0;
+    ZeroMemory(&d->size_request, sizeof(d->size_request));
+    LeaveCriticalSection(&d->frame_cs);
+    ui_log(L"[%s] Vulkan keyed texture handoff unavailable (0x%08X).", d->vm_name, hr);
+    return !scRGB;
+}
+
+static BOOL idd_hdv_send_offers(VmDisplayIdd *d, SOCKET s)
+{
+    DisplayGpuPacket packet = d->hdv_caps;
+    packet.reserved = packet.status = 0;
+    for (UINT i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
+        if (d->hdv_offers[i]) continue;
+        AsbGpuDisplayReply reply = {0};
+        packet.type = DISPLAY_GPU_QUERY;
+        packet.slot = i;
+        packet.handle = 0;
+        HRESULT hr = asb_gpu_broker_display(d->hdv_worker, &packet, &reply);
+        if (hr == S_FALSE) return TRUE;
+        packet.handle = reply.guest_handles[i];
+        if (hr == S_OK && (!packet.handle || packet.handle == UINT64_MAX)) hr = E_HANDLE;
+        for (UINT j = 0; hr == S_OK && j < i; ++j)
+            if (packet.handle == d->hdv_offers[j]) hr = E_HANDLE;
+        if (hr != S_OK) return idd_hdv_reject_offers(d, hr);
+        packet.type = DISPLAY_GPU_OFFER;
+        if (!idd_send_gpu(s, &packet)) {
+            idd_hdv_cancel_offers(d, packet.handle);
+            return FALSE;
+        }
+        d->hdv_offers[i] = packet.handle;
+    }
+    ui_log(L"[%s] Offered Vulkan keyed textures to PID %u (%ux%u).",
+           d->vm_name, packet.process_id, packet.width, packet.height);
+    return TRUE;
+}
+
+static BOOL idd_hdv_wait_offers(VmDisplayIdd *d, SOCKET s)
+{
+    HANDLE events[] = { asb_gpu_broker_display_event(d->hdv_worker), WSACreateEvent() };
+    if (events[1] == WSA_INVALID_EVENT) return FALSE;
+    BOOL ok = TRUE;
+    while (d->hdv_caps.session && !d->hdv_offers[DISPLAY_GPU_SLOTS - 1]) {
+        if (WSAEventSelect(s, events[1], FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+            ok = FALSE;
+            break;
+        }
+        DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE);
+        u_long nonblocking = 0;
+        if (WSAEventSelect(s, NULL, 0) == SOCKET_ERROR ||
+            ioctlsocket(s, FIONBIO, &nonblocking) == SOCKET_ERROR ||
+            d->stop || d->shared_disabled || wait == WAIT_FAILED) {
+            ok = FALSE;
+            break;
+        }
+        if (wait == WAIT_OBJECT_0 + 1) break;
+        if (!idd_hdv_send_offers(d, s)) {
+            ok = FALSE;
+            break;
+        }
+    }
+    WSACloseEvent(events[1]);
+    return ok;
+}
+
+static BOOL idd_hdv_ready(VmDisplayIdd *d, const DisplayGpuPacket *packet)
+{
+    const DisplayGpuPacket *caps = &d->hdv_caps;
+    if (!caps->session || packet->process_id != caps->process_id ||
+        packet->width != caps->width || packet->height != caps->height || packet->format != caps->format ||
+        packet->slot >= DISPLAY_GPU_SLOTS || !d->hdv_offers[packet->slot]) return TRUE;
+    if (packet->status != S_OK) return idd_hdv_reject_offers(d, (HRESULT)packet->status);
+    BOOL ready = FALSE;
+    EnterCriticalSection(&d->frame_cs);
+    if (!d->stop && d->shared_ready && !d->shared_disabled && !d->shared_slots[packet->slot].ready) {
+        d->shared_slots[packet->slot].ready = TRUE;
+        ready = TRUE;
+        for (UINT i = 0; i < DISPLAY_GPU_SLOTS; ++i)
+            ready = ready && d->shared_slots[i].ready;
+        if (ready) {
+            d->shared_resize = (caps->reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
+            d->shared_refresh = (caps->reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
+            d->shared_refresh_rate = d->shared_refresh ? (UINT)caps->handle : 60;
+            d->guest_size_mode = caps->slot == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
+        }
+    }
+    LeaveCriticalSection(&d->frame_cs);
+    if (ready) {
+        ui_log(L"[%s] Vulkan keyed textures ready for PID %u (%ux%u, format=%u, resize=%u, refresh=%u).",
+               d->vm_name, caps->process_id, caps->width, caps->height, caps->format,
+               !!(caps->reserved & DISPLAY_GPU_CAP_RESIZE), !!(caps->reserved & DISPLAY_GPU_CAP_REFRESH));
+        PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, FALSE, 0);
+    }
+    return TRUE;
+}
+#endif
+
 static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
                                     const DisplayGpuPacket *caps, AsbGpuBroker **broker)
 {
@@ -1840,13 +2063,18 @@ static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
     return sent && SUCCEEDED(hr);
 }
 
+static BOOL idd_has_shared_frame(VmDisplayIdd *d)
+{
+    return d->shared_front >= 0 || d->shared_pending >= 0;
+}
+
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
 {
     DisplayGpuPacket packet = {0};
     EnterCriticalSection(&d->frame_cs);
     if (!d->input_sizing && d->shared_ready && d->shared_resize && !d->shared_disabled &&
         d->frame_socket == s && d->size_request.type &&
-        (d->shared_front >= 0 || d->shared_pending >= 0)) {
+        idd_has_shared_frame(d)) {
         packet = d->size_request;
         packet.session = d->shared_session;
         ZeroMemory(&d->size_request, sizeof(d->size_request));
@@ -1880,7 +2108,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     if (follow) d->size_follow_pending = TRUE;
     if (!TryEnterCriticalSection(&d->frame_cs)) return;
     active = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front >= 0 || d->shared_pending >= 0);
+        idd_has_shared_frame(d);
     mode = d->size_mode;
     if ((mode == DISPLAY_SIZE_WINDOW && !active) ||
         d->input_sizing || IsIconic(d->hwnd)) {
@@ -2029,6 +2257,17 @@ done:
     return idd_send_gpu(s, &offer);
 }
 
+static IDXGIAdapter *idd_adapter_by_luid(LUID luid)
+{
+    IDXGIFactory4 *factory = NULL;
+    IDXGIAdapter *selected = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory)))
+        return NULL;
+    factory->lpVtbl->EnumAdapterByLuid(factory, luid, &IID_IDXGIAdapter, (void **)&selected);
+    factory->lpVtbl->Release(factory);
+    return selected;
+}
+
 static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
 {
     HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
@@ -2038,8 +2277,6 @@ static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
         ? (PFND3DKMT_CLOSEADAPTER)GetProcAddress(gdi, "D3DKMTCloseAdapter") : NULL;
     D3DKMT_OPENADAPTERFROMDEVICENAME opened = {0};
     D3DKMT_CLOSEADAPTER closed = {0};
-    IDXGIFactory4 *factory = NULL;
-    IDXGIAdapter *selected = NULL;
     NTSTATUS status;
 
     if (!device_path || !device_path[0] || !open_adapter || !close_adapter)
@@ -2052,13 +2289,7 @@ static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
     }
     closed.hAdapter = opened.hAdapter;
     close_adapter(&closed);
-
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory)))
-        return NULL;
-    factory->lpVtbl->EnumAdapterByLuid(factory, opened.AdapterLuid,
-        &IID_IDXGIAdapter, (void **)&selected);
-    factory->lpVtbl->Release(factory);
-    return selected;
+    return idd_adapter_by_luid(opened.AdapterLuid);
 }
 
 static HRESULT d3d_frame_texture(VmDisplayIdd *d)
@@ -2130,7 +2361,16 @@ static BOOL d3d_init(VmDisplayIdd *d)
     }
 
     {
-        IDXGIAdapter *adapter = d->software_renderer ? NULL : idd_gpu_adapter(d->gpu_id);
+        IDXGIAdapter *adapter = NULL;
+        if (!d->software_renderer) {
+#ifdef ASB_VULKAN_WORKER
+            if (d->hdv_worker) {
+                adapter = idd_adapter_by_luid(d->hdv_adapter);
+                if (!adapter) ui_log(L"[%s] Vulkan adapter unavailable for DXGI presentation.", d->vm_name);
+            } else
+#endif
+            if (_wcsicmp(d->gpu_id, ASB_VULKAN_GPU_ID)) adapter = idd_gpu_adapter(d->gpu_id);
+        }
         hr = E_FAIL;
         if (adapter) {
             hr = D3D11CreateDeviceAndSwapChain(
@@ -2312,6 +2552,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     float clear_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     BOOL frame_uploaded = FALSE;
     BOOL shared = FALSE;
+    BOOL configure_color = FALSE;
     ID3D11ShaderResourceView *frame_srv;
     ID3D11ShaderResourceView *null_srv = NULL;
 
@@ -2346,6 +2587,17 @@ static void d3d_render_frame(VmDisplayIdd *d)
 
     EnterCriticalSection(&d->frame_cs);
     shared = d->shared_ready;
+#ifdef ASB_VULKAN_WORKER
+    if (d->hdv_worker) {
+        shared = shared && idd_has_shared_frame(d);
+        if (!shared && !d->frame_srv && !(d->frame_dirty && d->frame_buf)) {
+            d->present_ready = d->present_event != NULL;
+            LeaveCriticalSection(&d->frame_cs);
+            return;
+        }
+        configure_color = shared && d->shared_front < 0;
+    }
+#endif
     if (shared) {
         d->frame_dirty = FALSE;
         if (d->shared_pending >= 0 && !d->shared_slots[d->shared_pending].screenshot_yielded) {
@@ -2405,7 +2657,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
         LeaveCriticalSection(&d->frame_cs);
         return;
     }
-    if (format != d->swap_format || pq != d->swap_pq) {
+    if (configure_color || format != d->swap_format || pq != d->swap_pq) {
         IDXGISwapChain3 *swap = NULL;
         DXGI_COLOR_SPACE_TYPE color_space = pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 :
             format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 :
@@ -2423,6 +2675,14 @@ static void d3d_render_frame(VmDisplayIdd *d)
         }
         d->swap_format = format;
         d->swap_pq = pq;
+#ifdef ASB_VULKAN_WORKER
+        if (d->hdv_worker && shared) {
+            DXGI_SWAP_CHAIN_DESC desc;
+            if (SUCCEEDED(IDXGISwapChain_GetDesc(d->swap_chain, &desc)))
+                ui_log(L"[%s] DXGI viewer swap chain %ux%u, format=%u, colorSpace=%u.",
+                       d->vm_name, desc.BufferDesc.Width, desc.BufferDesc.Height, desc.BufferDesc.Format, color_space);
+        }
+#endif
     }
 
     /* Compute letterboxed viewport within client area */
@@ -2843,7 +3103,10 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 ? DISPLAY_GPU_CAP_RESIZE : DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_RESIZE;
             if (query.reserved & DISPLAY_GPU_CAP_FENCE) query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
             query.reserved |= DISPLAY_GPU_CAP_REFRESH;
-            query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+#ifdef ASB_VULKAN_WORKER
+            if (!d->hdv_worker)
+#endif
+                query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
             d->shared_session = query.session;
@@ -2864,6 +3127,11 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             UINT32 magic;
             BOOL resolution_changed = FALSE;
 
+#ifdef ASB_VULKAN_WORKER
+            if (d->hdv_caps.session && !d->hdv_offers[DISPLAY_GPU_SLOTS - 1] &&
+                !idd_hdv_wait_offers(d, s)) break;
+#endif
+
             /* Peek at magic to determine message type */
             if (!recv_exact(d, s, &magic, sizeof(magic), d->shared_ready))
                 break;
@@ -2882,6 +3150,16 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     UINT slot;
                     if (d->shared_offered) break;
                     d->shared_offered = TRUE;
+#ifdef ASB_VULKAN_WORKER
+                    if (d->hdv_worker) {
+                        const HRESULT hr = idd_shared_direct(d, s, &packet);
+                        d->hdv_caps = packet;
+                        if (hr == S_OK) {
+                            if (!idd_hdv_send_offers(d, s)) break;
+                        } else if (!idd_hdv_reject_offers(d, hr)) break;
+                        continue;
+                    }
+#endif
                     if (_wcsicmp(d->os_type, L"windows") != 0 &&
                         (packet.reserved & DISPLAY_GPU_CAP_FENCE)) {
                         if (!idd_shared_start_linux(d, s, &packet, &broker)) break;
@@ -2901,6 +3179,10 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                         if (!idd_shared_offer(d, s, &packet, slot)) break;
                     }
                     if (slot != DISPLAY_GPU_SLOTS) break;
+#ifdef ASB_VULKAN_WORKER
+                } else if (packet.type == DISPLAY_GPU_READY && d->hdv_worker) {
+                    if (!idd_hdv_ready(d, &packet)) break;
+#endif
                 } else if (packet.type == DISPLAY_GPU_OFFER && broker) {
                     if (!idd_shared_import_linux(d, s, &packet, broker)) break;
                 } else if (packet.type == DISPLAY_GPU_READY && !broker) {
@@ -3063,6 +3345,15 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             /* Update CPU-side frame buffer */
             EnterCriticalSection(&d->frame_cs);
 
+#ifdef ASB_VULKAN_WORKER
+            if (d->hdv_worker && d->shared_ready && idd_has_shared_frame(d)) {
+                BOOL changed = hdr.width != d->shared_width || hdr.height != d->shared_height;
+                LeaveCriticalSection(&d->frame_cs);
+                if (changed) break;
+                continue;
+            }
+#endif
+
             /* Reallocate frame_buf if resolution changed */
             if (!d->frame_buf || hdr.width != d->frame_width || hdr.height != d->frame_height) {
                 UINT new_stride = hdr.width * 4;
@@ -3167,6 +3458,15 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         d->frame_socket = INVALID_SOCKET;
         idd_shared_release(d);
         LeaveCriticalSection(&d->frame_cs);
+#ifdef ASB_VULKAN_WORKER
+        ZeroMemory(d->hdv_offers, sizeof(d->hdv_offers));
+        ZeroMemory(&d->hdv_caps, sizeof(d->hdv_caps));
+        if (d->hdv_worker && d->shared_session && d->shared_offered) {
+            DisplayGpuPacket detach = {0};
+            detach.session = d->shared_session;
+            asb_gpu_broker_display(d->hdv_worker, &detach, NULL);
+        }
+#endif
         asb_gpu_broker_close(broker);
         broker = NULL;
         d->frame_connected = FALSE;
@@ -3319,7 +3619,6 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         idd_log(d, L"IDD display started.");
     }
 
-    /* Initialize D3D11 */
     if (!d3d_init(d)) {
         ui_log(L"IDD: D3D11 initialization failed.");
         d3d_cleanup(d);
@@ -3436,7 +3735,7 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
     if (asb_vm_sas_supported((AsbVm)asb_find_vm_by_id(d->vm_id))) *enabled|=1;
     if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
+        idd_has_shared_frame(d)) *enabled|=2;
     if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
     if (d->share_clipboard) *checked|=4;
     if (d->transmit_hotkeys) *checked|=8;
@@ -3545,7 +3844,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && (wp & 0xFFF0) == IDM_MATCH_WINDOW) {
             BOOL enabled;
             enabled = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-                (d->shared_front >= 0 || d->shared_pending >= 0);
+                idd_has_shared_frame(d);
             if (enabled) {
                 d->size_mode = d->size_mode == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_GUEST : DISPLAY_SIZE_WINDOW;
             }
@@ -3626,8 +3925,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             EnterCriticalSection(&d->frame_cs);
-            if (d->frame_socket != INVALID_SOCKET)
-                shutdown(d->frame_socket, SD_BOTH);
+            idd_shutdown_frame(d);
             if (d->audio_socket != INVALID_SOCKET)
                 shutdown(d->audio_socket, SD_BOTH);
             LeaveCriticalSection(&d->frame_cs);
@@ -4130,6 +4428,10 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
         return NULL;
     }
 
+#ifdef ASB_VULKAN_WORKER
+    if (!_wcsicmp(d->os_type, L"Windows") && !_wcsicmp(d->gpu_id, ASB_VULKAN_GPU_ID))
+        d->hdv_worker = asb_gpu_hdv_display(vm, &d->hdv_adapter);
+#endif
     InitializeCriticalSection(&d->frame_cs);
     InitializeConditionVariable(&d->gpu_refresh_done);
 
@@ -4137,6 +4439,9 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->window_thread = CreateThread(NULL, 0, idd_window_thread_proc, d, 0, NULL);
     if (!d->window_thread) {
         ui_log(L"IDD: Failed to create window thread.");
+#ifdef ASB_VULKAN_WORKER
+        asb_gpu_broker_close(d->hdv_worker);
+#endif
         DeleteCriticalSection(&d->frame_cs);
         HeapFree(GetProcessHeap(), 0, d->frame_buf);
         HeapFree(GetProcessHeap(), 0, d);
@@ -4156,8 +4461,7 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
     if (display->shared_wake) SetEvent(display->shared_wake);
 
     EnterCriticalSection(&display->frame_cs);
-    if (display->frame_socket != INVALID_SOCKET)
-        shutdown(display->frame_socket, SD_BOTH);
+    idd_shutdown_frame(display);
     if (display->audio_socket != INVALID_SOCKET)
         shutdown(display->audio_socket, SD_BOTH);
     LeaveCriticalSection(&display->frame_cs);
@@ -4200,6 +4504,9 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
     if (display->frame_buf)
         HeapFree(GetProcessHeap(), 0, display->frame_buf);
 
+#ifdef ASB_VULKAN_WORKER
+    asb_gpu_broker_close(display->hdv_worker);
+#endif
     HeapFree(GetProcessHeap(), 0, display);
 }
 

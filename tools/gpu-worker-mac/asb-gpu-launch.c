@@ -85,7 +85,7 @@ static void terminate_children(pid_t qemu_pid, pid_t worker_pid)
     for (unsigned i = 0; i < 2; ++i)
         if (children[i] > 0)
             kill(children[i], SIGTERM);
-    const uint64_t deadline = milliseconds() + 2000;
+    const uint64_t deadline = milliseconds() + ASB_GPU_SHUTDOWN_TIMEOUT_MS;
     while ((children[0] > 0 || children[1] > 0) && milliseconds() < deadline) {
         for (unsigned i = 0; i < 2; ++i) {
             if (children[i] <= 0)
@@ -366,7 +366,7 @@ static int supervise(char *uid_string, char *gid_string, const char *epoch_strin
     }
     int qemu_status = 0;
     mach_port_t direct = MACH_PORT_NULL, reply = MACH_PORT_NULL;
-    uint64_t deadline = milliseconds() + 30000, worker_deadline = 0;
+    uint64_t deadline = milliseconds() + ASB_GPU_LAUNCH_TIMEOUT_MS, worker_deadline = 0;
     bool launch_attempted = false;
     struct kevent event;
     while (!stopping) {

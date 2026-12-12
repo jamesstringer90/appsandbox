@@ -204,8 +204,10 @@ void APIENTRY createCBV(D3D12DDI_HDEVICE handle, const D3D12DDI_CONSTANT_BUFFER_
         address = desc->BufferLocation;
         size = desc->SizeInBytes;
     }
-    if(heap->typedViews)heap->typedViews[slot]={};
-    heap->pendingTypedSlots.erase(slot);
+    if(heap->typedViews&&heap->typedViews[slot].resource){
+        heap->typedViews[slot]={};
+        heap->pendingTypedSlots.erase(slot);
+    }
     if(auto *metadata=heap->metadata(slot))std::memset(metadata,0,heap->metadataStride);
     if(auto *alias=heap->unclampedView(slot))std::memset(alias,0,24);
     if(auto *companion=heap->sparseCompanion(slot))std::memset(companion,0,24);
@@ -221,7 +223,7 @@ static void createSamplerImpl(D3D12DDI_HDEVICE handle,const D3D12DDI_SAMPLER_DES
     auto *device = static_cast<Device *>(handle.pDrvPrivate);
     if (!device)
         return;
-    std::lock_guard guard(device->descriptorMutex);
+    std::shared_lock registryLock(device->descriptorMutex);
     DescriptorHeap *heap=nullptr;UINT slot=0;
     auto *record = lookup(*device, destination, D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1,&heap,&slot);
     if (!record || !desc) {
@@ -245,6 +247,7 @@ static void createSamplerImpl(D3D12DDI_HDEVICE handle,const D3D12DDI_SAMPLER_DES
     const HRESULT status = device->transport.createSampler(projected,flags,words,
         heap->borderMetadata()?companion:nullptr,heap->borderMetadata()?&borderFlags:nullptr,heap->packedBorder?packedCompanion:nullptr);
     if (SUCCEEDED(status)){
+        std::unique_lock heapLock(heap->access);
         std::memcpy(record, words, sizeof(words));
         if(auto *metadata=heap->metadata(slot)){
             const auto filter=static_cast<UINT>(projected.Filter);
@@ -511,7 +514,9 @@ void forgetResourceViewRecords(Device &device, ObjectId resource)
 
 HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &identities)
 {
-    std::lock_guard guard(device.descriptorMutex);
+    if(identities.empty())return S_OK;
+    std::shared_lock registryLock(device.descriptorMutex);
+    std::vector<std::unique_lock<std::shared_mutex>> heapLocks;
     std::vector<std::byte> payload;
     struct PendingRange {
         DescriptorHeap *heap;
@@ -527,7 +532,11 @@ HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &ide
     };
     for(const auto &entry:device.descriptorHeaps){
         auto &heap=*entry.second;
-        if(heap.pendingTypedSlots.empty()||!std::binary_search(identities.begin(),identities.end(),heap.mapped.object))continue;
+        if(!heap.mapped.object||heap.type!=D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV||
+           !std::binary_search(identities.begin(),identities.end(),heap.mapped.object))continue;
+        std::unique_lock heapLock(heap.access);
+        if(heap.pendingTypedSlots.empty())continue;
+        heapLocks.push_back(std::move(heapLock));
         auto &pending=heap.pendingTypedSlots;
         for(auto it=pending.begin();it!=pending.end();){
             const auto slot=*it;
@@ -564,10 +573,12 @@ HRESULT publishPendingTypedViews(Device &device,const std::vector<ObjectId> &ide
 bool readAttachment(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle,
                     D3D12DDI_DESCRIPTOR_HEAP_TYPE type, AttachmentDescriptor &out)
 {
-    std::lock_guard guard(device.descriptorMutex);
-    const auto *record = lookup(device, handle, type, 1);
+    std::shared_lock registryLock(device.descriptorMutex);
+    DescriptorHeap *heap=nullptr;
+    const auto *record = lookup(device, handle, type, 1,&heap);
     if (!record || (type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_DSV))
         return false;
+    std::shared_lock heapLock(heap->access);
     out = {};
     std::memcpy(&out.view, record, sizeof(out.view));
     std::memcpy(&out.resource, record + 8, sizeof(out.resource));
@@ -710,23 +721,33 @@ void APIENTRY createDSV(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_DEPTH_
 }
 
 namespace {
-HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destination,
+struct DescriptorCopy {
+    std::unique_lock<std::shared_mutex> destinationLock;
+    std::shared_lock<std::shared_mutex> sourceLock;
+    HRESULT copyDescriptorRange(Device &,D3D12DDI_CPU_DESCRIPTOR_HANDLE,D3D12DDI_CPU_DESCRIPTOR_HANDLE,
+                                D3D12DDI_DESCRIPTOR_HEAP_TYPE,UINT);
+};
+
+HRESULT DescriptorCopy::copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destination,
     D3D12DDI_CPU_DESCRIPTOR_HANDLE source,D3D12DDI_DESCRIPTOR_HEAP_TYPE type,UINT count)
 {
     DescriptorHeap *dstHeap=nullptr,*srcHeap=nullptr;UINT dstSlot=0,srcSlot=0;
     auto *dst=lookup(device,destination,type,count,&dstHeap,&dstSlot);
     const auto *src=lookup(device,source,type,count,&srcHeap,&srcSlot);
     if(!dst||!src)return E_INVALIDARG;
-    std::unique_lock destinationLock(dstHeap->access,std::defer_lock);
-    std::shared_lock sourceLock(srcHeap->access,std::defer_lock);
-    if(dstHeap==srcHeap){
-        destinationLock.lock();
-    }else if(std::less<DescriptorHeap *>{}(srcHeap,dstHeap)){
-        sourceLock.lock();
-        destinationLock.lock();
-    }else{
-        destinationLock.lock();
-        sourceLock.lock();
+    if(dst==src)return S_OK;
+    if(destinationLock.mutex()!=&dstHeap->access||sourceLock.mutex()!=&srcHeap->access){
+        destinationLock=std::unique_lock(dstHeap->access,std::defer_lock);
+        sourceLock=std::shared_lock(srcHeap->access,std::defer_lock);
+        if(dstHeap==srcHeap){
+            destinationLock.lock();
+        }else if(reinterpret_cast<std::uintptr_t>(srcHeap->cpu())<reinterpret_cast<std::uintptr_t>(dstHeap->cpu())){
+            sourceLock.lock();
+            destinationLock.lock();
+        }else{
+            destinationLock.lock();
+            sourceLock.lock();
+        }
     }
     if(dstHeap->compactSparse&&!dstHeap->sparseBacking.object&&srcHeap->metadataStride==sizeof(DescriptorSparseViewMetadata)){
         for(UINT i=0;i<count;++i){
@@ -736,14 +757,15 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
             break;
         }
     }
-    const bool typedCopy=type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&(srcHeap->typedViews||dstHeap->typedViews);
+    const bool typedCopy=srcHeap->typedViews&&std::any_of(srcHeap->typedViews.get()+srcSlot,
+        srcHeap->typedViews.get()+srcSlot+count,[](const ViewDescription &view){return view.resource!=0;});
     if(typedCopy){
         try{
-            if(srcHeap->typedViews&&!dstHeap->typedViews)dstHeap->typedViews=std::make_unique<ViewDescription[]>(dstHeap->count);
+            if(!dstHeap->typedViews)dstHeap->typedViews=std::make_unique<ViewDescription[]>(dstHeap->count);
             const bool reverse=srcHeap==dstHeap&&dstSlot>srcSlot&&dstSlot-srcSlot<count;
             for(UINT n=0;n<count;++n){
                 const auto i=reverse?count-1-n:n;
-                const ViewDescription view=srcHeap->typedViews?srcHeap->typedViews[srcSlot+i]:ViewDescription{};
+                const auto &view=srcHeap->typedViews[srcSlot+i];
                 auto &destinationView=dstHeap->typedViews[dstSlot+i];
                 auto *destinationRecord=dst+SIZE_T(i)*dstHeap->stride;
                 if(view.resource){
@@ -759,8 +781,10 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
                     }
                     if(auto *companion=dstHeap->sparseCompanion(dstSlot+i))std::memset(companion,0,24);
                 }else{
-                    destinationView={};
-                    dstHeap->pendingTypedSlots.erase(dstSlot+i);
+                    if(destinationView.resource){
+                        destinationView={};
+                        dstHeap->pendingTypedSlots.erase(dstSlot+i);
+                    }
                     std::memmove(destinationRecord,src+SIZE_T(i)*srcHeap->stride,srcHeap->stride);
                     if(auto *metadata=dstHeap->metadata(dstSlot+i)){
                         const auto *sourceMetadata=srcHeap->metadata(srcSlot+i);
@@ -775,7 +799,14 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
                 }
             }
         }catch(const std::bad_alloc &){return E_OUTOFMEMORY;}
-    }else std::memmove(dst,src,SIZE_T(count)*dstHeap->stride);
+    }else{
+        if(dstHeap->typedViews&&(count!=1||dstHeap->typedViews[dstSlot].resource)){
+            std::fill_n(dstHeap->typedViews.get()+dstSlot,count,ViewDescription{});
+            auto &pending=dstHeap->pendingTypedSlots;
+            if(!pending.empty())pending.erase(pending.lower_bound(dstSlot),pending.lower_bound(dstSlot+count));
+        }
+        std::memmove(dst,src,SIZE_T(count)*dstHeap->stride);
+    }
     if(auto *metadata=typedCopy?nullptr:dstHeap->metadata(dstSlot)){
         const auto stride=dstHeap->metadataStride;
         const auto *sourceMetadata=srcHeap->metadata(srcSlot);
@@ -826,7 +857,7 @@ void APIENTRY copyDescriptorsSimple(D3D12DDI_HDEVICE handle, UINT count,
     if (!device || !count)
         return;
     std::shared_lock registryLock(device->descriptorMutex);
-    const auto status=copyDescriptorRange(*device,destination,source,type,count);
+    const auto status=DescriptorCopy{}.copyDescriptorRange(*device,destination,source,type,count);
     if(FAILED(status))device->error(status);
 }
 
@@ -863,6 +894,7 @@ void APIENTRY copyDescriptors(D3D12DDI_HDEVICE handle, UINT dstRanges,
         }
     }
     UINT di = 0, si = 0, doff = 0, soff = 0;
+    DescriptorCopy copy;
     while (di < dstRanges && si < srcRanges) {
         const UINT dn = dstSizes ? dstSizes[di] : 1, sn = srcSizes ? srcSizes[si] : 1;
         if (doff == dn) { ++di; doff = 0; continue; }
@@ -870,8 +902,8 @@ void APIENTRY copyDescriptors(D3D12DDI_HDEVICE handle, UINT dstRanges,
         const UINT count = std::min(dn - doff, sn - soff);
         const D3D12DDI_CPU_DESCRIPTOR_HANDLE dst{destinations[di].ptr+SIZE_T(doff)*stride};
         const D3D12DDI_CPU_DESCRIPTOR_HANDLE src{sources[si].ptr+SIZE_T(soff)*stride};
-        const auto status=copyDescriptorRange(*device,dst,src,type,count);
-        if(FAILED(status)){device->error(status);return;}
+        const auto status=copy.copyDescriptorRange(*device,dst,src,type,count);
+        if(FAILED(status)){copy={};device->error(status);return;}
         doff += count;
         soff += count;
     }

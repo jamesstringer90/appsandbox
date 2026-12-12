@@ -2,6 +2,7 @@
 #define HCS_VM_H
 
 #include <windows.h>
+#include <computedefs.h>
 #include "gpu_enum.h"
 
 /* DLL export/import */
@@ -13,13 +14,10 @@
 #endif
 #endif
 
-/* Opaque HCS handles */
-typedef void *HCS_SYSTEM;
-typedef void *HCS_OPERATION;
-
 /* GPU assignment modes */
 #define GPU_NONE     0
 #define GPU_DEFAULT  1
+#define ASB_VULKAN_GPU_ID L"vulkan-hdv"
 
 /* Network modes */
 #define NET_NONE     0
@@ -48,6 +46,7 @@ typedef struct {
     BOOL    test_mode;               /* TRUE = disable Secure Boot (for test-signed drivers) */
     BOOL    ssh_enabled;             /* TRUE = install OpenSSH Server in guest */
     BOOL    ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
+    int     gpu_memory_mb;
 } VmConfig;
 
 /* Runtime state of a VM */
@@ -114,6 +113,8 @@ typedef struct {
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;
+    struct AsbGpuHdv *hdv_gpu;
+    int         gpu_memory_mb;
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.
@@ -131,6 +132,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance);
 
 /* Start a previously created VM. */
 HRESULT hcs_start_vm(VmInstance *instance);
+HRESULT hcs_modify_vm(HCS_SYSTEM handle, const wchar_t *request);
 
 /* Graceful shutdown. */
 HRESULT hcs_stop_vm(VmInstance *instance);

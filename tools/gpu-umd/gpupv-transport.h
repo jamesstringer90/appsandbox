@@ -5,6 +5,7 @@
 #include "../transport/command-stream.h"
 #include "../transport/device-protocol.h"
 #include "../transport/video-protocol.h"
+#include <array>
 #include <list>
 #include <condition_variable>
 #include <memory>
@@ -28,7 +29,8 @@ public:
     HRESULT createBuffer(std::uint64_t length, BufferStorage storage,
                          std::uint64_t &buffer, std::uint64_t &gpuAddress);
     HRESULT createMappedBuffer(std::uint64_t length, MappedBuffer &buffer,
-                               bool alignGpuAddress = false, bool externalHeap = false, bool writeCombine = false);
+                               bool alignGpuAddress = false, bool externalHeap = false, bool writeCombine = false,
+                               void *pages = nullptr, bool existing = false);
     HRESULT importRuntimeMappedBuffer(const AsbStandardSurface &,std::uint64_t,void *,MappedBuffer &);
     HRESULT releaseMappedBuffer(MappedBuffer &buffer);
     HRESULT createTexture(const TextureDescription &description, std::uint64_t &texture);
@@ -42,7 +44,7 @@ public:
     HRESULT cancelSurface(const AsbStandardSurface &surface) { return transport_.cancel_surface(surface); }
     HRESULT importNativeHeap(const AsbStandardSurface &surface,ObjectId &heap)
     {return nativeAllocationSupported()?transport_.import_native_heap(surface,heap):E_NOTIMPL;}
-    HRESULT importSurface(const AsbStandardSurface &surface, ObjectId &texture);
+    HRESULT importSurface(const AsbStandardSurface &surface, ObjectId &texture, const TextureDescription *initial = nullptr);
     HRESULT createSampler(const D3D12_SAMPLER_DESC &description, UINT flags,std::uint64_t (&record)[3],std::uint64_t *companion=nullptr,UINT *metadata=nullptr,std::uint64_t *packedCompanion=nullptr);
     HRESULT createView(const ViewDescription &description, NativeViewRecord &record);
     HRESULT queryAllocation(const TextureDescription &description, std::uint64_t requestedAlignment,
@@ -92,6 +94,10 @@ public:
     bool descriptorMetadataSupported() const noexcept {return (transportFeatures_&TransportFeatureDescriptorMetadata)!=0;}
     bool compactSparseDescriptorsSupported() const noexcept {return (transportFeatures_&TransportFeatureCompactSparseDescriptors)!=0;}
     bool sparseResidencySupported() const noexcept {return (transportFeatures_&TransportFeatureSparseResidency)!=0;}
+    bool tiledResourcesTier2(std::uint64_t features) const noexcept
+    {
+        return (features&NativeFeatureSparseResources)&&(sparseResidencySupported()||(features&NativeFeatureSparseResidency));
+    }
     bool tiledPlacementSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTiledPlacement)!=0;}
     UINT viewMetadataStride() const noexcept {
         if(sparseResidencySupported())return sizeof(DescriptorSparseViewMetadata);
@@ -112,6 +118,7 @@ public:
     bool conservativeCaptureSupported() const noexcept {return (transportFeatures_&TransportFeatureConservativeCapture)!=0;}
     bool conservativeReplaySupported() const noexcept {return (transportFeatures_&TransportFeatureConservativeReplay)!=0;}
     bool conservativeSidecarSupported() const noexcept {return (transportFeatures_&TransportFeatureConservativeSidecar)!=0;}
+    bool computeLodSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureComputeLod)!=0;}
     bool atomicCopy32Supported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureAtomicCopy32)!=0;}
     bool rasterSamplePatternSupported() const noexcept {return (transportFeatures_&TransportFeatureRasterSamplePattern)!=0;}
     bool projectedWireframeSupported() const noexcept {return (transportFeatures_&TransportFeatureProjectedWireframe)!=0;}
@@ -126,7 +133,8 @@ public:
     {
         return (transportFeatures_&TransportFeatureInterface102)&&
             (transportFeatures_&TransportFeatureLargeSamplerHeaps)&&lineExpansionSupported()&&
-            packedBorderSupported()&&pointMipReductionSupported()&&unclampedViewsSupported()&&
+            ((extendedTransportFeatures_&ExtendedTransportFeatureNativeSamplerFiltering)||
+                (packedBorderSupported()&&pointMipReductionSupported()&&unclampedViewsSupported()))&&
             noOutputSampleCounts_>=1;
     }
     bool interface107Supported() const noexcept
@@ -140,6 +148,8 @@ public:
     bool workGraphsSupported() const noexcept
     {return interface110Supported()&&(transportFeatures_&TransportFeatureWorkGraphs)!=0;}
     std::uint32_t noOutputSampleCounts() const noexcept {return noOutputSampleCounts_;}
+    std::uint32_t waveWidth() const noexcept { return waveWidth_; }
+    std::uint32_t totalLanes() const noexcept { return totalLanes_; }
     std::uint32_t samplerHeapCapacity(bool staticSamplers=false) const noexcept
     {return staticSamplers?staticSamplerHeapCapacity_:samplerHeapCapacity_;}
     bool writableMultisampleSupported() const noexcept {return (transportFeatures_&TransportFeatureWritableMultisample)!=0;}
@@ -154,13 +164,15 @@ public:
     bool geometryStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryStatisticsCapture)!=0;}
     bool tessellationStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationStatisticsCapture)!=0;}
     bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
+    bool usesHdv() const noexcept { return transport_.usesHdv(); }
+    bool hdvWriteWatch() const noexcept { return transport_.hdvWriteWatch(); }
+    bool hdvExistingHeap() const noexcept { return transport_.hdvExistingHeap(); }
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
-    HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
-                    UINT count, std::uint64_t &completion);
     struct InlineRecording { ObjectId remote; const CommandStream *stream; };
-    HRESULT executeInline(ObjectId queue,const InlineRecording *,UINT count,std::uint64_t &completion);
+    static HRESULT encodeInline(const InlineRecording *,UINT count,std::vector<std::byte> &payload);
+    HRESULT execute(ObjectId queue,const std::vector<std::byte> &payload,UINT inlineCount,std::uint64_t &completion);
     HRESULT queryCompletion(std::uint64_t queue,std::uint64_t &completion,const MappedBuffer &mapped,std::uint64_t required);
     HRESULT release(std::uint64_t object);
     HRESULT queryVideoCodec(const VideoCodecDescription &, bool &, std::uint64_t requiredFeatures = 0,
@@ -180,7 +192,7 @@ public:
 
 private:
     HRESULT call(DeviceOperation operation, const std::uint64_t (&args)[8],
-                 const void *input, UINT bytes, DeviceReply &reply);
+                 const void *input, UINT bytes, DeviceReply &reply, void *output = nullptr, UINT capacity = 0);
     struct ShaderObject {
         std::condition_variable ready;
         ObjectId identity=0;
@@ -196,18 +208,22 @@ private:
     std::unordered_map<ObjectId,std::shared_ptr<ShaderObject>> shaderObjectIds_;
     std::size_t shaderObjectBytes_=0,shaderObjectBudget_=0;
     std::uint64_t shaderObjectAge_=0;
-    std::mutex raytracingPrebuildMutex_;
-    std::unordered_map<std::string,RaytracingPrebuildWire> raytracingPrebuildCache_;
-    std::size_t raytracingPrebuildBytes_=0;
+    using QuerySizes = std::array<std::uint64_t, 3>;
+    HRESULT querySizes(DeviceOperation, const void *, UINT, QuerySizes &, std::uint64_t alignment = 0, bool tiled = false);
+    std::mutex sizeQueryMutex_;
+    std::unordered_map<std::string, QuerySizes> sizeQueries_;
+    std::size_t sizeQueryBytes_ = 0;
     HRESULT retireMappedBatch(MappedBuffer *,std::size_t &,bool &,std::uint64_t *releasedArenaBytes=nullptr);
     HRESULT collectMappedRetirements(bool &,std::uint64_t *releasedArenaBytes=nullptr);
     AsbD3DBackend transport_;
     SRWLOCK mappedRetirementLock_=SRWLOCK_INIT;
     std::list<MappedBuffer> mappedRetirements_;
     std::uint64_t device_ = 0;
+    HRESULT negotiation_ = S_OK;
     std::uint64_t transportFeatures_ = 0,extendedTransportFeatures_ = 0;
     std::uint32_t samplerHeapCapacity_=samplerCompanionRange,staticSamplerHeapCapacity_=samplerCompanionRange;
     std::uint32_t noOutputSampleCounts_=1;
+    std::uint32_t waveWidth_=0,totalLanes_=0;
 };
 
 } // namespace asb

@@ -2,6 +2,7 @@
 #define DISK_UTIL_H
 
 #include <windows.h>
+#include "gpu_enum.h"
 
 /* Compile-time target architecture. Build arch == host arch == guest arch
    (x64->x64->x64, ARM64->ARM->ARM; no cross-arch), so one compile-time flag
@@ -63,12 +64,10 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
                                        const wchar_t *res_dir,
                                        BOOL ssh_enabled,
                                        BOOL nat_network,
+                                       const GpuDriverShareList *gpu_shares,
                                        const wchar_t *lang);
 
 /* ---- VHDX-First VM Creation (no resources ISO) ---- */
-
-/* Forward declaration for GPU share list */
-struct GpuDriverShareList;
 
 /* Generate unattend.xml for VHDX-first boot (specialize + oobeSystem, no windowsPE).
    Returns TRUE on success. */

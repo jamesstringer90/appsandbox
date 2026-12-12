@@ -48,6 +48,14 @@
       "sourceDir": "..\\..\\bin\\Release\\drivers",
       "required": [ "AppSandboxSHM.sys", "AppSandboxSHM.inf", "AppSandboxSHM.cat" ],
       "optional": [ "AppSandboxSHM.pdb" ]
+    },
+    {
+      "productName": "App Sandbox Vulkan GPU",
+      "cabFolder": "asbvulkan",
+      "cabName": "asbvulkan.cab",
+      "sourceDir": "..\\..\\bin\\Release\\drivers\\asbvulkan",
+      "required": [ "asbvulkan.sys", "asbvulkan.inf", "asbvulkan.cat", "asb_umd12.dll", "asb-dxcompiler-x64.dll" ],
+      "optional": [ "asbvulkan.pdb", "asb_umd12.pdb" ]
     }
   ]
 }

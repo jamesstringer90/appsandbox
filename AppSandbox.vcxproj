@@ -82,6 +82,11 @@
     <OutDir>$(SolutionDir)bin\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)obj\$(Configuration)\</IntDir>
   </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+    <ClCompile>
+      <PreprocessorDefinitions>ASB_VULKAN_WORKER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
@@ -204,10 +209,10 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClCompile Include="src\app_win\main.c" />
     <ClCompile Include="src\app_win\ui.c" />
     <ClCompile Include="src\backend_win\vm_display.c" />
+    <ClCompile Include="src\backend_win\gpu_broker.c" Condition="'$(Platform)'!='x64'" />
     <ClCompile Include="src\backend_win\vm_display_idd.c" />
     <ClCompile Include="src\backend_win\agent_overlay.c" />
     <ClCompile Include="src\backend_win\file_explorer.c" />
-    <ClCompile Include="src\backend_win\gpu_broker.c" />
     <ClCompile Include="src\app_win\webview2_bridge.c" />
     <ClCompile Include="src\app_win\headless.c" />
     <ClCompile Include="src\core\api_operations.c" />
@@ -237,6 +242,18 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ResourceCompile Include="src\app_win\appsandbox.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="StageVulkanGuest" AfterTargets="Build"
+          Condition="'$(Platform)'=='x64'">
+    <MSBuild Projects="$(ProjectDir)tools\gpu-umd\asb_umd12.vcxproj" Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=x64" RemoveProperties="OutDir;IntDir" />
+    <MSBuild Projects="$(ProjectDir)tools\gpu-kmd\asbvulkan.vcxproj" Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=x64;SolutionDir=$(ProjectDir)" RemoveProperties="OutDir;IntDir" />
+    <ItemGroup>
+      <VulkanDriver Include="asbvulkan.inf;asbvulkan.sys;asbvulkan.cat;asb_umd12.dll;asb-dxcompiler-x64.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(VulkanDriver->'$(ProjectDir)x64\$(Configuration)\asbvulkan\%(Identity)')"
+          DestinationFolder="$(OutDir)drivers\asbvulkan" SkipUnchangedFiles="true" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

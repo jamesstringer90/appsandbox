@@ -53,7 +53,7 @@ set -- -arch arm64 -std=c++17 -O2 -isysroot "$sdk" -fno-objc-arc \
     "$root/graphics-pipeline.mm" \
     "$root/query-heaps.mm" \
     "$root/gpu-clock.mm" \
-    "$root/../transport/command-stream.cpp" \
+    "$root/../transport/command-stream.cpp" "$root/../transport/worker-pipeline.cpp" \
     "$root/shader-bytecode-hash.cpp" \
     "$out/resolve-mode.o" "$out/barrier-scope.o" "$out/native-diagnostics.o" \
     -o "$out/libasb-metal-core.dylib"

@@ -10,16 +10,6 @@
 
 namespace asb {
 
-struct NativeWorkGraphQueueLayout {
-    struct ScheduledNode {std::uint32_t shader,depth,next=UINT32_MAX;};
-    struct Output {std::uint32_t nodeIndex,maxRecords;};
-    struct QueueStorage {std::uint64_t minimum,preferred;};
-    std::vector<ScheduledNode> scheduled;
-    std::vector<std::uint32_t> sharedQueueSource;
-    std::vector<std::vector<Output>> shaderOutputs,reservations;
-    std::vector<QueueStorage> storage;
-};
-
 namespace {
 
 struct SchedulerArguments {
@@ -310,7 +300,7 @@ static_assert(sizeof(SchedulerArguments)==104&&offsetof(SchedulerArguments,remai
 static_assert(sizeof(Queue)==32&&sizeof(NodeState)==136&&offsetof(NodeState,launch)==132);
 static_assert(sizeof(BroadcastState)==40&&sizeof(CoalescingState)==16&&sizeof(EntryState)==40);
 static_assert(sizeof(NodeOutput)==8&&sizeof(IndirectRange)==16&&sizeof(BroadcastBase)==16&&sizeof(InputParserArguments)==24);
-constexpr std::uint32_t indirectCommands=4096;
+constexpr auto indirectCommands=NativeWorkGraphQueueLayout::indirectCommands;
 
 struct GraphStorage {
     id<MTLDevice> device;
@@ -372,134 +362,6 @@ bool createWorkGraphInputPipelines(id<MTLDevice> device,NativeWorkGraphMetadata 
         if(!metadata.projectedPopulator){[library release];return false;}
     }
     [library release];return true;
-}
-
-bool configureNativeWorkGraphBacking(NativeWorkGraphProgram &program)
-{
-    if(!program.native)return false;
-    const auto &graph=program.graph;
-    const auto &native=*program.native;
-    const auto originalCount=graph.nodes.size();
-    if(!originalCount||originalCount!=native.properties.size()||originalCount!=native.pipelines.size()||originalCount>UINT32_MAX)
-        return false;
-    auto layout=std::make_shared<NativeWorkGraphQueueLayout>();
-    auto &scheduled=layout->scheduled;
-    scheduled.resize(originalCount,{UINT32_MAX,0});
-    for(std::uint32_t i=0;i<originalCount;++i){
-        const auto ordinal=native.properties[i].ordinal;
-        if(ordinal>=originalCount||scheduled[ordinal].shader!=UINT32_MAX)return false;
-        scheduled[ordinal]={i,0};
-    }
-    for(std::uint32_t i=0;i<originalCount;++i){
-        const auto &properties=native.properties[i];
-        if(!properties.recursive)continue;
-        if(properties.recursionOutput>=properties.outputs.size()||properties.recursionDepth>UINT32_MAX-scheduled.size())
-            return false;
-        auto parent=properties.ordinal;
-        for(std::uint64_t depth=1;depth<=properties.recursionDepth;++depth){
-            const auto ordinal=static_cast<std::uint32_t>(scheduled.size());
-            scheduled[parent].next=ordinal;
-            scheduled.push_back({i,static_cast<std::uint32_t>(depth)});
-            parent=ordinal;
-        }
-    }
-    const auto count=scheduled.size();
-    auto &sharedQueueSource=layout->sharedQueueSource;
-    sharedQueueSource.resize(count,UINT32_MAX);
-    for(std::uint32_t i=0;i<originalCount;++i){
-        auto source=graph.nodes[i].wire.sharedInputIndex;
-        if(source==UINT32_MAX)continue;
-        if(native.properties[i].recursive||std::find(graph.entries.begin(),graph.entries.end(),i)!=graph.entries.end())
-            return false;
-        std::size_t depth=0;
-        for(;;){
-            if(source>=originalCount||source==i||depth++>=originalCount)return false;
-            const auto next=graph.nodes[source].wire.sharedInputIndex;
-            if(next==UINT32_MAX)break;
-            source=next;
-        }
-        if(native.properties[source].recursive||native.properties[source].recordBytes!=native.properties[i].recordBytes||
-            native.properties[source].trackingCounterOffset!=UINT32_MAX||native.properties[i].trackingCounterOffset!=UINT32_MAX)
-            return false;
-        const auto ordinal=native.properties[i].ordinal,sourceOrdinal=native.properties[source].ordinal;
-        sharedQueueSource[ordinal]=sourceOrdinal;
-    }
-    const auto outputTargets=[&](std::uint32_t state,std::size_t output){
-        const auto &instance=scheduled[state];
-        const auto &properties=native.properties[instance.shader];
-        if(properties.recursive&&output==properties.recursionOutput){
-            if(instance.next!=UINT32_MAX)return std::vector<std::uint32_t>{instance.next};
-            return std::vector<std::uint32_t>{};
-        }
-        std::vector<std::uint32_t> targets;
-        targets.reserve(properties.outputs[output].targets.size());
-        for(const auto node:properties.outputs[output].targets)
-            targets.push_back(node<originalCount?native.properties[node].ordinal:UINT32_MAX);
-        return targets;
-    };
-    layout->shaderOutputs.resize(count);
-    layout->reservations.resize(count);
-    layout->storage.resize(count);
-    std::vector<std::uint64_t> minimumRecords(count,1);
-    for(std::uint32_t i=0;i<count;++i){
-        const auto &instance=scheduled[i];
-        const auto &properties=native.properties[instance.shader];
-        if(graph.nodes[instance.shader].wire.launch==2)
-            minimumRecords[i]=std::max<std::uint64_t>(minimumRecords[i],properties.maxRecords);
-        std::uint32_t sharedRecordLimit=0;
-        for(const auto &output:properties.outputs)
-            sharedRecordLimit=std::max(sharedRecordLimit,output.maxRecords);
-        std::map<std::uint32_t,std::uint64_t> reservations;
-        for(std::size_t slot=0;slot<properties.outputs.size();++slot){
-            auto targets=outputTargets(i,slot);
-            if(targets.empty()&&(!properties.recursive||slot!=properties.recursionOutput||instance.next!=UINT32_MAX))
-                return false;
-            for(const auto target:targets)
-                if(target>=count||sharedQueueSource[target]!=UINT32_MAX)return false;
-            const auto target=std::min_element(targets.begin(),targets.end(),[&](auto a,auto b){
-                return graph.nodes[scheduled[a].shader].wire.arrayIndex<graph.nodes[scheduled[b].shader].wire.arrayIndex;
-            });
-            layout->shaderOutputs[i].push_back(target==targets.end()?NodeOutput{UINT32_MAX,0}
-                :NodeOutput{*target,properties.outputs[slot].maxRecords});
-            std::sort(targets.begin(),targets.end());
-            targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
-            const auto recordLimit=properties.outputs[slot].maxRecords
-                ?properties.outputs[slot].maxRecords:sharedRecordLimit;
-            for(const auto target:targets){
-                auto &records=reservations[target];
-                records+=recordLimit;
-                if(records>UINT32_MAX)return false;
-            }
-        }
-        for(const auto &[target,records]:reservations){
-            if(!records)continue;
-            layout->reservations[i].push_back({target,static_cast<std::uint32_t>(records)});
-            minimumRecords[target]=std::max(minimumRecords[target],records);
-        }
-    }
-    std::uint64_t minimum=0,preferred=0;
-    for(std::size_t i=0;i<count;++i){
-        const auto source=sharedQueueSource[i];
-        if(source!=UINT32_MAX)minimumRecords[source]=std::max(minimumRecords[source],minimumRecords[i]);
-    }
-    for(std::size_t i=0;i<count;++i){
-        if(sharedQueueSource[i]!=UINT32_MAX)continue;
-        const auto recordBytes=std::uint64_t(native.properties[scheduled[i].shader].recordBytes);
-        const auto bytes=(recordBytes+7)&~UINT64_C(7);
-        if(!bytes)continue;
-        const auto maxBytes=std::min(UINT64_C(1)<<32,recordBytes*UINT32_MAX);
-        const auto maxRecords=maxBytes/bytes;
-        if(minimumRecords[i]>maxRecords)return false;
-        auto &queue=layout->storage[i];
-        queue.minimum=bytes*minimumRecords[i];
-        queue.preferred=bytes*std::min(maxRecords,minimumRecords[i]*indirectCommands);
-        if(queue.minimum>UINT64_MAX-minimum||queue.preferred>UINT64_MAX-preferred)return false;
-        minimum+=queue.minimum;
-        preferred+=queue.preferred;
-    }
-    program.requirements={minimum,preferred,preferred>minimum?8u:0u,0};
-    program.queueLayout=std::move(layout);
-    return true;
 }
 
 SubmissionStatus encodeNativeWorkGraph(id<MTLComputeCommandEncoder> encoder,id<MTLDevice> device,NativeTransientStorage &storage,

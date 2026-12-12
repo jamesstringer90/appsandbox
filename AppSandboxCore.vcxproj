@@ -166,6 +166,26 @@
       <ImportLibrary>$(OutDir)appsandbox_core.lib</ImportLibrary>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64'">
+    <ClCompile>
+      <PreprocessorDefinitions>ASB_VULKAN_WORKER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>dxgi.lib;dxguid.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <ClCompile Include="src\backend_win\gpu_broker.c">
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="tools\gpu-worker-win\vulkan-device.cpp;tools\gpu-worker-win\spirv.cpp;tools\gpu-worker-win\worker.cpp;tools\transport\command-stream.cpp;tools\transport\worker-pipeline.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(IntDir);$(AsbGpuInputsRoot)\vulkan;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\core\asb_events.c" />
     <ClCompile Include="src\core\api_json.c" />
@@ -178,10 +198,15 @@
     <ClCompile Include="tools\transport\asb_files.c" />
     <ClCompile Include="src\backend_win\asb_core.c" />
     <ClCompile Include="src\backend_win\asb_display.c" />
-    <ClCompile Include="src\backend_win\hcs_vm.c" />
+    <ClCompile Include="src\backend_win\hcs_vm.c">
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+    </ClCompile>
     <ClCompile Include="src\backend_win\hcn_network.c" />
     <ClCompile Include="src\backend_win\gpu_enum.c" />
     <ClCompile Include="src\backend_win\gpu_delivery.c" />
+    <ClCompile Include="src\backend_win\gpu_hdv.c">
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+    </ClCompile>
     <ClCompile Include="src\backend_win\cuda_update.c" />
     <ClCompile Include="tools\nvidia\cuda_package.c" />
     <ClCompile Include="src\core\win_file_hash.c" />

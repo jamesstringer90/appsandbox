@@ -349,23 +349,6 @@ id<MTLBuffer> IndirectOperations::effectiveCount(id<MTLCommandBuffer> submission
     return [output.buffer retain];
 }
 
-NSRange indirectRootBindingRange(const IndirectArgument &argument,const NativeRootSignature &root,std::size_t rootBytes)
-{
-    if(argument.index>=root.publicArgumentCount)return {};
-    const auto &parameter=root.arguments[argument.index];
-    const bool increment=argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT;
-    const bool constant=increment||argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    const auto expected=constant?D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-        argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW?D3D12_ROOT_PARAMETER_TYPE_CBV:
-        argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW?D3D12_ROOT_PARAMETER_TYPE_SRV:D3D12_ROOT_PARAMETER_TYPE_UAV;
-    if(parameter.type!=static_cast<std::uint32_t>(expected)||parameter.offset%4||
-        parameter.offset>rootBytes||parameter.bytes>rootBytes-parameter.offset)return {};
-    const auto words=constant?argument.count:2u;
-    if(!words||(increment&&words!=1)||argument.offset>parameter.bytes/4||words>parameter.bytes/4-argument.offset||
-        (!constant&&(argument.offset||parameter.bytes!=8)))return {};
-    return NSMakeRange(parameter.offset+4*argument.offset,4*words);
-}
-
 bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteIndirectCommand &c,
     const std::vector<IndirectArgument> &arguments, const BufferResource &input,
     const BufferResource *counter, const NativeRootSignature &root,
@@ -390,13 +373,11 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
     if (vertexSize) std::memcpy(baseline.data() + out.vertexOffset, vertexBytes, vertexSize);
     std::vector<Patch> patches;
     std::uint32_t words = 0;
-    bool incrementing=false;
     PrepareArgs args{c.maxCount, c.stride / 4, 0, 0,
         static_cast<std::uint32_t>(out.stride / 4), 0, 0, 0};
     for (const auto &a : arguments) {
         std::uint32_t consumed = 0, destination = 0;
         const bool increment=a.type==D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT;
-        if(increment){if(incrementing)return false;incrementing=true;}
         switch (a.type) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: args.actionWords = 4; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: args.actionWords = 5; break;
@@ -422,7 +403,7 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
         case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
-            const auto range=indirectRootBindingRange(a,root,rootBytes.size());
+            const auto range=indirectRootBindingRange(a,root.arguments,root.publicArgumentCount,rootBytes.size());
             if(!range.length)return false;
             consumed=increment?0u:static_cast<std::uint32_t>(range.length/4);
             destination=static_cast<std::uint32_t>((out.rootOffset+range.location)/4);

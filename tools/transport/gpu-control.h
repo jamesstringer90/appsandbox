@@ -2,7 +2,6 @@
  * this bounded, versioned stream carries only ownership/completion tickets.
  * All fields are little endian; neither endpoint transmits a pointer. */
 #pragma once
-#include <stdint.h>
 #include "standard-surface.h"
 #define ASB_GPU_CONTROL_MAGIC UINT64_C(0x314c5443425341)
 #define ASB_GPU_CONTROL_VERSION 7u

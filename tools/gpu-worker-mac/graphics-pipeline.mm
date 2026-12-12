@@ -346,11 +346,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         return compileShader(device, source->bytecode.data(),
             static_cast<std::uint32_t>(source->bytecode.size()),settings,error);
     };
-    const bool centerLineSamples=d.sampleCount>1&&!d.raster.forcedSamples&&!d.raster.multisample&&
-        !d.raster.antialiasedLine&&!(d.pipelineFlags&(NativeLineExpansion|NativeForcedRasterCoverage|NativeSampleBroadcast|NativeConservativeRaster))&&
-        device.native().areProgrammableSamplePositionsSupported;
     const auto lineOutput=[&](std::uint32_t vertices){
-        return centerLineSamples&&(vertices==2||(vertices==3&&d.raster.fillMode==D3D12_FILL_MODE_WIREFRAME));
+        return device.native().areProgrammableSamplePositionsSupported&&centerLineSamples(d,vertices);
     };
     auto gs = compile(stages.geometry,IRShaderStageGeometry);
     if(d.pipelineFlags&NativeConservativeCapture)NSLog(@"ASB capture GS compile=%u primitive=%u maximum=%u SO=%u",

@@ -694,43 +694,14 @@ SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer> submission,const Copy
     const auto bw=format.isBlockCompressed()?format.blockWidth:1u;
     const auto bh=format.isBlockCompressed()?format.blockHeight:1u;
     const auto bb=format.isBlockCompressed()?format.compressedBlockBytes():format.ordinaryCastClass;
-    if(!bw||!bh||!bb||layout.shape.width%bw||layout.shape.height%bh)
-        return SubmissionStatus::UnsupportedCommand;
-    const auto pitch=layout.shape.width/bw*bb;
-    if(pitch*(layout.shape.height/bh)!=SparsePageBytes)return SubmissionStatus::UnsupportedCommand;
-    for(const auto &run:runs){
-        // Microsoft defines CopyTiles on packed mipmaps as undefined;
-        // the ordinary texture-copy path accesses them without this layout.
-        if(run.level>=layout.firstPacked)return SubmissionStatus::InvalidResource;
-        const auto mipWidth=std::max<NSUInteger>(1,native.width>>run.level);
-        const auto mipHeight=std::max<NSUInteger>(1,native.height>>run.level);
-        const auto y=std::uint64_t(run.y)*layout.shape.height;
-        for(std::uint32_t i=0;i<run.count;++i){
-            const auto x=(std::uint64_t(run.x)+i)*layout.shape.width;
-            if(x>=mipWidth||y>=mipHeight)return SubmissionStatus::InvalidResource;
-            const auto width=static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.shape.width,mipWidth-x));
-            const auto height=static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.shape.height,mipHeight-y));
-            TextureCopyLocation placed{};placed.resource=c.buffer;placed.offset=linearOffset;
-            placed.layout=2;placed.format=resourceFormat;placed.width=width;placed.height=height;placed.depth=1;
-            placed.rowPitch=static_cast<std::uint32_t>(pitch);placed.slicePitch=SparsePageBytes;
-            placed.physicalWidth=(width+bw-1)/bw;placed.physicalHeight=(height+bh-1)/bh;placed.physicalDepth=1;
-            TextureCopyLocation selected{};selected.resource=c.resource;selected.layout=0x40;selected.format=resourceFormat;
-            selected.offset=std::uint64_t(run.slice)*layout.mipLevels+run.level;
-            CopyTextureCommand copy{};
-            if(toTiles){
-                copy.source=placed;copy.destination=selected;copy.x=static_cast<std::uint32_t>(x);
-                copy.y=static_cast<std::uint32_t>(y);
-            }else{
-                copy.source=selected;copy.destination=placed;copy.hasBox=1;
-                copy.box={static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x+width),
-                    static_cast<UINT>(y+height),1};
-            }
-            const auto status=encodeTextureRegion(submission,copy,buffers,textures,fence,wait,indirect,predicate);
-            if(status!=SubmissionStatus::Submitted)return status;
-            linearOffset+=SparsePageBytes;wait=true;
-        }
-    }
-    return SubmissionStatus::Submitted;
+    auto status=SubmissionStatus::Submitted;
+    const auto valid=visitTextureTileCopies(c,layout,runs,native.width,native.height,resourceFormat,bw,bh,bb,
+        [&](const CopyTextureCommand &copy){
+            status=encodeTextureRegion(submission,copy,buffers,textures,fence,wait,indirect,predicate);
+            wait=true;
+            return status==SubmissionStatus::Submitted;
+        });
+    return !valid&&status==SubmissionStatus::Submitted?SubmissionStatus::InvalidResource:status;
 }
 static SubmissionStatus encodeFeedbackResolve(id<MTLCommandBuffer> submission,
     const ResolveRegionCommand &c,const BufferTable &buffers,const TextureTable &textures,
@@ -744,59 +715,25 @@ static SubmissionStatus encodeFeedbackResolve(id<MTLCommandBuffer> submission,
     const auto opaque=textures.find(opaqueId);
     const auto ordinary=textures.find(decodedId);
     const auto buffer=buffers.find(decodedId);
-    if(opaque==textures.end()||!opaque->second.feedback.format||
-        (ordinary==textures.end()&&buffer==buffers.end()))return SubmissionStatus::InvalidResource;
+    if(opaque==textures.end()||!opaque->second.feedback.format)return SubmissionStatus::InvalidResource;
     const auto &map=opaque->second.feedback;
-    const bool minMip=map.format==DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
-    const auto opaqueMips=map.mapMipLevels();
-    const auto opaqueSub=encode?c.destinationSubresource:c.sourceSubresource;
-    const auto dataSub=encode?c.sourceSubresource:c.destinationSubresource;
     auto tex=ordinary!=textures.end()?ordinary->second.primary:nil;
-    const auto dataMips=tex?tex.mipmapLevelCount:1;
-    if(tex&&(ordinary->second.feedback.format||tex.pixelFormat!=MTLPixelFormatR8Uint||
-        tex.sampleCount!=1||tex.arrayLength!=map.slices||dataMips!=opaqueMips))
+    if(tex&&(ordinary->second.feedback.format||tex.pixelFormat!=MTLPixelFormatR8Uint||tex.sampleCount!=1))
         return SubmissionStatus::InvalidResource;
-    if(!tex&&(!minMip||map.slices!=1||buffer==buffers.end()||
-        buffer->second.length<std::uint64_t(map.mapWidth())*map.mapHeight()))
-        return SubmissionStatus::InvalidResource;
-    const bool all=opaqueSub==UINT32_MAX&&dataSub==UINT32_MAX;
-    const auto subresources=opaqueMips*map.slices;
-    if(!all&&((dataSub!=UINT32_MAX&&dataSub>=subresources)||
-        (opaqueSub!=UINT32_MAX&&opaqueSub>=subresources)||
-        (!minMip&&(dataSub==UINT32_MAX||opaqueSub==UINT32_MAX))))return SubmissionStatus::InvalidResource;
-    for(std::uint32_t i=0;i<(all?subresources:1u);++i){
-        const auto fb=all?i:opaqueSub==UINT32_MAX?dataSub:opaqueSub;
-        const auto ds=all?i:dataSub==UINT32_MAX?fb:dataSub;
-        const auto mip=fb%opaqueMips,slice=fb/opaqueMips;
-        const auto dataMip=ds%dataMips,dataSlice=ds/dataMips;
-        const auto pairedWidth=std::max(1u,map.width>>mip),pairedHeight=std::max(1u,map.height>>mip);
-        const auto mapWidth=(pairedWidth-1)/map.regionWidth+1,mapHeight=(pairedHeight-1)/map.regionHeight+1;
-        const auto dataWidth=tex?std::max<NSUInteger>(1,tex.width>>dataMip):mapWidth;
-        const auto dataHeight=tex?std::max<NSUInteger>(1,tex.height>>dataMip):mapHeight;
-        const auto sw=encode?dataWidth:mapWidth,sh=encode?dataHeight:mapHeight;
-        const auto dw=encode?mapWidth:dataWidth,dh=encode?mapHeight:dataHeight;
-        std::uint64_t sx=0,sy=0,dx=c.x,dy=c.y;
-        auto w=std::uint64_t(sw),h=std::uint64_t(sh);
-        if(c.hasRect&&minMip){dx=dy=0;}
-        else if(c.hasRect){
-            if(c.rect[0]<0||c.rect[1]<0||c.rect[2]<c.rect[0]||c.rect[3]<c.rect[1])
-                return SubmissionStatus::InvalidRecording;
-            sx=static_cast<std::uint64_t>(c.rect[0]);sy=static_cast<std::uint64_t>(c.rect[1]);
-            w=static_cast<std::uint64_t>(c.rect[2]-c.rect[0]);h=static_cast<std::uint64_t>(c.rect[3]-c.rect[1]);
-        }
-        if(!tex){if(encode){sx=sy=0;}else{dx=dy=0;}}
-        if(sx>=sw||sy>=sh||dx>=dw||dy>=dh)continue;
-        w=std::min<std::uint64_t>(w,std::min<std::uint64_t>(sw-sx,dw-dx));
-        h=std::min<std::uint64_t>(h,std::min<std::uint64_t>(sh-sy,dh-dy));
-        if(!w||!h)continue;
-        const auto so=MTLOriginMake(sx,sy,0),dso=MTLOriginMake(dx,dy,0);
-        if(!resolver->transcodeFeedback(submission,opaque->second.primary,slice,tex,dataMip,dataSlice,
-            tex?nil:buffer->second.native,tex?0:buffer->second.baseOffset,mapWidth,
-            encode?dso:so,encode?so:dso,MTLSizeMake(w,h,1),mip,map,encode,fence,wait,predicate,batch))
-            return SubmissionStatus::MetalFailure;
+    if(!tex&&buffer==buffers.end())return SubmissionStatus::InvalidResource;
+    const auto data=tex?FeedbackResolveData{tex.width,tex.height,tex.mipmapLevelCount,tex.arrayLength,0}:
+        FeedbackResolveData{0,0,0,0,buffer->second.length};
+    const auto result=visitFeedbackResolveRegions(c,map,data,[&](const FeedbackResolveRegion &r){
+        if(!resolver->transcodeFeedback(submission,opaque->second.primary,r.slice,tex,r.dataMip,r.dataSlice,
+            tex?nil:buffer->second.native,tex?0:buffer->second.baseOffset,r.mapWidth,
+            MTLOriginMake(r.mapX,r.mapY,0),MTLOriginMake(r.dataX,r.dataY,0),MTLSizeMake(r.width,r.height,1),
+            r.mip,map,encode,fence,wait,predicate,batch))return false;
         encoded=true;wait=true;
-    }
-    return SubmissionStatus::Submitted;
+        return true;
+    });
+    if(result==FeedbackResolveStatus::InvalidRecording)return SubmissionStatus::InvalidRecording;
+    if(result==FeedbackResolveStatus::InvalidResource)return SubmissionStatus::InvalidResource;
+    return result==FeedbackResolveStatus::Failed?SubmissionStatus::MetalFailure:SubmissionStatus::Submitted;
 }
 
 SubmissionStatus encodeMultisampleResolve(id<MTLCommandBuffer> submission,

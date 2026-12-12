@@ -1,6 +1,8 @@
 #include <winsock2.h>
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "gpu_hdv.h"
+#include "../../tools/transport/standard-surface.h"
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
@@ -12,8 +14,6 @@
 #include "../../tools/transport/asb_files.h"
 
 /* ---- HCS function pointer types ---- */
-
-typedef void (CALLBACK *HCS_OPERATION_COMPLETION)(HCS_OPERATION op, void *ctx);
 
 typedef HCS_OPERATION (WINAPI *PFN_HcsCreateOperation)(
     const void *ctx, HCS_OPERATION_COMPLETION callback);
@@ -55,8 +55,6 @@ typedef HRESULT (WINAPI *PFN_HcsGetServiceProperties)(
 /* HCS V1 callback API.
    HcsRegisterComputeSystemCallback / HcsUnregisterComputeSystemCallback */
 
-typedef void *HCS_CALLBACK;  /* Opaque callback handle */
-
 /* V1 notification types */
 #define HCS_NOTIFY_INVALID                        0x00000000
 #define HCS_NOTIFY_SYSTEM_EXITED                  0x00000001
@@ -84,19 +82,6 @@ typedef HRESULT (WINAPI *PFN_HcsRegisterComputeSystemCallback)(
 typedef HRESULT (WINAPI *PFN_HcsUnregisterComputeSystemCallback)(HCS_CALLBACK callbackHandle);
 
 /* V2 callback API (HcsSetComputeSystemCallback) — fallback if V1 not available */
-typedef enum {
-    HcsEventOptionNone           = 0x00000000,
-    HcsEventOptionEnableOperationCallbacks = 0x00000001
-} HCS_EVENT_OPTIONS;
-
-typedef struct {
-    DWORD Type;
-    PCWSTR EventData;
-    HCS_OPERATION Operation;
-} HCS_EVENT;
-
-typedef void (CALLBACK *HCS_EVENT_CALLBACK)(HCS_EVENT *event, void *context);
-
 typedef HRESULT (WINAPI *PFN_HcsSetComputeSystemCallback)(
     HCS_SYSTEM cs, HCS_EVENT_OPTIONS options, void *context,
     HCS_EVENT_CALLBACK callback);
@@ -311,6 +296,16 @@ static HRESULT hcs_exec_and_wait(HRESULT call_result, HCS_OPERATION op)
     return hr;
 }
 
+HRESULT hcs_modify_vm(HCS_SYSTEM handle, const wchar_t *request)
+{
+    HCS_OPERATION op;
+    if (!handle || !pfnModify)
+        return E_NOT_VALID_STATE;
+    op = pfnCreateOp(NULL, NULL);
+    if (!op)
+        return E_OUTOFMEMORY;
+    return hcs_exec_and_wait(pfnModify(handle, op, request, NULL), op);
+}
 
 /* ---- VM state change callback ---- */
 
@@ -988,6 +983,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
+    wchar_t mmio_section[128] = {0};
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
@@ -1004,6 +1000,12 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         return FALSE;
 
     is_windows = (_wcsicmp(config->os_type, L"Windows") == 0);
+    const BOOL hdv = is_windows && !config->is_template && config->gpu_mode == GPU_DEFAULT &&
+                     !_wcsicmp(config->gpu_id, ASB_VULKAN_GPU_ID);
+    if (hdv)
+        swprintf_s(mmio_section, ARRAYSIZE(mmio_section),
+            L",\"HighMmioBaseInMB\":%llu,\"HighMmioGapInMB\":%u",
+            ASB_GPUPV_MMIO_BASE >> 20, ASB_GPUPV_MMIO_MB);
 
     escape_json_path(config->vhdx_path, vhdx_esc, MAX_PATH * 2);
 
@@ -1196,7 +1198,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
 
     written = swprintf_s(json_out, json_out_chars,
         L"{"
-        L"\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
+        L"\"SchemaVersion\":{\"Major\":2,\"Minor\":%u},"
         L"\"Owner\":\"%s\","
         L"\"ShouldTerminateOnLastHandleClosed\":true,"
         L"\"VirtualMachine\":{"
@@ -1208,7 +1210,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
             L"},"
             L"\"ComputeTopology\":{"
                 L"\"Memory\":{"
-                    L"\"SizeInMB\":%lu,"
+                    L"\"SizeInMB\":%lu%s,"
                     L"\"AllowOvercommit\":true,"
                     L"\"EnableDeferredCommit\":true,"
                     L"\"EnableColdDiscardHint\":true"
@@ -1241,9 +1243,11 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
             L"%s"
         L"}"
         L"}",
+        hdv ? 3u : 1u,
         config->name,
         secureboot_section,
         config->ram_mb,
+        mmio_section,
         config->cpu_cores,
         nested_section,
         vhdx_esc,
@@ -1334,6 +1338,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
         instance->hdd_gb = config->hdd_gb;
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
+        instance->gpu_memory_mb = config->gpu_memory_mb;
         wcscpy_s(instance->gpu_id, 512, config->gpu_id);
         instance->network_mode = config->network_mode;
         instance->is_template = config->is_template;
@@ -1425,6 +1430,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
         instance->hdd_gb = config->hdd_gb;
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
+        instance->gpu_memory_mb = config->gpu_memory_mb;
         wcscpy_s(instance->gpu_id, 512, config->gpu_id);
         instance->network_mode = config->network_mode;
         instance->is_template = config->is_template;
@@ -1445,7 +1451,6 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
    Sequence: Create → Start → ModifyGpu. */
 static HRESULT hcs_apply_gpu(VmInstance *instance)
 {
-    HCS_OPERATION op;
     HRESULT hr = E_FAIL;
     wchar_t modify_json[2048];
     wchar_t gpu_id_esc[1024];
@@ -1488,10 +1493,9 @@ static HRESULT hcs_apply_gpu(VmInstance *instance)
                 L"}");
         }
 
-        op = pfnCreateOp(NULL, NULL);
-        if (!op) return E_OUTOFMEMORY;
-        hr = pfnModify(instance->handle, op, modify_json, NULL);
-        hr = hcs_exec_and_wait(hr, op);
+        hr = hcs_modify_vm(instance->handle, modify_json);
+        if (hr == E_OUTOFMEMORY)
+            return hr;
         if (SUCCEEDED(hr) || !instance->gpu_id[0] || gpu_is_available(instance->gpu_id))
             break;
         instance->gpu_id[0] = L'\0';
@@ -1510,16 +1514,44 @@ HRESULT hcs_start_vm(VmInstance *instance)
 {
     HCS_OPERATION op;
     HRESULT hr;
+    const BOOL hdv = !instance->is_template && instance->gpu_mode == GPU_DEFAULT &&
+                     !_wcsicmp(instance->gpu_id, ASB_VULKAN_GPU_ID);
 
     if (!g_hcs_dll || !pfnStart || !instance->handle)
         return E_NOT_VALID_STATE;
 
+    if (instance->hdv_gpu)
+        return E_NOT_VALID_STATE;
+    if (hdv) {
+        if (_wcsicmp(instance->os_type, L"Windows")) return E_INVALIDARG;
+        hr = asb_gpu_hdv_open(instance->handle, instance->unique_id, instance->ram_mb,
+                              (DWORD)instance->gpu_memory_mb, &instance->hdv_gpu);
+        if (FAILED(hr)) {
+            ui_log(L"Vulkan HDV worker startup failed (0x%08X).", hr);
+            asb_gpu_hdv_close(&instance->hdv_gpu);
+            return hr;
+        }
+    }
     op = pfnCreateOp(NULL, NULL);
-    if (!op) return E_OUTOFMEMORY;
+    if (!op) {
+        asb_gpu_hdv_close(&instance->hdv_gpu);
+        return E_OUTOFMEMORY;
+    }
 
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
 
+    if (SUCCEEDED(hr) && hdv) {
+        hr = asb_gpu_hdv_attach(instance->hdv_gpu);
+        if (FAILED(hr)) {
+            ui_log(L"Vulkan HDV attach failed (0x%08X).", hr);
+            hcs_terminate_vm(instance);
+        } else {
+            ui_log(L"Vulkan HDV worker attached.");
+        }
+    }
+    if (FAILED(hr))
+        asb_gpu_hdv_close(&instance->hdv_gpu);
     if (SUCCEEDED(hr)) {
         instance->running = TRUE;
 
@@ -1529,7 +1561,7 @@ HRESULT hcs_start_vm(VmInstance *instance)
 
         /* Apply GPU-PV after start (Create → Start → ModifyGpu).
            Skip for template VMs (no GPU during template creation). */
-        if (instance->gpu_mode != GPU_NONE && !instance->is_template)
+        if (!hdv && instance->gpu_mode != GPU_NONE && !instance->is_template)
             hcs_apply_gpu(instance);
     }
 
@@ -1666,6 +1698,9 @@ void hcs_close_vm(VmInstance *instance)
     /* Unregister callback before closing handle. Must NOT hold any locks
        during unregister (it waits for pending callbacks). */
     hcs_unregister_vm_callback(instance);
+    HRESULT hr = asb_gpu_hdv_close(&instance->hdv_gpu);
+    if (FAILED(hr))
+        ui_log(L"Vulkan HDV teardown failed (0x%08X).", hr);
 
     if (g_hcs_dll && pfnClose && instance->handle) {
         HCS_SYSTEM h = instance->handle;

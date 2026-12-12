@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$CacheRoot,
     [switch]$Headers,
-    [switch]$Dxc
+    [switch]$Dxc,
+    [switch]$Vulkan
 )
 $ErrorActionPreference = 'Stop'
 $CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
@@ -29,17 +30,26 @@ $dxcPackages = @(
     }
 )
 
+$vulkanPackages = @(
+    @{
+        Name = 'vulkan-headers.1.4.321.zip'
+        Url = 'https://codeload.github.com/KhronosGroup/Vulkan-Headers/zip/refs/tags/v1.4.321'
+        Hash = 'CACE1D5832FC00287C9B10B27577C41033B2C86434E884EEF5C8DCEA098D5118'
+        Prefix = 'Vulkan-Headers-1.4.321/include/'; Pattern = '^(vulkan|vk_video)/.+\.h$'
+    }
+)
+
 function Get-Package($package) {
-    $name = "$($package.Id).$($package.Version).nupkg"
+    $name = if ($package.Name) { $package.Name } else { "$($package.Id).$($package.Version).nupkg" }
     $path = Join-Path $CacheRoot $name
     if ((Test-Path -LiteralPath $path -PathType Leaf) -and
         (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $package.Hash) {
         return $path
     }
     $partial = "$path.$([Guid]::NewGuid().ToString('N')).partial"
-    $url = "https://api.nuget.org/v3-flatcontainer/$($package.Id)/$($package.Version)/$name"
+    $url = if ($package.Url) { $package.Url } else { "https://api.nuget.org/v3-flatcontainer/$($package.Id)/$($package.Version)/$name" }
     try {
-        Write-Host "Downloading $name from Microsoft NuGet feed"
+        Write-Host "Downloading $name"
         & curl.exe --fail --location --retry 2 --silent --show-error --proto '=https' --proto-redir '=https' --output $partial $url
         if ($LASTEXITCODE -ne 0) { throw "Failed to download $name" }
         if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $package.Hash) {
@@ -115,6 +125,7 @@ while (!$lock) {
     }
 }
 try {
+    if ($Vulkan) { Restore-Group 'vulkan' $vulkanPackages @('vulkan\vulkan_core.h', 'vulkan\vulkan_win32.h') }
     if ($Headers) { Restore-Group 'headers' $headerPackages @('um\d3d12umddi.h', 'um\d3d12.h', 'shared\d3dkmthk.h') }
     if ($Dxc) { Restore-Group 'compiler' $dxcPackages @('arm64\dxcompiler.dll', 'x64\dxcompiler.dll') }
 } finally {

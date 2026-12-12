@@ -6,8 +6,6 @@
 #include <vector>
 #include <utility>
 #include <metal_irconverter_runtime/metal_irconverter_runtime.h>
-#define ASB_D3D12_VALID_COMPUTE_GRID(x,y,z,limit) \
-    ((y)<=(limit)&&(z)<=(limit)&&((x)<=(limit)||((y)==1&&(z)==1)))
 namespace asb {
 struct BufferResource;
 struct NativeRootSignature;
@@ -28,8 +26,6 @@ struct NativeIndirectEncoding {
 
 struct SparseRootRange {std::uint64_t base,end,map;};
 static_assert(sizeof(SparseRootRange)==24);
-
-NSRange indirectRootBindingRange(const IndirectArgument &,const NativeRootSignature &,std::size_t rootBytes);
 
 struct PreparedIndirect {
     id<MTLBuffer> buffer = nil;

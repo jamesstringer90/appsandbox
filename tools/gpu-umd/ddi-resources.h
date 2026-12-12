@@ -23,6 +23,7 @@ struct HeapState {
     D3DKMT_HANDLE kernelAllocation = 0;
     D3D12DDI_HRTRESOURCE runtimeResource{};
     bool ownsKernel = false;
+    bool runtimeLocked = false;
     void *systemMemory = nullptr;
 };
 

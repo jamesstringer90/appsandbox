@@ -1,9 +1,12 @@
 #include "backend.h"
-#include "metal-bridge-protocol.h"
+#include "gpu-aperture.h"
 #include "gpu-control.h"
 #include "gpu-rpc.h"
+#include "hdv-gpu.h"
 #include "../transport/device-protocol.h"
 #include <bcrypt.h>
+#include <intrin.h>
+#include <winternl.h>
 #include <vector>
 #include <cstdio>
 #include <new>
@@ -12,8 +15,7 @@
 #include <bitset>
 #include <algorithm>
 #include <cwchar>
-#include <intrin.h>
-#include <winternl.h>
+#include <iterator>
 #include "umd-timing.h"
 #pragma warning(push)
 #pragma warning(disable : 4201)
@@ -58,6 +60,51 @@ struct AsbD3DPoolArena {
 };
 struct AsbD3DPoolClient {
     D3DKMT_HANDLE adapter = 0, device = 0;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+    LUID adapterLuid{};
+    bool displayNotify = false;
+    HANDLE displayEvent = nullptr;
+    PTP_WAIT displayWait = nullptr;
+    SRWLOCK displayLock = SRWLOCK_INIT;
+
+    void watch_display(uint64_t epoch)
+    {
+        MetadataScope lock(displayLock);
+        if (displayWait) return;
+        displayEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!displayEvent) return;
+        const auto callback = [](PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT wait, TP_WAIT_RESULT) {
+            auto *pool = static_cast<AsbD3DPoolClient *>(context);
+            {
+                MetadataScope guard(pool->displayLock);
+                if (!pool->displayWait) return;
+                SetThreadpoolWait(wait, pool->displayEvent, nullptr);
+            }
+            AsbD3DBackend::start_display(pool->adapterLuid, pool->hdvClient.load());
+        };
+        displayWait = CreateThreadpoolWait(callback, this, nullptr);
+        if (displayWait) {
+            AsbGpuControlMessage message{ASB_GPU_CONTROL_MAGIC, ASB_GPU_CONTROL_VERSION, ASB_HDV_GPU_DISPLAY_EVENT,
+                epoch, hdvClient.load(), 0, 0, 0, reinterpret_cast<uintptr_t>(displayEvent), 0};
+            D3DKMT_ESCAPE escape{};
+            escape.hAdapter = adapter;
+            escape.hDevice = device;
+            escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+            escape.pPrivateDriverData = &message;
+            escape.PrivateDriverDataSize = sizeof(message);
+            if (D3DKMTEscape(&escape) >= 0 && message.type == ASB_GPU_CONTROL_COMPLETE && !message.status) {
+                SetThreadpoolWait(displayWait, displayEvent, nullptr);
+                return;
+            }
+            CloseThreadpoolWait(displayWait);
+            displayWait = nullptr;
+        }
+        CloseHandle(displayEvent);
+        displayEvent = nullptr;
+    }
+#endif
+    std::atomic<uint64_t> hdvClient{0};
+    std::atomic<bool> hdvRpcStaging{false};
     static constexpr uint32_t arenaBytes = 1024 * 1024, unitBytes = 65536,
                               largeArenaBytes = AsbD3DPoolArena::largeUnits * unitBytes;
     AsbD3DPoolArena *arenas[AsbD3DPoolArena::TypeCount] = {};
@@ -91,12 +138,12 @@ struct AsbD3DPoolClient {
         AsbUmdTiming timing("Pool.Open");
         D3DKMT_ADAPTERINFO adapters[64] = {};
         D3DKMT_ENUMADAPTERS2 enumeration = {};
-        enumeration.NumAdapters = ARRAYSIZE(adapters);
+        enumeration.NumAdapters = static_cast<UINT>(std::size(adapters));
         enumeration.pAdapters = adapters;
         HRESULT hr = result(D3DKMTEnumAdapters2(&enumeration));
         if (FAILED(hr))
             return hr;
-        if (enumeration.NumAdapters > ARRAYSIZE(adapters))
+        if (enumeration.NumAdapters > std::size(adapters))
             return E_UNEXPECTED;
         unsigned matches = 0;
         for (UINT i = 0; i < enumeration.NumAdapters; ++i) {
@@ -114,6 +161,9 @@ struct AsbD3DPoolClient {
                 ++matches;
                 if (!adapter) {
                     adapter = adapters[i].hAdapter;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+                    adapterLuid = adapters[i].AdapterLuid;
+#endif
                     continue;
                 }
             }
@@ -136,6 +186,14 @@ struct AsbD3DPoolClient {
     HRESULT release_kernel(AsbD3DSharedBuffer *allocation)
     {
         HRESULT hr = S_OK;
+        const auto client = hdvClient.load(std::memory_order_acquire);
+        if (client && allocation->cpu) {
+            hr = hdv_mapping(*allocation, client, ASB_GPU_CONTROL_SURFACE_CLOSED);
+            if (allocation->rpcStorage)
+                VirtualFree(allocation->rpcStorage, 0, MEM_RELEASE);
+            *allocation = {};
+            return hr;
+        }
         if (allocation->cpu) {
             D3DKMT_UNLOCK2 unlock = {};
             unlock.hDevice = device;
@@ -166,6 +224,34 @@ struct AsbD3DPoolClient {
         escape.pPrivateDriverData = &message;
         escape.PrivateDriverDataSize = sizeof(message);
         return result(D3DKMTEscape(&escape));
+    }
+    HRESULT hdv_mapping(AsbD3DSharedBuffer &buffer, uint64_t client, uint32_t type,
+                        void *local = nullptr, uint64_t object = 0)
+    {
+        AsbGpuSurfaceAdmission message = {};
+        const bool publish = type != ASB_GPU_CONTROL_SURFACE_CLOSED && type != ASB_HDV_GPU_BIND_EXISTING;
+        message.control = {ASB_GPU_CONTROL_MAGIC, ASB_GPU_CONTROL_VERSION, type,
+                           buffer.surface.epoch, client, 0, 0, 0, object, reinterpret_cast<uintptr_t>(local)};
+        message.surface = buffer.surface;
+        HRESULT status = surface_escape(message);
+        if (FAILED(status))
+            return status;
+        const auto &m = message.control;
+        if (m.magic != ASB_GPU_CONTROL_MAGIC || m.version != ASB_GPU_CONTROL_VERSION ||
+            m.type != ASB_GPU_CONTROL_COMPLETE || m.epoch != buffer.surface.epoch ||
+            m.client != client || m.sequence || m.reserved || m.object)
+            return E_UNEXPECTED;
+        if (m.status)
+            return static_cast<HRESULT>(m.status);
+        auto expected = buffer.surface;
+        expected.flags &= ~ASB_SURFACE_RESERVED;
+        if (memcmp(&expected, &message.surface, sizeof(expected)) || publish != bool(m.value) ||
+            (local && m.value != reinterpret_cast<uintptr_t>(local)))
+            return E_UNEXPECTED;
+        buffer.surface = expected;
+        if (publish)
+            buffer.cpu = reinterpret_cast<void *>(static_cast<uintptr_t>(m.value));
+        return S_OK;
     }
     HRESULT import_native_heap(const AsbStandardSurface &surface,
                                uint64_t epoch,uint64_t client,uint64_t &heap)
@@ -232,7 +318,8 @@ struct AsbD3DPoolClient {
     }
     HRESULT allocate(uint64_t bytes, AsbD3DSharedBuffer *out, uint64_t epoch, uint64_t client,
                      bool padding = false, uint64_t externalDevice = 0,
-                     bool *externalUnavailable = nullptr, bool writeCombine = false)
+                     bool *externalUnavailable = nullptr, bool writeCombine = false, void *pages = nullptr,
+                     bool rpcOnly = false, bool existing = false)
     {
         if (!bytes || bytes > UINT64_MAX - (unitBytes - 1))
             return E_INVALIDARG;
@@ -261,6 +348,27 @@ struct AsbD3DPoolClient {
             return timing.finish(hr);
         }
         auto reservation = out->surface;
+        if (hdvClient.load(std::memory_order_acquire) == client) {
+            if (rpcOnly && hdvRpcStaging.load(std::memory_order_acquire)) {
+                out->rpcStorage = VirtualAlloc(nullptr, static_cast<SIZE_T>(out->surface.bytes),
+                                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!out->rpcStorage)
+                    hr = E_OUTOFMEMORY;
+            }
+            if (SUCCEEDED(hr)) {
+                const auto type = out->rpcStorage ? ASB_HDV_GPU_PUBLISH_RPC :
+                                  existing ? ASB_HDV_GPU_PUBLISH_EXISTING : ASB_HDV_GPU_PUBLISH_SURFACE;
+                hr = hdv_mapping(*out, client, type, out->rpcStorage ? out->rpcStorage : pages, existing ? bytes : 0);
+            }
+            if (FAILED(hr)) {
+                admit(&reservation, epoch, client, true);
+                if (out->rpcStorage)
+                    VirtualFree(out->rpcStorage, 0, MEM_RELEASE);
+                *out = {};
+                return timing.finish(hr);
+            }
+            return timing.finish(validate_mapping(out, writeCombine, existing));
+        }
         D3DDDI_ALLOCATIONINFO2 info = {};
         info.pPrivateDriverData = &out->surface;
         info.PrivateDriverDataSize = sizeof(out->surface);
@@ -308,19 +416,24 @@ struct AsbD3DPoolClient {
             return timing.finish(hr);
         }
         out->cpu = lock.pData;
+        return timing.finish(validate_mapping(out, writeCombine));
+    }
+    HRESULT validate_mapping(AsbD3DSharedBuffer *out, bool writeCombine, bool existing = false)
+    {
         MEMORY_BASIC_INFORMATION mapping = {};
         SIZE_T mapped = out->cpu ? VirtualQuery(out->cpu, &mapping, sizeof(mapping)) : 0;
         if (!out->cpu || mapped != sizeof(mapping) ||
             (mapping.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_NOCACHE)) ||
-            bool(mapping.Protect & PAGE_WRITECOMBINE) != writeCombine) {
+            (existing ? (mapping.Protect & ~PAGE_WRITECOMBINE) != PAGE_READWRITE :
+                        bool(mapping.Protect & PAGE_WRITECOMBINE) != writeCombine)) {
             release(out);
             return DXGI_ERROR_UNSUPPORTED;
         }
-        return timing.finish(S_OK);
+        return S_OK;
     }
     static HRESULT prepare_aligned(AsbD3DBackend &backend, uint64_t hostDevice,
                             AsbD3DSharedBuffer *allocation, AsbD3DReply *reply,
-                            bool anchorOnly = false)
+                            bool anchorOnly = false, bool existing = false)
     {
         const uint64_t args[8] = {hostDevice, ASB_D3D_BUFFER_CPU_READ_WRITE, 0,
                                   allocation->logicalBytes, 0,
@@ -335,7 +448,8 @@ struct AsbD3DPoolClient {
             offset >= unitBytes || offset > allocation->surface.bytes - allocation->logicalBytes)
             return DXGI_ERROR_DEVICE_REMOVED;
         allocation->dataOffset = static_cast<uint32_t>(offset);
-        allocation->cpu = static_cast<uint8_t *>(allocation->cpu) + allocation->dataOffset;
+        if (!existing)
+            allocation->cpu = static_cast<uint8_t *>(allocation->cpu) + allocation->dataOffset;
         return S_OK;
     }
     static bool claim(AsbD3DPoolArena *arena, uint32_t bytes, AsbD3DSharedBuffer *out)
@@ -365,8 +479,8 @@ struct AsbD3DPoolClient {
                             uint64_t client, bool rpcOnly = false, AsbD3DBackend *alignedBackend = nullptr,
                             uint64_t hostDevice = 0, bool alignmentAnchor = false, bool writeCombine = false)
     {
-        if (!bytes || bytes > (rpcOnly ? arenaBytes / 4 : largeArenaBytes))
-            return allocate(bytes, out, epoch, client, alignedBackend != nullptr,0,nullptr,writeCombine);
+        if (!bytes || bytes > (rpcOnly ? arenaBytes : largeArenaBytes))
+            return allocate(bytes, out, epoch, client, alignedBackend != nullptr,0,nullptr,writeCombine,nullptr,rpcOnly);
         const bool large = bytes > arenaBytes / 8;
         const auto bufferType = alignedBackend
                                     ? (writeCombine ? (large ? AsbD3DPoolArena::LargeWriteCombine : AsbD3DPoolArena::WriteCombine)
@@ -409,7 +523,7 @@ struct AsbD3DPoolClient {
             if (candidate)
                 candidate->type = type;
             HRESULT hr = candidate ? allocate(capacity, &candidate->backing, epoch, client,
-                                              alignedBackend != nullptr,0,nullptr,writeCombine)
+                                              alignedBackend != nullptr,0,nullptr,writeCombine,nullptr,rpcOnly)
                                    : E_OUTOFMEMORY;
             if (SUCCEEDED(hr) && alignedBackend) {
                 AsbD3DReply reply = {};
@@ -427,7 +541,7 @@ struct AsbD3DPoolClient {
                 claimed = true;
             }
             ReleaseSRWLockExclusive(&arenaLock);
-            if (candidate && candidate->backing.allocation) {
+            if (candidate && candidate->backing.cpu) {
                 if (candidate->backing.alignedParent) {
                     AsbD3DReply reply = {};
                     const uint64_t args[8] = {candidate->backing.alignedParent};
@@ -441,7 +555,7 @@ struct AsbD3DPoolClient {
                 return timing.finish(hr);
         }
         if (!claimed)
-            return timing.finish(allocate(bytes, out, epoch, client, alignedBackend != nullptr,0,nullptr,writeCombine));
+            return timing.finish(allocate(bytes, out, epoch, client, alignedBackend != nullptr,0,nullptr,writeCombine,nullptr,rpcOnly));
         // Reuse follows the host's real retirement acknowledgment. Initialize
         // the entire slice, including alignment padding, before importing it.
         // RPC callers initialize their complete header and actual input.
@@ -549,18 +663,36 @@ struct AsbD3DPoolClient {
     }
     ~AsbD3DPoolClient()
     {
-        for (auto head : arenas)
-            while (head) {
-                auto arena = head;
-                head = arena->next;
-                release_kernel(&arena->backing);
-                delete arena;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+        if (displayWait) {
+            auto wait = displayWait;
+            {
+                MetadataScope lock(displayLock);
+                displayWait = nullptr;
+                SetThreadpoolWait(wait, nullptr, nullptr);
             }
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            CloseThreadpoolWait(wait);
+            CloseHandle(displayEvent);
+        }
+#endif
+        if (!hdvClient.load(std::memory_order_acquire))
+            for (auto head : arenas)
+                for (auto arena = head; arena; arena = arena->next)
+                    release_kernel(&arena->backing);
         if (device) {
             D3DKMT_DESTROYDEVICE destroy = {};
             destroy.hDevice = device;
             D3DKMTDestroyDevice(&destroy);
         }
+        for (auto head : arenas)
+            while (head) {
+                auto arena = head;
+                head = arena->next;
+                if (arena->backing.rpcStorage)
+                    VirtualFree(arena->backing.rpcStorage, 0, MEM_RELEASE);
+                delete arena;
+            }
         if (adapter) {
             D3DKMT_CLOSEADAPTER close = {};
             close.hAdapter = adapter;
@@ -589,7 +721,7 @@ HRESULT AsbD3DBackend::pool_client(AsbD3DPoolClient **client)
 HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes, uint64_t type,
                                                 AsbD3DSharedBuffer *allocation, AsbD3DReply *reply,
                                                 bool alignedWriteBack, bool alignmentAnchor,
-                                                bool externalHeap, bool writeCombine)
+                                                bool externalHeap, bool writeCombine, void *pages, bool existing)
 {
     if (!allocation || !reply || type < 2 ||
         type > ASB_D3D_BUFFER_CPU_READ_WRITE ||
@@ -597,6 +729,8 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
         return E_INVALIDARG;
     alignedWriteBack = alignedWriteBack && type == ASB_D3D_BUFFER_CPU_READ_WRITE;
     if(writeCombine&&!alignedWriteBack)return E_INVALIDARG;
+    if (pages && (!hdvWriteWatch_ || externalHeap || !alignedWriteBack)) return E_INVALIDARG;
+    if (existing && (!pages || !hdvExistingHeap_ || writeCombine)) return E_INVALIDARG;
     HRESULT hr = connection_status();
     if (FAILED(hr))
         return hr;
@@ -610,6 +744,8 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
         }
         if (!externalHeap) {
             const auto allocate = [&] {
+                if (pages)
+                    return pool->allocate(bytes, allocation, epoch_, client_, true, 0, nullptr, writeCombine, pages, false, existing);
                 return pool->allocate_sliced(bytes, allocation, epoch_, client_, false,
                                                    alignedWriteBack ? this : nullptr, device,
                                                    alignmentAnchor,writeCombine);
@@ -637,12 +773,22 @@ HRESULT AsbD3DBackend::create_shared_allocation(uint64_t device, uint64_t bytes,
                   sizeof(allocation->surface), reply);
     } else
         hr = alignedWriteBack && !allocation->arena
-                 ? pool->prepare_aligned(*this, device, allocation, reply)
+                 ? pool->prepare_aligned(*this, device, allocation, reply, false, existing)
                  : pool->import_buffer(*this, device, type, allocation, reply);
     device_loss(hr);
     if (FAILED(hr))
         free_shared_buffer(allocation, true); // No submission can refer to a failed import.
     return hr;
+}
+HRESULT AsbD3DBackend::bind_existing_heap(AsbD3DSharedBuffer &allocation)
+{
+    if (!hdvExistingHeap_ || !allocation.cpu || allocation.arena)
+        return E_INVALIDARG;
+    AsbD3DPoolClient *pool = nullptr;
+    const auto hr = pool_client(&pool);
+    if (FAILED(hr))
+        return hr;
+    return pool->hdv_mapping(allocation, client_, ASB_HDV_GPU_BIND_EXISTING, nullptr, allocation.dataOffset);
 }
 HRESULT AsbD3DBackend::import_shared_aligned(uint64_t device, AsbD3DSharedBuffer *allocation,
                                             AsbD3DReply *reply)
@@ -680,6 +826,10 @@ HRESULT AsbD3DBackend::reserve_surface(AsbStandardSurface *surface)
     HRESULT hr = pool_client(&pool);
     if (SUCCEEDED(hr))
         hr = pool->admit(surface, epoch_, client_);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+    if (SUCCEEDED(hr) && displaySurface && surface->kind == 1)
+        *displaySurface = surface->resource_key;
+#endif
     device_loss(hr);
     return hr;
 }
@@ -767,16 +917,24 @@ HRESULT AsbD3DBackend::bind_rpc_channel(uint64_t *epoch, uint32_t *features)
         return DXGI_ERROR_UNSUPPORTED;
     *epoch = message.epoch;
     *features = static_cast<uint32_t>(message.value);
+    if (message.value & ASB_HDV_GPU_RPC_MAPPING) {
+        pool->hdvRpcStaging.store((message.value & ASB_HDV_GPU_RPC_STAGING) != 0, std::memory_order_release);
+        pool->hdvClient.store(client_, std::memory_order_release);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+        pool->displayNotify = (message.value & ASB_HDV_GPU_RPC_DISPLAY_NOTIFY) != 0;
+#endif
+    }
     rpcBoundClient_.store(client_, std::memory_order_release);
     return S_OK;
 }
 
 HRESULT AsbD3DBackend::publish_clock_anchor()
 {
-#if defined(_M_ARM64) || defined(_M_ARM64EC)
+#if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_X64)
     if (!rpcTransport_ || rpcBoundClient_.load(std::memory_order_acquire) != client_)
         return DXGI_ERROR_UNSUPPORTED;
     AsbGpuClockAnchor anchor = {};
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
     LARGE_INTEGER frequency = {};
     if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
         frequency.QuadPart > UINT32_MAX)
@@ -811,6 +969,10 @@ HRESULT AsbD3DBackend::publish_clock_anchor()
     }
     if (!anchor.qpc)
         return DXGI_ERROR_UNSUPPORTED;
+#else
+    if (!hdv_)
+        return DXGI_ERROR_UNSUPPORTED;
+#endif
     AsbD3DPoolClient *pool = nullptr;
     HRESULT hr = pool_client(&pool);
     if (FAILED(hr))
@@ -825,7 +987,7 @@ HRESULT AsbD3DBackend::publish_clock_anchor()
     escape.hDevice = pool->device;
     escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
     escape.pPrivateDriverData = &anchor;
-    escape.PrivateDriverDataSize = sizeof(anchor);
+    escape.PrivateDriverDataSize = hdv_ ? sizeof(anchor.control) : sizeof(anchor);
     hr = AsbD3DPoolClient::result(D3DKMTEscape(&escape));
     if (FAILED(hr))
         return hr;
@@ -907,8 +1069,11 @@ HRESULT AsbD3DBackend::rpc_channel(uint32_t op, const uint64_t (&args)[8], const
     static_assert(sizeof(request) == sizeof(frame.request), "RPC request layout");
     static_assert(sizeof(*reply) == sizeof(frame.reply), "RPC reply layout");
     memcpy(frame.request, &request, sizeof(request));
-    if (timing.enabled)
+    if (timing.enabled) {
+        timing.client = client_;
+        timing.sequence = sequence;
         timing.locked = AsbUmdTiming::clock();
+    }
     auto bytes = static_cast<uint8_t *>(allocation.cpu);
     // KMT CPU mappings may retain aperture memory attributes on Windows ARM.
     // Use the existing aligned scalar accessor, including for short tails.
@@ -920,7 +1085,8 @@ HRESULT AsbD3DBackend::rpc_channel(uint32_t op, const uint64_t (&args)[8], const
         timing.published = AsbUmdTiming::clock();
     AsbGpuControlMessage message = {ASB_GPU_CONTROL_MAGIC,
                                     ASB_GPU_CONTROL_VERSION,
-                                    ASB_GPU_CONTROL_RPC_CALL,
+                                    hdvWriteWatch_ && op == static_cast<uint32_t>(asb::DeviceOperation::ExecuteRecordings)
+                                        ? ASB_HDV_GPU_EXECUTE : ASB_GPU_CONTROL_RPC_CALL,
                                     epoch_,
                                     client_,
                                     sequence,
@@ -960,11 +1126,7 @@ HRESULT AsbD3DBackend::rpc_channel(uint32_t op, const uint64_t (&args)[8], const
     asb_gpu_barrier();
     AsbGpuRpcFrame completed = {};
     asb_gpu_read(&completed, bytes, sizeof(completed));
-    if (message.object || message.value || completed.magic != frame.magic ||
-        completed.version != frame.version || completed.epoch != frame.epoch ||
-        completed.client != frame.client || completed.sequence != sequence ||
-        completed.completed != sequence || completed.frame_bytes != frameBytes ||
-        completed.input_bytes != inputBytes || completed.output_capacity != capacity) {
+    if (message.object || message.value || !asb_gpu_rpc_completed(&frame, &completed)) {
         poisoned_ = true;
         return timing.finish(DXGI_ERROR_DEVICE_REMOVED);
     }
@@ -976,6 +1138,10 @@ HRESULT AsbD3DBackend::rpc_channel(uint32_t op, const uint64_t (&args)[8], const
     if (reply->dataBytes)
         asb_gpu_read(output, bytes + ASB_GPU_RPC_DATA_OFFSET, reply->dataBytes);
     retired = true;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+    if (pool->displayNotify && !reply->status && op == ASB_D3D_OPEN_PRIMARY_SURFACE)
+        pool->watch_display(epoch_);
+#endif
     return timing.finish(static_cast<HRESULT>(reply->status));
 }
 
@@ -1001,6 +1167,9 @@ HRESULT AsbD3DBackend::open()
         close();
         return DXGI_ERROR_UNSUPPORTED;
     }
+    hdv_ = (features & ASB_HDV_GPU_RPC_MAPPING) != 0;
+    hdvWriteWatch_ = hdv_ && (features & ASB_HDV_GPU_RPC_WRITE_WATCH) != 0;
+    hdvExistingHeap_ = hdvWriteWatch_ && (features & ASB_HDV_GPU_RPC_EXISTING_HEAP) != 0;
     epoch_ = epoch;
     poisoned_ = false;
     clientRetired_ = false;
@@ -1085,7 +1254,7 @@ void AsbD3DBackend::device_loss(HRESULT status)
         return;
     poisoned_ = true;
     bool expected = false;
-    if (!rpcTransport_ || !client_ || clientRetired_ ||
+    if (hdv_ || !rpcTransport_ || !client_ || clientRetired_ ||
         !cleanupInProgress_.compare_exchange_strong(expected, true))
         return;
     // Frameworks can retain removed D3D devices indefinitely. Retire native
@@ -1097,7 +1266,7 @@ void AsbD3DBackend::device_loss(HRESULT status)
 }
 AsbD3DBackend::~AsbD3DBackend()
 {
-    if (rpcTransport_ && client_ && !clientRetired_) {
+    if (!hdv_ && rpcTransport_ && client_ && !clientRetired_) {
         const uint64_t args[8] = {};
         AsbD3DReply reply = {};
         HRESULT retired = poisoned_ ? DXGI_ERROR_DEVICE_REMOVED

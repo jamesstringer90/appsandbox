@@ -13,11 +13,42 @@
 #include <new>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
+
+#define ASB_D3D12_VALID_COMPUTE_GRID(x,y,z,limit) \
+    ((y)<=(limit)&&(z)<=(limit)&&((x)<=(limit)||((y)==1&&(z)==1)))
 
 namespace asb {
 
+inline DXGI_FORMAT textureBitStorageFormat(DXGI_FORMAT format, std::uint32_t flags=0, bool castable=true)
+{
+    if((flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)&&
+        (format==DXGI_FORMAT_R16_UINT||format==DXGI_FORMAT_R16_SINT))
+        return DXGI_FORMAT_R16_TYPELESS;
+    return castable&&format==DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM?DXGI_FORMAT_R32_UINT:format;
+}
+
+inline bool planarTextureDescription(const TextureDescription &source,std::uint32_t plane,TextureDescription &out)
+{
+    if(planarVideoPlanes(source.format)!=2||plane>1||source.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
+        !source.width||!source.height||(source.width&1)||(source.height&1)||!source.depthOrArraySize||
+        source.mipLevels!=1||source.sampleCount!=1||source.sampleQuality||source.layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
+        (source.flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)||source.castableCount)return false;
+    out=source;
+    out.format=planarVideoPlaneFormat(source.format,plane);
+    if(plane){out.width>>=1;out.height>>=1;}
+    return true;
+}
+
+inline DXGI_FORMAT textureStorageFormat(const TextureDescription &source)
+{
+    return textureBitStorageFormat(static_cast<DXGI_FORMAT>(source.format),source.flags,source.castableCount!=0);
+}
+
 using ObjectId = std::uint64_t;
+ObjectId allocateObjectId();
+void useSecondaryObjectNamespace();
 
 enum class CommandOpcode : std::uint8_t {
     BeginQuery = 64,
@@ -153,6 +184,22 @@ constexpr std::uint64_t gdeflateControlBytes(std::uint64_t streams){return 4+8*s
 constexpr std::uint64_t gdeflateScratchBytes(std::uint64_t streams){return gdeflateControlBytes(streams)+4*streams;}
 struct GDeflateCommand {
     std::uint64_t header,pipeline,input,inputBytes,output,outputBytes,control,controlBytes,streams;
+    bool valid() const
+    {
+        return streams&&streams<=UINT16_MAX&&inputBytes&&inputBytes<=UINT32_MAX&&outputBytes&&outputBytes<=UINT32_MAX&&
+            !((input|output|control|inputBytes|outputBytes)&3u)&&controlBytes>=gdeflateControlBytes(streams);
+    }
+    std::uint32_t groupCount() const {return static_cast<std::uint32_t>((outputBytes+65535)/65536+streams-1);}
+    template<class Root> static bool accepts(const Root &root)
+    {
+        return root.arguments.size()==1&&root.arguments[0].type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE&&
+            !root.arguments[0].firstRange&&root.arguments[0].rangeCount==2&&root.arguments[0].offset<=root.argumentBytes&&
+            sizeof(std::uint64_t)<=root.argumentBytes-root.arguments[0].offset&&root.ranges.size()==2&&
+            root.ranges[0].type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV&&root.ranges[0].count==1&&
+            !root.ranges[0].shaderRegister&&!root.ranges[0].registerSpace&&!root.ranges[0].offset&&
+            root.ranges[1].type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV&&root.ranges[1].count==3&&
+            !root.ranges[1].shaderRegister&&!root.ranges[1].registerSpace&&root.ranges[1].offset==1;
+    }
 };
 struct ObjectCommand {
     std::uint64_t header;
@@ -187,6 +234,13 @@ struct BlendFactorCommand {
 enum RenderDepthAccess : std::uint32_t {
     RenderDepth = 1, RenderStencil = 2, RenderReadOnlyDepth = 4, RenderReadOnlyStencil = 8
 };
+inline std::uint32_t depthStencilAccess(std::uint32_t access, std::uint32_t flags)
+{
+    if (!access) access = RenderDepth | RenderStencil;
+    if (flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) access |= RenderReadOnlyDepth;
+    if (flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) access |= RenderReadOnlyStencil;
+    return access;
+}
 struct RenderTargetsCommand {
     std::uint64_t header;
     ObjectId depth;
@@ -261,6 +315,8 @@ struct ExecuteIndirectCommand {
 };
 static_assert(sizeof(IndirectArgument) == 16);
 static_assert(sizeof(ExecuteIndirectCommand) == 64);
+bool decodeIndirect(const std::byte *cursor, std::size_t extent, ExecuteIndirectCommand &command,
+                    std::vector<IndirectArgument> &arguments);
 constexpr bool validIndirectExtent(std::uint32_t count,std::uint32_t stride,std::uint32_t payload,std::uint64_t available) noexcept
 {
     return count&&payload&&payload<=stride&&
@@ -305,6 +361,96 @@ struct ResolveRegionCommand {
 };
 static_assert(sizeof(ResolveTextureCommand) == 40);
 static_assert(sizeof(ResolveRegionCommand) == 72);
+bool decodeResolve(CommandOpcode opcode, const std::byte *cursor, std::size_t extent, ResolveRegionCommand &command);
+
+enum class FeedbackResolveStatus { Success, InvalidResource, InvalidRecording, Failed };
+struct FeedbackResolveData {
+    std::uint64_t width, height, mips, slices, bufferBytes;
+};
+struct FeedbackResolveRegion {
+    std::uint32_t mapX, mapY, dataX, dataY, width, height, mip, slice, dataMip, dataSlice, mapWidth;
+};
+FeedbackResolveRegion feedbackMapRegion(const FeedbackMapLayout &map, std::uint32_t subresource);
+
+template<class Emit>
+inline FeedbackResolveStatus visitFeedbackResolveRegions(const ResolveRegionCommand &c,
+    const FeedbackMapLayout &map, const FeedbackResolveData &data, Emit emit)
+{
+    const bool encode = c.mode == 4;
+    const bool minMip = map.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
+    const auto opaqueMips = map.mapMipLevels();
+    const auto opaqueSub = encode ? c.destinationSubresource : c.sourceSubresource;
+    const auto dataSub = encode ? c.sourceSubresource : c.destinationSubresource;
+    const bool texture = data.mips != 0;
+    if (texture && (data.slices != map.slices || data.mips != opaqueMips))
+        return FeedbackResolveStatus::InvalidResource;
+    if (!texture && (!minMip || map.slices != 1 ||
+        data.bufferBytes < std::uint64_t(map.mapWidth()) * map.mapHeight()))
+        return FeedbackResolveStatus::InvalidResource;
+    const bool all = opaqueSub == UINT32_MAX && dataSub == UINT32_MAX;
+    const auto subresources = opaqueMips * map.slices;
+    if (!all && ((dataSub != UINT32_MAX && dataSub >= subresources) ||
+        (opaqueSub != UINT32_MAX && opaqueSub >= subresources) ||
+        (!minMip && (dataSub == UINT32_MAX || opaqueSub == UINT32_MAX))))
+        return FeedbackResolveStatus::InvalidResource;
+    for (std::uint32_t i = 0; i < (all ? subresources : 1u); ++i) {
+        const auto fb = all ? i : opaqueSub == UINT32_MAX ? dataSub : opaqueSub;
+        const auto ds = all ? i : dataSub == UINT32_MAX ? fb : dataSub;
+        auto region = feedbackMapRegion(map, fb);
+        region.dataMip = ds % opaqueMips;
+        region.dataSlice = ds / opaqueMips;
+        const auto dataWidth = texture ? std::max<std::uint64_t>(1, data.width >> region.dataMip) : region.width;
+        const auto dataHeight = texture ? std::max<std::uint64_t>(1, data.height >> region.dataMip) : region.height;
+        const auto sw = encode ? dataWidth : region.width, sh = encode ? dataHeight : region.height;
+        const auto dw = encode ? region.width : dataWidth, dh = encode ? region.height : dataHeight;
+        std::uint32_t sx = 0, sy = 0, dx = c.x, dy = c.y;
+        auto w = sw, h = sh;
+        if (c.hasRect && minMip) {
+            dx = dy = 0;
+        } else if (c.hasRect) {
+            if (c.rect[0] < 0 || c.rect[1] < 0 || c.rect[2] < c.rect[0] || c.rect[3] < c.rect[1])
+                return FeedbackResolveStatus::InvalidRecording;
+            sx = static_cast<std::uint32_t>(c.rect[0]);
+            sy = static_cast<std::uint32_t>(c.rect[1]);
+            w = static_cast<std::uint32_t>(c.rect[2] - c.rect[0]);
+            h = static_cast<std::uint32_t>(c.rect[3] - c.rect[1]);
+        }
+        if (!texture) {
+            if (encode) sx = sy = 0;
+            else dx = dy = 0;
+        }
+        if (sx >= sw || sy >= sh || dx >= dw || dy >= dh) continue;
+        w = std::min(w, std::min(sw - sx, dw - dx));
+        h = std::min(h, std::min(sh - sy, dh - dy));
+        if (!w || !h) continue;
+        region.mapX = encode ? dx : sx;
+        region.mapY = encode ? dy : sy;
+        region.dataX = encode ? sx : dx;
+        region.dataY = encode ? sy : dy;
+        region.width = static_cast<std::uint32_t>(w);
+        region.height = static_cast<std::uint32_t>(h);
+        if (!emit(region)) return FeedbackResolveStatus::Failed;
+    }
+    return FeedbackResolveStatus::Success;
+}
+
+template<class Emit>
+inline FeedbackResolveStatus visitFeedbackDiscardRegions(const ClearUAVCommand &c,
+    const FeedbackMapLayout &map, Emit emit)
+{
+    const auto total = map.mipLevels * map.slices;
+    const auto first = c.descriptor[0], count = c.descriptor[1];
+    if (c.reserved != ClearUAVFeedbackDiscard || c.count || c.gpuDescriptor || c.descriptor[2] ||
+        !count || first >= total || count > total - first)
+        return FeedbackResolveStatus::InvalidRecording;
+    const bool minMip = map.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
+    const auto begin = minMip ? first / map.mipLevels : first;
+    const auto end = minMip ? (first + count - 1) / map.mipLevels + 1 : first + count;
+    for (auto sub = begin; sub < end; ++sub)
+        if (!emit(feedbackMapRegion(map, static_cast<std::uint32_t>(sub)))) return FeedbackResolveStatus::Failed;
+    return FeedbackResolveStatus::Success;
+}
+
 struct TextureCopyLocation {
     ObjectId resource;
     std::uint64_t offset;
@@ -399,6 +545,17 @@ static_assert(sizeof(RaytracingPostbuildWire)==16);
 static_assert(sizeof(RaytracingBuildCommand)==64);
 static_assert(sizeof(RaytracingEmitCommand)==24);
 static_assert(sizeof(RaytracingCopyCommand)==32);
+bool validRaytracingInputs(const RaytracingInputsWire &input);
+bool validGeometry(const RaytracingGeometryWire &geometry);
+std::uint64_t triangleVertexBytes(const RaytracingGeometryWire &geometry);
+bool stridedBytes(std::uint64_t count, std::uint64_t stride, std::uint64_t element, std::uint64_t &bytes);
+bool decodeRaytracingPrebuild(const void *data, std::size_t bytes, RaytracingInputsWire &input,
+                              std::vector<RaytracingGeometryWire> &geometry);
+bool decodeRaytracingBuild(const std::byte *cursor, std::size_t extent, RaytracingBuildCommand &build,
+                          std::vector<RaytracingGeometryWire> &geometry, std::vector<RaytracingPostbuildWire> &postbuild);
+bool decodeRaytracingCopy(const std::byte *cursor, std::size_t extent, RaytracingCopyCommand &copy);
+bool decodeRaytracingEmit(const std::byte *cursor, std::size_t extent, RaytracingEmitCommand &emit,
+                         std::vector<std::uint64_t> &sources);
 struct StreamOutputTargetsCommand {
     std::uint64_t header;
     std::uint32_t first,count,present,reserved;
@@ -410,6 +567,7 @@ static_assert(sizeof(StreamOutputTargetsCommand)==24);
 static_assert(sizeof(StreamOutputView)==24);
 static_assert(sizeof(ImmediateWriteCommand) == 16);
 static_assert(sizeof(ImmediateWriteEntry) == 16);
+bool decodeImmediateWrites(const std::byte *cursor, std::size_t extent, std::vector<ImmediateWriteEntry> &entries);
 
 static_assert(sizeof(SingleCommand) == 16);
 static_assert(sizeof(StencilReferencesCommand) == 16);
@@ -420,6 +578,54 @@ static_assert(sizeof(DrawCommand) == 24);
 static_assert(sizeof(DrawIndexedCommand) == 32);
 static_assert(sizeof(CopyBufferCommand) == 48);
 static_assert(sizeof(DepthBoundsCommand) == 16);
+
+struct RasterState {
+    std::vector<D3D12_VIEWPORT> viewports;
+    std::vector<tagRECT> scissors;
+    D3D12_VERTEX_BUFFER_VIEW vertices[VertexInputSlots]{};
+    D3D12_INDEX_BUFFER_VIEW index{0,0,DXGI_FORMAT_R32_UINT};
+    StreamOutputView streamOutput[4]{};
+    D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    float blend[4]{1, 1, 1, 1};
+    float minimumDepth=0.0f,maximumDepth=1.0f;
+    std::uint32_t sampleCount=0, samplePixels=0;
+    std::int8_t samplePositions[32]{};
+    std::uint32_t frontStencil=0,backStencil=0;
+    float depthBias=0,biasClamp=0,slopeBias=0;
+    std::uint32_t stripCut=0;
+    std::uint32_t viewMask=0;
+
+    std::uint32_t boundStreamOutputMask() const
+    {
+        std::uint32_t mask = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            if (streamOutput[i].address && streamOutput[i].length) mask |= 1u << i;
+        return mask;
+    }
+
+    bool apply(CommandOpcode opcode, const std::byte *cursor, std::size_t extent);
+};
+
+struct RecordingRange {
+    std::shared_ptr<const std::vector<std::byte>> bytes;
+    bool beginList = false;
+    std::size_t offset = 0, length = SIZE_MAX;
+};
+
+struct CommandRecording {
+    std::vector<std::shared_ptr<const std::vector<std::byte>>> ranges;
+    std::vector<std::byte> partial;
+    std::size_t partialExtent = 0;
+    bool closed = false;
+    bool append(std::vector<std::byte> payload, std::uint64_t extent = 0, std::uint64_t offset = 0);
+};
+
+using CommandRecordings = std::unordered_map<ObjectId, CommandRecording>;
+
+bool updateRecording(CommandRecordings &recordings, ObjectId device, const DeviceRequest &request,
+                     std::vector<std::byte> payload, DeviceReply &reply);
+bool expandRecordings(const CommandRecordings &recordings, const DeviceRequest &request,
+                      std::vector<std::byte> payload, std::vector<RecordingRange> &ranges);
 
 class CommandStream {
 public:
@@ -432,6 +638,7 @@ public:
     const std::vector<Chunk> &chunks() const noexcept { return chunks_; }
     void reset() noexcept;
     void append(const CommandStream &);
+    bool hasWork() const noexcept;
 
     template<class Packet>
     Packet &reserveCommand(CommandOpcode opcode, std::uint64_t extent = sizeof(Packet))

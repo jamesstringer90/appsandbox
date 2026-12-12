@@ -21,7 +21,7 @@ private:
 // Normalize the WDK shader argument into actual DXIL. Legacy DXBC uses
 // Microsoft's system converter; no independent shader translator is used.
 HRESULT shaderDxil(const D3D12DDIARG_CREATE_SHADER_0026 &description,
-    ShaderStage stage, std::vector<std::uint8_t> &dxil);
+    ShaderStage stage, std::vector<std::uint8_t> &dxil, GpuPvTransport *transport=nullptr);
 HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring &output);
 HRESULT shaderProgramDxil(const UINT *,ShaderStage &,std::vector<std::uint8_t> &,
     std::vector<ShaderOutputWire> &,std::string *entryName);
@@ -50,7 +50,7 @@ bool shaderUsesWaveOps(const std::vector<std::uint8_t> &dxil);
 bool shaderGuardBandVariant(const std::vector<std::uint8_t> &dxil,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed);
 bool shaderComputeLodVariant(const void *dxil,UINT bytes,const std::vector<std::byte> &root,std::vector<std::uint8_t> &variant);
-bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
+bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,bool nativeComputeLod,std::vector<std::uint8_t> &variant,
     const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0);
 enum class AlphaLineCoverage : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor };
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,

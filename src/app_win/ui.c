@@ -255,7 +255,6 @@ static DWORD WINAPI disk_space_thread(LPVOID param)
 static void build_host_info_json(JsonBuilder *jb)
 {
     MEMORYSTATUSEX ms;
-    GpuList *gpu_list = asb_gpu_list();
     DWORD host_cores, host_ram_mb;
     DWORD vm_cores = 0, vm_ram_mb = 0, vm_hdd_gb = 0;
     wchar_t base_dir[MAX_PATH];
@@ -283,16 +282,7 @@ static void build_host_info_json(JsonBuilder *jb)
     jb_int(jb, L"freeGb", free_gb);
     jb_int(jb, L"vmHddGb", (int)vm_hdd_gb);
     jb_string(jb, L"defaultDiskDirectory", base_dir);
-    jb_array_begin(jb, L"gpus");
-    for (i = 0; gpu_list && i < gpu_list->count; i++) {
-        if (i > 0) jb_append(jb, L",");
-        jb_object_begin(jb);
-        jb_string(jb, L"id", gpu_list->gpus[i].interface_path);
-        jb_string(jb, L"name", gpu_list->gpus[i].name);
-        jb_string(jb, L"location", gpu_list->gpus[i].location);
-        jb_object_end(jb);
-    }
-    jb_array_end(jb);
+    asb_api_append_gpu_choices(jb);
 }
 
 static ULONGLONG get_file_size_bytes(const wchar_t *path)
@@ -349,6 +339,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"gpuMode", v->gpu_mode);
     jb_string(jb, L"gpuId", v->gpu_id);
     jb_string(jb, L"gpuName", v->gpu_name);
+    jb_int(jb, L"gpuMemoryMb", v->gpu_memory_mb);
     jb_int(jb, L"networkMode", v->network_mode);
     jb_string(jb, L"netAdapter", v->net_adapter);
     jb_bool(jb, L"isTemplate", v->is_template);
@@ -1138,7 +1129,7 @@ static void handle_webview2_message(const wchar_t *json)
         wchar_t tpl_buf[256] = {0}, user_buf[128] = {0}, pass_buf[256] = {0};
         wchar_t adapter_buf[256] = {0}, disk_buf[MAX_PATH + 1] = {0};
         wchar_t gpu_id[512] = {0};
-        int val;
+        int val, gpu_memory_mb = 0;
         BOOL is_tpl = FALSE;
 
         json_get_string(json, L"name", name_buf, 256);
@@ -1176,12 +1167,6 @@ static void handle_webview2_message(const wchar_t *json)
             ui_show_alert(L"Adapter selection is invalid or too long.");
             return;
         }
-        if (!json_get_string(json, L"gpuId", gpu_id, ARRAYSIZE(gpu_id)) &&
-            json_has_key(json, L"gpuId")) {
-            SecureZeroMemory(pass_buf, sizeof(pass_buf));
-            ui_show_alert(L"GPU selection is invalid or too long.");
-            return;
-        }
         if (!json_get_string(json, L"diskDirectory", disk_buf, MAX_PATH + 1) &&
             json_has_key(json, L"diskDirectory")) {
             ui_show_alert(L"Disk folder is invalid or too long.");
@@ -1212,21 +1197,21 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_get_int(json, L"hddGb", &val)) cfg.hdd_gb = (DWORD)val;
         if (json_get_int(json, L"ramMb", &val)) cfg.ram_mb = (DWORD)val;
         if (json_get_int(json, L"cpuCores", &val)) cfg.cpu_cores = (DWORD)val;
-        if (json_get_int(json, L"gpuMode", &val)) cfg.gpu_mode = val;
         if (json_get_int(json, L"networkMode", &val)) cfg.network_mode = val;
         json_get_bool(json, L"testMode", &cfg.test_mode);
         json_get_bool(json, L"sshEnabled", &cfg.ssh_enabled);
         json_get_bool(json, L"sshDeployKey", &cfg.ssh_deploy_key);
 
         {
-            const wchar_t *error = asb_validate_gpu_selection(cfg.gpu_mode, cfg.gpu_id);
+            const wchar_t *error = asb_api_read_gpu_selection(json, &cfg.gpu_mode, gpu_id, ARRAYSIZE(gpu_id),
+                                                               &gpu_memory_mb, cfg.os_type, cfg.is_template, cfg.ram_mb, NULL);
             if (error) {
                 SecureZeroMemory(pass_buf, sizeof(pass_buf));
                 ui_show_alert(error);
                 return;
             }
         }
-        asb_vm_create(&cfg);
+        asb_vm_create_with_gpu_memory(&cfg, gpu_memory_mb, NULL);
         SecureZeroMemory(pass_buf, sizeof(pass_buf));
         send_vm_list();
     } else if (wcscmp(action, L"startVm") == 0) {
@@ -1391,13 +1376,11 @@ static void handle_webview2_message(const wchar_t *json)
                 else if (wcscmp(field, L"cpuCores") == 0) hr = asb_vm_set_cpu(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"gpuMode") == 0) {
                     wchar_t gpu_id[512] = {0};
-                    int mode = _wtoi(value);
-                    if (!json_get_string(json, L"gpuId", gpu_id, ARRAYSIZE(gpu_id)) &&
-                        json_has_key(json, L"gpuId"))
-                        error = L"GPU selection is invalid or too long.";
-                    else
-                        error = asb_validate_gpu_selection(mode, gpu_id);
-                    if (!error) hr = asb_vm_set_gpu_selection(vm, mode, gpu_id);
+                    int mode = _wtoi(value), memory_mb = 0;
+                    VmInstance *inst = asb_vm_instance(vm);
+                    error = asb_api_read_gpu_selection(json, &mode, gpu_id, ARRAYSIZE(gpu_id), &memory_mb,
+                                                       inst->os_type, inst->is_template, inst->ram_mb, inst);
+                    if (!error) hr = asb_vm_set_gpu_config(vm, mode, gpu_id, memory_mb);
                 }
                 else if (wcscmp(field, L"networkMode") == 0) {
                     wchar_t adapter[256];

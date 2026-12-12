@@ -324,7 +324,7 @@ static bool makeBufferViewInternal(const BufferResource &resource, const BufferR
         if (!typedNativeView(resource,d,nativeFormat,stride,length/stride,view,carrier,pool,index))
             return false;
     } else if(pool&&!typed&&!raw&&d.kind==ViewKind::ShaderResource&&length&&!(stride&3u)){
-        const auto group=(stride%16==0)?16u:(stride%12==0)?12u:(stride%8==0)?8u:4u;
+        const auto group=structuredSrvTexelBytes(stride);
         const auto format=group==16?DXGI_FORMAT_R32G32B32A32_UINT:group==12?DXGI_FORMAT_R32G32B32_UINT:
             group==8?DXGI_FORMAT_R32G32_UINT:DXGI_FORMAT_R32_UINT;
         auto compatible=d;compatible.firstElement=first/group;

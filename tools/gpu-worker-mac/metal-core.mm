@@ -191,11 +191,6 @@ bool setNativeColorAttachmentMapping(id descriptor,bool enabled)
     return true;
 }
 
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality)
-{
-    return quality==0||(count>1&&quality==DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN);
-}
-
 bool nativeFamily10Features(id<MTLDevice> device)
 {
     const SEL depth=NSSelectorFromString(@"supportsDepthBoundsTesting");
@@ -565,76 +560,9 @@ id<MTLCommandQueue> MetalDevice::newQueue() const
     return [device_ newCommandQueue];
 }
 
-bool NativeMemoryAccount::acquire(std::uint64_t bytes,bool shared)
-{
-    if ((shared&&!sharedBudget_)||!asb_gpu_budget_acquire(budget_.get(),bytes,shared)) return false;
-    (shared?sharedUsed_:used_).fetch_add(bytes,std::memory_order_release);
-    return true;
-}
-
-void NativeMemoryAccount::release(std::uint64_t bytes,bool shared)
-{
-    (shared?sharedUsed_:used_).fetch_sub(bytes,std::memory_order_release);
-    asb_gpu_budget_release(budget_.get(),bytes,shared);
-}
-
-NativeMemoryCharge::~NativeMemoryCharge()
-{
-    if (bytes_) {
-        if(resident_&&!shared_)account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
-        account_->release(bytes_,shared_);
-    }
-}
-
-bool NativeMemoryCharge::resize(std::uint64_t bytes)
-{
-    if(bytes>bytes_){
-        const auto additional=bytes-bytes_;
-        if(account_->acquire(additional,shared_)){
-            if(resident_&&!shared_)account_->residentUsed_.fetch_add(additional,std::memory_order_release);
-        }else{
-            if(!account_->acquire(bytes,!shared_))return false;
-            if(resident_){
-                if(shared_)account_->residentUsed_.fetch_add(bytes,std::memory_order_release);
-                else account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
-            }
-            account_->release(bytes_,shared_);
-            shared_=!shared_;
-        }
-    }else if(bytes<bytes_){
-        const auto released=bytes_-bytes;
-        if(resident_&&!shared_)account_->residentUsed_.fetch_sub(released,std::memory_order_release);
-        account_->release(released,shared_);
-    }
-    bytes_=bytes;
-    return true;
-}
-
-void NativeMemoryCharge::setResident(bool resident)
-{
-    if(resident_==resident)return;
-    if(!shared_){
-        if(resident)account_->residentUsed_.fetch_add(bytes_,std::memory_order_release);
-        else account_->residentUsed_.fetch_sub(bytes_,std::memory_order_release);
-    }
-    resident_=resident;
-    const bool targetShared=!resident;
-    if(bytes_&&shared_!=targetShared&&account_->acquire(bytes_,targetShared)){
-        account_->release(bytes_,shared_);
-        shared_=targetShared;
-        if(resident&&!shared_)account_->residentUsed_.fetch_add(bytes_,std::memory_order_release);
-    }
-}
-
 bool MetalDevice::reserveMemory(std::uint64_t bytes,NativeMemoryLease &lease) const
 {
-    if (!account_) return true;
-    try {
-        auto reservation=std::make_shared<NativeMemoryCharge>(account_);
-        if (!reservation->resize(bytes)) return false;
-        lease=std::move(reservation);
-        return true;
-    } catch (const std::bad_alloc &) { return false; }
+    return reserveNativeMemory(account_,bytes,lease);
 }
 
 template<class Factory>

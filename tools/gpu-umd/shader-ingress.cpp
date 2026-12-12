@@ -1,12 +1,10 @@
 #include "shader-ingress.h"
+#include "../transport/dxbc-converter.h"
 #include "dxil-query-instrumentation.h"
 #include "ddi-trace.h"
 #include "shader-cache-identity.h"
-#include "../../vendor/dxilconv/DxbcConverter.h"
-
-#include <cstring>
-#include <objbase.h>
-#include <bcrypt.h>
+#include "../transport/shader-cache.h"
+#include <climits>
 #include <string>
 #include <algorithm>
 #include <iterator>
@@ -20,77 +18,19 @@
 
 namespace asb::ddi {
 namespace {
-constexpr std::uint32_t dxbcMagic = 0x43425844, dxilMagic = 0x4c495844;
-constexpr std::uint32_t maxShaderBytes = ASB_GPU_RPC_DATA_CAP;
+using dxil::dxbcMagic;
+using dxil::dxilMagic;
+using dxil::maxShaderBytes;
+using dxil::wrapProgram;
 thread_local const RuntimeShaderCacheScope *runtimeShaderCache=nullptr;
 
-using CreateInstance = HRESULT (WINAPI *)(REFCLSID, REFIID, LPVOID *);
+using dxil::CreateInstance;
+using dxil::converterFactory;
+using dxil::deterministicShaderRejection;
+using dxil::assemblerFactory;
+using dxil::ReleaseCom;
+using dxil::disassembleShaderBlob;
 
-// Windows supplies both native personalities of this compiler. Retain the
-// system module for the process lifetime, and serialize its compiler calls.
-CreateInstance converterFactory()
-{
-    static const auto factory = [] {
-        CreateInstance result = nullptr;
-        HMODULE module = LoadLibraryExW(L"dxilconv.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (module) {
-            auto address = GetProcAddress(module, "DxcCreateInstance");
-            static_assert(sizeof(result) == sizeof(address));
-            std::memcpy(&result, &address, sizeof(result));
-        }
-        return result;
-    }();
-    return factory;
-}
-
-// The Windows DDI may supply the raw DXIL program rather than a full DXBC
-// container. The genuine Microsoft SDK assembler can recover the original
-// signature/PSV metadata from its bitcode without translating the shader.
-// Load the architecture-appropriate, signed SDK component staged beside
-// the ARM64X UMD, never an arbitrary DLL from the process search path.
-CreateInstance assemblerFactory()
-{
-    static int moduleAnchor;
-    static const auto factory=[] {
-        CreateInstance result=nullptr;HMODULE owner=nullptr;
-        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&moduleAnchor),&owner))return result;
-        std::wstring path(32768,L'\0');
-        const auto length=GetModuleFileNameW(owner,path.data(),static_cast<DWORD>(path.size()));
-        if(!length||length>=path.size())return result;
-        path.resize(length);const auto separator=path.find_last_of(L"\\/");
-        if(separator==std::wstring::npos)return result;
-        path.resize(separator+1);
-#if defined(_M_ARM64EC) || defined(_M_X64)
-        path+=L"asb-dxcompiler-x64.dll";
-#else
-        path+=L"asb-dxcompiler-arm64.dll";
-#endif
-        HMODULE module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if(module){const auto address=GetProcAddress(module,"DxcCreateInstance");
-            static_assert(sizeof(result)==sizeof(address));std::memcpy(&result,&address,sizeof(result));}
-        return result;
-    }();
-    return factory;
-}
-
-template<class Interface> struct ReleaseCom {
-    void operator()(Interface *object) const { if (object) object->Release(); }
-};
-struct FreeTaskMemory {
-    void operator()(void *memory) const { CoTaskMemFree(memory); }
-};
-
-bool deterministicShaderRejection(HRESULT status)
-{
-    switch(static_cast<std::uint32_t>(status)){
-    case 0x80AA0009: case 0x80AA000E: case 0x80AA000F: case 0x80AA0010:
-    case 0x80AA0011: case 0x80AA0012: case 0x80AA0013: case 0x80AA0014:
-    case 0x80AA001F:
-        return true;
-    default:return false;
-    }
-}
 bool validateShaderContainer(CreateInstance factory,IDxcBlob *container,HRESULT *rejection=nullptr)
 {
     if(rejection)*rejection=S_OK;
@@ -104,134 +44,6 @@ bool validateShaderContainer(CreateInstance factory,IDxcBlob *container,HRESULT 
     if(FAILED(status)||!validation||FAILED(validation->GetStatus(&status)))return false;
     if(rejection&&deterministicShaderRejection(status))*rejection=status;
     return SUCCEEDED(status);
-}
-
-
-bool assembleOriginalBitcode(const void *bitcode,std::uint32_t bytes,std::vector<std::uint8_t> &dxil,bool &identical,bool &reusable)
-{
-    identical=false;reusable=false;
-    const auto factory=assemblerFactory();if(!factory||!bitcode||!bytes)return false;
-    IDxcUtils *utilsRaw=nullptr;IDxcAssembler *assemblerRaw=nullptr;
-    auto status=factory(CLSID_DxcUtils,IID_PPV_ARGS(&utilsRaw));
-    std::unique_ptr<IDxcUtils,ReleaseCom<IDxcUtils>> utils(utilsRaw);
-    if(FAILED(status)||!utils)return false;
-    status=factory(CLSID_DxcAssembler,IID_PPV_ARGS(&assemblerRaw));
-    std::unique_ptr<IDxcAssembler,ReleaseCom<IDxcAssembler>> assembler(assemblerRaw);
-    if(FAILED(status)||!assembler)return false;
-    IDxcBlobEncoding *inputRaw=nullptr;status=utils->CreateBlob(bitcode,bytes,DXC_CP_ACP,&inputRaw);
-    std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> input(inputRaw);
-    if(FAILED(status)||!input)return false;
-    IDxcOperationResult *operationRaw=nullptr;status=assembler->AssembleToContainer(input.get(),&operationRaw);
-    std::unique_ptr<IDxcOperationResult,ReleaseCom<IDxcOperationResult>> operation(operationRaw);
-    if(FAILED(status)||!operation||FAILED(operation->GetStatus(&status)))return false;
-    if(FAILED(status)){reusable=status==E_FAIL||deterministicShaderRejection(status);return false;}
-    IDxcBlob *blobRaw=nullptr;status=operation->GetResult(&blobRaw);
-    std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> blob(blobRaw);
-    if(FAILED(status)||!blob||blob->GetBufferSize()<32||blob->GetBufferSize()>maxShaderBytes)return false;
-    const auto *data=static_cast<const std::uint8_t *>(blob->GetBufferPointer());const auto size=blob->GetBufferSize();
-    auto read=[&](SIZE_T offset){std::uint32_t value;std::memcpy(&value,data+offset,4);return value;};
-    if(read(0)!=dxbcMagic||read(24)!=size||read(28)>(size-32)/4)return false;
-    for(UINT i=0;i<read(28);++i){
-        const auto offset=read(32+4*i);if(offset>size-8)return false;
-        const auto part=read(offset+4);if(part>size-offset-8)return false;
-        if(read(offset)!=dxilMagic)continue;
-        if(part<24)return false;
-        const auto header=SIZE_T(offset)+8;const auto start=read(header+16);const auto length=read(header+20);
-        if(start<16||start>part-8||length>part-8-start)return false;
-        identical=length==bytes&&!std::memcmp(data+header+8+start,bitcode,bytes);
-        dxil.assign(data,data+size);reusable=true;return true;
-    }
-    return false;
-}
-
-HRESULT disassembleShaderBlob(IDxcCompiler &compiler,IDxcBlob &input,
-    std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> &text)
-{
-    IDxcBlobEncoding *raw=nullptr;
-    const auto status=compiler.Disassemble(&input,&raw);text.reset(raw);
-    if(FAILED(status))return status;
-    if(!text||!text->GetBufferPointer()||!text->GetBufferSize()||text->GetBufferSize()>64u*1024u*1024u)return E_FAIL;
-    return S_OK;
-}
-
-void put(std::vector<std::uint8_t> &data, std::size_t offset, std::uint32_t value)
-{
-    std::memcpy(data.data() + offset, &value, sizeof(value));
-}
-
-// The Microsoft's DxilContainer.h defines the 32-byte container header,
-// one part offset and an 8-byte part header. The DDI supplies a DXIL program
-// rather than the original application container on this path.
-HRESULT wrapProgram(const void *program, std::uint32_t bytes, std::vector<std::uint8_t> &dxil,bool &reusable)
-{
-    reusable=false;
-    if (!program || bytes < 24 || bytes > maxShaderBytes - 44)
-        return E_INVALIDARG;
-    const auto *source=static_cast<const std::uint8_t *>(program);
-    auto read=[](const std::uint8_t *data,std::size_t offset){
-        std::uint32_t value;std::memcpy(&value,data+offset,4);return value;
-    };
-    const auto bitcodeOffset=read(source,16),bitcodeBytes=read(source,20);
-    if(bitcodeOffset<16||bitcodeOffset>bytes-8||bitcodeBytes>bytes-8-bitcodeOffset)return E_INVALIDARG;
-    std::vector<std::uint8_t> assembled;
-    bool identical=false;
-    struct Part { const std::uint8_t *data;std::uint32_t bytes; };
-    std::vector<Part> metadata;
-    if(assembleOriginalBitcode(source+8+bitcodeOffset,bitcodeBytes,assembled,identical,reusable)){
-        if(identical){dxil=std::move(assembled);return S_OK;}
-        const auto *data=assembled.data();
-        for(std::uint32_t i=0;i<read(data,28);++i){
-            const auto offset=read(data,32+4*i);
-            if(offset>assembled.size()-8)return E_INVALIDARG;
-            const auto kind=read(data,offset),length=read(data,offset+4);
-            if(length>assembled.size()-offset-8)return E_INVALIDARG;
-            if(kind==0x30494653u||kind==0x31475349u||kind==0x3147534fu||
-                kind==0x31475350u||kind==0x30565350u||kind==0x4e475349u||
-                kind==0x4e47534fu||kind==0x4e475350u||
-                ((read(source,0)>>16)==6&&kind==0x54414452u)){
-                if(length>UINT32_MAX-8)return E_INVALIDARG;
-                metadata.push_back({data+offset,length+8});
-            }
-        }
-    }
-    std::uint64_t total=32+4*(metadata.size()+1)+8+bytes;
-    for(const auto &part:metadata)total+=part.bytes;
-    if(total>maxShaderBytes||total>UINT32_MAX)return E_INVALIDARG;
-    dxil.assign(static_cast<std::size_t>(total),0);
-    put(dxil,0,dxbcMagic);
-    put(dxil,20,1);
-    put(dxil,24,static_cast<std::uint32_t>(total));
-    put(dxil,28,static_cast<std::uint32_t>(metadata.size()+1));
-    std::uint32_t offset=32+4*static_cast<std::uint32_t>(metadata.size()+1);
-    for(std::size_t i=0;i<metadata.size();++i){
-        put(dxil,32+4*i,offset);
-        std::memcpy(dxil.data()+offset,metadata[i].data,metadata[i].bytes);
-        offset+=metadata[i].bytes;
-    }
-    put(dxil,32+4*metadata.size(),offset);
-    put(dxil,offset,dxilMagic);
-    put(dxil,offset+4,bytes);
-    std::memcpy(dxil.data()+offset+8,program,bytes);
-    return S_OK;
-}
-
-HRESULT wrapBitcode(const void *bitcode, std::uint32_t bytes, std::uint32_t shaderKind,
-                    std::vector<std::uint8_t> &dxil,bool &reusable)
-{
-    reusable=false;
-    if (!bitcode || !bytes || bytes > maxShaderBytes - 71)
-        return E_INVALIDARG;
-    // ConvertInDriver returns an LLVM DXIL bitcode module. Repackage that
-    // genuine compiler output using the public DXIL program-header format.
-    std::vector<std::uint8_t> program(24 + ((bytes + 3u) & ~3u), 0);
-    put(program, 0, (shaderKind << 16) | 0x60u);
-    put(program, 4, static_cast<std::uint32_t>(program.size() / 4));
-    put(program, 8, dxilMagic);
-    put(program, 12, 0x100); // DXIL 1.0
-    put(program, 16, 16);    // relative to DxilBitcodeHeader
-    put(program, 20, bytes);
-    std::memcpy(program.data() + 24, bitcode, bytes);
-    return wrapProgram(program.data(), static_cast<std::uint32_t>(program.size()), dxil,reusable);
 }
 
 struct LegacyShaderSignatures {
@@ -258,74 +70,34 @@ LegacyShaderSignatures legacyShaderSignatures(const D3D12DDIARG_CREATE_SHADER_00
     return signatures;
 }
 
-HRESULT convertLegacy(const D3D12DDIARG_CREATE_SHADER_0026 &description, ShaderStage stage,
-                      bool container, std::uint32_t bytes, std::vector<std::uint8_t> &dxil,bool &reusable)
-{
-    reusable=false;
-    const auto factory = converterFactory();
-    if (!factory)
-        return E_NOTIMPL;
-    static std::mutex compilerMutex;
-    std::lock_guard<std::mutex> guard(compilerMutex);
-    IDxbcConverter *raw = nullptr;
-    HRESULT status = factory(CLSID_DxbcConverter, __uuidof(IDxbcConverter), reinterpret_cast<void **>(&raw));
-    std::unique_ptr<IDxbcConverter, ReleaseCom<IDxbcConverter>> converter(raw);
-    if (FAILED(status) || !converter)
-        return FAILED(status) ? status : E_UNEXPECTED;
-    if (container) {
-        void *converted = nullptr;
-        UINT size = 0;
-        status = converter->Convert(description.pShaderCode, bytes, nullptr, &converted, &size, nullptr);
-        std::unique_ptr<void, FreeTaskMemory> owner(converted);
-        if (FAILED(status) || !converted || !size || size > maxShaderBytes)
-            return FAILED(status) ? status : E_INVALIDARG;
-        auto *start = static_cast<const std::uint8_t *>(converted);
-        dxil.assign(start, start + size);
-        reusable=true;
-        return S_OK;
-    }
-    const auto [input,output,patch,inputCount,outputCount,patchCount]=legacyShaderSignatures(description,stage);
-    IDxcBlob *converted = nullptr;
-    status = converter->ConvertInDriver(description.pShaderCode, input, inputCount, output, outputCount,
-        patch, patchCount, nullptr, &converted, nullptr);
-    std::unique_ptr<IDxcBlob, ReleaseCom<IDxcBlob>> owner(converted);
-    if (FAILED(status) || !converted || converted->GetBufferSize() > maxShaderBytes)
-        return FAILED(status) ? status : E_INVALIDARG;
-    return wrapBitcode(converted->GetBufferPointer(), static_cast<UINT>(converted->GetBufferSize()),
-        description.pShaderCode[0] >> 16, dxil,reusable);
-}
+static_assert(sizeof(D3D12DDIARG_SIGNATURE_ENTRY_0012)==sizeof(LegacyShaderSignatureWire));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,SystemValue)==offsetof(LegacyShaderSignatureWire,systemValue));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,Register)==offsetof(LegacyShaderSignatureWire,reg));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,Mask)==offsetof(LegacyShaderSignatureWire,mask));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,Stream)==offsetof(LegacyShaderSignatureWire,stream));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,RegisterComponentType)==offsetof(LegacyShaderSignatureWire,componentType));
+static_assert(offsetof(D3D12DDIARG_SIGNATURE_ENTRY_0012,MinPrecision)==offsetof(LegacyShaderSignatureWire,minPrecision));
 }
 
 static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage,
-    const D3D12DDIARG_CREATE_SHADER_0026 *legacy,bool container,std::vector<std::uint8_t> &dxil);
+    const D3D12DDIARG_CREATE_SHADER_0026 *legacy,bool container,std::vector<std::uint8_t> &dxil,GpuPvTransport *transport);
 
 static HRESULT shaderDxilImpl(const UINT *code,const D3D12DDIARG_CREATE_SHADER_0026 *description,
-    ShaderStage stage,std::vector<std::uint8_t> &dxil)
+    ShaderStage stage,std::vector<std::uint8_t> &dxil,GpuPvTransport *transport=nullptr)
 {
     if (!code)
         return E_INVALIDARG;
     if (code[0] == dxbcMagic) {
-        const UINT bytes = code[6], parts = code[7];
-        if (bytes < 32 || bytes > maxShaderBytes || parts > (bytes - 32) / 4)
-            return E_INVALIDARG;
-        const auto *start = reinterpret_cast<const std::uint8_t *>(code);
+        const UINT bytes = code[6];
         bool hasDxil = false;
-        for (UINT i = 0; i < parts; ++i) {
-            const UINT offset = code[8 + i];
-            if (offset > bytes - 8)
-                return E_INVALIDARG;
-            UINT kind, length;
-            std::memcpy(&kind, start + offset, sizeof(kind));
-            std::memcpy(&length, start + offset + 4, sizeof(length));
-            if (length > bytes - offset - 8)
-                return E_INVALIDARG;
-            hasDxil |= kind == dxilMagic;
-        }
+        if (!dxil::inspectContainer(code,bytes,hasDxil))
+            return E_INVALIDARG;
         if (hasDxil) {
+            const auto *start = reinterpret_cast<const std::uint8_t *>(code);
             dxil.assign(start, start + bytes);
             return S_OK;
         }
-        return description?cachedShaderIngress(code,bytes,stage,description,true,dxil):E_INVALIDARG;
+        return description?cachedShaderIngress(code,bytes,stage,description,true,dxil,transport):E_INVALIDARG;
     }
     const UINT dwords = code[1];
     if (dwords < 2 || dwords > maxShaderBytes / 4)
@@ -334,41 +106,23 @@ static HRESULT shaderDxilImpl(const UINT *code,const D3D12DDIARG_CREATE_SHADER_0
         const UINT bytes = dwords * 4;
         if (code[4] < 16 || code[4] > bytes - 8 || code[5] > bytes - 8 - code[4])
             return E_INVALIDARG;
-        return cachedShaderIngress(code,bytes,stage,nullptr,false,dxil);
+        return cachedShaderIngress(code,bytes,stage,nullptr,false,dxil,transport);
     }
-    return description?cachedShaderIngress(code,dwords*4,stage,description,false,dxil):E_INVALIDARG;
+    return description?cachedShaderIngress(code,dwords*4,stage,description,false,dxil,transport):E_INVALIDARG;
 }
 
 HRESULT shaderDxil(const D3D12DDIARG_CREATE_SHADER_0026 &description,ShaderStage stage,
-    std::vector<std::uint8_t> &dxil)
+    std::vector<std::uint8_t> &dxil,GpuPvTransport *transport)
 {
-    return shaderDxilImpl(description.pShaderCode,&description,stage,dxil);
+    return shaderDxilImpl(description.pShaderCode,&description,stage,dxil,transport);
 }
 
 HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring &output)
 {
     output.clear();
-    const auto factory=assemblerFactory();
-    if(!factory)return E_NOTIMPL;
-    if(dxil.empty()||dxil.size()>maxShaderBytes)return E_INVALIDARG;
-    IDxcUtils *utilsRaw=nullptr;IDxcCompiler *compilerRaw=nullptr;
-    auto status=factory(CLSID_DxcUtils,IID_PPV_ARGS(&utilsRaw));
-    std::unique_ptr<IDxcUtils,ReleaseCom<IDxcUtils>> utils(utilsRaw);
-    if(FAILED(status)||!utils)return FAILED(status)?status:E_FAIL;
-    status=factory(CLSID_DxcCompiler,IID_PPV_ARGS(&compilerRaw));
-    std::unique_ptr<IDxcCompiler,ReleaseCom<IDxcCompiler>> compiler(compilerRaw);
-    if(FAILED(status)||!compiler)return FAILED(status)?status:E_FAIL;
-    IDxcBlobEncoding *inputRaw=nullptr;
-    status=utils->CreateBlob(dxil.data(),static_cast<UINT>(dxil.size()),DXC_CP_ACP,&inputRaw);
-    std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> input(inputRaw);
-    if(FAILED(status)||!input)return FAILED(status)?status:E_FAIL;
-    std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> text;
-    status=disassembleShaderBlob(*compiler,*input,text);
+    std::unique_ptr<IDxcBlobUtf8,ReleaseCom<IDxcBlobUtf8>> utf8;
+    const auto status=asb::dxil::disassemble<false>(dxil,utf8);
     if(FAILED(status))return status;
-    IDxcBlobUtf8 *utf8Raw=nullptr;
-    status=utils->GetBlobAsUtf8(text.get(),&utf8Raw);
-    std::unique_ptr<IDxcBlobUtf8,ReleaseCom<IDxcBlobUtf8>> utf8(utf8Raw);
-    if(FAILED(status)||!utf8)return FAILED(status)?status:E_FAIL;
     const auto length=utf8->GetStringLength();
     if(!length||length>INT_MAX)return E_FAIL;
     const auto chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8->GetStringPointer(),static_cast<int>(length),nullptr,0);
@@ -458,10 +212,14 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
+struct MipMetadataLayout {
+    std::vector<MipDescriptorRange> ranges;
+    bool nativeComputeLod;
+};
 enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
-    std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
+    std::vector<std::uint32_t> *order=nullptr,const MipMetadataLayout *mipLayout=nullptr,
     bool *hasMipFallback=nullptr,std::vector<RasterInputProjection> *rasterInputs=nullptr,
     std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,const std::vector<FeedbackStaticSampler> *feedbackSamplers=nullptr,bool *requiresView=nullptr,
     const ViewInstanceLocationWire *viewRouting=nullptr,UINT rasterStream=0,UINT linkage=0,std::string_view viewSemantic={},UINT *linkedIndices=nullptr,
@@ -671,7 +429,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         const bool rawGather=legalizeRawGatherModule(disassembly,gathers);
         const auto source=rawGather?std::string_view(gathers):disassembly;
         const bool textureOffsets=legalizeTextureOffsetsModule(source,offsets);
-        changed=mipRanges&&samplers&&legalizeMipMetadataModule(textureOffsets?std::string_view(offsets):source,*mipRanges,*samplers,feedbackSamplers,samples,instrumented,comparisonMipVariant);
+        changed=mipLayout&&samplers&&legalizeMipMetadataModule(textureOffsets?std::string_view(offsets):source,mipLayout->ranges,*samplers,feedbackSamplers,samples,mipLayout->nativeComputeLod,instrumented,comparisonMipVariant);
         if(!changed&&(rawGather||textureOffsets)){instrumented=textureOffsets?std::move(offsets):std::move(gathers);changed=true;}
         break;
     }
@@ -724,13 +482,13 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> module(moduleRaw);
     if(FAILED(status)||!module)return false;
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> optimized;
-    const bool multisampleVariant=mode==ModuleVariant::MipMetadata&&mipRanges&&
-        std::any_of(mipRanges->begin(),mipRanges->end(),[](const auto &range){return range.multisample;})&&
+    const bool multisampleVariant=mode==ModuleVariant::MipMetadata&&mipLayout&&
+        std::any_of(mipLayout->ranges.begin(),mipLayout->ranges.end(),[](const auto &range){return range.multisample;})&&
         (disassembly.find("@dx.op.textureStoreSample.")!=std::string_view::npos||
             disassembly.find("RWTexture2DMS")!=std::string_view::npos);
-    const bool sparseVariant=mode==ModuleVariant::MipMetadata&&mipRanges&&
+    const bool sparseVariant=mode==ModuleVariant::MipMetadata&&mipLayout&&
         disassembly.find("@dx.op.checkAccessFullyMapped")!=std::string_view::npos&&
-        std::any_of(mipRanges->begin(),mipRanges->end(),[](const auto &range){return range.sparse;});
+        std::any_of(mipLayout->ranges.begin(),mipLayout->ranges.end(),[](const auto &range){return range.sparse;});
     const bool comparisonVariant=mode==ModuleVariant::MipMetadata&&comparisonMipVariant;
     const bool legacyMetadataVariant=mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos;
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
@@ -810,27 +568,6 @@ RuntimeShaderCacheScope::~RuntimeShaderCacheScope()
 }
 
 namespace {
-using RuntimeShaderKey=std::array<std::uint8_t,32>;
-bool runtimeShaderDigest(std::initializer_list<std::pair<const void *,std::size_t>> parts,RuntimeShaderKey &key)
-{
-    struct Algorithm {
-        BCRYPT_ALG_HANDLE handle=nullptr;
-        Algorithm(){if(BCryptOpenAlgorithmProvider(&handle,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)handle=nullptr;}
-        ~Algorithm(){if(handle)BCryptCloseAlgorithmProvider(handle,0);}
-    };
-    static const Algorithm algorithm;
-    if(!algorithm.handle)return false;
-    for(const auto &part:parts)if(part.second>ULONG_MAX)return false;
-    BCRYPT_HASH_HANDLE hash=nullptr;
-    auto status=BCryptCreateHash(algorithm.handle,&hash,nullptr,0,nullptr,0,0);
-    for(const auto &part:parts){
-        if(status<0)break;
-        if(part.second)status=BCryptHashData(hash,reinterpret_cast<PUCHAR>(const_cast<void *>(part.first)),static_cast<ULONG>(part.second),0);
-    }
-    if(status>=0)status=BCryptFinishHash(hash,key.data(),static_cast<ULONG>(key.size()),0);
-    if(hash)BCryptDestroyHash(hash);
-    return status>=0;
-}
 bool runtimeShaderKey(std::string_view source,RuntimeShaderKey &key)
 {
     static constexpr char buildIdentity[]=ASB_SHADER_CACHE_IDENTITY;
@@ -915,69 +652,6 @@ D3D12DDI_SHADERCACHE_HASH runtimeShaderHash(const RuntimeShaderKey &key)
     return hash;
 }
 
-std::wstring shaderCacheDirectory()
-{
-    static const auto directory=[]{
-        const auto length=GetEnvironmentVariableW(L"LOCALAPPDATA",nullptr,0);
-        if(!length)return std::wstring{};
-        std::wstring path(length,L'\0');
-        const auto used=GetEnvironmentVariableW(L"LOCALAPPDATA",path.data(),length);
-        if(!used||used>=length)return std::wstring{};
-        path.resize(used);
-        for(const auto *component:{L"\\AppSandbox",L"\\MetalGpu",L"\\ShaderCache"}){
-            path+=component;
-            if(!CreateDirectoryW(path.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return std::wstring{};
-            const auto attributes=GetFileAttributesW(path.c_str());
-            if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY)||
-                (attributes&FILE_ATTRIBUTE_REPARSE_POINT))return std::wstring{};
-        }
-        return path;
-    }();
-    return directory;
-}
-
-std::wstring shaderCacheFile(const RuntimeShaderKey &key)
-{
-    auto path=shaderCacheDirectory();
-    if(path.empty())return {};
-    static constexpr wchar_t hex[]=L"0123456789abcdef";
-    path+=L'\\';
-    for(auto byte:key){path+=hex[byte>>4];path+=hex[byte&15];}
-    path+=L".shader";
-    return path;
-}
-void pruneShaderCache()
-{
-    static std::atomic<std::uint64_t> writes{0};
-    if(writes.fetch_add(1,std::memory_order_relaxed)%128)return;
-    const auto directory=shaderCacheDirectory();
-    if(directory.empty())return;
-    WIN32_FIND_DATAW data{};
-    const auto search=FindFirstFileW((directory+L"\\*.shader").c_str(),&data);
-    if(search==INVALID_HANDLE_VALUE)return;
-    struct Record {std::wstring name;std::uint64_t bytes,time;};
-    std::vector<Record> records;
-    std::uint64_t total=0;
-    try{
-        do{
-            if(data.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))continue;
-            if(std::wcslen(data.cFileName)!=71)continue;
-            const auto bytes=(std::uint64_t(data.nFileSizeHigh)<<32)|data.nFileSizeLow;
-            const auto time=(std::uint64_t(data.ftLastWriteTime.dwHighDateTime)<<32)|data.ftLastWriteTime.dwLowDateTime;
-            records.push_back({data.cFileName,bytes,time});
-            total+=bytes;
-        }while(FindNextFileW(search,&data));
-    }catch(const std::bad_alloc &){FindClose(search);return;}
-    FindClose(search);
-    constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
-    if(total<=budget)return;
-    std::sort(records.begin(),records.end(),[](const auto &a,const auto &b){return a.time<b.time;});
-    for(const auto &record:records){
-        if(total<=budget)break;
-        if(DeleteFileW((directory+L"\\"+record.name).c_str()))total-=record.bytes;
-    }
-}
-
 bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey &key,std::vector<std::uint8_t> &value)
 {
     constexpr auto limit=sizeof(RuntimeShaderValue)+sizeof(RuntimeShaderKey)+sizeof(RuntimeShaderViewValue)+std::size_t(maxShaderBytes)*2;
@@ -992,20 +666,7 @@ bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey
             key.data(),key.size(),value.data(),&bytes);
         return status==S_OK&&bytes==value.size();
     }
-    const auto path=shaderCacheFile(key);
-    if(path.empty())return false;
-    const auto handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
-    if(handle==INVALID_HANDLE_VALUE)return false;
-    LARGE_INTEGER size{};DWORD read=0;BY_HANDLE_FILE_INFORMATION info{};
-    bool ok=GetFileInformationByHandle(handle,&info)&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&
-        GetFileSizeEx(handle,&size)&&size.QuadPart>=static_cast<LONGLONG>(sizeof(RuntimeShaderValue))&&size.QuadPart<=static_cast<LONGLONG>(limit);
-    try{
-        if(ok){value.resize(static_cast<std::size_t>(size.QuadPart));
-            ok=ReadFile(handle,value.data(),static_cast<DWORD>(value.size()),&read,nullptr)&&read==value.size();}
-    }catch(...){CloseHandle(handle);throw;}
-    CloseHandle(handle);
-    return ok;
+    return ShaderDiskCache<false>::read(key,value,sizeof(RuntimeShaderValue),limit);
 }
 
 HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey &key,const std::vector<std::uint8_t> &value)
@@ -1015,21 +676,7 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
         return scope->callbacks.pfnShaderCacheStoreValueCb(scope->device,scope->pipeline,&hash,
             key.data(),key.size(),value.data(),value.size());
     }
-    const auto path=shaderCacheFile(key);
-    if(path.empty())return E_FAIL;
-    static std::atomic<std::uint64_t> sequence{0};
-    const auto temporary=path+L"."+std::to_wstring(GetCurrentProcessId())+L"."+
-        std::to_wstring(GetCurrentThreadId())+L"."+std::to_wstring(sequence.fetch_add(1,std::memory_order_relaxed))+L".tmp";
-    const auto file=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr);
-    if(file==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
-    DWORD written=0;
-    const bool ok=WriteFile(file,value.data(),static_cast<DWORD>(value.size()),&written,nullptr)&&written==value.size();
-    CloseHandle(file);
-    if(!ok||!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
-        DeleteFileW(temporary.c_str());return E_FAIL;
-    }
-    pruneShaderCache();
-    return S_OK;
+    return ShaderDiskCache<false>::write(key,value);
 }
 
 void storeRuntimeShader(const RuntimeShaderCacheScope *,const RuntimeShaderKey &,ModuleVariant,
@@ -1151,7 +798,7 @@ bool cacheableShaderVariant(ModuleVariant mode)
     }
 }
 std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,ModuleVariant mode,UINT samples,
-    const std::vector<std::uint64_t> *samplers,const std::vector<MipDescriptorRange> *ranges,
+    const std::vector<std::uint64_t> *samplers,const MipMetadataLayout *mipLayout,
     const std::vector<FeedbackStaticSampler> *feedback,std::string_view semantic)
 {
     std::string key;
@@ -1161,10 +808,11 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     append(std::uint64_t(semantic.size()));if(!semantic.empty())key.append(semantic);
     append(std::uint8_t(samplers!=nullptr));
     if(samplers){append(std::uint64_t(samplers->size()));for(auto sampler:*samplers)append(sampler);}
-    append(std::uint8_t(ranges!=nullptr));
-    if(ranges){
-        append(std::uint64_t(ranges->size()));
-        for(const auto &range:*ranges){
+    append(std::uint8_t(mipLayout!=nullptr));
+    if(mipLayout){
+        append(std::uint8_t(mipLayout->nativeComputeLod));
+        append(std::uint64_t(mipLayout->ranges.size()));
+        for(const auto &range:mipLayout->ranges){
             append(range.table);append(range.space);append(range.first);append(range.count);append(range.offset);
             append(range.stride);append(std::uint8_t(range.sampler));append(std::uint8_t(range.border));
             append(std::uint8_t(range.uav));append(std::uint8_t(range.multisample));append(std::uint8_t(range.packedBorder));append(std::uint8_t(range.pointReduction));append(range.unclampedViewSpace);
@@ -1252,14 +900,19 @@ bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vect
 }
 
 static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage,
-    const D3D12DDIARG_CREATE_SHADER_0026 *legacy,bool container,std::vector<std::uint8_t> &dxil)
+    const D3D12DDIARG_CREATE_SHADER_0026 *legacy,bool container,std::vector<std::uint8_t> &dxil,GpuPvTransport *transport)
 {
+    (void)transport;
     HRESULT status=S_OK;
     UINT flags=0;
     bool mipFallback=false,validated=false;
     const auto run=[&](bool *reusable=nullptr){
         bool normalized=false;
-        status=legacy?convertLegacy(*legacy,stage,container,bytes,dxil,normalized):wrapProgram(code,bytes,dxil,normalized);
+        if(legacy){
+            const auto signatures=container?LegacyShaderSignatures{}:legacyShaderSignatures(*legacy,stage);
+            status=dxil::convertLegacy<false>(code,bytes,container,signatures.input,signatures.inputCount,
+                signatures.output,signatures.outputCount,signatures.patch,signatures.patchCount,dxil,normalized);
+        }else status=wrapProgram(code,bytes,dxil,normalized);
         const bool success=SUCCEEDED(status);
         if(reusable)*reusable=success&&normalized;
         return success;
@@ -1298,7 +951,7 @@ static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage
 
 static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
-    std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
+    std::vector<std::uint32_t> *order=nullptr,const MipMetadataLayout *mipLayout=nullptr,
     bool *hasMipFallback=nullptr,std::vector<RasterInputProjection> *rasterInputs=nullptr,
     std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,const std::vector<FeedbackStaticSampler> *feedbackSamplers=nullptr,bool *requiresView=nullptr,
     const ViewInstanceLocationWire *viewRouting=nullptr,UINT rasterStream=0,UINT linkage=0,std::string_view viewSemantic={},UINT *linkedIndices=nullptr,
@@ -1308,7 +961,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
     bool mipFallback=false,validated=false;
     auto run=[&](bool *cacheable=nullptr){
         return shaderModuleVariantImpl(dxil,bytes,stage,variant,flags,mode,samples,samplers,semantic,clip,order,
-            mipRanges,hasMipFallback?hasMipFallback:&mipFallback,rasterInputs,rasterInterpolation,feedbackSamplers,requiresView,viewRouting,
+            mipLayout,hasMipFallback?hasMipFallback:&mipFallback,rasterInputs,rasterInterpolation,feedbackSamplers,requiresView,viewRouting,
             rasterStream,linkage,viewSemantic,linkedIndices,fragmentIndices,fragmentSemantic,streamOutput,cacheable,composition,sidecar,&validated);
     };
     const bool view=mode==ModuleVariant::ViewInstance;
@@ -1319,7 +972,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
     std::string key;
     ShaderViewResult viewResult;
     try{
-        key=shaderVariantCacheKey(dxil,bytes,stage,mode,samples,samplers,mipRanges,feedbackSamplers,semantic);
+        key=shaderVariantCacheKey(dxil,bytes,stage,mode,samples,samplers,mipLayout,feedbackSamplers,semantic);
         if(view){
             const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
             const auto string=[&](std::string_view value){append(std::uint64_t(value.size()));if(!value.empty())key.append(value);};
@@ -1404,7 +1057,7 @@ bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool
 bool shaderRasterSampleCountVariant(const void *dxil,UINT bytes,UINT samples,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::RasterSamples,samples);}
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
-    const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
+    const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,bool nativeComputeLod,std::vector<std::uint8_t> &variant,
     const std::vector<std::byte> *globalRoot,std::uint32_t globalMetadataKinds)
 {
     variant.clear();
@@ -1423,7 +1076,8 @@ bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
         return D3D12_SHADER_VISIBILITY_ALL;
     }();
     const auto visible=[&](UINT visibility){return visibility==static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)||visibility==static_cast<UINT>(stageVisibility);};
-    std::vector<MipDescriptorRange> ranges;
+    MipMetadataLayout layout{{},nativeComputeLod};
+    auto &ranges=layout.ranges;
     std::vector<std::uint64_t> samplers;
     std::vector<FeedbackStaticSampler> feedbackSamplers;
     const auto appendRoot=[&](const std::vector<std::byte> &root,std::uint32_t metadataKinds){
@@ -1516,12 +1170,12 @@ bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
     metadataKinds|=globalRoot?globalMetadataKinds:0u;
     UINT flags=0;bool hasMipFallback=false;
     if(shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::MipMetadata,companionCount,
-        &samplers,{},{},nullptr,&ranges,&hasMipFallback,nullptr,nullptr,
+        &samplers,{},{},nullptr,&layout,&hasMipFallback,nullptr,nullptr,
         metadataKinds&(DescriptorMetadataFeedback|DescriptorMetadataSparse|DescriptorMetadataPackedStaticBorder|DescriptorMetadataPointMipReduction)?&feedbackSamplers:nullptr))return true;
     if(!hasMipFallback||std::none_of(ranges.begin(),ranges.end(),[](const auto &range){return range.border;}))return false;
     for(auto &range:ranges)range.border=range.packedBorder=range.pointReduction=false;
     return shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::MipMetadata,companionCount,
-        &samplers,{},{},nullptr,&ranges,nullptr,nullptr,nullptr,
+        &samplers,{},{},nullptr,&layout,nullptr,nullptr,nullptr,
         metadataKinds&(DescriptorMetadataFeedback|DescriptorMetadataSparse|DescriptorMetadataPackedStaticBorder|DescriptorMetadataPointMipReduction)?&feedbackSamplers:nullptr);
 }
 

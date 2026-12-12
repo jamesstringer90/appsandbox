@@ -17,10 +17,9 @@ CommandQueueState::~CommandQueueState()
     if(completion.object)device->transport.releaseMappedBuffer(completion);
 }
 
-CommandList::~CommandList()
+PublishedRecording::~PublishedRecording()
 {
-    if (remote)
-        device->transport.release(remote);
+    if (identity) device->transport.release(identity);
 }
 
 void CommandList::error(HRESULT status, const char *where, UINT line)
@@ -28,7 +27,7 @@ void CommandList::error(HRESULT status, const char *where, UINT line)
     if (FAILED(status) && SUCCEEDED(failure)) {
         failure = status;
         traceDdi("CommandListError", UINT64(type) << 32 | UINT(closed), generation, status);
-        traceDdi(where, line, remote, status);
+        traceDdi(where, line, remote ? remote->identity : 0, status);
         if (device->callbacks.pfnSetCommandListErrorCb)
             device->callbacks.pfnSetCommandListErrorCb(runtime, status);
     }
@@ -100,14 +99,15 @@ void APIENTRY resetCommandList(D3D12DDI_HCOMMANDLIST list,
         recording->error(E_INVALIDARG);
         return;
     }
-    if (recording->remote) {
-        const auto status = recording->device->transport.release(recording->remote);
+    if (recording->remote && recording->remote.use_count() == 1) {
+        const auto status = recording->device->transport.release(recording->remote->identity);
         if (FAILED(status)) {
             recording->error(status);
             return;
         }
+        recording->remote->identity = 0;
     }
-    recording->remote = 0;
+    recording->remote.reset();
     recording->executedInline=false;
     recording->stream.reset();
     recording->descriptorHeapIdentities.clear();
@@ -144,7 +144,7 @@ void APIENTRY closeCommandList(D3D12DDI_HCOMMANDLIST list)
         recording->error(E_INVALIDARG);
         return;
     }
-    traceDdi("CloseCommandList.exit", recording->generation, recording->remote, recording->failure);
+    traceDdi("CloseCommandList.exit", recording->generation, recording->remote ? recording->remote->identity : 0, recording->failure);
 }
 
 void APIENTRY draw(D3D12DDI_HCOMMANDLIST list, UINT vertices, UINT instances,
@@ -680,6 +680,148 @@ void APIENTRY copyTiles(D3D12DDI_HCOMMANDLIST lh,D3D12DDI_HRESOURCE rh,
     });
 }
 
+struct QueueScheduler {
+    Device &device;
+    std::shared_ptr<CommandQueueState> state;
+    D3DKMT_HANDLE fence = 0;
+    HANDLE ready = nullptr;
+    PTP_WAIT wait = nullptr;
+    std::mutex lock;
+    bool stopping = false;
+    std::list<std::function<HRESULT()>> submissions;
+    UINT64 submitted = 0, completed = 0;
+    HRESULT failure = S_OK;
+
+    explicit QueueScheduler(const std::shared_ptr<CommandQueueState> &queue)
+        : device(*queue->device), state(queue) {}
+
+    static void retire(Device &owner, std::shared_ptr<QueueScheduler> &scheduler)
+    {
+        if (!scheduler) return;
+        scheduler.reset();
+        auto &queues = owner.scheduledQueues;
+        for (;;) {
+            std::unique_lock<std::mutex> guard(owner.queueMutex);
+            auto found = std::find_if(queues.begin(), queues.end(), [](const auto &entry) {
+                return entry.use_count() == 1 && entry->idle();
+            });
+            if (found == queues.end()) return;
+            auto done = std::move(*found);
+            queues.erase(found);
+            guard.unlock();
+        }
+    }
+
+    bool idle()
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        return submissions.empty();
+    }
+
+    ~QueueScheduler()
+    {
+        if (wait) {
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                stopping = true;
+                SetThreadpoolWait(wait, nullptr, nullptr);
+            }
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            CloseThreadpoolWait(wait);
+        }
+        if (ready) CloseHandle(ready);
+        if (fence) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT args{fence};
+            device.error(device.kernelCallbacks->pfnDestroySynchronizationObjectCb(device.runtime.handle, &args));
+        }
+    }
+
+    HRESULT initialize()
+    {
+        const auto &km = *device.kernelCallbacks;
+        if (!km.pfnCreateSynchronizationObject2Cb || !km.pfnDestroySynchronizationObjectCb ||
+            !km.pfnSignalSynchronizationObject2Cb ||
+            !km.pfnWaitForSynchronizationObjectFromGpuCb || !km.pfnSignalSynchronizationObjectFromCpuCb)
+            return DXGI_ERROR_UNSUPPORTED;
+        ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ready) return HRESULT_FROM_WIN32(GetLastError());
+        wait = CreateThreadpoolWait(dispatch, this, nullptr);
+        if (!wait) return HRESULT_FROM_WIN32(GetLastError());
+        D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 args{};
+        args.Info.Type = D3DDDI_MONITORED_FENCE;
+        args.Info.MonitoredFence.EngineAffinity = 1;
+        const auto hr = km.pfnCreateSynchronizationObject2Cb(device.runtime.handle, &args);
+        if (FAILED(hr)) return hr;
+        fence = args.hSyncObject;
+        return fence ? S_OK : E_UNEXPECTED;
+    }
+
+    HRESULT enqueue(HANDLE context, std::function<HRESULT()> work)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (FAILED(failure)) return failure;
+        if (submitted == UINT64_MAX - 1) return E_FAIL;
+        submissions.push_back(std::move(work));
+        const auto &km = *device.kernelCallbacks;
+        const UINT64 finish = submitted + 1;
+        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal{};
+        signal.hContext = context;
+        signal.Flags.EnqueueCpuEvent = TRUE;
+        signal.CpuEventHandle = ready;
+        auto hr = km.pfnSignalSynchronizationObject2Cb(device.runtime.handle, &signal);
+        if (SUCCEEDED(hr)) {
+            D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU gpu{};
+            gpu.hContext = context;
+            gpu.ObjectCount = 1;
+            gpu.ObjectHandleArray = &fence;
+            gpu.MonitoredFenceValueArray = &finish;
+            hr = km.pfnWaitForSynchronizationObjectFromGpuCb(device.runtime.handle, &gpu);
+        }
+        if (FAILED(hr)) {
+            submissions.pop_back();
+            failure = hr;
+            return hr;
+        }
+        submitted = finish;
+        if (submissions.size() == 1) SetThreadpoolWait(wait, ready, nullptr);
+        return S_OK;
+    }
+
+    static void CALLBACK dispatch(PTP_CALLBACK_INSTANCE, void *data, PTP_WAIT, TP_WAIT_RESULT)
+    {
+        auto &queue = *static_cast<QueueScheduler *>(data);
+        std::unique_lock<std::mutex> guard(queue.lock);
+        if (queue.stopping) return;
+        auto work = std::move(queue.submissions.front());
+        auto hr = queue.failure;
+        guard.unlock();
+        if (SUCCEEDED(hr)) {
+            try { hr = work(); }
+            catch (const std::bad_alloc &) { hr = E_OUTOFMEMORY; }
+        }
+        work = {};
+        auto &owner = queue.device;
+        if (FAILED(hr)) owner.error(hr);
+        ++queue.completed;
+        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal{1, &queue.fence, &queue.completed};
+        const auto status = owner.kernelCallbacks->pfnSignalSynchronizationObjectFromCpuCb(owner.runtime.handle, &signal);
+        if (FAILED(status)) owner.error(status);
+        guard.lock();
+        queue.submissions.pop_front();
+        if (FAILED(hr)) queue.failure = hr;
+        if (FAILED(status)) {
+            queue.failure = status;
+            queue.submissions.clear();
+        }
+        if (!queue.stopping && !queue.submissions.empty()) SetThreadpoolWait(queue.wait, queue.ready, nullptr);
+    }
+};
+
+HRESULT CommandQueue::schedule(std::function<HRESULT()> work)
+{
+    return scheduler->enqueue(context, std::move(work));
+}
+
 SIZE_T APIENTRY queueSize(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATECOMMANDQUEUE_0023 *args)
 {
@@ -708,6 +850,15 @@ HRESULT APIENTRY createQueue(D3D12DDI_HDEVICE handle,
         AsbGpuQueueBinding binding{};
         if (!device->transport.queueBinding(state->identity, binding))
             return DXGI_ERROR_UNSUPPORTED;
+        std::shared_ptr<QueueScheduler> scheduler;
+        if (device->transport.usesHdv()) {
+            scheduler = std::make_shared<QueueScheduler>(state);
+            status = scheduler->initialize();
+            traceDdi("CreateQueue.scheduler", args->QueueFlags, 0, status);
+            if (FAILED(status)) return status;
+            std::lock_guard<std::mutex> guard(device->queueMutex);
+            device->scheduledQueues.push_back(scheduler);
+        }
         D3DDDICB_CREATECONTEXT context{};
         context.EngineAffinity = 1;
         context.Flags.SynchronizationOnly =
@@ -716,12 +867,15 @@ HRESULT APIENTRY createQueue(D3D12DDI_HDEVICE handle,
         context.PrivateDriverDataSize = sizeof(binding);
         status = device->callbacks.pfnCreateContextCb(runtime, &context);
         traceDdi("CreateQueue.context", args->QueueFlags, context.hContext != nullptr, status);
-        if (FAILED(status) || !context.hContext)
+        if (FAILED(status) || !context.hContext) {
+            QueueScheduler::retire(*device, scheduler);
             return FAILED(status) ? status : E_UNEXPECTED;
+        }
         auto *queue = ::new (queueHandle.pDrvPrivate) CommandQueue;
         queue->state = std::move(state);
         queue->runtime = runtime;
         queue->context = context.hContext;
+        queue->scheduler = std::move(scheduler);
         return S_OK;
     } catch (const std::bad_alloc &) {
         return E_OUTOFMEMORY;
@@ -737,6 +891,7 @@ void APIENTRY destroyQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMMANDQUEUE queue
     D3DDDICB_DESTROYCONTEXT context{};
     context.hContext = queue->context;
     device->error(device->callbacks.pfnDestroyContextCb(queue->runtime, &context));
+    QueueScheduler::retire(*device, queue->scheduler);
     queue->~CommandQueue();
 }
 
@@ -781,9 +936,10 @@ void APIENTRY resetPool(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMMANDPOOL_0040 pool
     std::lock_guard<std::mutex> lock(pool->state->lock);
     for (const auto &submission : pool->state->submissions) {
         std::uint64_t completed = 0;
-        const auto status = device->transport.queryCompletion(submission.queue->identity,completed,
-            submission.queue->completion,submission.completion);
-        if (FAILED(status) || completed < submission.completion) {
+        const auto required = submission.deferred ? submission.deferred->load() : submission.completion;
+        const auto status = required ? device->transport.queryCompletion(submission.queue->identity, completed,
+            submission.queue->completion, required) : E_INVALIDARG;
+        if (FAILED(status) || completed < required) {
             device->error(FAILED(status) ? status : E_INVALIDARG);
             return;
         }
@@ -846,10 +1002,9 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
     }
     std::lock_guard<std::mutex> queueLock(queue->execution);
     try {
-        std::vector<ObjectId> ids;
         std::vector<ObjectId> descriptorHeapIdentities;
         std::vector<std::shared_ptr<CommandPoolState>> pools;
-        ids.reserve(count);
+        bool empty = count != 0;
         pools.reserve(count);
         for (UINT i = 0; i < count; ++i) {
             auto *list = static_cast<CommandList *>(lists[i].pDrvPrivate);
@@ -859,8 +1014,8 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
                 device->error(E_INVALIDARG);
                 return;
             }
-            ids.push_back(list->remote);
             pools.push_back(list->pool);
+            if (list->stream.hasWork()) empty = false;
             descriptorHeapIdentities.insert(descriptorHeapIdentities.end(),list->descriptorHeapIdentities.begin(),list->descriptorHeapIdentities.end());
         }
         std::sort(pools.begin(), pools.end(),
@@ -877,6 +1032,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
                 return;
             }
         }
+        if (empty) return;
         // Allocate bookkeeping before accepting any GPU work.
         for (auto &pool : pools)
             pool->submissions.reserve(pool->submissions.size() + 1);
@@ -884,36 +1040,56 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         descriptorHeapIdentities.erase(std::unique(descriptorHeapIdentities.begin(),descriptorHeapIdentities.end()),descriptorHeapIdentities.end());
         const auto published=publishPendingTypedViews(*device,descriptorHeapIdentities);
         if(FAILED(published)){device->error(published);return;}
+        std::vector<GpuPvTransport::InlineRecording> recordings;
+        std::vector<std::shared_ptr<PublishedRecording>> leases;
+        std::vector<std::byte> payload;
+        recordings.reserve(count);
+        const auto publish = [&](CommandList &list) {
+            auto handle = std::make_shared<PublishedRecording>(device);
+            const auto result = device->transport.publishRecording(list.stream, handle->identity);
+            if (SUCCEEDED(result)) list.remote = std::move(handle);
+            return result;
+        };
+        for (UINT i = 0; i < count; ++i) {
+            auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
+            if (!list.remote && list.executedInline) {
+                const auto result = publish(list);
+                if (FAILED(result)) { device->error(result); return; }
+            }
+            recordings.push_back({list.remote ? list.remote->identity : 0, &list.stream});
+        }
+        UINT inlineCount = count;
+        auto status = GpuPvTransport::encodeInline(recordings.data(), count, payload);
+        if (FAILED(status)) { device->error(status); return; }
+        if (status == S_FALSE) {
+            if (count > ASB_GPU_RPC_DATA_CAP / sizeof(ObjectId)) { device->error(E_INVALIDARG); return; }
+            inlineCount = 0;
+            payload.resize(count * sizeof(ObjectId));
+        }
+        for (UINT i = 0; i < count; ++i) {
+            auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
+            if (!inlineCount) {
+                if (!list.remote) {
+                    status = publish(list);
+                    if (FAILED(status)) { device->error(status); return; }
+                }
+                std::memcpy(payload.data() + i * sizeof(ObjectId), &list.remote->identity, sizeof(ObjectId));
+            }
+            if (list.remote && queue->scheduler) leases.push_back(list.remote);
+        }
         std::uint64_t completion = 0;
-        HRESULT status=S_FALSE;
-        if(count){
-            std::vector<GpuPvTransport::InlineRecording> recordings;
-            recordings.reserve(count);
-            for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote&&list->executedInline){
-                    status=device->transport.publishRecording(list->stream,list->remote);
-                    if(FAILED(status)){device->error(status);return;}
-                }
-                recordings.push_back({list->remote,&list->stream});
-            }
-            status=device->transport.executeInline(queue->state->identity,recordings.data(),count,completion);
-            if(status==S_OK)for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote)list->executedInline=true;
-            }
-        }
-        if(status==S_FALSE){
-            for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote){
-                    status=device->transport.publishRecording(list->stream,list->remote);
-                    if(FAILED(status)){device->error(status);return;}
-                }
-                ids[i]=list->remote;
-            }
-            status=device->transport.execute(queue->state->identity,ids.data(),count,completion);
-        }
+        const auto id = queue->state->identity;
+        std::shared_ptr<std::atomic<UINT64>> deferred;
+        if (queue->scheduler) {
+            deferred = std::make_shared<std::atomic<UINT64>>(0);
+            status = queue->schedule([device, id, payload = std::move(payload), inlineCount, deferred,
+                                      leases = std::move(leases)] {
+                std::uint64_t value = 0;
+                const auto result = device->transport.execute(id, payload, inlineCount, value);
+                if (SUCCEEDED(result)) deferred->store(value);
+                return result;
+            });
+        } else status = device->transport.execute(id, payload, inlineCount, completion);
         if (FAILED(status)) {
             device->error(status);
             return;
@@ -921,11 +1097,12 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         for (auto &pool : pools) {
             auto found = std::find_if(pool->submissions.begin(), pool->submissions.end(),
                 [&](const auto &submission) { return submission.queue == queue->state; });
-            if (found != pool->submissions.end())
-                found->completion = completion;
-            else
-                pool->submissions.push_back({queue->state, completion});
+            CommandPoolState::Submission submission{queue->state, completion, deferred};
+            if (found != pool->submissions.end()) *found = std::move(submission);
+            else pool->submissions.push_back(std::move(submission));
         }
+        for (UINT i = 0; i < inlineCount; ++i)
+            if (!recordings[i].remote) static_cast<CommandList *>(lists[i].pDrvPrivate)->executedInline = true;
     } catch (const std::bad_alloc &) {
         device->error(E_OUTOFMEMORY);
     }

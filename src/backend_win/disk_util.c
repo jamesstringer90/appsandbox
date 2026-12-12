@@ -1338,6 +1338,7 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
                                        const wchar_t *res_dir,
                                        BOOL ssh_enabled,
                                        BOOL nat_network,
+                                       const GpuDriverShareList *gpu_shares,
                                        const wchar_t *lang)
 {
     wchar_t dir[MAX_PATH];
@@ -1377,12 +1378,31 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
 
     /* Agent exe + setup.cmd + SSH MSI */
     stage_agent_and_setup(staging, res_dir, ssh_enabled, nat_network);
+    wchar_t src_path[MAX_PATH];
+    for (int i = 0; gpu_shares && i < gpu_shares->count; ++i) {
+        const GpuDriverShare *share = &gpu_shares->shares[i];
+        wchar_t files[ARRAYSIZE(share->file_filter)], *context = NULL;
+        if (_wcsicmp(share->share_name, L"AppSandbox.Drv.Vulkan")) continue;
+        swprintf_s(file_path, MAX_PATH, L"%s\\drivers", staging);
+        if (!CreateDirectoryW(file_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+            { hr = HRESULT_FROM_WIN32(GetLastError()); goto cleanup; }
+        swprintf_s(file_path, MAX_PATH, L"%s\\drivers\\asbvulkan", staging);
+        if (!CreateDirectoryW(file_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+            { hr = HRESULT_FROM_WIN32(GetLastError()); goto cleanup; }
+        wcscpy_s(files, ARRAYSIZE(files), share->file_filter);
+        for (wchar_t *name = wcstok_s(files, L";", &context); name; name = wcstok_s(NULL, L";", &context)) {
+            swprintf_s(src_path, MAX_PATH, L"%s\\%s", share->host_path, name);
+            swprintf_s(file_path, MAX_PATH, L"%s\\drivers\\asbvulkan\\%s", staging, name);
+            if (!CopyFileW(src_path, file_path, FALSE)) { hr = HRESULT_FROM_WIN32(GetLastError()); goto cleanup; }
+        }
+    }
 
     /* Build ISO */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     hr = create_iso_from_dir(iso_path, staging, L"APPSETUP");
     CoUninitialize();
 
+cleanup:
     SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
     remove_staging_dir(staging);
 
@@ -1394,7 +1414,6 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
 
 /* ---- VHDX-First VM Creation ---- */
 
-#include "gpu_enum.h"
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")
 

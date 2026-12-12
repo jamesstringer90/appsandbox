@@ -262,8 +262,8 @@ static const char *derive_state(VmInstance *v)
 {
     if (v->building_vhdx)      return "building";
     if (v->starting)           return "booting";
-    if (!v->running)           return "stopped";
     if (v->shutdown_requested) return "stopping";
+    if (!v->running)           return "stopped";
     if (!v->install_complete)  return "installing";
     if (!v->agent_online)      return "booting";
     return "online";
@@ -303,6 +303,10 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
+    DWORD accepted = v->running && v->gpu_memory_mb > 0 ? asb_gpu_hdv_accepted_memory_mb(v) : 0;
+    pos += sprintf_s(out + pos, cap - pos,
+        ",\"gpuMemoryMb\":%d,\"gpuAcceptedMemoryMb\":%lu,\"gpuWorkerReady\":%s",
+        v->gpu_memory_mb, accepted, accepted ? "true" : "false");
     pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
     pos = append_wstr(out, cap, pos, v->net_adapter);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s,\"fileTransferSupported\":%s,\"agentVersion\":\"%s\"}",
@@ -375,10 +379,33 @@ void asb_api_append_network_choices(JsonBuilder *json)
     jb_array_end(json);
 }
 
+void asb_api_append_gpu_choices(JsonBuilder *json)
+{
+    const GpuList *gpus = asb_gpu_list();
+    int max_memory_mb;
+    const GpuInfo *vulkan = asb_vulkan_gpu(&max_memory_mb);
+    int count = gpus ? gpus->count : 0;
+    jb_array_begin(json, L"gpus");
+    for (int i = 0; i < count + (vulkan != NULL); ++i) {
+        const GpuInfo *gpu = i == count ? vulkan : &gpus->gpus[i];
+        if (i) jb_append(json, L",");
+        jb_object_begin(json);
+        jb_string(json, L"id", gpu->interface_path);
+        jb_string(json, L"name", gpu->name);
+        jb_string(json, L"location", gpu->location);
+        if (gpu == vulkan) {
+            jb_int(json, L"minMemoryMb", ASB_API_MIN_GPU_MEMORY_MB);
+            jb_int(json, L"maxMemoryMb", max_memory_mb);
+            jb_int(json, L"defaultMemoryMb", ASB_API_DEFAULT_GPU_MEMORY_MB);
+        }
+        jb_object_end(json);
+    }
+    jb_array_end(json);
+}
+
 static int build_host_info(char *buf, int cap)
 {
     MEMORYSTATUSEX ms; ULARGE_INTEGER freeB;
-    const GpuList *gpus = asb_gpu_list();
     wchar_t pd[MAX_PATH];
     int i, count, pos, vmCores = 0, vmRamMb = 0, vmHddGb = 0;
     ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
@@ -400,22 +427,11 @@ static int build_host_info(char *buf, int cap)
         vmCores, vmRamMb, vmHddGb);
     asb_default_disk_directory(pd, MAX_PATH);
     pos = append_wstr(buf, cap, pos, pd);
-    pos += sprintf_s(buf + pos, cap - pos, ",\"gpus\":[");
-    for (i = 0; gpus && i < gpus->count; i++) {
-        if (i) pos += sprintf_s(buf + pos, cap - pos, ",");
-        pos += sprintf_s(buf + pos, cap - pos, "{\"id\":");
-        pos = append_wstr(buf, cap, pos, gpus->gpus[i].interface_path);
-        pos += sprintf_s(buf + pos, cap - pos, ",\"name\":");
-        pos = append_wstr(buf, cap, pos, gpus->gpus[i].name);
-        pos += sprintf_s(buf + pos, cap - pos, ",\"location\":");
-        pos = append_wstr(buf, cap, pos, gpus->gpus[i].location);
-        pos += sprintf_s(buf + pos, cap - pos, "}");
-    }
-    pos += sprintf_s(buf + pos, cap - pos, "]");
-    wchar_t choices[32768];
+    wchar_t choices[65536];
     JsonBuilder json;
     jb_init(&json, choices, ARRAYSIZE(choices));
     json.count = 1;
+    asb_api_append_gpu_choices(&json);
     asb_api_append_network_choices(&json);
     int bytes = WideCharToMultiByte(CP_UTF8, 0, choices, -1, buf + pos, cap - pos - 1, NULL, NULL);
     if (bytes) pos += bytes - 1;
@@ -1227,15 +1243,22 @@ static void trim_ws(wchar_t *s)
     while (n > 0 && (s[n-1]==L' '||s[n-1]==L'\t'||s[n-1]==L'\r'||s[n-1]==L'\n')) s[--n] = 0;
 }
 
-static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
-                                         wchar_t *id, size_t id_cap)
+const wchar_t *asb_api_read_gpu_selection(const wchar_t *body, int *mode, wchar_t *id, size_t id_cap,
+                                          int *memory_mb, const wchar_t *os_type, BOOL is_template,
+                                          DWORD ram_mb, const VmInstance *vm)
 {
-    if (api_json_has_key(body, L"gpuId") &&
-        !api_json_get_string(body, L"gpuId", id, id_cap))
+    BOOL has_id = api_json_has_key(body, L"gpuId");
+    if (has_id && !api_json_get_string(body, L"gpuId", id, id_cap))
         return id[0] ? L"gpuId is too long (maximum 511 characters)."
                      : L"gpuId must be a valid JSON string without NUL characters.";
     if (!api_json_get_int(body, L"gpuMode", mode) && id[0]) *mode = GPU_DEFAULT;
-    return asb_validate_gpu_selection(*mode, id);
+    if (vm && !has_id && *mode == GPU_DEFAULT && !_wcsicmp(vm->gpu_id, ASB_VULKAN_GPU_ID))
+        wcscpy_s(id, id_cap, vm->gpu_id);
+    if (!api_json_get_int(body, L"gpuMemoryMb", memory_mb)) {
+        if (api_json_has_key(body, L"gpuMemoryMb")) return L"Dedicated GPU memory must be a whole number of MiB.";
+        *memory_mb = vm && !_wcsicmp(id, vm->gpu_id) ? vm->gpu_memory_mb : 0;
+    }
+    return asb_validate_gpu_config(*mode, id, *memory_mb, os_type, is_template, ram_mb);
 }
 
 static const char *validate_create(const wchar_t *name, const wchar_t *os,
@@ -1401,12 +1424,8 @@ static int handle_request(PHTTP_REQUEST req)
         if (verb == HttpVerbPOST) {
             /* create */
             const wchar_t *body=request_body();
-            if (api_json_has_key(body, L"gpuMemoryMb")) {
-                send_err(req->RequestId, 501, "Not Implemented", "not_supported",
-                         "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
-                return 0;
-            }
             AsbVmConfig cfg; int iv; BOOL bv;
+            int gpu_memory_mb = 0;
             wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
             wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
             wchar_t disk_directory[MAX_PATH + 1]={0};
@@ -1482,9 +1501,12 @@ static int handle_request(PHTTP_REQUEST req)
             if (api_json_get_int(body, L"ramMb", &iv)) cfg.ram_mb = (DWORD)iv;
             if (api_json_get_int(body, L"hddGb", &iv)) cfg.hdd_gb = (DWORD)iv;
             if (api_json_get_int(body, L"cpuCores", &iv)) cfg.cpu_cores = (DWORD)iv;
+            if (api_json_get_bool(body, L"isTemplate", &bv)) cfg.is_template = bv;
+            if (!wcscmp(path,L"/v1/templates")) cfg.is_template=TRUE;
             {
-                const wchar_t *verr = read_gpu_selection(body, &cfg.gpu_mode,
-                                                        gpu_id, ARRAYSIZE(gpu_id));
+                const wchar_t *verr = asb_api_read_gpu_selection(body, &cfg.gpu_mode,
+                                                        gpu_id, ARRAYSIZE(gpu_id), &gpu_memory_mb,
+                                                        os, cfg.is_template, cfg.ram_mb, NULL);
                 if (verr) {
                     char message[512] = {0};
                     WideCharToMultiByte(CP_UTF8, 0, verr, -1, message, sizeof(message), NULL, NULL);
@@ -1497,8 +1519,6 @@ static int handle_request(PHTTP_REQUEST req)
             if (api_json_get_bool(body, L"testMode", &bv)) cfg.test_mode = bv;
             if (api_json_get_bool(body, L"sshEnabled", &bv)) cfg.ssh_enabled = bv;
             if (api_json_get_bool(body, L"sshDeployKey", &bv)) cfg.ssh_deploy_key = bv;
-            if (api_json_get_bool(body, L"isTemplate", &bv)) cfg.is_template = bv;
-            if (!wcscmp(path,L"/v1/templates")) cfg.is_template=TRUE;
             if (asb_api_guest_support(1,os,cfg.is_template)==ERROR_CALL_NOT_IMPLEMENTED) {
                 SecureZeroMemory(pass,sizeof(pass));
                 send_err(req->RequestId,501,"Not Implemented","not_supported","Operation is not supported by this host.");return 0;
@@ -1558,7 +1578,7 @@ static int handle_request(PHTTP_REQUEST req)
             WideCharToMultiByte(CP_UTF8,0,name,-1,nu,sizeof(nu),NULL,NULL);
             {
                 AsbVmId created_id = 0;
-                HRESULT hr = asb_vm_create_with_id(&cfg, &created_id);
+                HRESULT hr = asb_vm_create_with_gpu_memory(&cfg, gpu_memory_mb, &created_id);
                 SecureZeroMemory(pass, sizeof(pass));
                 /* create is async + auto-starts; success/failure also via events/alerts */
                 send_hr(req->RequestId,cfg.is_template?"createTemplate":"createVm",nu,created_id,hr);
@@ -1618,14 +1638,10 @@ static int handle_request(PHTTP_REQUEST req)
                 const wchar_t *body=request_body();
                 wchar_t gpu_id[512] = {0};
                 wchar_t adapter[256];
-                int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
+                int iv, hdd_gb = 0, gpu_mode = inst->gpu_mode, network_mode = inst->network_mode;
                 BOOL has_gpu, has_adapter, has_network_mode;
+                int gpu_memory_mb = 0;
                 HRESULT hr = S_OK;
-                if (api_json_has_key(body, L"gpuMemoryMb")) {
-                    send_err(req->RequestId, 501, "Not Implemented", "not_supported",
-                             "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
-                    return 0;
-                }
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
                    produce. The GUI likewise disables the edit control while a VM is
@@ -1649,20 +1665,23 @@ static int handle_request(PHTTP_REQUEST req)
                              "Request body must contain valid UTF-8 JSON without NUL bytes.");
                     return 0;
                 }
-                has_gpu = api_json_has_key(body, L"gpuMode") || api_json_has_key(body, L"gpuId");
+                has_gpu = api_json_has_key(body, L"gpuMemoryMb") || api_json_has_key(body, L"gpuMode") ||
+                          api_json_has_key(body, L"gpuId");
+                int ram_mb = (int)inst->ram_mb;
+                if (api_json_get_int(body,L"ramMb",&ram_mb)) {
+                    const char *error=asb_api_validate_ram_mb(ram_mb);
+                    if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
+                }
                 if (has_gpu) {
-                    const wchar_t *verr = read_gpu_selection(body, &gpu_mode,
-                                                            gpu_id, ARRAYSIZE(gpu_id));
+                    const wchar_t *verr = asb_api_read_gpu_selection(body, &gpu_mode,
+                                                            gpu_id, ARRAYSIZE(gpu_id), &gpu_memory_mb,
+                                                            inst->os_type, inst->is_template, (DWORD)ram_mb, inst);
                     if (verr) {
                         char message[512] = {0};
                         WideCharToMultiByte(CP_UTF8, 0, verr, -1, message, sizeof(message), NULL, NULL);
                         send_err(req->RequestId, 400, "Bad Request", "invalid_arg", message);
                         return 0;
                     }
-                }
-                if (api_json_get_int(body,L"ramMb",&iv)) {
-                    const char *error=asb_api_validate_ram_mb(iv);
-                    if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
                 }
                 if (api_json_has_key(body, L"hddGb") &&
                     (!api_json_get_int(body, L"hddGb", &hdd_gb) || hdd_gb < 1)) {
@@ -1706,7 +1725,7 @@ static int handle_request(PHTTP_REQUEST req)
                 if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && has_gpu)
-                    hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
+                    hr = asb_vm_set_gpu_config(vm, gpu_mode, gpu_id, gpu_memory_mb);
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);

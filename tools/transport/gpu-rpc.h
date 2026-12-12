@@ -4,7 +4,6 @@
  * no process-global mailbox is borrowed while another caller is waiting. */
 #pragma once
 #include <stddef.h>
-#include <stdint.h>
 #include "gpu-control.h"
 
 #define ASB_GPU_RPC_MAGIC UINT64_C(0x31435052425341)

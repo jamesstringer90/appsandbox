@@ -1,3 +1,4 @@
+#include "../transport/dxil-text.h"
 #include "dxil-query-instrumentation.h"
 #include <algorithm>
 #include <array>
@@ -12,115 +13,7 @@
 
 namespace asb::ddi {
 namespace {
-using Fields=std::vector<std::string>;
-std::string_view trim(std::string_view s)
-{
-    while(!s.empty()&&(s.front()==' '||s.front()=='\t'||s.front()=='\r'))s.remove_prefix(1);
-    while(!s.empty()&&(s.back()==' '||s.back()=='\t'||s.back()=='\r'))s.remove_suffix(1);
-    return s;
-}
-bool begins(std::string_view v,std::string_view prefix)
-{return v.size()>=prefix.size()&&v.substr(0,prefix.size())==prefix;}
-bool number(std::string_view s,std::uint32_t &result)
-{
-    s=trim(s);const auto parsed=std::from_chars(s.data(),s.data()+s.size(),result);
-    return parsed.ec==std::errc()&&parsed.ptr==s.data()+s.size();
-}
-bool value64(std::string_view s,std::uint64_t &result)
-{
-    s=trim(s);if(!begins(s,"i64 "))return false;s=trim(s.substr(4));
-    if(!s.empty()&&s.front()=='-'){
-        std::int64_t signedValue=0;const auto parsed=std::from_chars(s.data(),s.data()+s.size(),signedValue);
-        if(parsed.ec!=std::errc()||parsed.ptr!=s.data()+s.size())return false;
-        result=static_cast<std::uint64_t>(signedValue);return true;
-    }
-    const auto parsed=std::from_chars(s.data(),s.data()+s.size(),result);
-    return parsed.ec==std::errc()&&parsed.ptr==s.data()+s.size();
-}
-bool value32(std::string_view s,std::uint32_t &result)
-{
-    s=trim(s);if(!begins(s,"i32 "))return false;s=trim(s.substr(4));
-    if(!s.empty()&&s.front()=='-'){
-        std::int32_t signedValue=0;const auto parsed=std::from_chars(s.data(),s.data()+s.size(),signedValue);
-        if(parsed.ec!=std::errc()||parsed.ptr!=s.data()+s.size())return false;
-        result=static_cast<std::uint32_t>(signedValue);return true;
-    }
-    return number(s,result);
-}
-bool value8(std::string_view s,std::uint32_t &result)
-{
-    s=trim(s);return begins(s,"i8 ")&&number(s.substr(3),result)&&result<=255;
-}
-bool tuple(std::string_view text,Fields &fields)
-{
-    text=trim(text);
-    if(!begins(text,"!{")||text.size()<3||text.back()!='}')return false;
-    text.remove_prefix(2);text.remove_suffix(1);fields.clear();
-    if(trim(text).empty())return true;
-    std::size_t start=0;std::vector<char> nesting;bool quoted=false,escape=false;
-    for(std::size_t i=0;i<text.size();++i){
-        const auto c=text[i];
-        if(quoted){if(escape)escape=false;else if(c=='\\')escape=true;else if(c=='"')quoted=false;continue;}
-        if(c=='"'){quoted=true;continue;}
-        if(c=='('||c=='['||c=='{'||c=='<'){nesting.push_back(c);continue;}
-        if(c==')'||c==']'||c=='}'||c=='>'){
-            if(nesting.empty())return false;const auto open=nesting.back();nesting.pop_back();
-            if((c==')'&&open!='(')||(c==']'&&open!='[')||(c=='}'&&open!='{')||(c=='>'&&open!='<'))return false;
-            continue;
-        }
-        if(c==','&&nesting.empty()){fields.emplace_back(trim(text.substr(start,i-start)));start=i+1;}
-    }
-    if(quoted||!nesting.empty())return false;
-    fields.emplace_back(trim(text.substr(start)));return true;
-}
-std::string renderTuple(const Fields &fields)
-{
-    std::string s="!{";
-    for(const auto &field:fields){if(s.size()>2)s+=", ";s+=field;}
-    return s+"}";
-}
-class ModuleText {
-public:
-    std::vector<std::string> lines;
-    std::map<std::string,std::size_t,std::less<>> metadata;
-    std::uint32_t next=0;
-    explicit ModuleText(std::string_view source)
-    {
-        while(!source.empty()){
-            const auto e=source.find('\n');auto line=source.substr(0,e);
-            if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
-            lines.emplace_back(line);
-            if(begins(line,"!")){
-                const auto split=line.find(" = ");
-                if(split!=std::string_view::npos){
-                    const auto key=line.substr(0,split);metadata.emplace(std::string(key),lines.size()-1);
-                    std::uint32_t id=0;
-                    if(number(key.substr(1),id)&&id<UINT32_MAX)next=std::max(next,id+1);
-                }
-            }
-            if(e==std::string_view::npos)break;source.remove_prefix(e+1);
-        }
-    }
-    bool get(std::string_view key,Fields &fields) const
-    {
-        const auto it=metadata.find(key);if(it==metadata.end())return false;
-        const auto &line=lines[it->second];const auto split=line.find(" = ");
-        return split!=std::string::npos&&tuple(std::string_view(line).substr(split+3),fields);
-    }
-    bool has(std::string_view key) const{return metadata.find(key)!=metadata.end();}
-    void set(std::string key,const Fields &fields)
-    {
-        const auto line=key+" = "+renderTuple(fields);
-        auto it=metadata.find(key);
-        if(it!=metadata.end())lines[it->second]=line;
-        else{metadata.emplace(std::move(key),lines.size());lines.push_back(line);}
-    }
-    std::string add(const Fields &fields)
-    {
-        const auto key="!"+std::to_string(next++);
-        set(key,fields);return key;
-    }
-};
+using namespace asb::dxil;
 
 bool shaderNativeLowPrecision(const ModuleText &doc,const Fields &entry,bool &native)
 {
@@ -1354,40 +1247,6 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
 // 68/69, rawBufferLoad/Store 139/140, annotateHandle 216. ResourceKind 11
 // is RawBuffer (DxilConstants.h / DxilResourceProperties.h).
 namespace {
-struct RawCall {
-    std::string result, type, name, suffix;
-    Fields args;
-};
-
-std::string_view rawCode(std::string_view line)
-{
-    const auto comment=line.find(';');
-    return trim(line.substr(0,comment));
-}
-bool rawCall(std::string_view text,RawCall &out,bool library=false)
-{
-    text=rawCode(text);
-    auto at=text.find("@dx.op.");
-    if(library&&at==std::string_view::npos)at=text.find("@\"dx.op.");
-    if(at==std::string_view::npos)return false;
-    auto lead=trim(text.substr(0,at));
-    const auto eq=lead.find(" = ");
-    out={};
-    if(eq!=std::string_view::npos){
-        out.result=std::string(trim(lead.substr(0,eq)));
-        lead=trim(lead.substr(eq+3));
-        if(out.result.empty()||out.result.front()!='%')return false;
-    }
-    if(begins(lead,"tail "))lead=trim(lead.substr(5));
-    if(!begins(lead,"call "))return false;
-    out.type=std::string(trim(lead.substr(5)));
-    const auto open=text.find('(',at),close=text.rfind(')');
-    if(open==std::string_view::npos||close==std::string_view::npos||close<=open)return false;
-    out.name=std::string(trim(text.substr(at,open-at)));
-    out.suffix=std::string(text.substr(close+1));
-    return tuple("!{"+std::string(text.substr(open+1,close-open-1))+"}",out.args);
-}
-
 std::string rawRender(const RawCall &c,const Fields &args,std::string_view result,bool preserveSuffix)
 {
     std::string line="  ";
@@ -2815,65 +2674,7 @@ bool hoistInputDerivativeModule(std::string_view original,std::string &variant)
 
 bool legalizeLegacyHalfModule(std::string_view original,std::string &variant)
 {
-    variant.clear();
-    constexpr std::string_view intrinsic="@dx.op.legacyF32ToF16";
-    if(original.find(intrinsic)==std::string_view::npos)return false;
-    ModuleText doc(original);
-    std::string prefix="asb.half.rtz.";
-    while(original.find(prefix)!=std::string_view::npos)prefix+="x";
-    std::size_t serial=0;
-    bool changed=false;
-    for(auto &line:doc.lines){
-        const auto code=rawCode(line);
-        if(code.find(intrinsic)==std::string_view::npos)continue;
-        if(begins(code,"declare i32 @dx.op.legacyF32ToF16(")){
-            line.clear();continue;
-        }
-        RawCall call;
-        std::uint32_t opcode=0;
-        if(!rawCall(line,call)||call.name!=intrinsic||call.type!="i32"||call.result.empty()||
-            call.args.size()!=2||!value32(call.args[0],opcode)||opcode!=130||
-            !begins(call.args[1],"float "))return false;
-        const auto stem="%"+prefix+std::to_string(serial++)+".";
-        std::string replacement;
-        const auto emit=[&](const char *name,const std::string &expression){
-            const auto result=stem+name;
-            replacement+="  "+result+" = "+expression+"\n";
-            return result;
-        };
-        const auto bits=emit("bits","bitcast "+call.args[1]+" to i32");
-        const auto high=emit("high","lshr i32 "+bits+", 16");
-        const auto sign=emit("sign","and i32 "+high+", 32768");
-        const auto magnitude=emit("magnitude","and i32 "+bits+", 2147483647");
-        const auto exponent=emit("exponent","lshr i32 "+magnitude+", 23");
-        const auto mantissa=emit("mantissa","and i32 "+magnitude+", 8388607");
-        const auto significand=emit("significand","or i32 "+mantissa+", 8388608");
-        const auto unmaskedShift=emit("unmaskedShift","sub i32 126, "+exponent);
-        const auto shift=emit("shift","and i32 "+unmaskedShift+", 31");
-        const auto subnormal=emit("subnormal","lshr i32 "+significand+", "+shift);
-        const auto tiny=emit("tiny","icmp ult i32 "+exponent+", 103");
-        const auto small=emit("small","select i1 "+tiny+", i32 0, i32 "+subnormal);
-        const auto normalBits=emit("normalBits","lshr i32 "+magnitude+", 13");
-        const auto normal=emit("normal","sub i32 "+normalBits+", 114688");
-        const auto belowNormal=emit("belowNormal","icmp ult i32 "+exponent+", 113");
-        const auto finite=emit("finite","select i1 "+belowNormal+", i32 "+small+", i32 "+normal);
-        const auto overflow=emit("overflow","icmp uge i32 "+exponent+", 143");
-        const auto saturated=emit("saturated","select i1 "+overflow+", i32 31743, i32 "+finite);
-        const auto special=emit("special","icmp eq i32 "+exponent+", 255");
-        const auto isInfinity=emit("isInfinity","icmp eq i32 "+mantissa+", 0");
-        const auto payload=emit("payload","lshr i32 "+mantissa+", 13");
-        const auto nan=emit("nan","or i32 "+payload+", 32256");
-        const auto specialValue=emit("specialValue","select i1 "+isInfinity+", i32 31744, i32 "+nan);
-        const auto result=emit("result","select i1 "+special+", i32 "+specialValue+", i32 "+saturated);
-        replacement+="  "+call.result+" = or i32 "+sign+", "+result+call.suffix;
-        line=std::move(replacement);
-        changed=true;
-    }
-    if(!changed)return false;
-    if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&
-        original.find("!dx.resources")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
-    for(const auto &line:doc.lines){variant+=line;variant+='\n';}
-    return true;
+    return dxil::rewriteLegacyHalf(original,variant,normalizeLegacyModule);
 }
 
 namespace {
@@ -3023,29 +2824,6 @@ std::string emitIntegerFloatAdd(const Emit &emit,const IntegerFloatOperand &a,co
 }
 }
 
-static constexpr std::string_view preserveFloatDenorms="\"fp32-denorm-mode\"=\"preserve\"";
-
-static std::set<std::string> preservedFloatAttributes(const ModuleText &doc)
-{
-    std::set<std::string> attributes;
-    for(const auto &line:doc.lines){
-        const auto code=rawCode(line);
-        if(!begins(code,"attributes #")||code.find(preserveFloatDenorms)==std::string_view::npos)continue;
-        const auto end=code.find(" = ");
-        if(end!=std::string_view::npos)attributes.emplace(code.substr(11,end-11));
-    }
-    return attributes;
-}
-
-static bool preservedFloatFunction(std::string_view code,const std::set<std::string> &attributes)
-{
-    if(code.find(preserveFloatDenorms)!=std::string_view::npos)return true;
-    const auto at=code.rfind(" #");
-    if(at==std::string_view::npos)return false;
-    auto tag=code.substr(at+1);const auto end=tag.find_first_of(" \t{");
-    return attributes.count(std::string(tag.substr(0,end)))!=0;
-}
-
 static bool markPreservedArithmeticInt64(ModuleText &doc)
 {
     Fields entries,entry,props;
@@ -3072,7 +2850,7 @@ bool legalizePreservedArithmeticModule(std::string_view original,std::string &va
     if(original.find(preserveFloatDenorms)==std::string_view::npos||(original.find("fmul ")==std::string_view::npos&&
         original.find("fadd ")==std::string_view::npos&&original.find("fsub ")==std::string_view::npos))return false;
     ModuleText doc(original);
-    const auto preservedAttributes=preservedFloatAttributes(doc);
+    const auto preservedAttributes=floatModeAttributes(doc,preserveFloatDenorms);
     std::string prefix="asb.fp32.mul.";
     while(original.find(prefix)!=std::string_view::npos)prefix+="x";
     std::string addPrefix="asb.fp32.add.";
@@ -3082,7 +2860,7 @@ bool legalizePreservedArithmeticModule(std::string_view original,std::string &va
     for(auto &line:doc.lines){
         const auto code=rawCode(line);
         if(begins(code,"define ")){
-            inPreservedFunction=preservedFloatFunction(code,preservedAttributes);
+            inPreservedFunction=hasFloatMode(code,preserveFloatDenorms,preservedAttributes);
             continue;
         }
         if(code=="}"){inPreservedFunction=false;continue;}
@@ -4748,13 +4526,7 @@ bool legalizeDoubleArithmeticModule(std::string_view original,std::string &varia
         return changed;
     };
     constexpr std::string_view ftz="\"fp32-denorm-mode\"=\"ftz\"";
-    std::set<std::string> flushAttributes;
-    for(const auto &line:doc.lines){
-        const auto code=rawCode(line);
-        if(!begins(code,"attributes #")||code.find(ftz)==std::string_view::npos)continue;
-        const auto end=code.find(" = ");
-        if(end!=std::string_view::npos)flushAttributes.emplace(code.substr(11,end-11));
-    }
+    const auto flushAttributes=floatModeAttributes(doc,ftz);
     bool flushFloat=false;
     const bool haveCBufferIntegerType=original.find("%dx.types.CBufRet.i32 = type")!=std::string_view::npos;
     const bool haveCBufferIntegerLoad=original.find("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(")!=std::string_view::npos;
@@ -4777,12 +4549,7 @@ bool legalizeDoubleArithmeticModule(std::string_view original,std::string &varia
         const auto code=rawCode(line);
         if(code.empty()||begins(code,"target ")||begins(code,"attributes "))continue;
         if(begins(code,"define ")){
-            flushFloat=code.find(ftz)!=std::string_view::npos;
-            const auto at=code.rfind(" #");
-            if(at!=std::string_view::npos){
-                auto tag=code.substr(at+1);const auto end=tag.find_first_of(" \t{");
-                flushFloat|=flushAttributes.count(std::string(tag.substr(0,end)))!=0;
-            }
+            flushFloat=hasFloatMode(code,ftz,flushAttributes);
         }else if(code=="}")flushFloat=false;
         if(begins(code,"declare ")&&
             (code.find("@dx.op.makeDouble.f64(")!=std::string_view::npos||
@@ -5281,14 +5048,14 @@ bool legalizePreservedDivisionMadModule(std::string_view original,std::string &v
     if(original.find(preserveFloatDenorms)==std::string_view::npos||
         (original.find("fdiv ")==std::string_view::npos&&original.find("@dx.op.tertiary.f32")==std::string_view::npos))return false;
     ModuleText doc(original);
-    const auto attributes=preservedFloatAttributes(doc);
+    const auto attributes=floatModeAttributes(doc,preserveFloatDenorms);
     std::string prefix="asb.fp32.divmad.";
     while(original.find(prefix)!=std::string_view::npos)prefix+="x";
     bool preserved=false;
     std::uint32_t serial=0;
     for(auto &line:doc.lines){
         const auto code=rawCode(line);
-        if(begins(code,"define ")){preserved=preservedFloatFunction(code,attributes);continue;}
+        if(begins(code,"define ")){preserved=hasFloatMode(code,preserveFloatDenorms,attributes);continue;}
         if(code=="}"){preserved=false;continue;}
         if(!preserved)continue;
         RawCall call;std::uint32_t op=0;
@@ -7439,7 +7206,7 @@ bool projectComputeDerivativeLayout(ModuleText &doc,const std::string &prefix,st
 }
 
 bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDescriptorRange> &ranges,
-    const std::vector<std::uint64_t> &unclampedSamplers,const std::vector<FeedbackStaticSampler> *feedbackSamplers,std::uint32_t companionCount,std::string &variant,bool &comparisonLowered)
+    const std::vector<std::uint64_t> &unclampedSamplers,const std::vector<FeedbackStaticSampler> *feedbackSamplers,std::uint32_t companionCount,bool nativeComputeLod,std::string &variant,bool &comparisonLowered)
 {
     variant.clear();comparisonLowered=false;
     const bool feedback=feedbackSamplers&&original.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos;
@@ -7511,7 +7278,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             expandedComparison||lodQueries||direct)return false;
     }else if(entries.size()!=1)return false;
     const bool threadedDerivatives=model[0]=="!\"cs\""||model[0]=="!\"ms\""||model[0]=="!\"as\"";
-    const bool computeLodQuery=lodQueries&&minor>=6&&threadedDerivatives;
+    const bool computeLodQuery=lodQueries&&!nativeComputeLod&&minor>=6&&threadedDerivatives;
     const bool comparisonLodQuery=lodQueries&&minor>=8&&threadedDerivatives;
     bool comparisonDerivativeLayout=false;
     if(doc.get("!dx.resources",names)){

@@ -49,7 +49,7 @@ private:
     std::size_t poolBytes_;
     std::uint32_t slots_ = 0, processOffset_ = 0, dataOffset_ = 0;
     std::shared_ptr<AsbGpuBudgetPage> budget_;
-    std::unordered_map<std::uint64_t,std::weak_ptr<NativeMemoryAccount>> memoryAccounts_;
+    NativeMemoryAccounts memoryAccounts_;
     std::uint64_t epoch_ = 0;
     bool nativeAllocation_ = false;
     bool sharedBudget_ = false;
@@ -84,8 +84,6 @@ private:
     void retireClient(std::uint64_t client, Client &state);
     void discardPreparedExternalHeaps(std::uint64_t client);
     bool handleBlit(const AsbGpuControlMessage &message);
-    std::shared_ptr<NativeMemoryAccount> memoryAccount(std::uint64_t processKey);
-    void pruneMemoryAccounts();
     bool handleMemoryQuery(const AsbGpuControlMessage &message);
     bool handleClockQuery(const AsbGpuControlMessage &message);
 };

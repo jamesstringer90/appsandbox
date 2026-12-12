@@ -134,7 +134,7 @@ void preparePatchTopology(CommandList &list)
         metadata.clear();
         const auto *input=&code;
         if(patch->descriptorMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
-            ShaderStage::Hull,patch->cache->root,patch->descriptorMetadata,device.transport.customBorderSupported(),device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),metadata))
+            ShaderStage::Hull,patch->cache->root,patch->descriptorMetadata,device.transport.customBorderSupported(),device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),device.transport.computeLodSupported(),metadata))
             input=&metadata;
         return device.transport.createShader(ShaderStage::Hull,input->data(),static_cast<UINT>(input->size()),identity);
     };
@@ -193,9 +193,10 @@ HRESULT publishComputePipeline(Device &device,const std::vector<std::uint8_t> &c
 {
     std::vector<std::uint8_t> mipVariant,lodVariant;
     const auto mip=root.descriptorMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
-        ShaderStage::Compute,root.wire,root.descriptorMetadata,device.transport.customBorderSupported(),device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),mipVariant);
+        ShaderStage::Compute,root.wire,root.descriptorMetadata,device.transport.customBorderSupported(),device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),device.transport.computeLodSupported(),mipVariant);
     const auto &source=mip?mipVariant:code;
-    const auto lod=shaderComputeLodVariant(source.data(),static_cast<UINT>(source.size()),root.wire,lodVariant);
+    const auto lod=!device.transport.computeLodSupported()&&
+        shaderComputeLodVariant(source.data(),static_cast<UINT>(source.size()),root.wire,lodVariant);
     const auto &variant=lod?lodVariant:source;
     ObjectId helper=0;
     auto status=device.transport.createShader(ShaderStage::Compute,variant.data(),static_cast<UINT>(variant.size()),helper);
@@ -392,7 +393,7 @@ HRESULT publishGraphicsPipeline(Device &device,GraphicsPipelineDescription wire,
         const auto &code=stages[i].bytecode;
         const bool mip=root.descriptorMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
             static_cast<ShaderStage>(i),root.wire,root.descriptorMetadata,device.transport.customBorderSupported(),
-            device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),variants.code[i]);
+            device.transport.viewMetadataStride(),device.transport.samplerHeapCapacity(),device.transport.computeLodSupported(),variants.code[i]);
         if(!mip){
             variants.code[i].clear();
             if(*stageIds[i])continue;
@@ -830,7 +831,7 @@ HRESULT publishViewInstancedPipeline(Device &device,GraphicsPipelineDescription 
                 child.fragment=shaders.ids[fragmentIndex];
             }
         }
-        const bool shaderRouting=geometry||mesh||hull||wire.streamOutput.count||dynamicVertex||fragmentIndices||
+        const bool shaderRouting=device.transport.usesHdv()||geometry||mesh||hull||wire.streamOutput.count||dynamicVertex||fragmentIndices||
             (wire.raster.conservative&&(pixel||wire.depth.depthEnable||wire.depth.stencilEnable));
         if(shaderRouting&&!(root.descriptorMetadata&DescriptorMetadataViewRouting))return E_NOTIMPL;
         child.pipelineFlags|=NativeViewMapping|(shaderRouting?NativeViewShaderRouting:0u);
@@ -1621,7 +1622,7 @@ HRESULT createGenericProgramPipeline(Device &device,const D3D12DDI_GENERIC_PROGR
     depth.FrontFaceStencilReadMask=depth.FrontFaceStencilWriteMask=depth.BackFaceStencilReadMask=depth.BackFaceStencilWriteMask=0xff;
     depth.FrontFace=depth.BackFace={D3D12DDI_STENCIL_OP_KEEP,D3D12DDI_STENCIL_OP_KEEP,
         D3D12DDI_STENCIL_OP_KEEP,D3D12DDI_COMPARISON_FUNC_ALWAYS};
-    D3D12DDI_RASTERIZER_DESC_0010 raster{};
+    D3D12DDI_RASTERIZER_DESC_0102 raster{};
     raster.FillMode=D3D12DDI_FILL_MODE_SOLID;raster.CullMode=D3D12DDI_CULL_MODE_BACK;
     raster.DepthClipEnable=TRUE;raster.ScissorEnable=TRUE;
     D3D12DDIARG_CREATEELEMENTLAYOUT_0010 layout{};
@@ -1645,7 +1646,7 @@ HRESULT createGenericProgramPipeline(Device &device,const D3D12DDI_GENERIC_PROGR
         case D3D12DDI_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
             desc.SampleMask=static_cast<const D3D12DDI_SAMPLE_MASK_0084 *>(sub->pDesc)->SampleMask;break;
         case D3D12DDI_STATE_SUBOBJECT_TYPE_RASTERIZER:
-            raster=*static_cast<const D3D12DDI_RASTERIZER_DESC_0010 *>(sub->pDesc);break;
+            raster=*static_cast<const D3D12DDI_RASTERIZER_DESC_0102 *>(sub->pDesc);break;
         case D3D12DDI_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
             depth=*static_cast<const D3D12DDI_DEPTH_STENCIL_DESC_0095 *>(sub->pDesc);break;
         case D3D12DDI_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:{
@@ -1698,7 +1699,7 @@ HRESULT createGenericProgramPipeline(Device &device,const D3D12DDI_GENERIC_PROGR
     if(layout.NumElements){desc.hElementLayout={&layoutState};createElementLayout(h,&layout,desc.hElementLayout);}
     desc.hBlendState={&blendState};createBlendState(h,&blend,desc.hBlendState);
     desc.hDepthStencilState={&depthState};createDepthState95(h,&depth,desc.hDepthStencilState);
-    desc.hRasterizerState={&rasterState};createRasterizerState(h,&raster,desc.hRasterizerState);
+    desc.hRasterizerState={&rasterState};createRasterizerState102(h,&raster,desc.hRasterizerState);
     auto memory=std::unique_ptr<void,void(*)(void *)>(::operator new(sizeof(Pipeline)),[](void *p){::operator delete(p);});
     const auto status=createPipelineImpl(h,&desc,{memory.get()},flags);
     if(FAILED(status))return status;

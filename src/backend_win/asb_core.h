@@ -133,6 +133,7 @@ ASB_API void asb_set_vm_removed_callback(AsbVmRemovedCallback cb, void *user_dat
    Depending on config, this may start a background VHDX creation thread. */
 ASB_API HRESULT asb_vm_create(const AsbVmConfig *config);
 ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *created_id);
+ASB_API HRESULT asb_vm_create_with_gpu_memory(const AsbVmConfig *config, int gpu_memory_mb, AsbVmId *created_id);
 
 ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,
     const wchar_t *username, const wchar_t *vm_name, BOOL is_template);
@@ -141,6 +142,8 @@ ASB_API const wchar_t *asb_validate_password(const wchar_t *os_type,
     const wchar_t *password);
 
 ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *gpu_id);
+ASB_API const wchar_t *asb_validate_gpu_config(int gpu_mode, const wchar_t *gpu_id, int gpu_memory_mb,
+                                               const wchar_t *os_type, BOOL is_template, DWORD ram_mb);
 
 ASB_API void asb_default_disk_directory(wchar_t *out, size_t out_len);
 
@@ -205,6 +208,7 @@ ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
 ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
+ASB_API HRESULT asb_vm_set_gpu_config(AsbVm vm, int gpu_mode, const wchar_t *gpu_id, int gpu_memory_mb);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
 ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
 
@@ -298,6 +302,8 @@ ASB_API VmInstance   *asb_vm_instance(AsbVm vm);
 ASB_API VmInstance   *asb_find_vm_by_id(UINT64 id);
 ASB_API SnapshotTree *asb_vm_snap_tree(AsbVm vm);
 ASB_API GpuList      *asb_gpu_list(void);
+ASB_API const GpuInfo *asb_vulkan_gpu(int *max_memory_mb);
+ASB_API DWORD         asb_gpu_hdv_accepted_memory_mb(VmInstance *vm);
 ASB_API int           asb_vm_index(AsbVm vm);
 BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out);
 

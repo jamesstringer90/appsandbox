@@ -124,6 +124,7 @@ StyleCopReport.xml
 *.vspscc
 *.vssscc
 .builds
+/.build/gpu-build-inputs/
 *.pidb
 *.svclog
 *.scc

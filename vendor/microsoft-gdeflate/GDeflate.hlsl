@@ -185,7 +185,8 @@ uint32_t scan16(uint32_t value, uint tid)
 #else
     [unroll] for (uint i = 1; i < NUM_THREADS / 2; i *= 2)
     {
-        value += (tid & 15) >= i ? shuffle(value, tid - i, tid) : 0;
+        uint shifted = shuffle(value, (tid - i) & (NUM_THREADS - 1), tid);
+        value += (tid & 15) >= i ? shifted : 0;
     }
 #endif
     return value;
@@ -223,7 +224,9 @@ inline uint32_t ReadOutputByte(uint32_t offset)
     uint32_t offsetMod4 = offset & 3;
     offset -= offsetMod4;
     uint32_t shift = offsetMod4 << 3;
-    return (output.Load(offset) >> shift) & 0xff;
+    uint word;
+    output.InterlockedOr(offset, 0, word);
+    return (word >> shift) & 0xff;
 }
 
 inline void StoreByte(uint32_t offset, uint32_t data)
@@ -353,20 +356,17 @@ groupshared struct SymbolTable
         if (tid != 15 && tid != 31)
             g_tmp[tid + 1] = offsets;
 
-#if SIMD_WIDTH < NUM_THREADS
         GroupMemoryBarrierWithGroupSync();
-#endif
         // 8 unconditional iterations, fully unroll
         [unroll] for (uint32_t i = 0; i < 256 / NUM_THREADS; i++)
         {
             uint32_t sym = i * NUM_THREADS + tid;
             uint32_t len = g_buf.get4b(sym);
             uint32_t match = scatter(sym, len, g_tmp[len], tid);
+            GroupMemoryBarrierWithGroupSync();
             if (tid == firstbitlow(match))
                 g_tmp[len] += countbits(match);
-#if SIMD_WIDTH < NUM_THREADS
             GroupMemoryBarrierWithGroupSync();
-#endif
         }
 
         // Bounds check on the last iteration for literals
@@ -377,6 +377,7 @@ groupshared struct SymbolTable
         // Scatter distance codes (assumes source array is padded with 0)
         len = g_buf.get4b(tid + hlit);
         scatter(tid, len, kDistanceCodesBase + g_tmp[16 + len], tid);
+        GroupMemoryBarrierWithGroupSync();
     }
 
 } g_lut;
@@ -477,15 +478,13 @@ groupshared DecoderPair dec;
 uint32_t GetHistogram(uint32_t cnt, uint32_t len, uint32_t maxlen, uint tid)
 {
     g_tmp[tid] = 0;
-#if SIMD_WIDTH < NUM_THREADS
     GroupMemoryBarrierWithGroupSync();
-#endif
     if (len != 0 && tid < cnt)
         InterlockedAdd(g_tmp[len], 1);
-#if SIMD_WIDTH < NUM_THREADS
     GroupMemoryBarrierWithGroupSync();
-#endif
-    return g_tmp[tid & 15];
+    uint count = g_tmp[tid & 15];
+    GroupMemoryBarrierWithGroupSync();
+    return count;
 }
 
 // Read and sort code length code lengths
@@ -538,9 +537,7 @@ uint UnpackCodeLengths(inout BitReader br, uint hlit, uint hdist, uint hclen, ui
     g_buf.clear(tid);
     g_tmp[tid] = 0;
 
-#if SIMD_WIDTH < NUM_THREADS
     GroupMemoryBarrierWithGroupSync();
-#endif
 
     // Decode code length codes and expand into a shared memory array
     do
@@ -587,11 +584,10 @@ uint UnpackCodeLengths(inout BitReader br, uint hlit, uint hdist, uint hclen, ui
 
     } while (all(baseOffset < count));
 
-#if SIMD_WIDTH < NUM_THREADS
-    GroupMemoryBarrierWithGroupSync(); // Needed for HW with SIMD width < 16
-#endif
-
-    return g_tmp[tid];
+    GroupMemoryBarrierWithGroupSync();
+    uint histogram = g_tmp[tid];
+    GroupMemoryBarrierWithGroupSync();
+    return histogram;
 }
 
 void WriteOutput(uint32_t dst, uint32_t offset, uint32_t dist, uint32_t length, uint32_t byte, bool iscopy, uint tid)
@@ -600,6 +596,7 @@ void WriteOutput(uint32_t dst, uint32_t offset, uint32_t dist, uint32_t length, 
     // Output literals
     if (!iscopy && length != 0)
         StoreByte(dst, byte);
+    DeviceMemoryBarrierWithGroupSync();
 
     // Fill in copy destinations
     uint32_t mask = vote(iscopy, tid);
@@ -632,6 +629,7 @@ void WriteOutput(uint32_t dst, uint32_t offset, uint32_t dist, uint32_t length, 
             StoreByte(i + output, data);
         }
 
+        DeviceMemoryBarrierWithGroupSync();
         mask &= mask - 1;
     }
 }
@@ -790,6 +788,7 @@ void DecompressTile(in TileParams params, uint tid)
     // Clear destination to 0
     for (uint32_t i = tid; i < (params.outSize + 3) / 4; i += NUM_THREADS)
         output.Store(dst + i * 4, 0);
+    DeviceMemoryBarrierWithGroupSync();
 
     // .. for each block
     do
@@ -833,6 +832,7 @@ void DecompressTile(in TileParams params, uint tid)
         default:; // Should never happen
         }
 
+        AllMemoryBarrierWithGroupSync();
     } while (!done);
 }
 
@@ -894,11 +894,14 @@ void CopyUncompressedStream(uint tid, uint streamIdx, uint streamInPos, uint str
 [numthreads(NUM_THREADS, 1, 1)] 
 void CSMain(uint tid : SV_GroupThreadID)
 {
+#if defined(SINGLE_WAVE) && SIMD_WIDTH == NUM_THREADS
+    tid = WaveGetLaneIndex();
+#endif
     // Read the control buffer to determine how many streams are left
     // for decompressing.
     int numStreamsLeft = 0;
     if (tid == 0)
-        numStreamsLeft = control.Load(0); // This load needs to be atomic across the thread group
+        control.InterlockedAdd(0, 0, numStreamsLeft);
 
     numStreamsLeft = broadcast(numStreamsLeft, 0, tid);
 #if SIMD_WIDTH < NUM_THREADS

@@ -5,8 +5,7 @@
 #define BOOL ASBWindowsBOOL
 #include <unknwn.h>
 #include "native-format-record.h"
-#define D3D12_IGNORE_SDK_LAYERS
-#include <d3d12.h>
+#include "../transport/command-stream.h"
 #undef D3D12_IGNORE_SDK_LAYERS
 #undef BOOL
 
@@ -117,8 +116,7 @@ static MTLTextureDescriptor *newResourceTextureDescriptor(
     }
     return t;
 }
-struct NativePlanarPlacement {std::uint64_t chromaOffset,size,alignment;};
-static NativePlanarPlacement placePlanarTexture(id<MTLDevice> device,const NativeTextureDescription &source,
+static asb::NativePlanarPlacement placePlanarTexture(id<MTLDevice> device,const NativeTextureDescription &source,
     NSUInteger options)
 {
     auto *first=newResourceTextureDescriptor(source,options,false);
@@ -133,8 +131,7 @@ static NativePlanarPlacement placePlanarTexture(id<MTLDevice> device,const Nativ
     const auto a=[device heapTextureSizeAndAlignWithDescriptor:first];
     const auto b=[device heapTextureSizeAndAlignWithDescriptor:second];
     [first release];[second release];
-    const auto offset=(a.size+b.align-1)&-b.align;
-    return {offset,offset+b.size,std::max(a.align,b.align)};
+    return asb::NativePlanarPlacement::calculate(a.size,a.align,b.size,b.align);
 }
 
 namespace asb {
@@ -275,18 +272,6 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
     return result;
 }
 
-bool planarTextureDescription(const TextureDescription &source,std::uint32_t plane,TextureDescription &out)
-{
-    if(planarVideoPlanes(source.format)!=2||plane>1||source.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
-        !source.width||!source.height||(source.width&1)||(source.height&1)||!source.depthOrArraySize||
-        source.mipLevels!=1||source.sampleCount!=1||source.sampleQuality||source.layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
-        (source.flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)||source.castableCount)return false;
-    out=source;
-    out.format=planarVideoPlaneFormat(source.format,plane);
-    if(plane){out.width>>=1;out.height>>=1;}
-    return true;
-}
-
 static bool projectTexture(const TextureDescription &source,bool linearBacking,NativeTextureDescription &projected)
 {
     projected={};
@@ -294,17 +279,13 @@ static bool projectTexture(const TextureDescription &source,bool linearBacking,N
     projected.width = source.width;
     projected.height = source.height;
     projected.subresources = {source.depthOrArraySize, source.mipLevels};
-    projected.format = source.castableCount?textureBitStorageFormat(static_cast<DXGI_FORMAT>(source.format)):
-        static_cast<DXGI_FORMAT>(source.format);
+    projected.format = textureStorageFormat(source);
     projected.samples = {source.sampleCount, source.sampleQuality};
     projected.layout = linearBacking ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : source.layout;
     if (source.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
         projected.flags |= TextureRenderTarget;
-    if (source.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL){
+    if (source.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
         projected.flags |= TextureDepthStencil;
-        if(projected.format==DXGI_FORMAT_R16_UINT||projected.format==DXGI_FORMAT_R16_SINT)
-            projected.format=DXGI_FORMAT_R16_TYPELESS;
-    }
     if (source.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         projected.flags |= TextureUnorderedAccess;
     bool disableCompression = false;
@@ -334,8 +315,7 @@ static MTLTextureDescriptor *newTextureDescriptorImpl(id<MTLDevice> device,
         FeedbackMapLayout feedback{};
         if(sparse||linearBacking||!feedbackMapLayout(source,feedback)||
             !nativeSamplerFeedbackSupported(device))return nil;
-        TextureDescription physical{feedback.mapWidth(),feedback.mapHeight(),3,DXGI_FORMAT_R32_UINT,
-            static_cast<std::uint16_t>(feedback.slices),1,1,0,0,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        const auto physical=feedback.storageDescription();
         auto *descriptor=newTextureDescriptor(device,physical,options);
         if(descriptor)descriptor.usage|=MTLTextureUsageShaderAtomic|MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;
         return descriptor;
@@ -577,10 +557,8 @@ static bool planarPlacement(id<MTLDevice> device,const TextureDescription &sourc
     if(!a||!b){[a release];[b release];return false;}
     const auto first=[device heapTextureSizeAndAlignWithDescriptor:a],second=[device heapTextureSizeAndAlignWithDescriptor:b];
     [a release];[b release];
-    if(!first.size||!first.align||!second.size||!second.align||first.size>UINT64_MAX-(second.align-1))return false;
-    const auto offset=(first.size+second.align-1)&-second.align;
-    if(second.size>UINT64_MAX-offset)return false;
-    placement={offset,offset+second.size,std::max(first.align,second.align)};return true;
+    placement=NativePlanarPlacement::calculate(first.size,first.align,second.size,second.align);
+    return placement.size!=0;
 }
 
 NativeTextureStorage newPlanarTextureStorage(const MetalDevice &owner,const TextureDescription &source,

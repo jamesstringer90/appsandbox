@@ -1,7 +1,7 @@
 #include "gpupv-rpc.h"
 #include "gpu-clock.h"
 #include "backend-wire.h"
-#include "metal-bridge-protocol.h"
+#include "worker-memory.h"
 #include "asb-mach-rendezvous.h"
 #import <Metal/Metal.h>
 
@@ -339,27 +339,20 @@ int main(int argc, char **argv)
             munmap(address, mappingBytes);
         });
         AsbSurfacePoolHeader header{};
-        asb_gpu_read(&header, pool, sizeof(header));
-        asb_gpu_barrier();
         std::uint32_t dataOffset = 0;
-        if (header.magic != ASB_SURFACE_POOL_MAGIC || !header.epoch ||
-            header.version != ASB_STANDARD_SURFACE_VERSION || header.process_magic != ASB_PROCESS_POOL_MAGIC ||
-            !asb_surface_pool_header_layout(&header, &dataOffset) || header.bytes > mappingBytes ||
-            (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) != ASB_SURFACE_POOL_REQUIRED_FEATURES) {
+        if (!asb_gpu_read_surface_pool(pool, mappingBytes, &header, &dataOffset)) {
             return 1;
         }
         const auto poolBytes=static_cast<std::size_t>(header.bytes);
         if (poolBytes % ASB_GPU_BUDGET_PAGE_SIZE || mappingBytes-poolBytes!=ASB_GPU_BUDGET_PAGE_SIZE)
             return 1;
         auto *page=reinterpret_cast<AsbGpuBudgetPage *>(static_cast<std::byte *>(pool)+poolBytes);
-        if (page->magic!=ASB_GPU_BUDGET_MAGIC || page->epoch!=header.epoch ||
-            !page->capacity||page->capacity>poolBytes-dataOffset ||
-            __atomic_load_n(&page->committed,__ATOMIC_ACQUIRE)>page->capacity)
+        if (!asb::validPoolBudget(header, dataOffset, *page))
             return 1;
         auto budget=std::shared_ptr<AsbGpuBudgetPage>(poolOwner,page);
         const bool secondary = argc == 3;
         if (secondary)
-            asb::DeviceService::useSecondaryObjectNamespace();
+            asb::useSecondaryObjectNamespace();
         int fd = openControl(argv[1], secondary);
         if (fd < 0) {
             std::perror("connect GPU-PV control");

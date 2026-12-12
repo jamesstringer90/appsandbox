@@ -7,10 +7,16 @@
 #include <unordered_set>
 #include <algorithm>
 #include <array>
+#include "backend-wire.h"
 
 namespace asb {
 
 constexpr std::size_t DeviceApplicationNameBytes = 7*sizeof(std::uint64_t);
+
+inline constexpr bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality)
+{
+    return quality==0||(count>1&&quality==UINT32_MAX);
+}
 
 enum class DeviceOperation : std::uint32_t {
     CreateDevice = 0x10000,
@@ -62,6 +68,7 @@ enum class DeviceOperation : std::uint32_t {
     PollVideoCodec,
     DrainVideoCodec,
     ImportVideoBuffer,
+    ConvertLegacyShader,
 };
 
 constexpr bool isDeviceOperation(std::uint32_t opcode) noexcept
@@ -151,16 +158,21 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureNativeAllocation=1ull<<11,
     ExtendedTransportFeatureAtomicCopy32=1ull<<12,
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
+    ExtendedTransportFeatureComputeLod=1ull<<14,
+    ExtendedTransportFeatureNativeSamplerFiltering=1ull<<15,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
-    TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
-    TransportFeatureIndependentStencil|TransportFeatureIndexedStatistics|TransportFeatureMappedRetirement|
-    TransportFeatureTriangleFan|TransportFeatureIndependentDevices|TransportFeatureDynamicRasterState|
+    TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureMappedRetirement|
+    TransportFeatureIndependentDevices|TransportFeatureTypedViewRanges|TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
+constexpr std::uint64_t RequiredExtendedTransportFeatures=ExtendedTransportFeatureWriteCombineMapping;
+constexpr std::uint64_t RequiredMetalFeatures=RequiredTransportFeatures|
+    TransportFeatureIndependentStencil|TransportFeatureIndexedStatistics|
+    TransportFeatureTriangleFan|TransportFeatureDynamicRasterState|
     TransportFeatureDeferredDescriptorMetadata|TransportFeatureVideoCodec|TransportFeatureTessellationSOCompaction|
     TransportFeaturePatchTopology|TransportFeatureStreamOutputInstances|TransportFeatureFixedDepthBias|
-    TransportFeatureStructuredSrvViews|TransportFeatureStructuredSrvTriple|TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
-constexpr std::uint64_t RequiredExtendedTransportFeatures=ExtendedTransportFeatureRasterInputProjection|
-    ExtendedTransportFeatureStateObjectRanges|ExtendedTransportFeatureWriteCombineMapping;
+    TransportFeatureStructuredSrvViews|TransportFeatureStructuredSrvTriple;
+constexpr std::uint64_t RequiredExtendedMetalFeatures=RequiredExtendedTransportFeatures|
+    ExtendedTransportFeatureRasterInputProjection|ExtendedTransportFeatureStateObjectRanges;
 constexpr std::size_t mappedRetirementBatch = 7 * 64;
 
 
@@ -174,6 +186,9 @@ struct DescriptorHeapBackingWire {
     std::uint32_t flags,reserved;
 };
 static_assert(sizeof(DescriptorHeapBackingWire)==16);
+
+inline constexpr std::uint64_t ExecuteAsync = 1;
+inline constexpr std::size_t NativeSubmissionWindow = 64;
 
 struct ExecuteRecordingWire {
     std::uint64_t remote,bytes;
@@ -206,9 +221,11 @@ struct ViewDescription {
 };
 static_assert(sizeof(ViewDescription) == 88);
 constexpr std::uint32_t StructuredSrvTripleProjection=1u;
+inline std::uint32_t structuredSrvTexelBytes(std::uint32_t stride) noexcept
+{return stride%16==0?16u:stride%12==0?12u:stride%8==0?8u:4u;}
 inline bool structuredSrvTriple(const ViewDescription &d) noexcept
 {return d.kind==ViewKind::ShaderResource&&d.dimension==1&&!d.format&&!d.flags&&!d.counter&&
-    d.structureStride&&d.structureStride%12==0&&d.structureStride%16!=0;}
+    d.structureStride&&structuredSrvTexelBytes(d.structureStride)==12;}
 inline bool validViewProjection(const ViewDescription &d) noexcept
 {return !d.reserved||(d.reserved==StructuredSrvTripleProjection&&structuredSrvTriple(d));}
 
@@ -459,6 +476,12 @@ inline bool validViewInstancing(const ViewInstancingWire &v) noexcept
 constexpr std::uint32_t DynamicDepthBias=4u,DynamicIndexStripCut=8u,NativeLineExpansion=16u,NativeForcedRasterCoverage=32u,
     NativeRasterSampleFrequency=64u,NativeRasterSamplePattern=128u,NativeSampleBroadcast=256u,NativeAliasedGeometryRaster=512u,NativeComposedGeometryRaster=1024u,NativeConservativeRaster=2048u,NativeConservativeSyntheticPixel=4096u,NativeConservativeNoRaster=8192u,NativeLogicalVisibility=16384u,NativeConservativeDrawable=32768u,NativeConservativeStreamOutput=65536u,NativeConservativeCapture=131072u,NativeConservativeReplay=262144u,NativeConservativeSidecar=524288u,NativeRasterInputProjection=1048576u;
 constexpr std::uint32_t NativeViewMapping=1u<<31,NativeViewShaderRouting=1u<<30;
+inline bool compatibleViewPipelines(const GraphicsPipelineDescription &first,const GraphicsPipelineDescription &next) noexcept
+{
+    constexpr auto offset=offsetof(GraphicsPipelineDescription,topology);
+    return !std::memcmp(reinterpret_cast<const std::byte *>(&first)+offset,reinterpret_cast<const std::byte *>(&next)+offset,
+                        sizeof(GraphicsPipelineDescription)-offset);
+}
 constexpr std::size_t compactGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
 static_assert(sizeof(GraphicsPipelineDescription)==compactGraphicsPipelineBytes+8);
 constexpr std::uint32_t projectedRasterSamples=16u,projectedNativeSampleGroup=8u;
@@ -558,8 +581,9 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
 }
 inline std::uint32_t rasterSampleCount(const GraphicsPipelineDescription &d) noexcept
 {return d.raster.forcedSamples?d.raster.forcedSamples:d.sampleCount;}
-inline std::uint32_t nativeRasterSampleCount(const GraphicsPipelineDescription &d) noexcept
+inline std::uint32_t nativeRasterSampleCount(const GraphicsPipelineDescription &d,std::uint32_t attachmentSamples=0) noexcept
 {
+    if(attachmentSamples&&!d.raster.forcedSamples&&!(d.pipelineFlags&NativeForcedRasterCoverage))return attachmentSamples;
     if(d.pipelineFlags&NativeSampleBroadcast)return d.sampleCount;
     if(!(d.pipelineFlags&NativeForcedRasterCoverage))return rasterSampleCount(d);
     return d.pipelineFlags&NativeRasterSampleFrequency?projectedNativeSampleGroup:1u;
@@ -592,6 +616,14 @@ inline bool validDualSourceTargets(const GraphicsPipelineDescription &d) noexcep
         if(d.colorFormats[i]&&((known&&(d.fragmentOutputMask&(1u<<i)))||(!known&&i==1)))return false;
     return true;
 }
+
+struct LegacyShaderSignatureWire {
+    std::uint32_t systemValue, reg;
+    std::uint8_t mask, stream;
+    std::uint16_t reserved;
+    std::uint32_t componentType, minPrecision;
+};
+static_assert(sizeof(LegacyShaderSignatureWire) == 20);
 
 enum class ShaderStage : std::uint32_t {
     Vertex, Fragment, Compute, Geometry, Hull, Domain, Mesh, Amplification,
@@ -778,6 +810,19 @@ enum NativeDeviceFeature : std::uint64_t {
     NativeFeatureUnrestrictedCopyPitch = 1ull<<26,
     NativeFeatureRaytracingSerialization = 1ull<<27,
     NativeFeatureUnrestrictedVertexAlignment = 1ull<<28,
+    NativeFeatureShaderModel60 = 1ull<<29,
+    NativeFeatureCrossAdapterSwizzle = 1ull<<30,
+    NativeFeatureInt64Arithmetic = 1ull<<31,
+    NativeFeatureShaderModel61 = 1ull<<32,
+    NativeFeatureArithmetic16 = 1ull<<33,
+    NativeFeatureStencilExport = 1ull<<34,
+    NativeFeatureTargetIndependentRasterization = 1ull<<35,
+    NativeFeatureShaderModel64 = 1ull<<36,
+    NativeFeatureShaderModel65 = 1ull<<37,
+    NativeFeatureShaderModel66 = 1ull<<38,
+    NativeFeatureShaderModel67 = 1ull<<39,
+    NativeFeatureSparseResidency = 1ull<<40,
+    NativeFeaturePointMipReduction = 1ull<<41,
 };
 
 // D3D12 tile coordinates use 64 KiB tiles, not texels. All optional WDK
@@ -820,6 +865,35 @@ struct TextureDescription {
     std::uint32_t feedbackRegionHeight=0,feedbackRegionDepth=0,reserved=0;
 };
 static_assert(sizeof(TextureDescription) == 832);
+
+struct StandardSwizzleLayout {
+    std::uint32_t texelBytes=0,tileWidth=0,tileHeight=0,xBytesMask=0,yMask=0;
+    std::uint64_t rowPitch=0,bytes=0;
+};
+
+inline bool standardSwizzleLayout(const TextureDescription &source,StandardSwizzleLayout &layout)
+{
+    layout={};
+    if(source.layout!=3||source.dimension!=3||!source.width||source.width>16384||
+        !source.height||source.height>16384||source.depthOrArraySize!=1||source.mipLevels!=1||
+        source.sampleCount!=1||source.sampleQuality||!(source.flags&16u)||(source.flags&~(8u|16u|32u)))
+        return false;
+    const auto format=source.format;
+    if(format>=1&&format<=4)layout.texelBytes=16;
+    else if(format>=9&&format<=18)layout.texelBytes=8;
+    else if((format>=23&&format<=43&&format!=40)||format==67||format==87||format==88||
+            (format>=90&&format<=93))layout.texelBytes=4;
+    else if(format>=48&&format<=59&&format!=55)layout.texelBytes=2;
+    else if(format>=60&&format<=65)layout.texelBytes=1;
+    else return false;
+    layout.tileHeight=layout.texelBytes==1?256u:layout.texelBytes<=4?128u:64u;
+    layout.tileWidth=65536u/(layout.tileHeight*layout.texelBytes);
+    layout.xBytesMask=layout.texelBytes==1?0xaa0fu:layout.texelBytes<=4?0xaa8fu:0xaacfu;
+    layout.yMask=0xffffu^layout.xBytesMask;
+    layout.rowPitch=((source.width+layout.tileWidth-1)/layout.tileWidth)*65536;
+    layout.bytes=layout.rowPitch*((source.height+layout.tileHeight-1)/layout.tileHeight);
+    return true;
+}
 
 struct MultisampleViewLayout {
     std::uint32_t xShift=0,yShift=0,layerShift=0;
@@ -889,6 +963,15 @@ struct FeedbackMapLayout {
     std::uint32_t mapWidth() const {return (width-1)/regionWidth+1;}
     std::uint32_t mapHeight() const {return (height-1)/regionHeight+1;}
     std::uint32_t mapMipLevels() const {return format==189?1:mipLevels;}
+    TextureDescription storageDescription() const
+    {
+        return {mapWidth(),mapHeight(),3,42,static_cast<std::uint16_t>(slices),1,1,0,0,4};
+    }
+    bool validView(const ViewDescription &d) const
+    {
+        return format&&format==d.format&&d.kind==ViewKind::UnorderedAccess&&d.dimension==3&&
+            !d.firstMip&&d.mipCount==1&&!d.firstSlice&&d.sliceCount==slices&&!d.plane;
+    }
 };
 inline bool feedbackMapLayout(const TextureDescription &source,FeedbackMapLayout &out)
 {
@@ -906,6 +989,19 @@ inline bool feedbackMapLayout(const TextureDescription &source,FeedbackMapLayout
     out={static_cast<std::uint32_t>(source.width),source.height,w,h,mips,source.depthOrArraySize,source.format};
     return true;
 }
+inline bool decodeTextureDescription(const void *input,std::size_t bytes,TextureDescription &description)
+{
+    if (!input || (bytes!=CastableTextureDescriptionBytes && bytes!=sizeof(description))) return false;
+    description={};
+    std::memcpy(&description,input,bytes);
+    if(description.castableCount>sizeof(description.castableFormats)/sizeof(description.castableFormats[0])||description.reserved)return false;
+    if(samplerFeedbackFormat(description.format)){
+        FeedbackMapLayout layout{};
+        return bytes==sizeof(description)&&feedbackMapLayout(description,layout);
+    }
+    return !description.feedbackRegionWidth&&!description.feedbackRegionHeight&&!description.feedbackRegionDepth;
+}
+
 inline std::uint32_t textureDescriptionWireBytes(const TextureDescription &source)
 {
     return static_cast<std::uint32_t>(samplerFeedbackFormat(source.format)?sizeof(source):CastableTextureDescriptionBytes);
@@ -1022,17 +1118,37 @@ struct ShaderIdentifierWire {
 };
 static_assert(sizeof(StateAssociationWire)==24&&sizeof(ShaderIdentifierWire)==32);
 
-struct DeviceRequest {
-    std::uint64_t sequence, epoch, client;
-    std::uint32_t opcode, dataBytes;
-    std::uint64_t args[8];
-};
+using DeviceRequest = AsbD3DRequest;
 
-struct DeviceReply {
-    std::uint32_t status, dataBytes;
-    std::uint64_t values[8];
-};
-static_assert(sizeof(DeviceRequest) == 96);
-static_assert(sizeof(DeviceReply) == 72);
+inline bool validTypedViewRanges(const DeviceRequest &request, const std::vector<std::byte> &payload)
+{
+    const auto &args = request.args;
+    if (args[1] || args[2] || args[3] || args[4] != 1 || args[5] || args[6] || args[7] || payload.empty())
+        return false;
+    std::size_t offset = 0;
+    while (offset < payload.size()) {
+        TypedViewRangeWire wire{};
+        if (payload.size() - offset < sizeof(wire)) return false;
+        std::memcpy(&wire, payload.data() + offset, sizeof(wire));
+        offset += sizeof(wire);
+        if (!wire.buffer || !wire.count || wire.count > (payload.size() - offset) / sizeof(ViewDescription))
+            return false;
+        offset += std::size_t(wire.count) * sizeof(ViewDescription);
+    }
+    return true;
+}
+using DeviceReply = AsbD3DReply;
+
+inline void encodeLinearTextureLayout(DeviceReply &reply,const LinearTextureLayout &layout,
+    const LinearSubresourceLayout &first,std::uint64_t identity=0)
+{
+    reply.values[0]=identity?identity:first.rowPitch;
+    reply.values[1]=identity?first.rowPitch:layout.bytes;
+    reply.values[2]=first.imagePitch;
+    reply.values[3]=layout.bytes;
+    std::memcpy(&reply.values[4],layout.planes,sizeof(layout.planes));
+    reply.values[6]=layout.fixedRowPitch;
+    reply.values[7]=layout.fixedImagePitch;
+}
 
 } // namespace asb

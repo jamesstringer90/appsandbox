@@ -8,9 +8,15 @@
 #include <ntsecapi.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <userenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "gpu_broker.h"
+#ifdef ASB_VULKAN_WORKER
+#include "gpu_hdv.h"
+#include "../../tools/transport/asb-gpu-host-readiness.h"
+#include "../../tools/transport/hdv-gpu.h"
+#endif
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "secur32.lib")
@@ -21,11 +27,22 @@ struct AsbGpuBroker {
     HANDLE pipe;
     HANDLE process;
     HANDLE job;
+#ifdef ASB_VULKAN_WORKER
+    HANDLE stop, doorbell, ready, exit_wait;
+    AsbHdvGpuControl *control;
+    volatile LONG references;
+    SRWLOCK display_lock;
+    BOOL failed;
+#endif
 };
 
 typedef struct {
     GUID vm;
     LUID adapter;
+#ifdef ASB_VULKAN_WORKER
+    HANDLE aperture, doorbell, interrupt, stop, ready;
+    SIZE_T bytes;
+#endif
 } GpuBrokerInit;
 
 typedef struct {
@@ -205,11 +222,9 @@ static BOOL broker_transfer(HANDLE pipe, void *data, DWORD size, BOOL write, BOO
     BOOL result = write ? WriteFile(pipe, data, size, &transferred, overlapped ? &operation : NULL)
                         : ReadFile(pipe, data, size, &transferred, overlapped ? &operation : NULL);
     if (!result && overlapped && GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(operation.hEvent, 10000) != WAIT_OBJECT_0) {
+        if (WaitForSingleObject(operation.hEvent, 10000) != WAIT_OBJECT_0)
             CancelIoEx(pipe, &operation);
-            GetOverlappedResult(pipe, &operation, &transferred, TRUE);
-            result = FALSE;
-        } else result = GetOverlappedResult(pipe, &operation, &transferred, FALSE);
+        result = GetOverlappedResult(pipe, &operation, &transferred, TRUE);
     }
     if (operation.hEvent) CloseHandle(operation.hEvent);
     return result && transferred == size;
@@ -231,6 +246,18 @@ static int broker_worker(void)
     parent = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parent_pid);
     if (!parent || !broker_same_image(parent) || !broker_same_user(parent, FALSE)) goto done;
     if (!broker_transfer(pipe, &init, sizeof(init), FALSE, FALSE)) goto done;
+#ifdef ASB_VULKAN_WORKER
+    if (init.aperture) {
+        hr = asb_gpu_hdv_worker(init.adapter, init.aperture, init.bytes, init.doorbell, init.interrupt, init.stop,
+                                init.ready, parent, pipe);
+        CloseHandle(init.aperture);
+        CloseHandle(init.doorbell);
+        CloseHandle(init.interrupt);
+        CloseHandle(init.stop);
+        CloseHandle(init.ready);
+        goto done;
+    }
+#endif
     hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory);
     if (SUCCEEDED(hr)) hr = IDXGIFactory4_EnumAdapterByLuid(factory, init.adapter,
         &IID_IDXGIAdapter1, (void **)&adapter);
@@ -330,11 +357,14 @@ static void WINAPI broker_service_main(DWORD argc, wchar_t **argv)
         GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
         StringFromGUID2(&broker_id, id, ARRAYSIZE(id));
         swprintf_s(command, ARRAYSIZE(command), L"\"%s\" --gpu-worker %lu %s", path, parent_pid, id);
-        if (CreateProcessAsUserW(token, path, command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                NULL, NULL, &start, &child)) {
+        void *environment = NULL;
+        if (!CreateEnvironmentBlock(&environment, token, FALSE)) environment = NULL;
+        if (CreateProcessAsUserW(token, path, command, NULL, NULL, FALSE,
+                CREATE_NO_WINDOW | (environment ? CREATE_UNICODE_ENVIRONMENT : 0), environment, NULL, &start, &child)) {
             CloseHandle(child.hThread);
             CloseHandle(child.hProcess);
         }
+        if (environment) DestroyEnvironmentBlock(environment);
     }
     if (token) CloseHandle(token);
     if (parent) CloseHandle(parent);
@@ -373,16 +403,31 @@ BOOL asb_gpu_broker_dispatch(int *result)
 void asb_gpu_broker_close(AsbGpuBroker *broker)
 {
     if (!broker) return;
+#ifdef ASB_VULKAN_WORKER
+    if (InterlockedDecrement(&broker->references)) return;
+    if (broker->doorbell) CloseHandle(broker->doorbell);
+    if (broker->stop) {
+        SetEvent(broker->stop);
+        WaitForSingleObject(broker->process, ASB_GPU_SHUTDOWN_TIMEOUT_MS);
+        CloseHandle(broker->stop);
+    }
+    if (broker->exit_wait) UnregisterWaitEx(broker->exit_wait, INVALID_HANDLE_VALUE);
+    if (broker->control) UnmapViewOfFile(broker->control);
+    if (broker->ready) CloseHandle(broker->ready);
+#endif
     if (broker->pipe != INVALID_HANDLE_VALUE) CloseHandle(broker->pipe);
     if (broker->job) CloseHandle(broker->job);
     if (broker->process) CloseHandle(broker->process);
     free(broker);
 }
 
-AsbGpuBroker *asb_gpu_broker_open(const GUID *vm, LUID adapter)
+static AsbGpuBroker *broker_connect(void)
 {
     AsbGpuBroker *broker = calloc(1, sizeof(*broker));
     if (!broker) return NULL;
+#ifdef ASB_VULKAN_WORKER
+    broker->references = 1;
+#endif
     broker->pipe = INVALID_HANDLE_VALUE;
     HANDLE token = NULL;
     TOKEN_USER *user = NULL;
@@ -440,10 +485,6 @@ AsbGpuBroker *asb_gpu_broker_open(const GUID *vm, LUID adapter)
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!broker->job || !SetInformationJobObject(broker->job, JobObjectExtendedLimitInformation,
         &limits, sizeof(limits)) || !AssignProcessToJobObject(broker->job, broker->process)) goto done;
-    GpuBrokerInit init = {*vm, adapter};
-    HRESULT status;
-    if (!broker_transfer(broker->pipe, &init, sizeof(init), TRUE, TRUE) ||
-        !broker_transfer(broker->pipe, &status, sizeof(status), FALSE, TRUE) || FAILED(status)) goto done;
     success = TRUE;
 done:
     if (pending) {
@@ -461,6 +502,149 @@ done:
     if (!success) { asb_gpu_broker_close(broker); return NULL; }
     return broker;
 }
+
+AsbGpuBroker *asb_gpu_broker_open(const GUID *vm, LUID adapter)
+{
+    AsbGpuBroker *broker = broker_connect();
+    if (!broker) return NULL;
+    GpuBrokerInit init = {0};
+    init.vm = *vm;
+    init.adapter = adapter;
+    HRESULT status;
+    if (!broker_transfer(broker->pipe, &init, sizeof(init), TRUE, TRUE) ||
+        !broker_transfer(broker->pipe, &status, sizeof(status), FALSE, TRUE) || FAILED(status)) {
+        asb_gpu_broker_close(broker);
+        return NULL;
+    }
+    return broker;
+}
+
+#ifdef ASB_VULKAN_WORKER
+void asb_gpu_broker_retain(AsbGpuBroker *broker)
+{
+    InterlockedIncrement(&broker->references);
+}
+
+HANDLE asb_gpu_broker_display_event(AsbGpuBroker *broker)
+{
+    return broker ? broker->ready : NULL;
+}
+
+DWORD asb_gpu_broker_accepted_memory_mb(AsbGpuBroker *broker)
+{
+    if (!broker || !broker->control || WaitForSingleObject(broker->process, 0) != WAIT_TIMEOUT ||
+        InterlockedCompareExchange((volatile LONG *)&broker->control->status, 0, 0) != S_OK) return 0;
+    return (DWORD)(broker->control->budget.capacity >> 20);
+}
+
+HRESULT asb_gpu_broker_display(AsbGpuBroker *broker, const DisplayGpuPacket *packet, AsbGpuDisplayReply *out)
+{
+    if (!broker || !broker->doorbell || !packet) return E_INVALIDARG;
+    const BOOL binding = packet->type == DISPLAY_GPU_CAPS && packet->process_id;
+    if ((binding || packet->type == DISPLAY_GPU_QUERY) && !out) return E_INVALIDARG;
+    if (out) ZeroMemory(out->guest_handles, sizeof(out->guest_handles));
+    AsbGpuDisplayRequest request = {0};
+    request.packet = *packet;
+    AsbGpuDisplayReply reply = {0};
+    HRESULT hr = E_FAIL;
+    UINT duplicated = 0;
+    AcquireSRWLockExclusive(&broker->display_lock);
+    if (broker->failed) goto done;
+    if (binding) {
+        for (; duplicated < DISPLAY_GPU_FENCE_SLOTS; ++duplicated) {
+            HANDLE handle = out->handles[duplicated];
+            if (!handle || handle == INVALID_HANDLE_VALUE) {
+                hr = E_INVALIDARG;
+                goto done;
+            }
+            if (!DuplicateHandle(GetCurrentProcess(), handle, broker->process, &request.handles[duplicated],
+                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                goto done;
+            }
+        }
+    }
+    if (!broker_transfer(broker->pipe, &request, sizeof(request), TRUE, TRUE)) {
+        broker->failed = TRUE;
+        goto done;
+    }
+    duplicated = 0;
+    if (!SetEvent(broker->doorbell) || !broker_transfer(broker->pipe, &reply, sizeof(reply), FALSE, TRUE)) {
+        broker->failed = TRUE;
+        goto done;
+    }
+    hr = reply.status;
+    if (hr == S_OK && packet->type == DISPLAY_GPU_QUERY)
+        CopyMemory(out->guest_handles, reply.guest_handles, sizeof(out->guest_handles));
+done:
+    while (duplicated) {
+        HANDLE reclaimed;
+        if (DuplicateHandle(broker->process, request.handles[--duplicated], GetCurrentProcess(), &reclaimed,
+                            0, FALSE, DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS))
+            CloseHandle(reclaimed);
+    }
+    if (out) out->status = hr;
+    ReleaseSRWLockExclusive(&broker->display_lock);
+    return hr;
+}
+
+static VOID CALLBACK broker_worker_exited(PVOID context, BOOLEAN timed_out)
+{
+    AsbGpuBroker *broker = context;
+    (void)timed_out;
+    InterlockedCompareExchange((volatile LONG *)&broker->control->status, (LONG)ASB_GPU_CONTROL_DEVICE_REMOVED, S_OK);
+    SetEvent(broker->ready);
+}
+
+HRESULT asb_gpu_broker_open_hdv(LUID adapter, HANDLE aperture, SIZE_T bytes, HANDLE doorbell, HANDLE interrupt,
+                                UINT64 *local_bytes, AsbGpuBroker **result)
+{
+    AsbGpuBroker *broker;
+    GpuBrokerInit init = {0};
+    HANDLE process = GetCurrentProcess();
+    HRESULT hr = E_FAIL;
+    *result = NULL;
+    broker = broker_connect();
+    if (!broker) return E_FAIL;
+    broker->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    broker->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!broker->ready || !broker->stop ||
+        !DuplicateHandle(process, doorbell, process, &broker->doorbell, EVENT_MODIFY_STATE, FALSE, 0) ||
+        !DuplicateHandle(process, aperture, broker->process, &init.aperture, FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0) ||
+        !DuplicateHandle(process, doorbell, broker->process, &init.doorbell, SYNCHRONIZE, FALSE, 0) ||
+        !DuplicateHandle(process, broker->stop, broker->process, &init.stop, SYNCHRONIZE, FALSE, 0) ||
+        !DuplicateHandle(process, interrupt, broker->process, &init.interrupt, EVENT_MODIFY_STATE, FALSE, 0) ||
+        !DuplicateHandle(process, broker->ready, broker->process, &init.ready, EVENT_MODIFY_STATE, FALSE, 0)) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto done;
+    }
+    init.adapter = adapter;
+    init.bytes = bytes;
+    if (!broker_transfer(broker->pipe, &init, sizeof(init), TRUE, TRUE)) goto done;
+    HANDLE events[] = {broker->ready, broker->process};
+    DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, ASB_GPU_LAUNCH_TIMEOUT_MS);
+    if (wait == WAIT_OBJECT_0) {
+        broker->control = MapViewOfFile(aperture, FILE_MAP_READ | FILE_MAP_WRITE,
+            (DWORD)((UINT64)bytes >> 32), (DWORD)bytes, ASB_HDV_GPU_CONTROL_BYTES);
+        if (!broker->control || !RegisterWaitForSingleObject(&broker->exit_wait, broker->process,
+            broker_worker_exited, broker, INFINITE, WT_EXECUTEONLYONCE)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            goto done;
+        }
+        hr = (HRESULT)broker->control->status;
+        if (FAILED(hr)) goto done;
+        if (!broker_transfer(broker->pipe, local_bytes, sizeof(*local_bytes), FALSE, TRUE)) {
+            hr = E_FAIL;
+            goto done;
+        }
+        *result = broker;
+        hr = S_OK;
+    } else if (wait == WAIT_TIMEOUT) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+done:
+    if (FAILED(hr)) asb_gpu_broker_close(broker);
+    return hr;
+}
+#endif
 
 HRESULT asb_gpu_broker_import(AsbGpuBroker *broker, UINT64 handle, BOOL fence,
                              UINT width, UINT height, UINT format, HANDLE *imported)

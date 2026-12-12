@@ -25,7 +25,6 @@ struct NativeTextureStorage {
 std::uint32_t packedVideoStorageFormat(std::uint32_t format);
 unsigned videoPixelsPerTexel(std::uint32_t format);
 bool nativePacked4444(const TextureDescription &);
-bool planarTextureDescription(const TextureDescription &,std::uint32_t,TextureDescription &);
 NativeTextureStorage newPlanarTextureStorage(const MetalDevice &,const TextureDescription &,id<MTLHeap> heap=nil,
     std::uint64_t offset=0);
 

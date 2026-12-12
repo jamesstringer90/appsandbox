@@ -42,9 +42,9 @@
     </ClCompile>
   </ItemDefinitionGroup>
 
-  <Target Name="RestoreGpuBuildInputs"
-          Condition="('$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft') And ('$(AsbRestoreGpuHeaders)' != '' Or '$(AsbRestoreGpuDxc)' != '')">
-    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\gpu-umd\restore-build-inputs.ps1&quot; -CacheRoot &quot;$(AsbGpuInputsRoot)&quot; $(AsbRestoreGpuHeaders) $(AsbRestoreGpuDxc)" />
+  <Target Name="RestoreGpuBuildInputs" BeforeTargets="PrepareForBuild"
+          Condition="'$(AsbRestoreGpuVulkan)' != '' Or '$(AsbRestoreGpuHeaders)' != '' Or '$(AsbRestoreGpuDxc)' != ''">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\gpu-umd\restore-build-inputs.ps1&quot; -CacheRoot &quot;$(AsbGpuInputsRoot)&quot; $(AsbRestoreGpuHeaders) $(AsbRestoreGpuDxc) $(AsbRestoreGpuVulkan)" />
   </Target>
 
   <Target Name="ValidateGpuBuildInputs" BeforeTargets="PrepareForBuild" DependsOnTargets="RestoreGpuBuildInputs"
@@ -54,9 +54,11 @@
   </Target>
 
   <Target Name="GenerateGpuShaderCacheIdentity" BeforeTargets="ClCompile" DependsOnTargets="RestoreGpuBuildInputs"
-          Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+          Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft' Or ('$(MSBuildProjectName)' == 'AppSandboxCore' And '$(Platform)' == 'x64')">
     <ItemGroup>
-      <AsbShaderCacheInput Include="$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.h;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.h;$(MSBuildThisFileDirectory)tools\transport\device-protocol.h;$(AsbDxcBinRoot)\arm64\dxcompiler.dll;$(AsbDxcBinRoot)\x64\dxcompiler.dll" />
+      <AsbShaderCacheInput Include="$(MSBuildThisFileDirectory)tools\transport\shader-cache.h" />
+      <AsbShaderCacheInput Condition="'$(MSBuildProjectName)' == 'AppSandboxCore'" Include="$(MSBuildThisFileDirectory)tools\gpu-worker-win\spirv.cpp;$(MSBuildThisFileDirectory)tools\gpu-worker-win\spirv.h;$(MSBuildThisFileDirectory)tools\transport\worker-pipeline.h;$(MSBuildThisFileDirectory)tools\transport\device-protocol.h;$(MSBuildThisFileDirectory)tools\transport\dxil-compiler.h;$(MSBuildThisFileDirectory)tools\transport\dxil-text.h;$(AsbDxcBinRoot)\x64\dxcompiler.dll" />
+      <AsbShaderCacheInput Condition="'$(MSBuildProjectName)' != 'AppSandboxCore'" Include="$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\shader-ingress.h;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.cpp;$(MSBuildThisFileDirectory)tools\gpu-umd\dxil-query-instrumentation.h;$(MSBuildThisFileDirectory)tools\transport\device-protocol.h;$(MSBuildThisFileDirectory)tools\transport\dxil-compiler.h;$(MSBuildThisFileDirectory)tools\transport\dxbc-converter.h;$(MSBuildThisFileDirectory)tools\transport\dxil-text.h;$(AsbDxcBinRoot)\arm64\dxcompiler.dll;$(AsbDxcBinRoot)\x64\dxcompiler.dll" />
     </ItemGroup>
     <GetFileHash Files="@(AsbShaderCacheInput)" Algorithm="SHA256">
       <Output TaskParameter="Items" ItemName="AsbShaderCacheHashes" />

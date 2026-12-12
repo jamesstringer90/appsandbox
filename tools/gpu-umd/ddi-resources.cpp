@@ -46,6 +46,7 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
     } else if (input.Layout != D3D12DDI_TL_UNDEFINED &&
                input.Layout != D3D12DDI_TL_ROW_MAJOR &&
                input.Layout != D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0 &&
+               input.Layout != D3D12DDI_TL_64KB_TILE_STANDARD_SWIZZLE &&
                input.Layout != D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE) {
         return false;
     }
@@ -53,6 +54,7 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
               input.DepthOrArraySize, input.MipLevels, input.SampleDesc.Count,
               input.SampleDesc.Quality,
               input.Layout == D3D12DDI_TL_ROW_MAJOR ? UINT(D3D12_TEXTURE_LAYOUT_ROW_MAJOR) :
+                input.Layout==D3D12DDI_TL_64KB_TILE_STANDARD_SWIZZLE?UINT(D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE):
                 input.Layout==D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE?UINT(D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE):
                     UINT(D3D12_TEXTURE_LAYOUT_UNKNOWN), 0};
 #if defined(D3D12DDI_BUILD_VERSION_0111)
@@ -103,7 +105,7 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
 }
 
 void fillAllocation(D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 &output,
-    UINT64 bytes, UINT64 alignment, UINT dimension)
+    UINT64 bytes, UINT64 alignment, const TextureDescription &description)
 {
     output = {};
     output.AdditionalDataHeaderAlignment = 1;
@@ -113,14 +115,29 @@ void fillAllocation(D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 &output,
     output.ResourceDataAlignment = validAlignment ? static_cast<UINT32>(alignment) : 65536;
     output.ResourceDataSize = validAlignment && bytes <= UINT64_MAX - (alignment - 1)
         ? (bytes + alignment - 1) & ~(alignment - 1) : UINT64_MAX;
-    output.Layout = dimension == D3D12DDI_RT_BUFFER ? D3D12DDI_TL_ROW_MAJOR
-                                                   : D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0;
+    if(description.layout==D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+        output.Layout=D3D12DDI_TL_64KB_TILE_STANDARD_SWIZZLE;
+    else output.Layout = description.dimension == D3D12DDI_RT_BUFFER ? D3D12DDI_TL_ROW_MAJOR
+                                                                    : D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0;
 }
 
 HRESULT queryDdiAllocation(Device &device, const TextureDescription &description,
     UINT64 restriction, UINT64 &bytes, UINT64 &alignment,
     const D3D12DDIARG_ROW_MAJOR_RESOURCE_LAYOUT *rowMajor=nullptr,LinearTextureLayout *mapped=nullptr)
 {
+    if(description.layout==D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE){
+        StandardSwizzleLayout layout{};
+        if(!device.transport.usesHdv()||!standardSwizzleLayout(description,layout))return E_NOTIMPL;
+        if(restriction&&restriction!=D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)return E_INVALIDARG;
+        bool unified=false,tiled=false;
+        std::uint64_t maximum=0,features=0;
+        auto status=device.transport.queryDeviceInfo(unified,maximum,tiled,&features);
+        if(FAILED(status))return status;
+        if(!(features&NativeFeatureCrossAdapterSwizzle))return E_NOTIMPL;
+        status=device.transport.queryAllocation(description,restriction,bytes,alignment);
+        if(FAILED(status))return status;
+        return bytes==layout.bytes&&alignment==D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT?S_OK:E_UNEXPECTED;
+    }
     if(description.dimension!=D3D12DDI_RT_BUFFER&&description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR){
         LinearTextureLayout layout{};
         const auto status=device.transport.queryLinearTextureLayout(description,layout,
@@ -179,6 +196,11 @@ HeapState::~HeapState()
         device->error(device->transport.releaseMappedBuffer(mapped));
     else if (identity)
         device->error(device->transport.release(identity));
+    if (runtimeLocked) {
+        D3DDDICB_UNLOCK2 unlock{};
+        unlock.hAllocation=kernelAllocation;
+        device->error(device->kernelCallbacks->pfnUnlock2Cb(device->runtime.handle,&unlock));
+    }
     if(!nativeAllocation)deallocate();
     if(systemMemory&&systemMemoryReleased)VirtualFree(systemMemory,0,MEM_RELEASE);
 }
@@ -210,24 +232,18 @@ bool standardSurface(const TextureDescription &d)
     const bool rg = (d.format == DXGI_FORMAT_R8_UNORM || d.format == DXGI_FORMAT_R8G8_UNORM ||
         d.format == DXGI_FORMAT_A8_UNORM) &&
         (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    UINT allowed = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     return d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.width && d.width <= 16384 &&
         d.height && d.height <= 16384 && (color || rg) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
         d.sampleCount == 1 && !d.sampleQuality && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-        !(d.flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
-                      D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+        !(d.flags & ~allowed);
 }
 
 bool validSurface(const AsbStandardSurface &s)
 {
-    const auto texel = asb_surface_format_bytes(s.format);
-    if (!texel || !s.width || s.width > 16384 || !s.height || s.height > 16384 ||
-        (s.kind != 1 && s.kind != 2) || (s.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS)))
-        return false;
-    const auto pitch = (std::uint64_t(s.width) * texel + 255) & ~UINT64_C(255);
-    const auto align = s.kind == 2 ? 4096u : 65536u;
-    const auto bytes = (pitch * s.height + align - 1) & ~(std::uint64_t(align) - 1);
-    return s.magic == ASB_STANDARD_SURFACE_MAGIC && s.version == ASB_STANDARD_SURFACE_VERSION &&
-        s.row_pitch == pitch && s.bytes == bytes && s.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES &&
+    UINT allowed = ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS;
+    return asb_valid_surface_layout(&s) && !(s.flags & ~allowed) &&
         s.resource_key && s.resource_key <= UINT32_MAX && s.epoch &&
         asb_surface_pool_layout(s.slot + 1, nullptr, nullptr);
 }
@@ -253,6 +269,8 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     surface.row_pitch = static_cast<UINT>((description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255));
     surface.bytes = (std::uint64_t(surface.row_pitch) * surface.height + 65535) & ~UINT64_C(65535);
     surface.flags = description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? ASB_SURFACE_SIMULTANEOUS_ACCESS : 0;
+    if (description.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        surface.flags |= ASB_SURFACE_UNORDERED_ACCESS;
     if (surface.bytes > ASB_STANDARD_SURFACE_MAX_BYTES) return E_OUTOFMEMORY;
     auto status = device.transport.reserveSurface(surface);
     if (FAILED(status)) return status;
@@ -274,7 +292,7 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     state->runtimeResource = runtime;
     state->kernelAllocation = allocation.hAllocation;
     if (!state->kernelAllocation || !validSurface(surface)) return E_FAIL;
-    status = device.transport.importSurface(surface, state->identity);
+    status = device.transport.importSurface(surface, state->identity, &description);
     if (FAILED(status)) return status;
     state->bytes = surface.bytes;
     state->alignment = 65536;
@@ -324,6 +342,18 @@ HRESULT registerNativeAllocation(HeapState &state,D3D12DDI_HRTRESOURCE runtime,c
     return state.kernelAllocation&&!std::memcmp(&surface,&ticket,sizeof(surface))?S_OK:E_UNEXPECTED;
 }
 
+HRESULT lockRuntimeHeap(HeapState &state, void *&address)
+{
+    auto &device = *state.device;
+    D3DDDICB_LOCK2 lock{};
+    lock.hAllocation = state.kernelAllocation;
+    const auto status = device.kernelCallbacks->pfnLock2Cb(device.runtime.handle, &lock);
+    if (FAILED(status)) return status;
+    state.runtimeLocked = true;
+    address = lock.pData;
+    return address ? S_OK : E_UNEXPECTED;
+}
+
 HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bool externalHeap,bool writeCombine,
     bool optionalRuntimeAllocation)
 {
@@ -332,6 +362,7 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
         !state.bytes||state.bytes>UINT64_MAX-131071)return E_INVALIDARG;
     auto &surface=state.surface;
     const auto allocationBytes=((state.bytes+65535)&~UINT64_C(65535))+65536;
+    const bool hdv=device.transport.hdvWriteWatch();
     bool runtimeRejected=false;
     const auto allocate=[&](const void *systemMemory){
         surface={};
@@ -340,8 +371,12 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
         surface.kind=ASB_SURFACE_KIND_BUFFER;
         surface.bytes=allocationBytes;
         surface.flags=systemMemory?ASB_SURFACE_SYSTEM_MEMORY:writeCombine?ASB_SURFACE_CPU_WRITE_COMBINE:0;
-        auto result=device.transport.reserveSurface(surface);
-        if(FAILED(result))return result;
+        HRESULT result=S_OK;
+        if(hdv)surface.flags|=ASB_SURFACE_SYSTEM_MEMORY;
+        else {
+            result=device.transport.reserveSurface(surface);
+            if(FAILED(result))return result;
+        }
         const auto reservation=surface;
         D3D12DDI_ALLOCATION_INFO_0022 allocation{};
         allocation.pSystemMem=systemMemory;
@@ -355,7 +390,7 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
         args.pAllocationInfo=&allocation;
         result=device.callbacks.pfnAllocateCb(device.runtime,&args);
         if(FAILED(result)){
-            const auto cancelled=device.transport.cancelSurface(reservation);
+            const auto cancelled=hdv?S_OK:device.transport.cancelSurface(reservation);
             runtimeRejected=optionalRuntimeAllocation&&!systemMemory&&result==E_INVALIDARG&&
                 !allocation.hAllocation&&!std::memcmp(&surface,&reservation,sizeof(surface))&&SUCCEEDED(cancelled);
             return result;
@@ -373,7 +408,26 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     if(FAILED(status)){
         if(!runtimeRejected)return status;
     }else{
-        writeWatch=(surface.flags&ASB_SURFACE_WRITE_WATCH)!=0;
+        if(hdv){
+            void *address=nullptr;
+            status=lockRuntimeHeap(state,address);
+            if(FAILED(status))return status;
+            void *page=nullptr;
+            ULONG_PTR count=1;
+            ULONG granularity=0;
+            writeWatch=GetWriteWatch(0,address,1,&page,&count,&granularity)==0;
+            if(writeWatch){
+                status=device.transport.createMappedBuffer(state.bytes,state.mapped,true,false,writeCombine,address);
+                if(FAILED(status))return status;
+                const auto reset=ResetWriteWatch(address,static_cast<SIZE_T>(allocationBytes));
+                return reset?E_FAIL:S_OK;
+            }
+            D3DDDICB_UNLOCK2 unlock{};
+            unlock.hAllocation=state.kernelAllocation;
+            status=device.kernelCallbacks->pfnUnlock2Cb(device.runtime.handle,&unlock);
+            if(FAILED(status))return status;
+            state.runtimeLocked=false;
+        }else writeWatch=(surface.flags&ASB_SURFACE_WRITE_WATCH)!=0;
         D3D12DDICB_DEALLOCATE_0022 discard{};
         discard.hResource=runtime.handle;
         discard.Flags=D3D12DDI_DEALLOCATE_FLAGS_0022_ASSUME_NOT_IN_USE|D3D12DDI_DEALLOCATE_FLAGS_0022_SYNCHRONOUS_DESTROY;
@@ -393,6 +447,17 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     return device.transport.importRuntimeMappedBuffer(surface,state.bytes,state.systemMemory,state.mapped);
 }
 
+bool existingHeapDescription(const Device &device, const AsbStandardSurface &surface)
+{
+    return device.transport.hdvExistingHeap() && device.kernelCallbacks && device.kernelCallbacks->pfnLock2Cb &&
+        device.kernelCallbacks->pfnUnlock2Cb && device.callbacks.pfnDeallocateCb &&
+        surface.magic == ASB_STANDARD_SURFACE_MAGIC && surface.version == ASB_STANDARD_SURFACE_VERSION &&
+        surface.kind == ASB_SURFACE_KIND_BUFFER && surface.flags == (ASB_SURFACE_SYSTEM_MEMORY | ASB_SURFACE_EXISTING_SYSMEM) &&
+        surface.bytes && surface.bytes <= UINT32_MAX - 65536 && !(surface.bytes % 4096) &&
+        !surface.width && !surface.height && !surface.row_pitch && !surface.format &&
+        !surface.slot && !surface.resource_key && !surface.epoch;
+}
+
 bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &surface)
 {
     if (!args || args->NumAllocations != 1 || !args->pOpenAllocationInfo ||
@@ -404,12 +469,7 @@ bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &
 bool nativeHeapDescription(const AsbStandardSurface &surface,AsbNativeHeapDescription &description)
 {
     std::memcpy(&description,&surface,sizeof(description));
-    return description.magic==ASB_STANDARD_SURFACE_MAGIC&&description.version==ASB_STANDARD_SURFACE_VERSION&&
-        description.kind==ASB_SURFACE_KIND_NATIVE_HEAP&&description.flags==ASB_SURFACE_NATIVE_ALLOCATION&&
-        description.resource_key&&description.epoch&&!description.slot&&description.bytes&&
-        description.logical_bytes<=description.bytes&&
-        (description.logical_bytes||!description.resource_flags)&&
-        (!description.alignment||!(description.alignment&(description.alignment-1)));
+    return asb_valid_native_heap(&description)!=0;
 }
 }
 
@@ -420,6 +480,8 @@ D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY openedSizes(D3D12DDI_HDEVICE h, const 
     if (!h.pDrvPrivate || session.pDrvPrivate || !readOpenSurface(args, surface)) return {};
     AsbNativeHeapDescription native{};
     auto *device=static_cast<Device *>(h.pDrvPrivate);
+    if (existingHeapDescription(*device, surface))
+        return {sizeof(Heap), sizeof(Resource)};
     if(device->transport.nativeAllocationSupported()&&nativeHeapDescription(surface,native))
         return {sizeof(Heap),native.logical_bytes?sizeof(Resource):0};
     return validSurface(surface)?D3D12DDI_HEAP_AND_RESOURCE_SIZES{sizeof(Heap),sizeof(Resource)}:
@@ -434,6 +496,32 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
     if (!device || session.pDrvPrivate || !hh.pDrvPrivate || !runtime.handle ||
         !readOpenSurface(args, surface)) return E_INVALIDARG;
     try {
+        if (existingHeapDescription(*device, surface)) {
+            auto state = std::make_shared<HeapState>(device);
+            state->surface = surface;
+            state->kind = HeapKind::Mapped;
+            state->bytes = surface.bytes;
+            state->alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            state->runtimeResource = runtime;
+            state->kernelAllocation = args->pOpenAllocationInfo[0].hAllocation;
+            void *address = nullptr;
+            auto status = lockRuntimeHeap(*state, address);
+            if (FAILED(status)) return status;
+            status = device->transport.createMappedBuffer(state->bytes, state->mapped, true, false, false, address, true);
+            if (FAILED(status)) return status;
+            state->identity = state->mapped.object;
+            state->gpuAddress = state->mapped.gpuAddress;
+            state->gpuAddressBytes = state->bytes;
+            state->ownsKernel = true;
+            if (rh.pDrvPrivate) {
+                TextureDescription description{state->bytes, 1, D3D12_RESOURCE_DIMENSION_BUFFER,
+                    DXGI_FORMAT_UNKNOWN, 1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER};
+                ::new(rh.pDrvPrivate) Resource{device, state->identity, state->gpuAddress, 0, state->bytes,
+                    state->bytes, state->alignment, description, state, false};
+            }
+            ::new(hh.pDrvPrivate) Heap{std::move(state)};
+            return S_OK;
+        }
         AsbNativeHeapDescription native{};
         if(device->transport.nativeAllocationSupported()&&nativeHeapDescription(surface,native)){
             if(bool(native.logical_bytes)!=bool(rh.pDrvPrivate))return E_INVALIDARG;
@@ -472,6 +560,7 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
         TextureDescription d{surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format,
             1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
         if (surface.flags & ASB_SURFACE_SIMULTANEOUS_ACCESS) d.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        if (surface.flags & ASB_SURFACE_UNORDERED_ACCESS) d.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         ::new (rh.pDrvPrivate) Resource{device, state->identity, 0, 0, state->bytes, state->bytes,
             state->alignment, d, state, false};
         ::new (hh.pDrvPrivate) Heap{std::move(state)};
@@ -496,13 +585,15 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
         return E_NOTIMPL;
     const bool rowMajorTexture=resourceDescription&&description.dimension!=D3D12DDI_RT_BUFFER&&
         description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const bool standardSwizzle=description.layout==D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
     const bool opaqueTexture=resourceDescription&&opaqueTextureLayout(description);
     const bool tiledTexture=resourceDescription&&device->transport.tiledPlacementSupported()&&
         description.layout==D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     if(rowMajorTexture&&(description.dimension!=D3D12DDI_RT_TEXTURE2D||
         description.mipLevels!=1||description.depthOrArraySize!=1||description.sampleCount!=1||
         !(description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)))return E_INVALIDARG;
-    if(resourceDescription&&description.dimension!=D3D12DDI_RT_BUFFER&&!rowMajorTexture&&
+    if(standardSwizzle&&heapDescription)return E_NOTIMPL;
+    if(resourceDescription&&description.dimension!=D3D12DDI_RT_BUFFER&&!rowMajorTexture&&!standardSwizzle&&
         (description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))return E_NOTIMPL;
     try {
         if(!heapDescription&&!heapHandle.pDrvPrivate&&resourceDescription&&
@@ -513,7 +604,7 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
             // Windows projects the reserved texture's public swizzle to
             // DDI device-dependent layout; no heap/VA parent is the actual
             // reserved-resource distinction, not the projected layout.
-            if(rowMajorTexture)return E_INVALIDARG;
+            if(rowMajorTexture||standardSwizzle)return E_INVALIDARG;
             if (description.dimension != D3D12DDI_RT_BUFFER)
                 description.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
             auto state=std::make_shared<HeapState>(device);state->kind=HeapKind::Reserved;
@@ -584,7 +675,8 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
             // permits, rather than requerying the public 64-KiB default.
             // Q29 actual small placement: 8 KiB per texture in an 80 KiB
             // heap; a fresh default-size query caused device loss at 24 KiB.
-            if(rowMajorTexture){
+            if(standardSwizzle&&offset%D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)return E_INVALIDARG;
+            if(rowMajorTexture||standardSwizzle){
                 status=queryDdiAllocation(*device,description,requested,placementBytes,alignment,
                     resourceDescription->pRowMajorLayout,&mappedLayout);
             }else if((description.flags&TightAlignmentResourceFlag)&&!(description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)){
@@ -668,11 +760,14 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
                     ((coherentBuffer&&(wholeHeapBuffer||placementBytes==heapSpan)&&
                       !(description.flags&D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))||
                      (!resourceDescription&&usages==D3D12DDI_HEAP_FLAG_BUFFERS));
-                if(device->transport.systemMemorySupported()&&(implicitBuffer||explicitBuffer)&&
+                const bool hdvWriteWatch=device->transport.hdvWriteWatch()&&device->kernelCallbacks&&
+                    device->kernelCallbacks->pfnLock2Cb&&device->kernelCallbacks->pfnUnlock2Cb;
+                if((device->transport.systemMemorySupported()||hdvWriteWatch)&&(implicitBuffer||explicitBuffer)&&
                     heapDescription->CPUPageProperty!=D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE&&
                     runtimeResource.handle&&device->callbacks.pfnAllocateCb&&device->callbacks.pfnDeallocateCb)
                     status=createRuntimeMappedHeap(*state,runtimeResource,externalHeap,writeCombine,explicitBuffer&&writeCombine);
-                else status=device->transport.createMappedBuffer(state->bytes,state->mapped,true,externalHeap,writeCombine);
+                else
+                    status=device->transport.createMappedBuffer(state->bytes,state->mapped,true,externalHeap,writeCombine);
                 state->identity = state->mapped.object;
                 state->gpuAddress = state->mapped.gpuAddress;
                 state->gpuAddressBytes = state->bytes;
@@ -712,7 +807,9 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
                     status=state->ensureTextureHeap(textureHeap);
                     if(SUCCEEDED(status))status=device->transport.createPlacedTexture(textureHeap,offset,description,resourceId,
                         &packedMips,&packedTiles);
-                }else if (state->kind == HeapKind::Mapped) {
+                }else if (
+                    (rowMajorTexture&&state->kind==HeapKind::Placement&&device->transport.usesHdv())||
+                    (state->kind == HeapKind::Mapped&&!standardSwizzle)) {
                     if(!mappedLayout.bytes){
                         status=device->transport.queryLinearTextureLayout(description,mappedLayout);
                         if(FAILED(status))return status;
@@ -720,7 +817,8 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
                     if(mappedLayout.bytes>availableBytes)return E_INVALIDARG;
                     status=device->transport.createLinearTexture(state->identity,offset,description,
                         resourceId,mappedLayout);
-                } else if (state->kind == HeapKind::Placement&&!rowMajorTexture) {
+                } else if ((state->kind == HeapKind::Placement&&!rowMajorTexture)||
+                           (state->kind == HeapKind::Mapped&&standardSwizzle)) {
                     status = device->transport.createPlacedTexture(state->identity, offset,
                         description, resourceId,&packedMips,&packedTiles);
                 } else return E_NOTIMPL;
@@ -829,7 +927,7 @@ void APIENTRY resourceAllocationInfo(D3D12DDI_HDEVICE handle,
             input->pRowMajorLayout?input->pRowMajorLayout->SlicePitch:0);
     const auto status=queryDdiAllocation(*device,description,alignmentRestriction,bytes,alignment,input->pRowMajorLayout);
     if (SUCCEEDED(status)) {
-        fillAllocation(*output, bytes, alignment, description.dimension);
+        fillAllocation(*output, bytes, alignment, description);
         if(description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)output->Layout=D3D12DDI_TL_ROW_MAJOR;
         else if(description.layout==D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE&&device->transport.tiledPlacementSupported())
             output->Layout=D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE;
@@ -928,7 +1026,7 @@ void APIENTRY existingResourceAllocationInfo(D3D12DDI_HDEVICE handle, D3D12DDI_H
         output->AdditionalDataAlignment = 1;
         return;
     }
-    fillAllocation(*output, resource->allocationBytes, resource->alignment, resource->description.dimension);
+    fillAllocation(*output, resource->allocationBytes, resource->alignment, resource->description);
     if(resource->mappedLayout.bytes)output->Layout=D3D12DDI_TL_ROW_MAJOR;
     else if(resource->description.layout==D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE&&
         resource->device->transport.tiledPlacementSupported())output->Layout=D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE;
@@ -1094,11 +1192,22 @@ void APIENTRY updateTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE rh
     auto *queue=static_cast<CommandQueue *>(qh.pDrvPrivate);
     if(!queue||!queue->state)return;auto &device=*queue->state->device;
     const auto *resource=static_cast<const Resource *>(rh.pDrvPrivate);const auto *heap=static_cast<const Heap *>(hh.pDrvPrivate);
-    const auto heapIdentity=heap&&heap->state?(heap->state->kind==HeapKind::Placement?
-        heap->state->identity:heap->state->mapped.sparseHeap):0;
     if(!resource||resource->device!=&device||!resource->sparseTotalTiles||
-        (heap&&(!heapIdentity||heap->state->device!=&device))||
+        (heap&&(!heap->state||heap->state->device!=&device))||
         (!coordinates&&regionCount!=1)||!rangeCount){device.error(E_INVALIDARG);return;}
+    ObjectId heapIdentity=0;
+    if(heap){
+        auto &state=*heap->state;
+        if(state.kind==HeapKind::Placement)heapIdentity=state.identity;
+        else if(state.kind==HeapKind::Mapped&&device.transport.usesHdv()){
+            if(resource->description.dimension==D3D12DDI_RT_BUFFER)heapIdentity=state.identity;
+            else{
+                const auto status=state.ensureTextureHeap(heapIdentity);
+                if(FAILED(status)){device.error(status);return;}
+            }
+        }else heapIdentity=state.mapped.sparseHeap;
+        if(!heapIdentity){device.error(E_INVALIDARG);return;}
+    }
     const auto bytes=std::uint64_t(sizeof(TileMappingHeader))+std::uint64_t(regionCount)*sizeof(TileUpdateRegion)+
         std::uint64_t(rangeCount)*sizeof(TileMappingRange);
     if(bytes>ASB_GPU_RPC_DATA_CAP){device.error(E_INVALIDARG);return;}
@@ -1119,8 +1228,10 @@ void APIENTRY updateTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE rh
             std::memcpy(cursor,&range,sizeof(range));cursor+=sizeof(range);
         }
         std::lock_guard<std::mutex> lock(queue->execution);
-        device.error(device.transport.updateSparseMappings(queue->state->identity,resource->identity,
-            heapIdentity,wire.data(),static_cast<UINT>(wire.size())));
+        auto update = [&device,id=queue->state->identity,target=resource->identity,heapIdentity,wire=std::move(wire)]{
+            return device.transport.updateSparseMappings(id,target,heapIdentity,wire.data(),static_cast<UINT>(wire.size()));
+        };
+        device.error(queue->scheduler ? queue->schedule(std::move(update)) : update());
     }catch(const std::bad_alloc &){device.error(E_OUTOFMEMORY);}
 }
 void APIENTRY copyTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE dh,const D3D12DDI_TILED_RESOURCE_COORDINATE *dstCoord,
@@ -1133,7 +1244,12 @@ void APIENTRY copyTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE dh,c
         !dstCoord||!srcCoord||!size){device.error(E_INVALIDARG);return;}
     TileMappingCopy copy{tileCoordinate(*dstCoord),tileCoordinate(*srcCoord),tileRegion(*size),static_cast<UINT>(flags)};
     std::lock_guard<std::mutex> lock(queue->execution);
-    device.error(device.transport.copySparseMappings(queue->state->identity,dst->identity,src->identity,copy));
+    try {
+        auto submit = [&device,id=queue->state->identity,target=dst->identity,source=src->identity,copy]{
+            return device.transport.copySparseMappings(id,target,source,copy);
+        };
+        device.error(queue->scheduler ? queue->schedule(std::move(submit)) : submit());
+    } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
 }
 
 static_assert(std::is_same_v<decltype(&resourceSizes), PFND3D12DDI_CALCPRIVATEHEAPANDRESOURCESIZES_0088>);
@@ -1547,6 +1663,13 @@ void APIENTRY subresourceInfo(D3D12DDI_HDEVICE h, D3D12DDI_HRESOURCE rh, UINT in
         out->Offset = 0;
         out->RowStride = resource->bytes;
         out->DepthStride = resource->bytes;
+    } else if (resource->description.layout==D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
+        StandardSwizzleLayout layout{};
+        if(index||!standardSwizzleLayout(resource->description,layout)||layout.bytes!=resource->allocationBytes){
+            device->error(E_INVALIDARG);return;
+        }
+        out->RowStride=layout.rowPitch;
+        out->DepthStride=layout.bytes;
     } else if (resource->mappedLayout.bytes) {
         LinearSubresourceLayout mapped{};UINT64 total=0;
         if(!describeLinearTexture(resource->description,resource->mappedLayout,index,mapped,total)||

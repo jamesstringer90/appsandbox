@@ -16,6 +16,7 @@
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
 #include "gpu_enum.h"
+#include "gpu_hdv.h"
 #include "cuda_update.h"
 #include "gpu_delivery.h"
 #include "hcn_network.h"
@@ -64,7 +65,9 @@ static GpuList g_gpu_list;
 static const GpuInfo *find_gpu(const wchar_t *gpu_id)
 {
     int i;
+    static const GpuInfo vulkan = { .name = L"App Sandbox Vulkan GPU", .interface_path = ASB_VULKAN_GPU_ID };
     if (!gpu_id || !gpu_id[0]) return NULL;
+    if (!_wcsicmp(gpu_id, ASB_VULKAN_GPU_ID)) return &vulkan;
     for (i = 0; i < g_gpu_list.count; i++) {
         if (_wcsicmp(g_gpu_list.gpus[i].interface_path, gpu_id) == 0)
             return &g_gpu_list.gpus[i];
@@ -79,6 +82,13 @@ static void update_vm_gpu_name(VmInstance *vm)
         vm->gpu_mode == GPU_DEFAULT ? (gpu ? gpu->name : L"Default GPU") : L"None");
 }
 
+static int configured_gpu_memory(const wchar_t *gpu_id, const wchar_t *os_type, BOOL is_template, int memory_mb)
+{
+    if (is_template || !gpu_id || _wcsicmp(gpu_id, ASB_VULKAN_GPU_ID) ||
+        !os_type || _wcsicmp(os_type, L"Windows")) return 0;
+    return asb_api_gpu_memory_mb(memory_mb);
+}
+
 static BOOL resolve_vm_gpu_selection(VmInstance *vm)
 {
     BOOL changed = FALSE;
@@ -89,7 +99,7 @@ static BOOL resolve_vm_gpu_selection(VmInstance *vm)
     }
     if (vm->gpu_id[0]) {
         const GpuInfo *gpu = find_gpu(vm->gpu_id);
-        if (vm->gpu_mode != GPU_DEFAULT || !gpu || !gpu_is_available(vm->gpu_id)) {
+        if (vm->gpu_mode != GPU_DEFAULT || !gpu || (_wcsicmp(vm->gpu_id, ASB_VULKAN_GPU_ID) && !gpu_is_available(vm->gpu_id))) {
             vm->gpu_id[0] = L'\0';
             vm->gpu_mode = GPU_DEFAULT;
             changed = TRUE;
@@ -97,6 +107,11 @@ static BOOL resolve_vm_gpu_selection(VmInstance *vm)
             wcscpy_s(vm->gpu_id, ARRAYSIZE(vm->gpu_id), gpu->interface_path);
             changed = TRUE;
         }
+    }
+    int memory_mb = configured_gpu_memory(vm->gpu_id, vm->os_type, vm->is_template, vm->gpu_memory_mb);
+    if (memory_mb != vm->gpu_memory_mb) {
+        vm->gpu_memory_mb = memory_mb;
+        changed = TRUE;
     }
     update_vm_gpu_name(vm);
     return changed;
@@ -111,6 +126,13 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
         return L"GPU identifier is too long.";
     if (gpu_mode != GPU_DEFAULT)
         return L"A specific GPU requires Default GPU mode.";
+    if (!_wcsicmp(gpu_id, ASB_VULKAN_GPU_ID)) {
+#if defined(ASB_VULKAN_WORKER) && defined(_M_X64)
+        return NULL;
+#else
+        return L"This build does not include the Vulkan HDV worker.";
+#endif
+    }
     if (!find_gpu(gpu_id) || !gpu_is_available(gpu_id))
         return L"The selected GPU is no longer available. Choose another GPU or Default GPU.";
     return NULL;
@@ -165,6 +187,36 @@ static void prepare_gl_layers_share(GpuDriverShareList *shares)
 
 static void asb_log(const wchar_t *fmt, ...);
 
+static BOOL vulkan_driver_share(GpuDriverShare *share)
+{
+#if defined(ASB_VULKAN_WORKER) && defined(_M_X64)
+    wchar_t *slash;
+    DWORD n = GetModuleFileNameW(g_dll_module, share->host_path, MAX_PATH);
+    if (!n || n >= MAX_PATH || !(slash = wcsrchr(share->host_path, L'\\'))) return FALSE;
+    *slash = 0;
+    if (wcscat_s(share->host_path, MAX_PATH, L"\\drivers\\asbvulkan")) return FALSE;
+    if (GetFileAttributesW(share->host_path) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    wcscpy_s(share->share_name, ARRAYSIZE(share->share_name), L"AppSandbox.Drv.Vulkan");
+    wcscpy_s(share->guest_path, MAX_PATH,
+             L"C:\\Windows\\AppSandbox\\drivers\\asbvulkan");
+    share->file_filter[0] = 0;
+    static const wchar_t *const files[] = { L"asbvulkan.inf", L"asbvulkan.sys", L"asbvulkan.cat",
+                                           L"asb_umd12.dll", L"asb-dxcompiler-x64.dll" };
+    for (size_t i = 0; i < ARRAYSIZE(files); ++i) {
+        wchar_t path[MAX_PATH];
+        if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", share->host_path, files[i]) < 0) return FALSE;
+        DWORD attributes = GetFileAttributesW(path);
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+        if (i) wcscat_s(share->file_filter, ARRAYSIZE(share->file_filter), L";");
+        wcscat_s(share->file_filter, ARRAYSIZE(share->file_filter), files[i]);
+    }
+    return TRUE;
+#else
+    (void)share;
+    return FALSE;
+#endif
+}
+
 static void prepare_gpu_driver_shares(VmConfig *config, BOOL for_boot)
 {
     GpuList *current = NULL, *gpus = &g_gpu_list;
@@ -172,6 +224,11 @@ static void prepare_gpu_driver_shares(VmConfig *config, BOOL for_boot)
     config->gpu_shares.count = 0;
     if (config->gpu_mode != GPU_DEFAULT || config->is_template) return;
     windows = _wcsicmp(config->os_type, L"Windows") == 0;
+    if (!_wcsicmp(config->gpu_id, ASB_VULKAN_GPU_ID)) {
+        if (windows && !for_boot && vulkan_driver_share(&config->gpu_shares.shares[0]))
+            config->gpu_shares.count = 1;
+        return;
+    }
 #if defined(_M_X64)
     if (windows && for_boot) {
         int i;
@@ -270,6 +327,51 @@ static int g_api_port = ASB_API_DEFAULT_PORT;
 
 static CRITICAL_SECTION g_cs;
 static BOOL g_initialized = FALSE;
+
+ASB_API const GpuInfo *asb_vulkan_gpu(int *max_memory_mb)
+{
+    int ceiling = asb_gpu_hdv_memory_ceiling_mb();
+    if (max_memory_mb) *max_memory_mb = ceiling;
+    GpuDriverShare share;
+    return ceiling >= ASB_API_MIN_GPU_MEMORY_MB && vulkan_driver_share(&share) ? find_gpu(ASB_VULKAN_GPU_ID) : NULL;
+}
+
+ASB_API const wchar_t *asb_validate_gpu_config(int gpu_mode, const wchar_t *gpu_id, int gpu_memory_mb,
+                                               const wchar_t *os_type, BOOL is_template, DWORD ram_mb)
+{
+    const wchar_t *error = asb_validate_gpu_selection(gpu_mode, gpu_id);
+    if (error) return error;
+    if (!gpu_id || _wcsicmp(gpu_id, ASB_VULKAN_GPU_ID))
+        return gpu_memory_mb ? L"Dedicated GPU memory requires App Sandbox Vulkan GPU." : NULL;
+    int requested = configured_gpu_memory(gpu_id, os_type, is_template, gpu_memory_mb);
+    if (!requested)
+        return L"App Sandbox Vulkan GPU requires a Windows VM and cannot be used for a template build.";
+    if (requested < ASB_API_MIN_GPU_MEMORY_MB)
+        return L"Dedicated GPU memory must be at least 2 GB (2048 MiB).";
+    MEMORYSTATUSEX memory = { sizeof(memory) };
+    int ceiling = asb_gpu_hdv_memory_ceiling_mb();
+    if (!ceiling || !GlobalMemoryStatusEx(&memory))
+        return L"App Sandbox Vulkan GPU is unavailable on this host.";
+    int64_t total = (int64_t)(memory.ullTotalPhys >> 20);
+    int64_t reserved = ram_mb ? ram_mb : asb_api_default_ram_mb((uint64_t)total);
+    if (g_initialized) {
+        EnterCriticalSection(&g_cs);
+        for (int i = 0; i < g_vm_count; ++i) {
+            VmInstance *vm = &VM_AT(i);
+            if (!vm->building_vhdx && !vm->starting && !vm->running) continue;
+            reserved += vm->ram_mb;
+            if (vm->gpu_memory_mb > 0) reserved += vm->gpu_memory_mb;
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    int available = asb_api_available_gpu_memory_mb(total, reserved, ceiling);
+    if (requested > available) {
+        static __declspec(thread) wchar_t message[160];
+        swprintf_s(message, ARRAYSIZE(message), L"Only %d MiB of GPU memory is available. Free host memory or reduce the VM allocation.", available);
+        return message;
+    }
+    return NULL;
+}
 
 /* ---- Callbacks ---- */
 
@@ -785,6 +887,8 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"GpuName=%s\n", VM_AT(i).gpu_name);
         if (VM_AT(i).gpu_id[0])
             fwprintf(f, L"GpuId=%s\n", VM_AT(i).gpu_id);
+        if (VM_AT(i).gpu_memory_mb)
+            fwprintf(f, L"GpuMemoryMB=%d\n", VM_AT(i).gpu_memory_mb);
         fwprintf(f, L"NetworkMode=%d\n", VM_AT(i).network_mode);
         if (VM_AT(i).net_adapter[0] != L'\0')
             fwprintf(f, L"NetAdapter=%s\n", VM_AT(i).net_adapter);
@@ -972,6 +1076,11 @@ static void load_vm_list(void)
             wcscpy_s(vm->gpu_name, 256, line + 8);
         else if (wcsncmp(line, L"GpuId=", 6) == 0)
             wcsncpy_s(vm->gpu_id, ARRAYSIZE(vm->gpu_id), line + 6, _TRUNCATE);
+        else if (wcsncmp(line, L"GpuMemoryMB=", 12) == 0) {
+            wchar_t *end;
+            long long amount = wcstoll(line + 12, &end, 10);
+            vm->gpu_memory_mb = end != line + 12 && !*end && amount >= 0 && amount <= INT_MAX ? (int)amount : -1;
+        }
         else if (wcsncmp(line, L"GpuDevicePath=", 14) == 0)
             { /* ignored - backwards compat */ }
         else if (wcsncmp(line, L"NetworkMode=", 12) == 0)
@@ -1182,7 +1291,7 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
         if (event == 0x00000001) {
             /* VM exited */
             if (!InterlockedCompareExchange((LONG *)&instance->running, FALSE, TRUE)) break;
-            instance->shutdown_requested = FALSE;
+            instance->shutdown_requested = instance->hdv_gpu != NULL;
             instance->hyperv_video_off = FALSE;
             /* Re-deploy on next boot: the guest disk may change while stopped
                (snapshot/branch revert), so "deployed" is only valid per boot.
@@ -1198,6 +1307,7 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
 
             asb_vm_cleanup_network(instance);
             hcs_close_vm(instance);
+            instance->shutdown_requested = FALSE;
 
             /* Template finalization */
             if (instance->is_template) {
@@ -1484,6 +1594,10 @@ static DWORD WINAPI start_vm_thread(LPVOID param)
     hr = hcs_start_vm(vm);
     if (wcscmp(vm->gpu_id, args->config.gpu_id) != 0) save_vm_list();
     if (FAILED(hr)) {
+        if (!_wcsicmp(vm->gpu_id, ASB_VULKAN_GPU_ID)) {
+            hcs_close_vm(vm);
+            asb_vm_cleanup_network(vm);
+        }
         asb_log(L"Error: Failed to start VM (0x%08X)", hr);
         if (hr == (HRESULT)0x800705AF)
             asb_alert(L"The host doesn't have enough resources to start this VM.");
@@ -1590,7 +1704,7 @@ static DWORD WINAPI vhdx_create_thread(LPVOID param)
             args->result = iso_create_instance_resources(args->config.resources_iso_path,
                 args->config.name, args->config.admin_user, args->config.admin_pass,
                 res_dir, args->config.ssh_enabled, args->config.network_mode == NET_NAT,
-                args->language);
+                &args->config.gpu_shares, args->language);
         }
         if (FAILED(args->result)) {
             swprintf_s(args->error_msg, 512, L"Template instance preparation failed (0x%08X)", args->result);
@@ -1814,6 +1928,7 @@ disk_ready:
             hcs_close_vm(&temp_inst);
             goto done;
         }
+        temp_inst.unique_id = args->vm_unique_id;
         hr = hcs_start_vm(&temp_inst);
         if (FAILED(hr)) {
             args->result = hr;
@@ -1871,10 +1986,12 @@ done:
                 if (heap_inst) {
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
+                    inst->hdv_gpu = heap_inst->hdv_gpu;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
                     asb_file_activate(inst->unique_id,&inst->runtime_id);
                     inst->gpu_mode = heap_inst->gpu_mode;
+                    inst->gpu_memory_mb = heap_inst->gpu_memory_mb;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
                     memcpy(&inst->gpu_shares, &heap_inst->gpu_shares, sizeof(inst->gpu_shares));
                     update_vm_gpu_name(inst);
@@ -3450,6 +3567,11 @@ ASB_API HRESULT asb_vm_create(const AsbVmConfig *config)
 
 ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *created_id)
 {
+    return asb_vm_create_with_gpu_memory(config, 0, created_id);
+}
+
+ASB_API HRESULT asb_vm_create_with_gpu_memory(const AsbVmConfig *config, int gpu_memory_mb, AsbVmId *created_id)
+{
     if (created_id) *created_id = 0;
     if (g_config_load_failed) return E_FAIL;
     VmConfig cfg;
@@ -3512,7 +3634,8 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         const wchar_t *error = asb_validate_username(effective_os, config->username,
                                                     config->name, config->is_template);
         if (!error) error = asb_validate_password(effective_os, config->password);
-        if (!error) error = asb_validate_gpu_selection(config->gpu_mode, config->gpu_id);
+        if (!error) error = asb_validate_gpu_config(config->gpu_mode, config->gpu_id, gpu_memory_mb,
+                                                    effective_os, config->is_template, config->ram_mb);
         if (error) {
             asb_log(L"Error: %s", error);
             asb_alert(error);
@@ -3536,6 +3659,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     cfg.hdd_gb = config->hdd_gb;
     cfg.cpu_cores = config->cpu_cores;
     cfg.gpu_mode = config->gpu_mode;
+    cfg.gpu_memory_mb = configured_gpu_memory(config->gpu_id, effective_os, config->is_template, gpu_memory_mb);
     if (config->gpu_id && config->gpu_id[0])
         wcscpy_s(cfg.gpu_id, ARRAYSIZE(cfg.gpu_id), find_gpu(config->gpu_id)->interface_path);
     cfg.network_mode = config->network_mode;
@@ -3676,6 +3800,13 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         wcscpy_s(cfg.mac_address, ARRAYSIZE(cfg.mac_address), inst->mac_address);
     }
 
+    prepare_gpu_driver_shares(&cfg, FALSE);
+    if (cfg.gpu_mode == GPU_DEFAULT && !_wcsicmp(cfg.gpu_id, ASB_VULKAN_GPU_ID) &&
+        !_wcsicmp(cfg.os_type, L"Windows") && !cfg.gpu_shares.count) {
+        asb_alert(L"The Windows Vulkan driver package is missing or incomplete.");
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+
     {
         wchar_t parent[MAX_PATH], default_dir[MAX_PATH];
         const wchar_t *error = resolve_disk_directory(cfg.name, config->disk_directory,
@@ -3703,8 +3834,6 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     }
     swprintf_s(cfg.vhdx_path, MAX_PATH, L"%s\\disk.vhdx", vhdx_dir);
 
-    prepare_gpu_driver_shares(&cfg, FALSE);
-
     /* ---- VHDX-first path (Windows, from ISO) ---- */
     {
         BOOL use_vhdx_first = (!from_template &&
@@ -3724,6 +3853,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             inst->hdd_gb = cfg.hdd_gb;
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
+            inst->gpu_memory_mb = cfg.gpu_memory_mb;
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
             update_vm_gpu_name(inst);
             inst->network_mode = cfg.network_mode;
@@ -4014,8 +4144,18 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
     SnapshotTree *tree = &SNAP_AT(idx);
 
     if (inst->running) { asb_log(L"VM \"%s\" is already running.", inst->name); return S_FALSE; }
+    if (inst->shutdown_requested || inst->hdv_gpu) return E_ACCESSDENIED;
     inst->display_suppressed = FALSE;
     if (resolve_vm_gpu_selection(inst)) save_vm_list();
+    if (!_wcsicmp(inst->gpu_id, ASB_VULKAN_GPU_ID)) {
+        const wchar_t *error = asb_validate_gpu_config(inst->gpu_mode, inst->gpu_id, inst->gpu_memory_mb,
+                                                       inst->os_type, inst->is_template, inst->ram_mb);
+        if (error) {
+            asb_log(L"Error: %s", error);
+            asb_alert(error);
+            return E_INVALIDARG;
+        }
+    }
     if (inst->network_mode != NET_NONE) {
         HRESULT hr = ensure_vm_mac_address(inst);
         if (FAILED(hr)) return hr;
@@ -4077,6 +4217,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.hdd_gb = inst->hdd_gb;
         args->config.cpu_cores = inst->cpu_cores;
         args->config.gpu_mode = inst->gpu_mode;
+        args->config.gpu_memory_mb = inst->gpu_memory_mb;
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
         wcscpy_s(args->config.mac_address, ARRAYSIZE(args->config.mac_address), inst->mac_address);
@@ -4509,18 +4650,32 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
+    if (!gpu_id && gpu_mode == GPU_DEFAULT && !_wcsicmp(VM_AT(idx).gpu_id, ASB_VULKAN_GPU_ID))
+        gpu_id = ASB_VULKAN_GPU_ID;
+    int memory_mb = gpu_id && !_wcsicmp(gpu_id, VM_AT(idx).gpu_id) ? VM_AT(idx).gpu_memory_mb : 0;
+    return asb_vm_set_gpu_config(vm, gpu_mode, gpu_id, memory_mb);
+}
+
+ASB_API HRESULT asb_vm_set_gpu_config(AsbVm vm, int gpu_mode, const wchar_t *gpu_id, int gpu_memory_mb)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
     if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
-    if (asb_validate_gpu_selection(gpu_mode, gpu_id)) return E_INVALIDARG;
     VmInstance *inst = &VM_AT(idx);
+    if (asb_validate_gpu_config(gpu_mode, gpu_id, gpu_memory_mb, inst->os_type, inst->is_template, inst->ram_mb))
+        return E_INVALIDARG;
     int previous_mode = inst->gpu_mode;
+    int previous_memory = inst->gpu_memory_mb;
     wchar_t previous_id[ARRAYSIZE(inst->gpu_id)];
     wcscpy_s(previous_id, ARRAYSIZE(previous_id), inst->gpu_id);
     inst->gpu_mode = gpu_mode;
+    inst->gpu_memory_mb = configured_gpu_memory(gpu_id, inst->os_type, inst->is_template, gpu_memory_mb);
     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id),
         gpu_id && gpu_id[0] ? find_gpu(gpu_id)->interface_path : L"");
     update_vm_gpu_name(inst);
     if (!save_vm_list()) {
         inst->gpu_mode = previous_mode;
+        inst->gpu_memory_mb = previous_memory;
         wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), previous_id);
         update_vm_gpu_name(inst);
         return E_FAIL;
@@ -4917,7 +5072,7 @@ ASB_API HRESULT asb_vm_wait_stopped(AsbVm vm, DWORD timeout_ms)
     ULONGLONG start;
     if (!inst) return E_INVALIDARG;
     start = GetTickCount64();
-    while (inst->running) {
+    while (inst->running || inst->shutdown_requested) {
         if (GetTickCount64() - start > timeout_ms) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
         Sleep(200);
         if (vm_index_of(vm) < 0) return S_OK; /* VM deleted = stopped */

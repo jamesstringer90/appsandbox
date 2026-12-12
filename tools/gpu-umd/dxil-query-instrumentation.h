@@ -66,7 +66,7 @@ struct FeedbackStaticSampler {
     std::uint32_t packedStaticRegister=UINT32_MAX,aliasFlags=0;
 };
 bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDescriptorRange> &ranges,
-    const std::vector<std::uint64_t> &unclampedSamplers,const std::vector<FeedbackStaticSampler> *feedbackSamplers,std::uint32_t companionCount,std::string &variant,bool &comparisonLowered);
+    const std::vector<std::uint64_t> &unclampedSamplers,const std::vector<FeedbackStaticSampler> *feedbackSamplers,std::uint32_t companionCount,bool nativeComputeLod,std::string &variant,bool &comparisonLowered);
 bool legalizeLegacyRovLoopModule(std::string_view original,std::string &variant);
 bool legalizeTextureOffsetsModule(std::string_view original,std::string &variant);
 bool legalizeIntegerDivisionModule(std::string_view original,std::string &variant);

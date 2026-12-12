@@ -79,7 +79,7 @@ namespace asb {
 
 void BufferAddressIndex::invalidate() noexcept
 {
-    points_.clear();entries_.clear();
+    points_.clear();ranges_.clear();
     built_=pointsAttempted_=pointsReady_=false;
     invalidateReferences();
 }
@@ -139,7 +139,7 @@ const BufferResource *BufferAddressIndex::resolve(std::uint64_t address,std::uin
             }
         }
     }
-    if(bytes!=1||!pointsReady_||requiredFlags)search(0,entries_.size(),address,address+bytes,found,requiredFlags);
+    if(bytes!=1||!pointsReady_||requiredFlags)found=ranges_.find(address,bytes,requiredFlags);
     if(!found)return nullptr;
     offset=found->resource->baseOffset+address-found->base;
     return found->resource;
@@ -149,8 +149,8 @@ void BufferAddressIndex::buildPoints()
 {
     struct Event { std::uint64_t position; const Entry *entry; bool begin; };
     std::vector<Event> events;
-    if(entries_.size()<=events.max_size()/2)events.reserve(entries_.size()*2);
-    for(const auto &entry:entries_)if(entry.base<entry.end){
+    if(ranges_.entries().size()<=events.max_size()/2)events.reserve(ranges_.entries().size()*2);
+    for(const auto &entry:ranges_.entries())if(entry.base<entry.end){
         events.push_back({entry.base,&entry,true});events.push_back({entry.end,&entry,false});
     }
     std::sort(events.begin(),events.end(),[](const Event &a,const Event &b){return a.position<b.position;});
@@ -177,51 +177,16 @@ void BufferAddressIndex::buildPoints()
 
 void BufferAddressIndex::build()
 {
-    entries_.clear();entries_.reserve(buffers_.size());
-    std::size_t order=0;
+    ranges_.clear();
+    ranges_.reserve(buffers_.size());
     for(const auto &item:buffers_){
         const auto &buffer=item.second;
-        const auto ordinal=order++;
         if(!buffer.native||buffer.transportAnchor)continue;
-        const auto gpu=buffer.native.gpuAddress;
-        if(buffer.baseOffset>UINT64_MAX-gpu)continue;
-        const auto base=gpu+buffer.baseOffset;
-        if(buffer.length>UINT64_MAX-base)continue;
-        const auto end=base+buffer.length;
-        entries_.push_back({base,end,end,buffer.length,ordinal,&buffer});
+        ranges_.add(buffer.native.gpuAddress,buffer.baseOffset,buffer.length,buffer.resourceFlags,buffer);
     }
-    std::sort(entries_.begin(),entries_.end(),[](const Entry &a,const Entry &b){
-        return a.base<b.base||(a.base==b.base&&a.order<b.order);
-    });
-    summarize(0,entries_.size());
+    ranges_.build();
     built_=true;
 }
-const BufferAddressIndex::Entry *BufferAddressIndex::summarize(std::size_t first,std::size_t last)
-{
-    if(first==last)return nullptr;
-    const auto middle=first+(last-first)/2;
-    auto &entry=entries_[middle];
-    const auto absorb=[&](const Entry *child){
-        if(child){entry.maxEnd=std::max(entry.maxEnd,child->maxEnd);
-            entry.minLength=std::min(entry.minLength,child->minLength);}
-    };
-    absorb(summarize(first,middle));absorb(summarize(middle+1,last));
-    return &entry;
-}
-void BufferAddressIndex::search(std::size_t first,std::size_t last,std::uint64_t address,std::uint64_t end,
-    const Entry *&found,std::uint32_t requiredFlags)const
-{
-    if(first==last)return;
-    const auto middle=first+(last-first)/2;
-    const auto &entry=entries_[middle];
-    if(entry.maxEnd<end||(found&&entry.minLength>found->resource->length))return;
-    if(entry.base>address){search(first,middle,address,end,found,requiredFlags);return;}
-    if(entry.end>=end&&(entry.resource->resourceFlags&requiredFlags)==requiredFlags&&(!found||entry.resource->length<found->resource->length||
-        (entry.resource->length==found->resource->length&&entry.order<found->order)))found=&entry;
-    search(middle+1,last,address,end,found,requiredFlags);
-    search(first,middle,address,end,found,requiredFlags);
-}
-
 
 struct NativeMetal4Operation {
     enum class Kind {Timestamp,Recording,Compute};
@@ -1040,8 +1005,7 @@ namespace {
 struct RootState {
     std::shared_ptr<NativeRootSignature> signature;
     std::vector<std::byte> values;
-    struct TableBinding { const BufferResource *heap=nullptr; std::uint64_t address=0; };
-    std::vector<TableBinding> tableBindings;
+    RootDescriptorTables<const BufferResource *> tableBindings;
 
     bool matchesPipelineLayout(const NativeRootSignature &pipelineRoot) const
     {
@@ -1082,8 +1046,7 @@ struct RootState {
     static std::uint64_t tableOffset(const BufferResource &heap,std::uint64_t address)
     {
         const auto base=heap.native.gpuAddress+heap.baseOffset;
-        return address&&address>=base&&(address-base)%24==0&&(address-base)/24<heap.descriptorCount?
-            address-base:UINT64_MAX;
+        return descriptorTableOffset(base,heap.descriptorCount,address);
     }
     std::uint64_t metadataOffset(const NativeRootSignature &root,const RootMetadataArgument &mapping,const BufferResource &heap) const
     {
@@ -1137,7 +1100,6 @@ struct RootState {
     void setSignature(std::shared_ptr<NativeRootSignature> next,const BufferResource *const (&heaps)[2])
     {
         if(signature==next)return;
-        tableBindings.clear();
         if(signature&&signature->publicArgumentCount<signature->arguments.size()){
             values.resize(signature->publicArgumentBytes);
             if(signature->publicStaticSamplerOffset!=UINT32_MAX){
@@ -1164,58 +1126,20 @@ struct RootState {
             values.swap(replacement);
         }
         signature=std::move(next);
-        if(signature){
-            for(std::size_t i=0;i<signature->publicArgumentCount;++i){
-                const auto &arg=signature->arguments[i];
-                if(arg.type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE||!arg.rangeCount)continue;
-                const auto *heap=heaps[signature->ranges[arg.firstRange].type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER?1:0];
-                std::uint64_t address=0;
-                std::memcpy(&address,values.data()+arg.offset,sizeof(address));
-                if(address&&(!heap||tableOffset(*heap,address)==UINT64_MAX))
-                    std::memset(values.data()+arg.offset,0,sizeof(address));
-            }
-        }
+        tableBindings.reset(signature.get(),signature?signature->publicArgumentCount:0,values,heaps,tableOffset);
         updateDescriptorMetadata(heaps);
     }
     void invalidateTables(const BufferResource *const (&next)[2])
     {
-        if (signature)
-            for (const auto &arg : signature->arguments)
-                if (arg.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
-                    std::memset(values.data() + arg.offset, 0, arg.bytes);
-        for(auto &binding:tableBindings)
-            if(binding.heap&&(binding.heap->descriptorType>1||(!next[0]&&!next[1])||
-                (next[binding.heap->descriptorType]&&next[binding.heap->descriptorType]!=binding.heap)))
-                binding={};
+        if(signature)tableBindings.invalidate(signature->arguments,values,next);
     }
     bool rayTablesNeedRestore() const
     {
-        if(!signature)return false;
-        for(std::size_t i=0;i<tableBindings.size();++i){
-            const auto &binding=tableBindings[i];
-            if(!binding.heap)continue;
-            const auto &arg=signature->arguments[i];
-            std::uint64_t address=0;std::memcpy(&address,values.data()+arg.offset,sizeof(address));
-            if(address!=binding.address)return true;
-        }
-        return false;
+        return signature&&tableBindings.needsRestore(signature->arguments,values);
     }
     bool restoreRayTables(const BufferResource *(&selected)[2])
     {
-        if(!signature||tableBindings.size()>signature->publicArgumentCount)return false;
-        for(std::size_t i=0;i<tableBindings.size();++i){
-            const auto &binding=tableBindings[i];
-            const auto *heap=binding.heap;
-            if(!heap)continue;
-            const auto &arg=signature->arguments[i];
-            if(arg.type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE||!arg.rangeCount||
-                arg.offset>values.size()||sizeof(binding.address)>values.size()-arg.offset)return false;
-            const auto type=signature->ranges[arg.firstRange].type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER?1u:0u;
-            if(heap->descriptorType!=type||(selected[type]&&selected[type]!=heap))return false;
-            if(tableOffset(*heap,binding.address)==UINT64_MAX)return false;
-            selected[type]=heap;
-            std::memcpy(values.data()+arg.offset,&binding.address,sizeof(binding.address));
-        }
+        if(!signature||!tableBindings.restore(*signature,values,selected,tableOffset))return false;
         updateDescriptorMetadata(selected);
         return true;
     }
@@ -1268,38 +1192,17 @@ struct RootState {
         if (!signature || command.index >= signature->publicArgumentCount)
             return false;
         const auto &arg = signature->arguments[command.index];
-        if (arg.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || arg.bytes != sizeof(command.address))
-            return false;
-        std::memcpy(values.data() + arg.offset, &command.address, sizeof(command.address));
-        if(arg.type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE){
-            if(tableHeap){
-                if(tableBindings.size()!=signature->publicArgumentCount)tableBindings.resize(signature->publicArgumentCount);
-                tableBindings[command.index]={tableHeap,command.address};
-            }else if(command.index<tableBindings.size())tableBindings[command.index]={};
-        }
+        if (!arg.writeAddress(values, command.address)) return false;
+        if(arg.isTable())tableBindings.bind(command.index,tableHeap,command.address);
         return true;
     }
 };
 
-struct RenderState {
+struct RenderState : RasterState {
     const NativeView *colors[8]{};
     const NativeView *depth = nullptr;
     std::uint32_t depthAccess=RenderDepth|RenderStencil;
     std::uint32_t colorCount = 0;
-    std::vector<D3D12_VIEWPORT> viewports;
-    std::vector<tagRECT> scissors;
-    D3D12_VERTEX_BUFFER_VIEW vertices[VertexInputSlots]{};
-    D3D12_INDEX_BUFFER_VIEW index{0,0,DXGI_FORMAT_R32_UINT};
-    StreamOutputView streamOutput[4]{};
-    D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    float blend[4]{1, 1, 1, 1};
-    float minimumDepth=0.0f,maximumDepth=1.0f;
-    std::uint32_t sampleCount=0;
-    std::int8_t samplePositions[32]{};
-    std::uint32_t frontStencil=0,backStencil=0;
-    float depthBias=0,biasClamp=0,slopeBias=0;
-    std::uint32_t stripCut=0;
-    std::uint32_t viewMask=0;
 };
 
 MTLPrimitiveType nativePrimitiveType(D3D_PRIMITIVE_TOPOLOGY topology)
@@ -1510,25 +1413,12 @@ void replayRasterState(id<MTLRenderCommandEncoder> encoder,const RasterCache &ca
             expanded[i]=rasterViewport(cache.viewports[i],mode,width,height);
         viewports=expanded;
     }
-    auto truncateEdge=[](double value)->std::int64_t {
-        if(!(value>=-0x1p63&&value<0x1p63))return std::numeric_limits<std::int64_t>::min();
-        return static_cast<std::int64_t>(value);
-    };
-    auto clipAxis=[&](double origin,double extent,NSUInteger start,NSUInteger size,std::uint32_t dimension,
-        NSUInteger &clippedStart,NSUInteger &clippedSize){
-        const auto end=origin+extent;
-        const auto lower=std::max(truncateEdge(extent<0?end:origin),static_cast<std::int64_t>(start));
-        const auto upper=std::min(truncateEdge(extent<0?origin:end),static_cast<std::int64_t>(start+size));
-        const auto first=std::clamp<std::int64_t>(lower,0,dimension);
-        const auto last=std::min<std::int64_t>(upper,dimension);
-        clippedStart=static_cast<NSUInteger>(first);
-        clippedSize=last>first?static_cast<NSUInteger>(last-first):0;
-    };
     std::array<MTLScissorRect,16> scissors{};
     for(std::uint32_t i=0;i<count;++i){
         const auto &v=cache.viewports[i];const auto &r=cache.scissors[i];auto &s=scissors[i];
-        clipAxis(v.originX,v.width,r.x,r.width,width,s.x,s.width);
-        clipAxis(v.originY,v.height,r.y,r.height,height,s.y,s.height);
+        const auto x=clipScissorAxis(v.originX,v.width,r.x,r.x+r.width,width);
+        const auto y=clipScissorAxis(v.originY,v.height,r.y,r.y+r.height,height);
+        s={x.start,y.start,x.size,y.size};
     }
     const SEL viewportSelector=@selector(setViewports:count:);
     const SEL scissorSelector=@selector(setScissorRects:count:);
@@ -1564,7 +1454,7 @@ bool resetIndirectBindings(const std::vector<IndirectArgument> &arguments,
         case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
             if(!root.signature)return false;
-            const auto range=indirectRootBindingRange(a,*root.signature,root.values.size());
+            const auto range=indirectRootBindingRange(a,root.signature->arguments,root.signature->publicArgumentCount,root.values.size());
             if(!range.length)return false;
             std::memset(root.values.data()+range.location,0,range.length);
             break;
@@ -1671,7 +1561,6 @@ RenderPassProjection projectRenderPass(const RenderState &render,const NativeGra
 {
     const auto &description=pipeline.description;
     RenderPassProjection result{};
-    result.rasterSamples=nativeRasterSampleCount(description);
     result.colorSamples=nativeOutputSampleCount(description);
     NSUInteger layers = NSUIntegerMax;
     auto extent = [&](const NativeView &view) {
@@ -1706,11 +1595,10 @@ RenderPassProjection projectRenderPass(const RenderState &render,const NativeGra
     if (result.extentTexture) {
         result.layers=std::max<NSUInteger>(1,layers);
         result.colorSamples=static_cast<std::uint32_t>(result.extentTexture.sampleCount);
-        if(!description.raster.forcedSamples&&!(description.pipelineFlags&NativeForcedRasterCoverage))
-            result.rasterSamples=result.colorSamples;
     } else {
         result.width=raster.width;result.height=raster.height;
     }
+    result.rasterSamples=nativeRasterSampleCount(description,result.extentTexture?result.colorSamples:0);
     const bool aliasedCenter=pipeline.aliasedLineCoverage&&!render.depth&&result.rasterSamples>1&&
         result.rasterSamples==result.colorSamples;
     if(aliasedCenter||((description.pipelineFlags&NativeSampleBroadcast)&&!(description.pipelineFlags&NativeRasterSamplePattern))){
@@ -1909,10 +1797,11 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
     std::array<id<MTLBuffer>,4> counterSources{};
     std::array<NSUInteger,4> counterOffsets{};
     counterSources.fill(out.sink);
+    out.boundMask=captureVertices?0:render.boundStreamOutputMask();
     for(unsigned i=0;i<4;++i){
         const auto &v=render.streamOutput[i];
         out.arguments.buffers[i]=out.arguments.counters[i]=out.sink.gpuAddress;
-        if(captureVertices||!v.address||!v.length)continue;
+        if(!(out.boundMask&(1u<<i)))continue;
         if(v.length>UINT32_MAX||(v.counterAddress&3))return false;
         NSUInteger offset=0,counterOffset=0;
         auto buffer=addresses.resolve(v.address,v.length,offset);
@@ -1921,7 +1810,6 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
         out.arguments.buffers[i]=v.address;
         out.arguments.counters[i]=v.counterAddress;
         out.arguments.lengths[i]=static_cast<std::uint32_t>(v.length);
-        out.boundMask|=1u<<i;
         out.counterResources.push_back(counter->native);
         if(compact||directCapture){out.compactionResources.push_back(buffer->native);out.compactionResources.push_back(counter->native);}
         counterSources[i]=counter->native;counterOffsets[i]=counterOffset;
@@ -4229,24 +4117,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(modern)return fallbackModern();
                 if(extent!=sizeof(GDeflateCommand))return {SubmissionStatus::InvalidRecording,0};
                 GDeflateCommand command{};std::memcpy(&command,cursor,sizeof(command));
-                if(!command.streams||command.streams>UINT16_MAX||!command.inputBytes||command.inputBytes>UINT32_MAX||
-                    !command.outputBytes||command.outputBytes>UINT32_MAX||
-                    ((command.input|command.output|command.control|command.inputBytes|command.outputBytes)&3u))
-                    return {SubmissionStatus::InvalidRecording,0};
+                if(!command.valid())return {SubmissionStatus::InvalidRecording,0};
                 const auto controlBytes=gdeflateControlBytes(command.streams),scratchBytes=gdeflateScratchBytes(command.streams);
-                if(command.controlBytes<controlBytes)return {SubmissionStatus::InvalidRecording,0};
                 const auto &found=computePipelines.lookup(command.pipeline);
                 if(!found||!found->state)return {SubmissionStatus::InvalidResource,0};
                 const auto &decoder=*found;
                 const auto &root=*decoder.root;
                 if(decoder.threadsPerGroup.width!=32||decoder.threadsPerGroup.height!=1||decoder.threadsPerGroup.depth!=1||
-                    root.arguments.size()!=1||root.arguments[0].type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE||
-                    root.arguments[0].rangeCount!=2||root.arguments[0].offset>root.argumentBytes||
-                    sizeof(std::uint64_t)>root.argumentBytes-root.arguments[0].offset||root.ranges.size()!=2||
-                    root.ranges[0].type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV||root.ranges[0].count!=1||
-                    root.ranges[0].shaderRegister||root.ranges[0].registerSpace||root.ranges[0].offset||
-                    root.ranges[1].type!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV||root.ranges[1].count!=3||
-                    root.ranges[1].shaderRegister||root.ranges[1].registerSpace||root.ranges[1].offset!=1)
+                    !GDeflateCommand::accepts(root))
                     return {SubmissionStatus::InvalidResource,0};
                 NSUInteger inputOffset=0,outputOffset=0,controlOffset=0;
                 const auto *input=addresses.resolve(command.input,command.inputBytes,inputOffset);
@@ -4312,7 +4190,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 [encoder useResource:scratchStorage.buffer usage:MTLResourceUsageRead|MTLResourceUsageWrite];
                 for(unsigned i=0;i<views.size();++i)if(views[i].texture)
                     [encoder useResource:views[i].texture usage:i?MTLResourceUsageRead|MTLResourceUsageWrite:MTLResourceUsageRead];
-                const auto groups=(command.outputBytes+65535)/65536+command.streams-1;
+                const auto groups=command.groupCount();
                 [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:decoder.threadsPerGroup];
                 [encoder updateFence:lifetime->orderingFence];[encoder endEncoding];
                 priorGPU=waitNext=true;break;
@@ -4417,26 +4295,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::vector<RaytracingGeometryWire> geometry;
                 std::vector<RaytracingPostbuildWire> postbuild;
                 std::vector<std::uint64_t> sources;
-                if(opcode==CommandOpcode::BuildRaytracingAccelerationStructure){
-                    if(extent<sizeof(build))return {SubmissionStatus::InvalidRecording,0};
-                    std::memcpy(&build,cursor,sizeof(build));
-                    const auto count=build.inputs.type==1?build.inputs.count:0u;
-                    const auto geometryBytes=std::uint64_t(count)*sizeof(RaytracingGeometryWire);
-                    const auto postbuildBytes=std::uint64_t(build.postbuildCount)*sizeof(RaytracingPostbuildWire);
-                    if(extent!=sizeof(build)+geometryBytes+postbuildBytes)return {SubmissionStatus::InvalidRecording,0};
-                    geometry.resize(count);postbuild.resize(build.postbuildCount);
-                    if(geometryBytes)std::memcpy(geometry.data(),cursor+sizeof(build),geometryBytes);
-                    if(postbuildBytes)std::memcpy(postbuild.data(),cursor+sizeof(build)+geometryBytes,postbuildBytes);
-                }else if(opcode==CommandOpcode::CopyRaytracingAccelerationStructure){
-                    if(extent!=sizeof(copy))return {SubmissionStatus::InvalidRecording,0};
-                    std::memcpy(&copy,cursor,sizeof(copy));
-                }else{
-                    if(extent<sizeof(emit))return {SubmissionStatus::InvalidRecording,0};
-                    std::memcpy(&emit,cursor,sizeof(emit));
-                    if(extent!=sizeof(emit)+std::uint64_t(emit.count)*8)return {SubmissionStatus::InvalidRecording,0};
-                    sources.resize(emit.count);
-                    if(emit.count)std::memcpy(sources.data(),cursor+sizeof(emit),sources.size()*8);
-                }
+                const auto decoded=opcode==CommandOpcode::BuildRaytracingAccelerationStructure?
+                    decodeRaytracingBuild(cursor,extent,build,geometry,postbuild):
+                    opcode==CommandOpcode::CopyRaytracingAccelerationStructure?
+                    decodeRaytracingCopy(cursor,extent,copy):decodeRaytracingEmit(cursor,extent,emit,sources);
+                if(!decoded)return {SubmissionStatus::InvalidRecording,0};
                 if(!context.raytracing)context.raytracing=std::make_shared<NativeRaytracingKernels>(*work.inputs->device);
                 lifetime->raytracing=context.raytracing;
                 if(opcode==CommandOpcode::CopyRaytracingAccelerationStructure&&copy.mode==4){
@@ -4628,28 +4491,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 break;
             }
             case CommandOpcode::WriteBufferImmediate: {
-                ImmediateWriteCommand c{};
-                if (extent < sizeof(c)) return {SubmissionStatus::InvalidRecording,0};
-                std::memcpy(&c,cursor,sizeof(c));
-                if (!c.count || c.maximumMode > 2 ||
-                    extent != sizeof(c) + std::uint64_t(c.count) * sizeof(ImmediateWriteEntry))
-                    return {SubmissionStatus::InvalidRecording,0};
-                auto *entries = reinterpret_cast<const ImmediateWriteEntry *>(cursor + sizeof(c));
+                std::vector<ImmediateWriteEntry> entries;
+                if (!decodeImmediateWrites(cursor, extent, entries)) return {SubmissionStatus::InvalidRecording,0};
                 std::vector<std::pair<const BufferResource *,NSUInteger>> targets;
                 std::vector<std::uint32_t> values;
-                targets.reserve(c.count); values.reserve(c.count);
-                std::uint32_t maxMode = 0;
-                for (std::uint32_t i = 0; i < c.count; ++i) {
+                targets.reserve(entries.size()); values.reserve(entries.size());
+                for (const auto &entry : entries) {
                     NSUInteger offset = 0;
-                    if (entries[i].mode > 2 || (entries[i].address & 3))
-                        return {SubmissionStatus::InvalidRecording,0};
-                    auto *target = addresses.resolve(entries[i].address,4,offset);
+                    auto *target = addresses.resolve(entry.address,4,offset);
                     if (!target) return {SubmissionStatus::InvalidResource,0};
                     targets.emplace_back(target,offset);
-                    values.push_back(entries[i].value);
-                    maxMode = std::max(maxMode,entries[i].mode);
+                    values.push_back(entry.value);
                 }
-                if (maxMode != c.maximumMode) return {SubmissionStatus::InvalidRecording,0};
                 auto data = [queue_.device newBufferWithBytes:values.data() length:values.size()*4
                     options:MTLResourceStorageModeShared];
                 if (!data) return {SubmissionStatus::MetalFailure,0};
@@ -4658,7 +4511,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if (priorGPU) [encoder waitForFence:lifetime->orderingFence];
                 // WriteBufferImmediate is not predicated in D3D12. Encode in
                 // input order, even when multiple entries address one DWORD.
-                for (std::uint32_t i = 0; i < c.count; ++i)
+                for (std::size_t i = 0; i < entries.size(); ++i)
                     [encoder copyFromBuffer:data sourceOffset:NSUInteger(i)*4 toBuffer:targets[i].first->native
                         destinationOffset:targets[i].second size:4];
                 [encoder updateFence:lifetime->orderingFence];
@@ -4863,17 +4716,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             case CommandOpcode::ResolveSubresource:
             case CommandOpcode::ResolveSubresourceRegion: {
                 ResolveRegionCommand command{};
-                if (opcode == CommandOpcode::ResolveSubresource) {
-                    if (extent != sizeof(ResolveTextureCommand)) return {SubmissionStatus::InvalidRecording,0};
-                    ResolveTextureCommand full{};
-                    std::memcpy(&full,cursor,sizeof(full));
-                    command.destination=full.destination; command.destinationSubresource=full.destinationSubresource;
-                    command.source=full.source;command.sourceSubresource=full.sourceSubresource;
-                    command.format=full.format;command.mode=3;
-                } else {
-                    if (extent != sizeof(ResolveRegionCommand)) return {SubmissionStatus::InvalidRecording,0};
-                    std::memcpy(&command,cursor,sizeof(command));
-                }
+                if (!decodeResolve(opcode,cursor,extent,command))
+                    return {SubmissionStatus::InvalidRecording,0};
                 if(!prepareMapped(command.source,false)||!prepareMapped(command.destination,true))
                     return {SubmissionStatus::MetalFailure,0};
                 bool encoded=false;
@@ -5051,43 +4895,25 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 computeRoot.clearArguments(); graphicsRoot.clearArguments();
                 break;
             case CommandOpcode::PrimitiveTopology:
-            case CommandOpcode::StencilReference: {
-                if (extent != sizeof(SingleCommand)) return {SubmissionStatus::InvalidRecording, 0};
-                SingleCommand c{};
-                std::memcpy(&c, cursor, sizeof(c));
-                if (opcode == CommandOpcode::PrimitiveTopology)
-                    render.topology = static_cast<D3D_PRIMITIVE_TOPOLOGY>(c.value);
-                else render.frontStencil=render.backStencil=c.value;
+            case CommandOpcode::StencilReference:
+            case CommandOpcode::StencilReferences:
+            case CommandOpcode::BlendFactor:
+            case CommandOpcode::OMSetDepthBounds:
+            case CommandOpcode::IASetIndexBuffer:
+            case CommandOpcode::StreamOutputTargets:
+            case CommandOpcode::IASetVertexBuffers:
+            case CommandOpcode::RSSetViewports:
+            case CommandOpcode::RSSetScissorRects:
+            case CommandOpcode::ViewInstanceMask:
+            case CommandOpcode::SetSamplePositions:
+                if (!render.apply(opcode, cursor, extent)) return {SubmissionStatus::InvalidRecording, 0};
+                if (render.samplePixels > 1) return {SubmissionStatus::UnsupportedCommand, 0};
                 break;
-            }
-            case CommandOpcode::StencilReferences: {
-                if(extent!=sizeof(StencilReferencesCommand))return {SubmissionStatus::InvalidRecording,0};
-                StencilReferencesCommand c{};std::memcpy(&c,cursor,sizeof(c));
-                render.frontStencil=c.front;render.backStencil=c.back;
-                break;
-            }
-            case CommandOpcode::BlendFactor: {
-                if (extent != sizeof(BlendFactorCommand)) return {SubmissionStatus::InvalidRecording, 0};
-                BlendFactorCommand c{};
-                std::memcpy(&c, cursor, sizeof(c));
-                std::memcpy(render.blend, c.factor, sizeof(render.blend));
-                break;
-            }
-            case CommandOpcode::OMSetDepthBounds: {
-                if(extent!=sizeof(DepthBoundsCommand))return {SubmissionStatus::InvalidRecording,0};
-                DepthBoundsCommand c{};std::memcpy(&c,cursor,sizeof(c));
-                render.minimumDepth=c.minimum;render.maximumDepth=c.maximum;
-                break;
-            }
             case CommandOpcode::RasterDepthBias: {
                 if(extent!=sizeof(DepthBiasCommand)||!graphicsPipeline)return {SubmissionStatus::InvalidRecording,0};
                 DepthBiasCommand c{};std::memcpy(&c,cursor,sizeof(c));
                 render.depthBias=c.bias;render.biasClamp=c.clamp;render.slopeBias=c.slope;
                 break;
-            }
-            case CommandOpcode::ViewInstanceMask: {
-                if(extent!=sizeof(SingleCommand))return {SubmissionStatus::InvalidRecording,0};
-                SingleCommand c{};std::memcpy(&c,cursor,sizeof(c));render.viewMask=c.value;break;
             }
             case CommandOpcode::IndexStripCut: {
                 if(extent!=sizeof(SingleCommand)||!graphicsPipeline)return {SubmissionStatus::InvalidRecording,0};
@@ -5095,67 +4921,6 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(c.value>2||(!(graphicsPipeline->description.pipelineFlags&DynamicIndexStripCut)&&
                     c.value!=graphicsPipeline->description.stripCut))return {SubmissionStatus::InvalidRecording,0};
                 render.stripCut=c.value;
-                break;
-            }
-            case CommandOpcode::SetSamplePositions: {
-                if(extent<sizeof(SamplePositionsCommand))return {SubmissionStatus::InvalidRecording,0};
-                SamplePositionsCommand c{};std::memcpy(&c,cursor,sizeof(c));
-                const auto count=std::uint64_t(c.samplesPerPixel)*c.pixels;
-                if(extent!=((sizeof(c)+count*2+7)&~UINT64_C(7))||count>16||
-                    ((c.samplesPerPixel||c.pixels)&&(c.samplesPerPixel>16||
-                         !(0x10116u&(1u<<c.samplesPerPixel))||(c.pixels!=1&&c.pixels!=4))))
-                    return {SubmissionStatus::InvalidRecording,0};
-                if(c.pixels==4)return {SubmissionStatus::UnsupportedCommand,0};
-                render.sampleCount=static_cast<std::uint32_t>(count);
-                if(count)std::memcpy(render.samplePositions,cursor+sizeof(c),count*2);
-                break;
-            }
-            case CommandOpcode::IASetIndexBuffer: {
-                if (extent != sizeof(IndexBufferCommand)) return {SubmissionStatus::InvalidRecording, 0};
-                IndexBufferCommand c{};
-                std::memcpy(&c, cursor, sizeof(c));
-                render.index = c.present ? c.view : D3D12_INDEX_BUFFER_VIEW{0,0,DXGI_FORMAT_R32_UINT};
-                break;
-            }
-            case CommandOpcode::StreamOutputTargets: {
-                StreamOutputTargetsCommand c{};
-                if(extent<sizeof(c))return {SubmissionStatus::InvalidRecording,0};
-                std::memcpy(&c,cursor,sizeof(c));
-                if(c.first>4||c.count>4-c.first||c.present>1||
-                    extent!=sizeof(c)+(c.present?c.count*sizeof(StreamOutputView):0))
-                    return {SubmissionStatus::InvalidRecording,0};
-                for(unsigned i=0;i<c.count;++i){
-                    auto &target=render.streamOutput[c.first+i];target={};
-                    if(c.present)std::memcpy(&target,cursor+sizeof(c)+i*sizeof(target),sizeof(target));
-                }
-                break;
-            }
-            case CommandOpcode::IASetVertexBuffers: {
-                if (extent < sizeof(VertexBuffersCommand)) return {SubmissionStatus::InvalidRecording, 0};
-                VertexBuffersCommand c{};
-                std::memcpy(&c, cursor, sizeof(c));
-                if (c.first > VertexInputSlots || !c.count || c.count > VertexInputSlots - c.first || c.present != 1 ||
-                    extent != sizeof(c) + c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW))
-                    return {SubmissionStatus::InvalidRecording, 0};
-                std::memcpy(render.vertices + c.first, cursor + sizeof(c), c.count * sizeof(D3D12_VERTEX_BUFFER_VIEW));
-                break;
-            }
-            case CommandOpcode::RSSetViewports:
-            case CommandOpcode::RSSetScissorRects: {
-                if (extent < sizeof(RasterCountCommand)) return {SubmissionStatus::InvalidRecording, 0};
-                RasterCountCommand c{};
-                std::memcpy(&c, cursor, sizeof(c));
-                const bool viewport = opcode == CommandOpcode::RSSetViewports;
-                const auto bytes = c.count * (viewport ? sizeof(D3D12_VIEWPORT) : sizeof(tagRECT));
-                if (c.count > 16 || extent != sizeof(c) + bytes)
-                    return {SubmissionStatus::InvalidRecording, 0};
-                if (viewport) {
-                    render.viewports.resize(c.count);
-                    if (bytes) std::memcpy(render.viewports.data(), cursor + 12, bytes);
-                } else {
-                    render.scissors.resize(c.count);
-                    if (bytes) std::memcpy(render.scissors.data(), cursor + 12, bytes);
-                }
                 break;
             }
             case CommandOpcode::OMSetRenderTargets: {
@@ -5166,7 +4931,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::InvalidRecording, 0};
                 render.colorCount = c.count;
                 render.depth = c.hasDepth ? findView(viewIndex, c.depth, ViewKind::DepthStencil) : nullptr;
-                render.depthAccess=c.depthAccess?c.depthAccess:RenderDepth|RenderStencil;
+                render.depthAccess=depthStencilAccess(c.depthAccess,render.depth?render.depth->description.flags:0);
                 if (c.depth && !render.depth) return {SubmissionStatus::InvalidResource, 0};
                 std::fill_n(render.colors, 8, nullptr);
                 for (unsigned i = 0; i < c.count; ++i) {
@@ -5186,27 +4951,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::InvalidRecording,0};
                 if(c.reserved==ClearUAVFeedbackDiscard){
                     const auto resource=textures.find(c.resource);
-                    if(opcode!=CommandOpcode::ClearUnorderedAccessViewUint||c.count||c.gpuDescriptor||
-                        c.descriptor[2]||resource==textures.end()||!resource->second.feedback.format)
+                    if(opcode!=CommandOpcode::ClearUnorderedAccessViewUint||resource==textures.end()||!resource->second.feedback.format)
                         return {SubmissionStatus::InvalidRecording,0};
                     const auto &map=resource->second.feedback;
-                    const auto total=map.mipLevels*map.slices;
-                    const auto first=c.descriptor[0],count=c.descriptor[1];
-                    if(!count||first>=total||count>total-first)return {SubmissionStatus::InvalidRecording,0};
-                    const bool minMip=map.format==DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
-                    const auto begin=minMip?first/map.mipLevels:first;
-                    const auto end=minMip?(first+count-1)/map.mipLevels+1:first+count;
-                    for(auto sub=begin;sub<end;++sub){
-                        const auto mip=minMip?0u:static_cast<std::uint32_t>(sub%map.mipLevels);
-                        const auto slice=minMip?sub:sub/map.mipLevels;
-                        const auto width=(std::max(1u,map.width>>mip)-1)/map.regionWidth+1;
-                        const auto height=(std::max(1u,map.height>>mip)-1)/map.regionHeight+1;
-                        if(!resolves_->transcodeFeedback(submission,resource->second.primary,slice,nil,0,0,nil,0,0,
-                            MTLOriginMake(0,0,0),MTLOriginMake(0,0,0),MTLSizeMake(width,height,1),
-                            mip,map,true,lifetime->orderingFence,priorGPU,nil,utilityBatch,true))
-                            return {SubmissionStatus::MetalFailure,0};
+                    const auto result=visitFeedbackDiscardRegions(c,map,[&](const FeedbackResolveRegion &r){
+                        if(!resolves_->transcodeFeedback(submission,resource->second.primary,r.slice,nil,0,0,nil,0,0,
+                            MTLOriginMake(0,0,0),MTLOriginMake(0,0,0),MTLSizeMake(r.width,r.height,1),
+                            r.mip,map,true,lifetime->orderingFence,priorGPU,nil,utilityBatch,true))return false;
                         priorGPU=true;waitNext=false;
-                    }
+                        return true;
+                    });
+                    if(result==FeedbackResolveStatus::Failed)return {SubmissionStatus::MetalFailure,0};
+                    if(result!=FeedbackResolveStatus::Success)return {SubmissionStatus::InvalidRecording,0};
                     break;
                 }
                 if(!c.gpuDescriptor||c.reserved)return {SubmissionStatus::InvalidRecording,0};
@@ -5375,13 +5131,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool predicatedDirect = capturedPredicate.buffer && !indirectCommand;
                 bool useIndirect = indirectCommand || predicatedDirect;
                 if (indirectCommand) {
-                    if (extent < sizeof(execute)) return {SubmissionStatus::InvalidRecording, 0};
-                    std::memcpy(&execute, cursor, sizeof(execute));
-                    if (!execute.maxCount || !execute.argumentCount ||
-                        extent != sizeof(execute) + std::uint64_t(execute.argumentCount)*sizeof(IndirectArgument))
+                    if (!decodeIndirect(cursor, extent, execute, arguments))
                         return {SubmissionStatus::InvalidRecording, 0};
-                    arguments.resize(execute.argumentCount);
-                    std::memcpy(arguments.data(), cursor + sizeof(execute), arguments.size()*sizeof(IndirectArgument));
                     const auto action = arguments.back().type;
                     const bool rayCommand=action==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
                     if (action > D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH && action != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH&&!rayCommand)
@@ -6576,9 +6327,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 auto depthStencil=invertedDepthBounds?work.inputs->device->invertedDepthBoundsState():
                     drawPipeline->depthStencilForView(
                         render.depth?render.depth->description.format:0,
-                        (render.depth?render.depth->description.flags:0)|
-                            ((render.depthAccess&RenderReadOnlyDepth)?D3D12_DSV_FLAG_READ_ONLY_DEPTH:0)|
-                            ((render.depthAccess&RenderReadOnlyStencil)?D3D12_DSV_FLAG_READ_ONLY_STENCIL:0),render.depthAccess);
+                        ((render.depthAccess&RenderReadOnlyDepth)?D3D12_DSV_FLAG_READ_ONLY_DEPTH:0)|
+                        ((render.depthAccess&RenderReadOnlyStencil)?D3D12_DSV_FLAG_READ_ONLY_STENCIL:0),render.depthAccess);
                 if(invertedDepthBounds&&!depthStencil)return {SubmissionStatus::MetalFailure,0};
                 nativeState.setDepthStencil(depthStencil);
                 nativeState.setFillMode(drawPipeline->fillMode);

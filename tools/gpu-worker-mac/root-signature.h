@@ -1,18 +1,13 @@
 #pragma once
 
 #include "metal-core.h"
-#include "../transport/device-protocol.h"
+#include "../transport/worker-pipeline.h"
 #include <metal_irconverter/metal_irconverter.h>
 #include <memory>
 #include <vector>
 #include <cstddef>
 
 namespace asb {
-
-struct RootArgument {
-    std::uint32_t type, offset, bytes;
-    std::uint32_t firstRange=0,rangeCount=0,visibility=0;
-};
 
 struct RootMetadataArgument {
     std::uint32_t source,target;

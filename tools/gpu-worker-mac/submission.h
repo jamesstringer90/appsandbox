@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal-core.h"
+#include "../transport/worker-memory.h"
 #include "compute-pipeline.h"
 #include "graphics-pipeline.h"
 #include "raytracing-state-object.h"
@@ -9,6 +10,7 @@
 #include "query-heaps.h"
 #include "sparse-resources.h"
 #include "viewer-bridge.h"
+#include "command-stream.h"
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -22,12 +24,6 @@
 #include <dispatch/dispatch.h>
 
 namespace asb {
-
-struct RecordingRange {
-    std::shared_ptr<const std::vector<std::byte>> bytes;
-    bool beginList = false;
-    std::size_t offset=0,length=SIZE_MAX;
-};
 
 // Per-device resource identities are resolved before the Metal submission.
 // The caller must hold the resource references for the encoding operation.
@@ -98,25 +94,18 @@ public:
     };
     std::shared_ptr<const References> references();
 private:
-    struct Entry {
-        std::uint64_t base,end,maxEnd,minLength;
-        std::size_t order;
-        const BufferResource *resource;
-    };
+    using Entry = BufferAddressRanges<BufferResource>::Entry;
     struct PointRange {
         std::uint64_t base,end;
         const Entry *entry;
     };
     const BufferTable &buffers_;
-    std::vector<Entry> entries_;
+    BufferAddressRanges<BufferResource> ranges_;
     std::vector<PointRange> points_;
     bool built_=false,pointsAttempted_=false,pointsReady_=false;
     std::shared_ptr<const References> references_;
     void build();
     void buildPoints();
-    const Entry *summarize(std::size_t first,std::size_t last);
-    void search(std::size_t first,std::size_t last,std::uint64_t address,std::uint64_t end,
-        const Entry *&found,std::uint32_t requiredFlags) const;
 };
 using TextureTable = std::unordered_map<std::uint64_t, NativeTextureStorage>;
 class VideoCodec;
@@ -287,7 +276,7 @@ private:
         std::function<SubmissionResult()> issue;
         std::shared_ptr<PreparedRecording> recording;
     };
-    static constexpr std::size_t NativeWindow = 64;
+    static constexpr std::size_t NativeWindow = NativeSubmissionWindow;
     SubmissionResult defer(std::function<bool()> ready, std::function<SubmissionResult()> issue,
         std::shared_ptr<PreparedRecording> recording={});
     void scheduleReady();

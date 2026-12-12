@@ -3,7 +3,6 @@
 #import <Metal/Metal.h>
 #include <os/lock.h>
 #include <cstdint>
-#include <atomic>
 #include <array>
 #include <map>
 #include <mutex>
@@ -14,7 +13,7 @@
 #include <tuple>
 #include <cstddef>
 #include <string_view>
-#include "../transport/standard-surface.h"
+#include "../transport/worker-memory.h"
 
 struct ASBApplicationProfile;
 struct D3D12_BLEND_DESC;
@@ -23,36 +22,6 @@ struct D3D12_DEPTH_STENCIL_DESC2;
 namespace asb {
 
 struct NativeShader;
-class NativeMemoryAccount {
-public:
-    NativeMemoryAccount(std::shared_ptr<AsbGpuBudgetPage> budget,bool sharedBudget):budget_(std::move(budget)),sharedBudget_(sharedBudget){}
-    std::uint64_t used() const noexcept { return used_.load(std::memory_order_acquire)+sharedUsed_.load(std::memory_order_acquire); }
-    std::uint64_t residentUsed() const noexcept { return residentUsed_.load(std::memory_order_acquire); }
-    std::uint64_t sharedUsed() const noexcept { return sharedUsed_.load(std::memory_order_acquire); }
-private:
-    friend class NativeMemoryCharge;
-    std::shared_ptr<AsbGpuBudgetPage> budget_;
-    bool sharedBudget_;
-    std::atomic<std::uint64_t> used_{0},residentUsed_{0},sharedUsed_{0};
-    bool acquire(std::uint64_t bytes,bool shared);
-    void release(std::uint64_t bytes,bool shared);
-};
-
-class NativeMemoryCharge {
-public:
-    explicit NativeMemoryCharge(std::shared_ptr<NativeMemoryAccount> account):account_(std::move(account)){}
-    ~NativeMemoryCharge();
-    NativeMemoryCharge(const NativeMemoryCharge &)=delete;
-    NativeMemoryCharge &operator=(const NativeMemoryCharge &)=delete;
-    bool resize(std::uint64_t bytes);
-    void setResident(bool resident);
-private:
-    std::shared_ptr<NativeMemoryAccount> account_;
-    std::uint64_t bytes_=0;
-    bool resident_=true,shared_=false;
-};
-using NativeMemoryLease=std::shared_ptr<NativeMemoryCharge>;
-using NativeMemoryLeases=std::vector<NativeMemoryLease>;
 
 struct NativeMetal4CommandPair {
     id<MTL4CommandAllocator> allocator;
@@ -174,7 +143,6 @@ bool nativeLogicOperations();
 bool setNativeColorAttachmentMapping(id descriptor,bool enabled);
 bool nativeFamily10Features(id<MTLDevice> device);
 bool nativeAtomicCopy32Supported(id<MTLDevice> device);
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality);
 std::uint8_t ordinaryRgb32TypedBuffersPolicy() noexcept;
 bool nativeBufferViewPoolsEnabled(id<MTLBuffer> buffer);
 bool applyNativeDepthBounds(id<MTLRenderCommandEncoder>,bool,float,float);

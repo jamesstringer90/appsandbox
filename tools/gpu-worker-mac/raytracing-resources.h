@@ -1,7 +1,7 @@
 #pragma once
 
 #include "metal-core.h"
-#include "../transport/device-protocol.h"
+#include "../transport/worker-pipeline.h"
 #include <functional>
 
 namespace asb {
@@ -16,11 +16,6 @@ struct RaytracingPostbuildWire;
 struct RaytracingEmitCommand;
 struct RaytracingCopyCommand;
 
-struct SerializedAccelerationHeader {
-    std::uint8_t identifier[32];
-    std::uint64_t serializedBytes,deserializedBytes,pointerCount;
-};
-static_assert(sizeof(SerializedAccelerationHeader)==56);
 struct NativeSerializedAcceleration {
     id<MTLBuffer> data=nil,scratch=nil;
     id<MTLAccelerationStructure> temporary=nil;
@@ -29,12 +24,7 @@ struct NativeSerializedAcceleration {
     ~NativeSerializedAcceleration();
 };
 
-struct NativeAccelerationVisualization {
-    struct Range {std::uint64_t offset,bytes;};
-    std::uint32_t type=0,count=0,flags=0;
-    std::uint64_t bytes=0,decodedBytes=0,serializedBytes=0,serializedPayload=0;
-    std::vector<RaytracingGeometryWire> geometry,decodedGeometry;
-    std::vector<Range> ranges;
+struct NativeAccelerationVisualization : RaytracingVisualizationPlan {
     id<MTLBuffer> data=nil;
     std::uint64_t dataOffset=0;
     std::uint64_t dataAddress() const noexcept {return data?data.gpuAddress+dataOffset:0;}

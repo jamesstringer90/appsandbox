@@ -21,17 +21,6 @@
 #include "../../tools/transport/asb-gpu-host-readiness.h"
 #include "../../tools/transport/asb_shm_layout.h"   /* asb_shm_publish + region sizing */
 
-static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots) {
-    uint32_t count, data;
-    const uint64_t limit = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
-    if (!asb_surface_pool_capacity(dedicated, ram, &count, &data) ||
-        data > limit || dedicated > limit - data)
-        return 0;
-    if (slots) *slots = count;
-    const uint64_t local = dedicated + data;
-    return local + MIN(ram, limit - local);
-}
-
 @interface QemuVm ()
 @property (nonatomic, copy)   NSString *name;
 @property (nonatomic, strong) NSURL *vmDir;
@@ -77,16 +66,7 @@ static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots
 }
 
 + (int)maximumMetalMemoryMb {
-    const uint64_t poolWithExternalHeapWindow = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
-    const uint64_t ram = NSProcessInfo.processInfo.physicalMemory & ~UINT64_C(65535);
-    unsigned low = 0, high = (unsigned)(poolWithExternalHeapWindow >> 20);
-    while (low < high) {
-        unsigned mid = low + (high - low + 1) / 2;
-        uint64_t bytes = metalPoolBytes((uint64_t)mid << 20, ram, NULL);
-        if (bytes && bytes <= poolWithExternalHeapWindow) low = mid;
-        else high = mid - 1;
-    }
-    return (int)low;
+    return asb_gpu_maximum_memory_mb(NSProcessInfo.processInfo.physicalMemory);
 }
 
 #pragma mark - Vendored QEMU + firmware resolution
@@ -291,7 +271,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     BOOL gpuPv = launcher != nil;
     if (!gpuPv) self.metalMemoryMb = 0;
     uint32_t gpuPoolSlots = 0;
-    uint64_t gpuPoolBytes = gpuPv ? metalPoolBytes((uint64_t)self.metalMemoryMb << 20,
+    uint64_t gpuPoolBytes = gpuPv ? asb_gpu_pool_bytes((uint64_t)self.metalMemoryMb << 20,
         (uint64_t)self.ramMb << 20, &gpuPoolSlots) : 0;
     if (gpuPv && (!gpuPoolBytes || gpuPoolBytes > ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES)) {
         done([self err:@"App Sandbox Metal GPU backing does not fit the GPU aperture"]); return;
@@ -549,7 +529,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
 - (BOOL)metalWorkerReady {
     if (!self.task.isRunning || !self.metalEpoch || !self.metalPoolPath || self.metalMemoryMb <= 0)
         return NO;
-    uint64_t bytes = metalPoolBytes((uint64_t)self.metalMemoryMb << 20,
+    uint64_t bytes = asb_gpu_pool_bytes((uint64_t)self.metalMemoryMb << 20,
         (uint64_t)self.ramMb << 20, NULL);
     return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) == self.metalEpoch;
 }

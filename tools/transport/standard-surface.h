@@ -2,7 +2,21 @@
  * Fixed-width little-endian fields; no host or guest pointers. Metadata does
  * not allocate storage. resource_key is filled only by actual allocation. */
 #pragma once
+#ifdef _KERNEL_MODE
+typedef UINT8 uint8_t;
+typedef UINT32 uint32_t;
+typedef INT32 int32_t;
+typedef UINT64 uint64_t;
+#define UINT64_C(n) n##ULL
+#define UINT32_C(n) n##U
+#define UINT64_MAX MAXULONGLONG
+#define UINT32_MAX MAXULONG
+#else
 #include <stdint.h>
+#endif
+#if defined(_MSC_VER) && !defined(__ATOMIC_ACQ_REL)
+#include "asb_atomics.h"
+#endif
 #define ASB_GPUPV_MMIO_MB 32768u
 #define ASB_GPUPV_MMIO_BASE UINT64_C(0x3000000000)
 #define ASB_GPUPV_MMIO_SIZE ((uint64_t)ASB_GPUPV_MMIO_MB << 20)
@@ -17,6 +31,7 @@
 #define ASB_SURFACE_WRITE_WATCH 16u
 #define ASB_SURFACE_SYSTEM_MEMORY 32u
 #define ASB_SURFACE_NATIVE_ALLOCATION 64u
+#define ASB_SURFACE_UNORDERED_ACCESS 128u
 /* Request-only flag. The key/slot/epoch identify reserved storage, not a
  * published allocation. CreateAllocation consumes it and clears this flag. */
 #define ASB_SURFACE_RESERVED UINT32_C(0x80000000)
@@ -89,6 +104,18 @@ typedef struct AsbStandardSurface {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbStandardSurface;
+static inline int asb_valid_surface_layout(const AsbStandardSurface *s)
+{
+    const uint32_t texel = asb_surface_format_bytes(s->format);
+    if (!texel || !s->width || s->width > 16384 || !s->height || s->height > 16384 ||
+        (s->kind != 1 && s->kind != 2))
+        return 0;
+    const uint64_t pitch = ((uint64_t)s->width * texel + 255) & ~UINT64_C(255);
+    const uint64_t align = s->kind == 2 ? 4096 : 65536;
+    const uint64_t bytes = (pitch * s->height + align - 1) & ~(align - 1);
+    return s->magic == ASB_STANDARD_SURFACE_MAGIC && s->version == ASB_STANDARD_SURFACE_VERSION &&
+        s->row_pitch == pitch && s->bytes == bytes && bytes <= ASB_STANDARD_SURFACE_MAX_BYTES;
+}
 typedef struct AsbNativeHeapDescription {
     uint64_t magic;
     uint32_t version, kind;
@@ -98,6 +125,15 @@ typedef struct AsbNativeHeapDescription {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbNativeHeapDescription;
+
+static inline int asb_valid_native_heap(const AsbNativeHeapDescription *d)
+{
+    return d->magic == ASB_STANDARD_SURFACE_MAGIC && d->version == ASB_STANDARD_SURFACE_VERSION &&
+        d->kind == ASB_SURFACE_KIND_NATIVE_HEAP && d->flags == ASB_SURFACE_NATIVE_ALLOCATION &&
+        d->resource_key && d->epoch && !d->slot && d->bytes && d->logical_bytes <= d->bytes &&
+        (d->logical_bytes || !d->resource_flags) && (!d->alignment || !(d->alignment & (d->alignment - 1)));
+}
+
 typedef struct AsbSurfacePoolHeader {
     uint64_t magic, epoch, bytes;
     uint32_t version, slots;
@@ -113,24 +149,41 @@ typedef struct AsbGpuBudgetPage {
     uint32_t ready_adapters, reserved;
     uint64_t shared_capacity, shared_committed;
 } AsbGpuBudgetPage;
-#if defined(__ATOMIC_ACQ_REL)
+#if defined(__ATOMIC_ACQ_REL) || defined(_MSC_VER)
 static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
     uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+#if defined(__ATOMIC_ACQ_REL)
     uint64_t capacity = shared ? __atomic_load_n(&page->shared_capacity, __ATOMIC_ACQUIRE) : page->capacity;
     uint64_t used = __atomic_load_n(committed, __ATOMIC_RELAXED);
-    do {
+#else
+    uint64_t capacity = shared ? (uint64_t)_InterlockedCompareExchange64(
+        (volatile __int64 *)&page->shared_capacity, 0, 0) : page->capacity;
+    uint64_t used = (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)committed, 0, 0);
+#endif
+    for (;;) {
         if (used > capacity || bytes > capacity - used) {
             return 0;
         }
-    } while (!__atomic_compare_exchange_n(committed, &used, used + bytes,
-                                          1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
-    return 1;
+#if defined(__ATOMIC_ACQ_REL)
+        if (__atomic_compare_exchange_n(committed, &used, used + bytes, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return 1;
+#else
+        const uint64_t previous = (uint64_t)_InterlockedCompareExchange64(
+            (volatile __int64 *)committed, (__int64)(used + bytes), (__int64)used);
+        if (previous == used) return 1;
+        used = previous;
+#endif
+    }
 }
 static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
     uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+#if defined(__ATOMIC_ACQ_REL)
     __atomic_fetch_sub(committed, bytes, __ATOMIC_ACQ_REL);
+#else
+    _InterlockedExchangeAdd64((volatile __int64 *)committed, (__int64)(0 - bytes));
+#endif
 }
 #endif
 typedef struct AsbSurfacePoolEntry {
@@ -181,6 +234,33 @@ static inline int asb_surface_pool_capacity(uint64_t dedicated, uint64_t system,
     *slots = (uint32_t)count;
     return 1;
 }
+static inline uint64_t asb_gpu_pool_bytes(uint64_t dedicated, uint64_t ram, uint32_t *slots)
+{
+    uint32_t count, data;
+    const uint64_t limit = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
+    if (!asb_surface_pool_capacity(dedicated, ram, &count, &data) ||
+        data > limit || dedicated > limit - data)
+        return 0;
+    if (slots)
+        *slots = count;
+    const uint64_t local = dedicated + data;
+    return local + (ram < limit - local ? ram : limit - local);
+}
+
+static inline int asb_gpu_maximum_memory_mb(uint64_t host_ram_bytes)
+{
+    const uint64_t limit = ASB_GPUPV_MMIO_SIZE - ASB_GPUPV_MMIO_RESERVE_BYTES;
+    const uint64_t ram = host_ram_bytes & ~UINT64_C(65535);
+    unsigned low = 0, high = (unsigned)(limit >> 20);
+    while (low < high) {
+        unsigned mid = low + (high - low + 1) / 2;
+        uint64_t bytes = asb_gpu_pool_bytes((uint64_t)mid << 20, ram, NULL);
+        if (bytes && bytes <= limit) low = mid;
+        else high = mid - 1;
+    }
+    return (int)low;
+}
+
 static inline int asb_surface_pool_header_layout(const AsbSurfacePoolHeader *header,
                                                 uint32_t *data_offset)
 {
@@ -193,6 +273,21 @@ static inline int asb_surface_pool_header_layout(const AsbSurfacePoolHeader *hea
         *data_offset = data;
     return 1;
 }
+static inline int asb_surface_pool_valid(const AsbSurfacePoolHeader *header, uint64_t mapped_bytes, uint32_t *data_offset)
+{
+    return header->magic == ASB_SURFACE_POOL_MAGIC && header->epoch &&
+           header->bytes <= mapped_bytes && header->version == ASB_STANDARD_SURFACE_VERSION &&
+           header->process_magic == ASB_PROCESS_POOL_MAGIC &&
+           asb_surface_pool_header_layout(header, data_offset) &&
+           (header->features & ASB_SURFACE_POOL_REQUIRED_FEATURES) == ASB_SURFACE_POOL_REQUIRED_FEATURES;
+}
+
+static inline int asb_gpu_budget_valid(const AsbSurfacePoolHeader *header, uint32_t data_offset, const AsbGpuBudgetPage *page)
+{
+    return page->magic == ASB_GPU_BUDGET_MAGIC && page->epoch == header->epoch &&
+           page->capacity && page->capacity <= header->bytes - data_offset;
+}
+
 #ifdef __cplusplus
 static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");

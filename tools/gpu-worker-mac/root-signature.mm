@@ -28,84 +28,37 @@ static std::shared_ptr<NativeRootSignature> createRootSignatureImpl(const MetalD
     const void *data, std::size_t bytes, std::uint32_t &converterError,std::uint32_t internalParameters,bool allowPointReduction=false)
 {
     converterError = 0;
-    static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == staticSamplerWireBytes);
-    if (!data || bytes < sizeof(RootSignatureHeader))
+    RootSignatureLayout layout;
+    if (!decodeRootSignature(data, bytes, layout, internalParameters))
         return nullptr;
-    RootSignatureHeader header{};
-    std::memcpy(&header, data, sizeof(header));
-    std::size_t samplerOffset=0,flagsOffset=0;
-    const bool local=(header.flags&D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)!=0;
-    if (!rootSamplerOffsets(header,bytes,samplerOffset,flagsOffset)||header.parameterCount > (local?64u:128u)+internalParameters ||
-        (local&&header.flags!=D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE))
-        return nullptr;
-    const auto *cursor = static_cast<const std::byte *>(data) + sizeof(header);
-    std::vector<RootParameterWire> parameters(header.parameterCount);
-    std::vector<RootRangeWire> ranges(header.rangeCount);
-    std::vector<D3D12_STATIC_SAMPLER_DESC> samplers(header.samplerCount);
-    if (!parameters.empty()) {
-        std::memcpy(parameters.data(), cursor, parameters.size() * sizeof(RootParameterWire));
-        cursor += parameters.size() * sizeof(RootParameterWire);
-    }
-    if (!ranges.empty()) {
-        std::memcpy(ranges.data(), cursor, ranges.size() * sizeof(RootRangeWire));
-        cursor += ranges.size() * sizeof(RootRangeWire);
-    }
-    std::vector<std::uint32_t> samplerFlags(header.samplerCount);
-    if (!samplers.empty())
-        std::memcpy(samplers.data(),static_cast<const std::byte *>(data)+samplerOffset,samplers.size()*sizeof(D3D12_STATIC_SAMPLER_DESC));
-    if(flagsOffset)std::memcpy(samplerFlags.data(),static_cast<const std::byte *>(data)+flagsOffset,
-        samplerFlags.size()*sizeof(std::uint32_t));
-    for(auto flags:samplerFlags)if(flags&~(SamplerUintBorder|SamplerNonNormalized))return nullptr;
-
+    const auto &header = layout.header;
+    const bool local = (header.flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) != 0;
+    const auto &parameters = layout.parameters;
+    auto &ranges = layout.ranges;
+    const auto &samplers = layout.samplers;
+    const auto &samplerFlags = layout.samplerFlags;
+    auto cursorOffset = layout.argumentBytes;
     std::vector<IRDescriptorRange1> nativeRanges;
     nativeRanges.reserve(ranges.size());
     for (const auto &range : ranges) {
-        if (range.type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER || !range.count)
-            return nullptr;
         nativeRanges.push_back({static_cast<IRDescriptorRangeType>(range.type), range.count,
             range.shaderRegister, range.registerSpace, static_cast<IRDescriptorRangeFlags>(range.flags), range.offset});
     }
     auto result = std::make_shared<NativeRootSignature>();
     std::vector<IRRootParameter1> nativeParameters(parameters.size());
-    std::uint32_t cursorOffset = 0, dwords = 0;
+    result->arguments = std::move(layout.arguments);
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         const auto &source = parameters[i];
         auto &target = nativeParameters[i];
-        if (source.type > D3D12_ROOT_PARAMETER_TYPE_UAV || (local&&source.visibility!=D3D12_SHADER_VISIBILITY_ALL))
-            return nullptr;
         target.ParameterType = static_cast<IRRootParameterType>(source.type);
         target.ShaderVisibility = static_cast<IRShaderVisibility>(source.visibility);
-        std::uint32_t size = 8;
-        if (source.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            if (source.constants > (local?1016u:128u) || !source.constants)
-                return nullptr;
-            size = source.constants * 4;
-            dwords += source.constants;
+        if (source.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
             target.Constants = {source.shaderRegister, source.registerSpace, source.constants};
-        } else {
-            // The converter's explicit top-level layout aligns addresses
-            // to 8 bytes, constants to 4 (installed Apple UserManual.md).
-            cursorOffset = (cursorOffset + 7) & ~7u;
-            if (source.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                if (!source.rangeCount || source.firstRange > ranges.size() ||
-                    source.rangeCount > ranges.size() - source.firstRange)
-                    return nullptr;
-                bool samplersOnly = ranges[source.firstRange].type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-                for (std::size_t r = source.firstRange; r < source.firstRange + source.rangeCount; ++r)
-                    if ((ranges[r].type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) != samplersOnly)
-                        return nullptr;
-                target.DescriptorTable = {source.rangeCount, nativeRanges.data() + source.firstRange};
-                ++dwords;
-            } else {
-                target.Descriptor = {source.shaderRegister, source.registerSpace,
-                    static_cast<IRRootDescriptorFlags>(source.flags)};
-                dwords += 2;
-            }
-        }
-        if (local ? cursorOffset+size>4064u : dwords > 128u+2u*internalParameters)
-            return nullptr;
-        result->arguments.push_back({source.type, cursorOffset, size,source.firstRange,source.rangeCount,source.visibility});
-        cursorOffset += size;
+        else if (source.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            target.DescriptorTable = {source.rangeCount, nativeRanges.data() + source.firstRange};
+        else
+            target.Descriptor = {source.shaderRegister, source.registerSpace,
+                static_cast<IRRootDescriptorFlags>(source.flags)};
     }
     std::vector<IRStaticSamplerDescriptor> nativeSamplers;
     nativeSamplers.reserve(samplers.size());

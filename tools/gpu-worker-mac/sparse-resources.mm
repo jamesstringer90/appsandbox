@@ -12,15 +12,6 @@ id<MTLBuffer> createPlacementSparseBuffer(id<MTLDevice> device,std::uint64_t byt
     return [device newBufferWithLength:aligned options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeUntracked
         placementSparsePageSize:MTLSparsePageSize64];
 }
-
-std::uint64_t divUp(std::uint64_t n,std::uint64_t d){return n/d+(n%d!=0);}
-bool addTiles(std::uint64_t &value,const MTLSize &s)
-{
-    if(!s.width||!s.height||!s.depth||s.width>UINT32_MAX||s.height>UINT32_MAX||s.depth>UINT32_MAX||
-        s.width>UINT64_MAX/s.height||s.width*s.height>UINT64_MAX/s.depth)return false;
-    const auto n=s.width*s.height*s.depth;
-    if(n>UINT64_MAX-value)return false;value+=n;return true;
-}
 }
 
 bool initializeSparseResidency(const MetalDevice &owner,SparseTileLayout &layout)
@@ -57,40 +48,19 @@ bool initializeSparseResidency(const MetalDevice &owner,SparseTileLayout &layout
     return true;
 }
 
-bool bufferTileLayout(std::uint64_t bytes,SparseTileLayout &layout)
-{
-    layout={};layout.buffer=true;layout.shape=MTLSizeMake(SparsePageBytes,1,1);
-    layout.totalTiles=divUp(bytes,SparsePageBytes);
-    if(!layout.totalTiles||layout.totalTiles>UINT32_MAX)return false;
-    layout.levels.push_back(MTLSizeMake(layout.totalTiles,1,1));
-    return true;
-}
-
 bool textureTileLayout(id<MTLTexture> texture,bool packed,SparseTileLayout &layout)
 {
     if(!texture||texture.depth!=1)return false;
-    layout={};layout.shape=[texture.device sparseTileSizeWithTextureType:texture.textureType pixelFormat:texture.pixelFormat
+    layout={};const auto shape=[texture.device sparseTileSizeWithTextureType:texture.textureType pixelFormat:texture.pixelFormat
         sampleCount:texture.sampleCount sparsePageSize:MTLSparsePageSize64];
+    layout.shape={shape.width,shape.height,shape.depth};
     if(!layout.shape.width||!layout.shape.height||layout.shape.depth!=1||texture.mipmapLevelCount>UINT32_MAX||
         texture.arrayLength>UINT32_MAX)return false;
     layout.mipLevels=static_cast<std::uint32_t>(texture.mipmapLevelCount);
     layout.arraySlices=static_cast<std::uint32_t>(texture.arrayLength);
     layout.firstPacked=packed?static_cast<std::uint32_t>(std::min(texture.firstMipmapInTail,texture.mipmapLevelCount)):layout.mipLevels;
-    std::uint64_t perSlice=0;
-    for(std::uint32_t level=0;level<layout.firstPacked;++level){
-        const auto w=std::max<NSUInteger>(1,texture.width>>std::min(level,63u));
-        const auto h=std::max<NSUInteger>(1,texture.height>>std::min(level,63u));
-        const auto tiles=MTLSizeMake(divUp(w,layout.shape.width),divUp(h,layout.shape.height),1);
-        if(!addTiles(perSlice,tiles))return false;
-        layout.levels.push_back(tiles);
-    }
-    if(layout.firstPacked<layout.mipLevels){
-        const auto pages=divUp(texture.tailSizeInBytes,SparsePageBytes);
-        if(!pages||pages>UINT32_MAX||!addTiles(perSlice,MTLSizeMake(pages,1,1)))return false;
-        layout.tailTiles=static_cast<std::uint32_t>(pages);layout.levels.push_back(MTLSizeMake(pages,1,1));
-    }
-    if(!layout.arraySlices||!perSlice||perSlice>UINT32_MAX/layout.arraySlices)return false;
-    layout.totalTiles=perSlice*layout.arraySlices;return true;
+    return buildTextureTileLayout(layout,texture.width,texture.height,
+        layout.firstPacked<layout.mipLevels?texture.tailSizeInBytes:0);
 }
 
 id<MTLBuffer> newSparseBuffer(id<MTLDevice> device,const TextureDescription &description,SparseTileLayout &layout)
@@ -117,124 +87,36 @@ id<MTLTexture> newSparseTexture(id<MTLDevice> device,const TextureDescription &d
     return texture;
 }
 
-bool expandSparseRegion(const SparseTileLayout &layout,const TileCoordinateWire &start,const TileRegionWire &size,
-    std::vector<SparseTileRun> &runs)
-{
-    if(size.useBox>1||!layout.mipLevels||layout.levels.empty()||
-        start.subresource>=std::uint64_t(layout.mipLevels)*layout.arraySlices)return false;
-    const auto slice=start.subresource/layout.mipLevels;
-    auto level=start.subresource%layout.mipLevels;
-    if(level>=layout.firstPacked)level=layout.firstPacked;
-    if(level>=layout.levels.size()||start.z!=0)return false;
-    const auto initial=layout.levels[level];
-    if(start.x>=initial.width||start.y>=initial.height)return false;
-    if(!size.count)return true;
-    if(size.useBox){
-        if(layout.firstPacked<layout.mipLevels&&level==layout.firstPacked)return false;
-        if(!size.width||!size.height||!size.depth||std::uint64_t(size.width)*size.height>UINT64_MAX/size.depth||
-            std::uint64_t(size.width)*size.height*size.depth!=size.count||
-            size.width>initial.width-start.x||size.height>initial.height-start.y||size.depth>layout.arraySlices-slice)return false;
-        for(std::uint32_t z=0;z<size.depth;++z)for(std::uint32_t y=0;y<size.height;++y)
-            runs.push_back({start.x,start.y+y,0,level,slice+z,size.width});
-        return true;
-    }
-    auto x=start.x,y=start.y,currentSlice=slice;auto remaining=size.count;
-    while(remaining){
-        if(currentSlice>=layout.arraySlices||level>=layout.levels.size())return false;
-        const auto shape=layout.levels[level];
-        const auto n=static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining,shape.width-x));
-        runs.push_back({x,y,0,level,currentSlice,n});remaining-=n;x+=n;
-        if(x==shape.width){x=0;++y;if(y==shape.height){y=0;++level;
-            if(level==layout.levels.size()){level=0;++currentSlice;}}}
-    }
-    return true;
-}
-
 bool buildSparseUpdates(const SparseTileLayout &layout,const std::vector<TileUpdateRegion> &regions,
     const std::vector<TileMappingRange> &ranges,std::uint64_t heapTiles,
     std::vector<MTL4UpdateSparseBufferMappingOperation> &buffer,
     std::vector<MTL4UpdateSparseTextureMappingOperation> &texture)
 {
-    std::vector<SparseTileRun> runs;std::uint64_t total=0,rangeTotal=0;
-    for(const auto &region:regions){
-        if(!expandSparseRegion(layout,region.start,region.size,runs)||region.size.count>UINT64_MAX-total)return false;
-        total+=region.size.count;
-    }
-    for(const auto &range:ranges){
-        if(range.reserved||(range.flags!=0&&range.flags!=1&&range.flags!=2&&range.flags!=4)||
-            range.count>UINT64_MAX-rangeTotal)return false;
-        const auto consumed=rangeTotal<total?std::min<std::uint64_t>(range.count,total-rangeTotal):0;
-        rangeTotal+=range.count;
-        if((range.flags==0||range.flags==4)&&consumed){
-            const auto used=range.flags==4?1u:consumed;
-            if(range.heapStart>=heapTiles||used>heapTiles-range.heapStart)return false;
-        }
-    }
-    if(total>rangeTotal)return false;
-    std::size_t regionIndex=0,rangeIndex=0;std::uint32_t runOffset=0,rangeOffset=0;
     auto emit=[&](const SparseTileRun &run,std::uint32_t offset,std::uint32_t count,
-        MTLSparseTextureMappingMode mode,std::uint64_t heapOffset){
+        bool map,std::uint64_t heapOffset){
+        const auto mode=map?MTLSparseTextureMappingModeMap:MTLSparseTextureMappingModeUnmap;
         if(layout.buffer)buffer.push_back({mode,NSMakeRange(std::uint64_t(run.x)+offset,count),heapOffset});
         else texture.push_back({mode,MTLRegionMake3D(std::uint64_t(run.x)+offset,run.y,run.z,count,1,1),
             run.level,run.slice,heapOffset});
     };
-    while(regionIndex<runs.size()){
-        while(rangeIndex<ranges.size()&&rangeOffset==ranges[rangeIndex].count){++rangeIndex;rangeOffset=0;}
-        if(rangeIndex==ranges.size())return false;
-        const auto &run=runs[regionIndex];const auto &range=ranges[rangeIndex];
-        const auto count=std::min(run.count-runOffset,range.count-rangeOffset);
-        if(range.flags==4){
-            // REUSE_SINGLE_TILE intentionally points each virtual tile to
-            // the same physical page. A native linear range would advance.
-            for(std::uint32_t i=0;i<count;++i)emit(run,runOffset+i,1,MTLSparseTextureMappingModeMap,range.heapStart);
-        }else if(range.flags!=2){
-            emit(run,runOffset,count,range.flags==1?MTLSparseTextureMappingModeUnmap:MTLSparseTextureMappingModeMap,
-                range.flags==1?0:std::uint64_t(range.heapStart)+rangeOffset);
-        }
-        rangeOffset+=count;runOffset+=count;
-        if(runOffset==run.count){++regionIndex;runOffset=0;}
-    }
-    return true;
+    return visitSparseUpdates(layout,regions,ranges,heapTiles,emit);
 }
 
 bool buildSparseCopies(const SparseTileLayout &destination,const SparseTileLayout &source,const TileMappingCopy &copy,
     std::vector<MTL4CopySparseBufferMappingOperation> &buffer,
     std::vector<MTL4CopySparseTextureMappingOperation> &texture)
 {
-    if(destination.buffer!=source.buffer)return false;
-    std::vector<SparseTileRun> src,dst;
-    if(!expandSparseRegion(source,copy.source,copy.size,src)||!expandSparseRegion(destination,copy.destination,copy.size,dst))return false;
-    std::size_t s=0,d=0;std::uint32_t so=0,doff=0;
-    while(s<src.size()&&d<dst.size()){
-        const auto &a=src[s],&b=dst[d];const auto count=std::min(a.count-so,b.count-doff);
+    return visitSparseCopies(destination,source,copy,[&](const SparseTileRun &a,std::uint32_t so,
+        const SparseTileRun &b,std::uint32_t doff,std::uint32_t count){
         if(destination.buffer)buffer.push_back({NSMakeRange(std::uint64_t(a.x)+so,count),std::uint64_t(b.x)+doff});
         else{
-            const bool aTail=source.firstPacked<source.mipLevels&&a.level==source.firstPacked;
-            const bool bTail=destination.firstPacked<destination.mipLevels&&b.level==destination.firstPacked;
-            if(aTail!=bTail)return false;
             texture.push_back({MTLRegionMake3D(std::uint64_t(a.x)+so,a.y,a.z,count,1,1),a.level,a.slice,
                 MTLOriginMake(std::uint64_t(b.x)+doff,b.y,b.z),b.level,b.slice});
         }
-        so+=count;doff+=count;
-        if(so==a.count){++s;so=0;}if(doff==b.count){++d;doff=0;}
-    }
-    return s==src.size()&&d==dst.size();
+    });
 }
 
 namespace {
-bool flatTile(const SparseTileLayout &layout,NSUInteger level,NSUInteger slice,MTLOrigin origin,
-    NSUInteger count,std::uint64_t &index)
-{
-    if(level>=layout.levels.size()||slice>=layout.arraySlices||!count)return false;
-    const auto shape=layout.levels[level];
-    if(origin.x>=shape.width||count>shape.width-origin.x||origin.y>=shape.height||origin.z>=shape.depth)
-        return false;
-    index=std::uint64_t(slice)*(layout.totalTiles/layout.arraySlices);
-    for(NSUInteger i=0;i<level;++i){const auto s=layout.levels[i];index+=std::uint64_t(s.width)*s.height*s.depth;}
-    index+=(std::uint64_t(origin.z)*shape.height+origin.y)*shape.width+origin.x;
-    return index<layout.totalTiles&&count<=layout.totalTiles-index;
-}
-
 void replaceBacking(SparseBackingMap &map,std::uint64_t first,std::uint64_t count,std::uint64_t heap)
 {
     if(!count)return;

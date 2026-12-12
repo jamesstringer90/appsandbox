@@ -256,21 +256,6 @@ void initialiseDescriptorPolicy(const asb::MetalDevice &device)
     });
 }
 
-bool validGeometry(const asb::RaytracingGeometryWire &geometry)
-{
-    if(geometry.flags&~3u||geometry.type>1)return false;
-    if(geometry.type==1)return !geometry.aabbs.count||geometry.aabbs.stride>=24;
-    const auto &t=geometry.triangles;
-    if(t.indexFormat!=0&&t.indexFormat!=42&&t.indexFormat!=57)return false;
-    if(t.indexFormat==0&&t.indexCount)return false;
-    switch(t.vertexFormat){
-    case 0:return !t.vertexCount&&!t.indexCount;
-    case 6:case 10:case 11:case 13:case 16:case 24:case 28:case 31:
-    case 34:case 35:case 37:case 49:case 51:return true;
-    default:return false;
-    }
-}
-
 bool add(std::uint64_t &value,std::uint64_t extra)
 {
     if(extra>UINT64_MAX-value)return false;
@@ -421,17 +406,10 @@ bool raytracingPrebuildInfo(const MetalDevice &device,const void *data,std::size
 {
     result={};
     auto native=device.native();
-    if(!native||!native.supportsRaytracing||![native supportsFamily:MTLGPUFamilyApple9]||
-        !data||bytes<sizeof(RaytracingInputsWire))return false;
+    if(!native||!native.supportsRaytracing||![native supportsFamily:MTLGPUFamilyApple9])return false;
     RaytracingInputsWire header{};
-    std::memcpy(&header,data,sizeof(header));
-    if(header.type>1||header.reserved||header.flags&~0x3fu)return false;
-    const std::size_t count=header.type==1?header.count:0;
-    if(count>(bytes-sizeof(header))/sizeof(RaytracingGeometryWire)||
-        bytes-sizeof(header)!=count*sizeof(RaytracingGeometryWire))return false;
-    std::vector<RaytracingGeometryWire> geometry(count);
-    if(count)std::memcpy(geometry.data(),static_cast<const std::byte *>(data)+sizeof(header),count*sizeof(geometry[0]));
-    if(!std::all_of(geometry.begin(),geometry.end(),validGeometry))return false;
+    std::vector<RaytracingGeometryWire> geometry;
+    if(!decodeRaytracingPrebuild(data,bytes,header,geometry))return false;
     auto dummy=device.raytracingDummyBuffer();
     if(!dummy)return false;
     initialiseDescriptorPolicy(device);
@@ -546,32 +524,11 @@ bool bufferRange(BufferAddressIndex &addresses,std::uint64_t address,std::uint64
     use(buffer->native);return true;
 }
 
-bool stridedBytes(std::uint64_t count,std::uint64_t stride,std::uint64_t element,std::uint64_t &bytes)
-{
-    bytes=0;if(!count)return true;
-    if(stride&&(count-1)>(UINT64_MAX-element)/stride)return false;
-    bytes=(count-1)*stride+element;return true;
-}
-
 bool stridedRange(BufferAddressIndex &addresses,std::uint64_t address,std::uint64_t count,
     std::uint64_t stride,std::uint64_t element,const NativeRaytracingKernels::ResourceUse &use,id<MTLBuffer> internal=nil)
 {
     std::uint64_t bytes=0;
     return stridedBytes(count,stride,element,bytes)&&(!bytes||bufferRange(addresses,address,bytes,use,internal));
-}
-
-std::uint64_t triangleVertexBytes(const RaytracingGeometryWire &geometry)
-{
-    const auto &t=geometry.triangles;
-    switch(t.vertexFormat){
-    case 6:return 12;
-    case 10:case 11:case 13:return std::uint32_t(t.vertexStride)==6?6:8;
-    case 16:return 8;
-    case 24:case 34:case 35:case 37:return 4;
-    case 28:case 31:return std::uint32_t(t.vertexStride)==3?3:4;
-    case 49:case 51:return 2;
-    default:return 0;
-    }
 }
 
 bool geometryRanges(const RaytracingGeometryWire &geometry,BufferAddressIndex &addresses,
@@ -588,68 +545,6 @@ bool geometryRanges(const RaytracingGeometryWire &geometry,BufferAddressIndex &a
     if(t.vertexCount&&!stridedRange(addresses,t.vertexAddress,t.vertexCount,stride,element,use,internal))return false;
     const auto indexBytes=t.indexFormat==42?4u:t.indexFormat==57?2u:0u;
     return !t.indexCount||(indexBytes&&stridedRange(addresses,t.indexAddress,t.indexCount,indexBytes,indexBytes,use,internal));
-}
-
-struct VisualizationSource {std::uint64_t address,offset,bytes;};
-std::shared_ptr<NativeAccelerationVisualization> visualizationPlan(const RaytracingInputsWire &input,
-    const RaytracingGeometryWire *geometry,std::vector<VisualizationSource> &sources)
-{
-    static_assert(sizeof(RaytracingGeometryWire)==sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
-    static_assert(sizeof(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER)==8);
-    static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC)==64);
-    auto plan=std::make_shared<NativeAccelerationVisualization>();
-    plan->type=input.type;plan->count=input.count;plan->flags=input.flags&~0x20u;plan->bytes=8;
-    const auto finalize=[&]{
-        plan->serializedPayload=sizeof(SerializedAccelerationHeader)+sizeof(RaytracingInputsWire)+
-            (plan->type?0:std::uint64_t(plan->count)*8);
-        if(!add(plan->serializedPayload,15))return false;
-        plan->serializedPayload&=~15ull;plan->serializedBytes=plan->serializedPayload;
-        return add(plan->serializedBytes,plan->bytes);
-    };
-    if(!input.type){
-        const auto bytes=std::uint64_t(input.count)*64;
-        if(bytes){plan->ranges.push_back({plan->bytes,bytes});plan->bytes+=bytes;}
-        plan->decodedBytes=plan->bytes;return finalize()?plan:nullptr;
-    }
-    plan->bytes+=std::uint64_t(input.count)*sizeof(RaytracingGeometryWire);
-    plan->decodedBytes=plan->bytes;
-    auto decodedRegion=[&](std::uint64_t bytes,std::uint64_t &offset){
-        offset=0;if(!bytes)return true;
-        if(!add(plan->decodedBytes,15))return false;
-        plan->decodedBytes&=~15ull;offset=plan->decodedBytes;
-        return add(plan->decodedBytes,bytes);
-    };
-    auto region=[&](std::uint64_t address,std::uint64_t bytes,std::uint64_t &offset){
-        offset=0;if(!bytes)return true;
-        if(!add(plan->bytes,15))return false;
-        plan->bytes&=~15ull;offset=plan->bytes;
-        if(!add(plan->bytes,bytes))return false;
-        plan->ranges.push_back({offset,bytes});sources.push_back({address,offset,bytes});return true;
-    };
-    plan->geometry.resize(input.count);plan->decodedGeometry.resize(input.count);
-    for(std::uint32_t i=0;i<input.count;++i){
-        const auto &g=geometry[i];auto &out=plan->geometry[i];auto &decoded=plan->decodedGeometry[i];
-        out={};out.type=g.type;out.flags=g.flags;decoded=out;
-        std::uint64_t bytes=0;
-        if(g.type==1){
-            out.aabbs=g.aabbs;decoded.aabbs=g.aabbs;
-            if(!stridedBytes(g.aabbs.count,g.aabbs.stride,24,bytes)||
-                !region(g.aabbs.address,bytes,out.aabbs.address)||!decodedRegion(bytes,decoded.aabbs.address))return {};
-        }else{
-            const auto &t=g.triangles;out.triangles=t;
-            const auto indexBytes=t.indexFormat==42?4u:t.indexFormat==57?2u:0u;
-            if(!region(t.transform,t.transform?48:0,out.triangles.transform)||
-                !region(t.indexAddress,std::uint64_t(t.indexCount)*indexBytes,out.triangles.indexAddress)||
-                !stridedBytes(t.vertexCount,std::uint32_t(t.vertexStride)?std::uint64_t(std::uint32_t(t.vertexStride)):triangleVertexBytes(g),
-                    triangleVertexBytes(g),bytes)||
-                !region(t.vertexAddress,bytes,out.triangles.vertexAddress))return {};
-            const auto triangles=(t.indexFormat?t.indexCount:t.vertexCount)/3;
-            auto &d=decoded.triangles;d.vertexFormat=DXGI_FORMAT_R32G32B32_FLOAT;
-            d.vertexCount=triangles*3;d.vertexStride=12;
-            if(!decodedRegion(std::uint64_t(d.vertexCount)*12,d.vertexAddress))return {};
-        }
-    }
-    return finalize()?plan:nullptr;
 }
 
 std::shared_ptr<const NativeAccelerationStructure> resolveStructure(BufferAddressIndex &addresses,std::uint64_t address,
@@ -825,7 +720,7 @@ bool NativeRaytracingKernels::build(const RaytracingBuildCommand &command,const 
 {
     const auto &input=command.inputs;
     auto native=device_.native();
-    if(!native.supportsRaytracing||!encoder||!table||input.type>1||input.reserved||input.flags&~0x3fu||
+    if(!native.supportsRaytracing||!encoder||!table||!validRaytracingInputs(input)||
         command.layout>1||(input.type==1&&(command.layout||command.instances)))return false;
     const bool update=(input.flags&0x20)!=0;
     if(update!=bool(command.source)||!command.destination||(serialized&&(update||!serialized->data||!resume)))return false;
@@ -929,8 +824,9 @@ bool NativeRaytracingKernels::build(const RaytracingBuildCommand &command,const 
     }else if(scratchBytes&&((command.scratch&255)||!bufferRange(addresses,command.scratch,scratchBytes,use)))return false;
     MTL4BufferRange scratch(scratchBytes?scratchAddress:0,scratchBytes);
     std::vector<VisualizationSource> visualizationSources;
-    auto visualization=visualizationPlan(input,geometry,visualizationSources);
-    if(!visualization||visualization->bytes>native.maxBufferLength)return false;
+    auto visualization=std::make_shared<NativeAccelerationVisualization>();
+    if(!planRaytracingVisualization(input,geometry,*visualization,visualizationSources)||
+        visualization->bytes>native.maxBufferLength)return false;
     if(!visualization->ranges.empty()){
         if(serialized){
             if(serialized->payloadOffset>internal.length||visualization->bytes>internal.length-serialized->payloadOffset)return false;
@@ -1026,16 +922,8 @@ bool NativeRaytracingKernels::emit(const RaytracingEmitCommand &command,const st
 
 bool NativeRaytracingKernels::serializedHeader(const void *bytes,std::size_t size,SerializedAccelerationHeader &header) const
 {
-    if(!bytes||size<sizeof(header))return false;
-    std::memcpy(&header,bytes,sizeof(header));
     std::uint8_t identifier[32];raytracingSerializationIdentifier(device_,identifier);
-    if(std::memcmp(identifier,header.identifier,sizeof(identifier))||!header.deserializedBytes||
-        (header.deserializedBytes&255)||header.pointerCount>UINT32_MAX||
-        header.serializedBytes>device_.native().maxBufferLength)return false;
-    auto payload=sizeof(header)+header.pointerCount*8+sizeof(RaytracingInputsWire);
-    if(!add(payload,15))return false;
-    payload&=~15ull;
-    return payload<=header.serializedBytes&&header.serializedBytes-payload>=8;
+    return header.read(bytes,size,identifier,device_.native().maxBufferLength)&&!(header.deserializedBytes&255);
 }
 
 bool NativeRaytracingKernels::deserialize(const RaytracingCopyCommand &command,const SerializedAccelerationHeader &expected,
@@ -1053,50 +941,17 @@ bool NativeRaytracingKernels::deserialize(const RaytracingCopyCommand &command,c
     const auto *destination=addresses.resolve(command.destination,header.deserializedBytes,destinationOffset,D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE);
     if(!destination)destination=addresses.resolve(command.destination,header.deserializedBytes,destinationOffset,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if(!destination||destination->descriptorType!=UINT32_MAX||destination->transportAnchor||destination->queueCompletion)return false;
-    const auto metadata=sizeof(header)+header.pointerCount*8;
-    RaytracingInputsWire input{};std::memcpy(&input,bytes+metadata,sizeof(input));
-    if(input.type>1||input.reserved||(input.flags&~0x1fu)||header.pointerCount!=(input.type?0u:input.count))return false;
-    const auto payload=(metadata+sizeof(input)+15)&~15ull;
-    const auto payloadBytes=header.serializedBytes-payload;
-    std::uint32_t raw[2];std::memcpy(raw,bytes+payload,sizeof(raw));
-    if(raw[0]!=input.type||raw[1]!=input.count)return false;
-    const auto geometryCount=input.type?input.count:0u;
-    if(geometryCount>(payloadBytes-8)/sizeof(RaytracingGeometryWire))return false;
-    std::vector<RaytracingGeometryWire> geometry(geometryCount);
-    if(geometryCount)std::memcpy(geometry.data(),bytes+payload+8,geometry.size()*sizeof(geometry[0]));
-    if(!std::all_of(geometry.begin(),geometry.end(),validGeometry))return false;
-    std::vector<VisualizationSource> ranges;
-    const auto plan=visualizationPlan(input,geometry.data(),ranges);
-    if(!plan||plan->serializedPayload!=payload||plan->serializedBytes!=header.serializedBytes||
-        plan->geometry.size()!=geometry.size()||
-        (geometryCount&&std::memcmp(plan->geometry.data(),geometry.data(),geometry.size()*sizeof(geometry[0]))))return false;
+    RaytracingInputsWire input{};
+    std::vector<RaytracingGeometryWire> geometry;
+    RaytracingVisualizationPlan decoded;
+    if(!decoded.decodeSerialized(bytes,serialized.data.length,header,serialized.data.gpuAddress,input,geometry))return false;
+    const auto payload=decoded.serializedPayload;
     serialized.payloadOffset=payload;
-    auto base=std::uint64_t(serialized.data.gpuAddress);
-    if(!base||!add(base,payload)||payloadBytes>UINT64_MAX-base)return false;
+    const auto base=serialized.data.gpuAddress+payload;
     use(serialized.data);
-    for(auto &g:geometry){
-        auto rebase=[&](std::uint64_t &address){if(address)address+=base;};
-        if(g.type==1)rebase(g.aabbs.address);
-        else{
-            auto &triangle=g.triangles;
-            const auto indexBytes=triangle.indexFormat==42?4u:triangle.indexFormat==57?2u:0u;
-            if(triangle.indexCount){
-                const auto length=std::uint64_t(triangle.indexCount)*indexBytes;
-                if(!indexBytes||triangle.indexAddress>payloadBytes||length>payloadBytes-triangle.indexAddress)return false;
-                const auto *indices=bytes+payload+triangle.indexAddress;
-                for(std::uint32_t i=0;i<triangle.indexCount;++i){
-                    std::uint32_t index=0;std::memcpy(&index,indices+std::uint64_t(i)*indexBytes,indexBytes);
-                    if(index>=triangle.vertexCount)return false;
-                }
-            }
-            rebase(triangle.transform);rebase(triangle.indexAddress);rebase(triangle.vertexAddress);
-        }
-    }
     RaytracingBuildCommand build{};build.destination=command.destination;build.inputs=input;
     if(header.pointerCount){
-        const auto &range=plan->ranges.front();
-        if(range.offset>payloadBytes||range.bytes>payloadBytes-range.offset||
-            range.bytes!=header.pointerCount*sizeof(D3D12_RAYTRACING_INSTANCE_DESC))return false;
+        const auto &range=decoded.ranges.front();
         build.instances=base+range.offset;
         serialized.identities=serialized.data.gpuAddress+sizeof(header);
         for(std::uint32_t i=0;i<input.count;++i){
@@ -1140,15 +995,8 @@ bool NativeRaytracingKernels::copy(const RaytracingCopyCommand &command,BufferAd
         if(!metadata.buffer)return false;
         use(metadata.buffer);
         auto *data=static_cast<std::byte *>(metadata.buffer.contents)+metadata.offset;
-        SerializedAccelerationHeader header{};
-        raytracingSerializationIdentifier(device_,header.identifier);
-        header.serializedBytes=v.serializedBytes;header.pointerCount=pointers;
-        std::memcpy(data,&header,sizeof(header));
-        const RaytracingInputsWire inputs{v.type,v.flags,v.count,0};
-        std::memcpy(data+sizeof(header)+std::uint64_t(pointers)*8,&inputs,sizeof(inputs));
-        const std::uint32_t visualizationHeader[]={v.type,v.count};
-        std::memcpy(data+v.serializedPayload,visualizationHeader,sizeof(visualizationHeader));
-        if(!v.geometry.empty())std::memcpy(data+v.serializedPayload+8,v.geometry.data(),v.geometry.size()*sizeof(v.geometry[0]));
+        std::uint8_t identifier[32];raytracingSerializationIdentifier(device_,identifier);
+        if(!v.writeSerializedMetadata(data,metadataBytes,identifier))return false;
         if(!copyVisualizationBytes(metadata.buffer.gpuAddress+metadata.offset,command.destination,metadataBytes,
             encoder,table,storage,use))return false;
         auto end=metadataBytes-v.serializedPayload;
@@ -1182,15 +1030,7 @@ bool NativeRaytracingKernels::copy(const RaytracingCopyCommand &command,BufferAd
         if(!metadata.buffer)return false;
         use(metadata.buffer);
         auto *data=static_cast<std::byte *>(metadata.buffer.contents)+metadata.offset;
-        const std::uint32_t header[]{visualization->type,visualization->count};
-        std::memcpy(data,header,sizeof(header));
-        for(std::size_t i=0;i<visualization->decodedGeometry.size();++i){
-            auto geometry=visualization->decodedGeometry[i];
-            auto rebase=[&](std::uint64_t &address){if(address)address+=command.destination;};
-            if(geometry.type==1)rebase(geometry.aabbs.address);
-            else{rebase(geometry.triangles.transform);rebase(geometry.triangles.indexAddress);rebase(geometry.triangles.vertexAddress);}
-            std::memcpy(data+8+i*sizeof(geometry),&geometry,sizeof(geometry));
-        }
+        if(!visualization->writeMetadata(data,metadataBytes,command.destination))return false;
         if(!copyVisualizationBytes(metadata.buffer.gpuAddress+metadata.offset,command.destination,metadataBytes,encoder,table,storage,use))return false;
         if(!visualization->type){
             for(const auto &range:visualization->ranges)

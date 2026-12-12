@@ -250,7 +250,17 @@ function Get-PeMachine([string]$path) {
 function Test-DriverSigned([string]$dir, [string]$name, [string]$wantVer) {
     $cat = Join-Path $dir "$name.cat"
     $inf = Join-Path $dir "$name.inf"
-    return ((Test-MsSignedCat $cat) -and ((Get-InfVersion $inf) -eq $wantVer))
+    if (!(Test-MsSignedCat $cat) -or (Get-InfVersion $inf) -ne $wantVer) { return $false }
+    if ($name -eq 'asbvulkan') {
+        foreach ($leaf in $gpuPayloadFiles) {
+            if ($leaf -eq 'asbvulkan.cat') { continue }
+            foreach ($folder in @($dir, $vulkanDir) | Select-Object -Unique) {
+                & $signtool verify /q /kp /c $cat (Join-Path $folder $leaf) | Out-Null
+                if ($LASTEXITCODE -ne 0) { return $false }
+            }
+        }
+    }
+    return $true
 }
 
 # Resolve the version from Directory.Build.props (single source). $asb.Full (X.X.X.X) gates the
@@ -311,15 +321,26 @@ foreach ($name in $mesaMicrosoft) {
     }
     $unchangedMicrosoft[$path] = (Get-FileHash -LiteralPath $path).Hash
 }
-if ($Platform -eq 'ARM64') {
+$vulkanDir = Join-Path $bin 'drivers\asbvulkan'
+$vulkanGuest = $Platform -eq 'x64'
+if ($Platform -eq 'ARM64' -or $vulkanGuest) {
     $resources = Join-Path $bin 'resources'
-    foreach ($file in $gpuResources) {
-        if (!(Test-Path -LiteralPath (Join-Path $resources $file) -PathType Leaf)) {
-            throw "Missing ARM64 GPU payload file: $file"
+    $payload = $resources
+    $gpuPayloadFiles = $gpuResources
+    $compilerArchitectures = @('arm64', 'x64')
+    if ($vulkanGuest) {
+        $payload = $vulkanDir
+        $gpuPayloadFiles = @('asbvulkan.inf', 'asbvulkan.sys', 'asbvulkan.cat', 'asb_umd12.dll', 'asb-dxcompiler-x64.dll')
+        $compilerArchitectures = @('x64')
+    }
+    foreach ($file in $gpuPayloadFiles) {
+        if (!(Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) {
+            throw "Missing $Platform GPU payload file: $file"
         }
     }
-    foreach ($arch in 'arm64', 'x64') {
+    foreach ($arch in $compilerArchitectures) {
         $dxc = Join-Path $resources "gpu\asb-dxcompiler-$arch.dll"
+        if ($vulkanGuest) { $dxc = Join-Path $vulkanDir 'asb-dxcompiler-x64.dll' }
         $sig = Get-AuthenticodeSignature -LiteralPath $dxc
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
             throw "The $arch DXC runtime is not signed by Microsoft: $dxc"
@@ -374,6 +395,7 @@ if (-not $SkipDrivers) {
     $haveSigned = (Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
                   (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
                   (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full)
+    if ($vulkanGuest) { $haveSigned = $haveSigned -and (Test-DriverSigned $vulkanDir 'asbvulkan' $asb.Full) }
     if ($ForceDriverSign -or -not $haveSigned) {
         # Reuse a prior MS-signed download only if it matches THIS version; otherwise submit.
         $vddInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxVDD') -Recurse -Filter 'AppSandboxVDD.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -383,6 +405,10 @@ if (-not $SkipDrivers) {
                     (Test-DriverSigned $vddInf.DirectoryName 'AppSandboxVDD' $asb.Full) -and `
                     (Test-DriverSigned $vadInf.DirectoryName 'AppSandboxVAD' $asb.Full) -and `
                     (Test-DriverSigned $shmInf.DirectoryName 'AppSandboxSHM' $asb.Full)
+        if ($reusable -and $vulkanGuest) {
+            $vkInf = Get-ChildItem (Join-Path $signedDir 'asbvulkan') -Recurse -Filter asbvulkan.inf -ErrorAction SilentlyContinue | Select-Object -First 1
+            $reusable = $vkInf -and (Test-DriverSigned $vkInf.DirectoryName 'asbvulkan' $asb.Full)
+        }
         if ($reusable) {
             Write-Host "Reusing existing Microsoft-signed drivers (v$($asb.Full)) from drivers-signed - no resubmit."
         } else {
@@ -394,11 +420,18 @@ if (-not $SkipDrivers) {
         # catalog hash; the .cer + devcon.exe the provisioning also copies are left in place).
         if (Test-Path $signedDir) {
             Get-ChildItem $signedDir -Recurse -Include *.inf, *.cat, *.sys, *.dll | ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $driversDir $_.Name) -Force
+                if ($_.FullName.StartsWith("$signedDir\asbvulkan\", [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($vulkanGuest) { Copy-Item $_.FullName (Join-Path $vulkanDir $_.Name) -Force }
+                } else {
+                    Copy-Item $_.FullName (Join-Path $driversDir $_.Name) -Force
+                }
             }
             Write-Host "Deposited Microsoft-signed drivers into $driversDir."
         }
         # Guard: confirm the deposited drivers are MS-signed AND this version before shipping.
+        if ($vulkanGuest -and !(Test-DriverSigned $vulkanDir 'asbvulkan' $asb.Full)) {
+            throw "Missing Microsoft-signed Vulkan driver at v$($asb.Full)."
+        }
         if (-not ((Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
                   (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
                   (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full))) {
@@ -442,6 +475,17 @@ foreach ($sub in @('resources', 'drivers', 'web')) {
     robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer @excludedDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy $sub failed (exit $LASTEXITCODE)." }
     $global:LASTEXITCODE = 0   # robocopy 0..7 = success
+}
+
+if ($vulkanGuest) {
+    $stagedDriver = Join-Path $stage 'drivers\asbvulkan'
+    foreach ($leaf in $gpuPayloadFiles) {
+        if (!(Test-Path -LiteralPath (Join-Path $stagedDriver $leaf) -PathType Leaf)) { throw "Missing staged GPU file: $leaf" }
+    }
+    $dxc = 'asb-dxcompiler-x64.dll'
+    if ((Get-FileHash -LiteralPath (Join-Path $stagedDriver $dxc)).Hash -ne $unchangedMicrosoft[(Join-Path $vulkanDir $dxc)]) {
+        throw "Microsoft DXC runtime changed during staging."
+    }
 }
 
 if ($Platform -eq 'ARM64') {

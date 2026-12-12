@@ -9,6 +9,7 @@
 #pragma warning(pop)
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -22,6 +23,7 @@ namespace asb {
 namespace ddi {
 
 struct DescriptorHeap;
+struct QueueScheduler;
 struct PatchPipelineState;
 struct Pipeline;
 struct VideoDecodeHeapState;
@@ -68,6 +70,8 @@ struct Device {
     std::map<std::uint64_t,std::weak_ptr<ShaderIdentifierWire>> shaderIdentifiers;
     std::map<std::pair<ObjectId,std::uint64_t>,std::weak_ptr<const WorkGraphProgramDescription>> workGraphPrograms;
     std::map<ObjectId,std::weak_ptr<Pipeline>> genericPrograms;
+    std::mutex queueMutex;
+    std::vector<std::shared_ptr<QueueScheduler>> scheduledQueues;
 
     // Device format records are immutable native capabilities. D3D12Core
     // asks each format about dozens of sample counts during device
@@ -103,6 +107,8 @@ struct CommandQueue {
     D3D12DDI_HRTCOMMANDQUEUE runtime{};
     HANDLE context = {};
     std::mutex execution;
+    std::shared_ptr<QueueScheduler> scheduler;
+    HRESULT schedule(std::function<HRESULT()> work);
 };
 
 struct CommandPoolState {
@@ -114,6 +120,7 @@ struct CommandPoolState {
     struct Submission {
         std::shared_ptr<CommandQueueState> queue;
         std::uint64_t completion;
+        std::shared_ptr<std::atomic<UINT64>> deferred;
     };
     std::vector<Submission> submissions;
 };
@@ -125,17 +132,23 @@ struct CommandRecorder {
     std::shared_ptr<CommandPoolState> pool;
 };
 
+struct PublishedRecording {
+    Device *device;
+    ObjectId identity = 0;
+    explicit PublishedRecording(Device *owner) : device(owner) {}
+    ~PublishedRecording();
+};
+
 struct CommandList {
     CommandList(Device *owner, D3D12DDI_HRTCOMMANDLIST runtimeHandle, D3D12DDI_COMMAND_LIST_TYPE listType)
         : device(owner), runtime(runtimeHandle), type(listType) {}
-    ~CommandList();
     Device *device;
     D3D12DDI_HRTCOMMANDLIST runtime;
     D3D12DDI_COMMAND_LIST_TYPE type;
     CommandStream stream;
     std::shared_ptr<CommandPoolState> pool;
     std::uint64_t generation = 0;
-    ObjectId remote = 0;
+    std::shared_ptr<PublishedRecording> remote;
     bool executedInline = false;
     bool closed = true;
     HRESULT failure = S_OK;

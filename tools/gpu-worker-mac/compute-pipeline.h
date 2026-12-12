@@ -7,15 +7,6 @@
 
 namespace asb {
 
-struct ShaderSource {
-    ShaderStage stage;
-    std::vector<std::uint8_t> bytecode;
-    std::vector<std::uint8_t> queryBytecode;
-    std::uint32_t queryFlags=0;
-    std::array<std::vector<std::uint8_t>,FragmentOmitMask+1> attachmentBytecode{},queryAttachmentBytecode{};
-    bool usesAtomic64=false;
-};
-
 struct NativeComputePipeline {
     std::shared_ptr<NativeRootSignature> root;
     std::shared_ptr<const ShaderSource> querySource;

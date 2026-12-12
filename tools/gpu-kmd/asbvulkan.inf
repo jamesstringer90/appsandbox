@@ -1,0 +1,60 @@
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+CatalogFile=asbvulkan.cat
+PnpLockdown=1
+DriverVer=12/01/2026,0.1.15.0
+
+[Manufacturer]
+%Provider%=Devices,NTamd64.10.0...18362
+
+[Devices.NTamd64.10.0...18362]
+%Device%=Vulkan,PCI\VEN_1234&DEV_F04D&SUBSYS_F04D1234
+
+[SourceDisksNames]
+1=%Device%
+
+[SourceDisksFiles]
+asbvulkan.sys=1
+asb_umd12.dll=1
+asb-dxcompiler-x64.dll=1
+
+[DestinationDirs]
+Files=13
+
+[Vulkan.NT]
+FeatureScore=FB
+CopyFiles=Files
+AddReg=Graphics
+
+[Files]
+asbvulkan.sys
+asb_umd12.dll
+asb-dxcompiler-x64.dll
+
+[Graphics]
+HKR,,UserModeDriverName,0x00010000,"<>","<>","<>","%13%\asb_umd12.dll"
+
+[Vulkan.NT.HW]
+AddReg=Interrupts
+
+[Interrupts]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,1
+
+[Vulkan.NT.Services]
+AddService=asbvulkan,0x00000002,Service
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\asbvulkan.sys
+LoadOrderGroup=Video
+
+[Strings]
+Provider="App Sandbox"
+Device="App Sandbox Vulkan GPU"

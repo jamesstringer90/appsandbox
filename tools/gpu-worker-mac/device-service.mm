@@ -1,3 +1,4 @@
+#include "worker-memory.h"
 #include "device-service.h"
 #include "texture-resources.h"
 #include "sampler-resources.h"
@@ -26,49 +27,11 @@ namespace asb {
 // pages back many D3D12 buffer-only heaps. This avoids one IOGPU shmem
 // allocation per tiny placed resource. Logical spans never overlap except
 // when the D3D12 application intentionally aliases inside one heap.
-struct PrivateHeapArena {
+struct PrivateHeapArena : PrivateHeapRanges {
     id<MTLHeap> heap=nil;
     NativeMemoryLease memory;
     id<MTLBuffer> buffer=nil;
-    std::uint64_t capacity=0,cursor=0;
-    std::size_t live=0;
-    mutable std::mutex mutex;
-    std::map<std::uint64_t,std::uint64_t> freeRanges;
     ~PrivateHeapArena(){[buffer release];[heap release];}
-    bool claim(std::uint64_t bytes,std::uint64_t alignment,std::uint64_t &offset,bool &reused){
-        std::lock_guard<std::mutex> lock(mutex);
-        for(auto it=freeRanges.begin();it!=freeRanges.end();++it){
-            const auto begin=it->first;
-            if(begin>UINT64_MAX-(alignment-1))continue;
-            const auto aligned=(begin+alignment-1)&-alignment;
-            const auto prefix=aligned-begin;
-            if(prefix>it->second||bytes>it->second-prefix)continue;
-            const auto suffix=it->second-prefix-bytes;
-            if(suffix)freeRanges.emplace(aligned+bytes,suffix);
-            if(prefix)it->second=prefix;
-            else freeRanges.erase(it);
-            offset=aligned;++live;reused=true;return true;
-        }
-        if(cursor>UINT64_MAX-(alignment-1))return false;
-        const auto aligned=(cursor+alignment-1)&-alignment;
-        if(aligned>capacity||bytes>capacity-aligned)return false;
-        if(aligned!=cursor)freeRanges.emplace(cursor,aligned-cursor);
-        offset=aligned;cursor=aligned+bytes;++live;reused=false;return true;
-    }
-    void releaseSpan(std::uint64_t offset,std::uint64_t bytes) noexcept{
-        std::lock_guard<std::mutex> lock(mutex);
-        --live;
-        try{
-            auto it=freeRanges.lower_bound(offset);
-            if(it!=freeRanges.begin()){
-                auto previous=std::prev(it);
-                if(previous->first+previous->second==offset){offset=previous->first;bytes+=previous->second;freeRanges.erase(previous);}
-            }
-            if(it!=freeRanges.end()&&offset+bytes==it->first){bytes+=it->second;freeRanges.erase(it);}
-            freeRanges.emplace(offset,bytes);
-        }catch(...){/* Reclaim the entire actual native arena when its last span retires. */}
-    }
-    bool empty() const {std::lock_guard<std::mutex> lock(mutex);return live==0;}
 };
 struct PrivateHeapSpan {
     std::shared_ptr<PrivateHeapArena> arena;
@@ -101,38 +64,11 @@ constexpr std::uint32_t outOfMemory = 0x8007000e;
 constexpr std::uint32_t notImplemented = 0x80004001;
 constexpr std::uint32_t deviceRemoved = 0x887a0005;
 
-// Queue identities cross the per-client service boundary at GPU-PV context
-// binding. Allocate all remote identities from one host-wide namespace.
-std::atomic<std::uint64_t> nextObjectId{1};
-
-std::uint64_t allocateObjectId()
-{
-    auto id = nextObjectId.load(std::memory_order_relaxed);
-    do {
-        if (id == std::numeric_limits<std::uint64_t>::max())
-            throw std::bad_alloc();
-    } while (!nextObjectId.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
-    return id;
-}
-
 DeviceReply failure(std::uint32_t status)
 {
     DeviceReply reply{};
     reply.status = status;
     return reply;
-}
-
-bool decodeTextureDescription(const void *input,std::size_t bytes,TextureDescription &description)
-{
-    if (!input || (bytes!=CastableTextureDescriptionBytes && bytes!=sizeof(description))) return false;
-    description={};
-    std::memcpy(&description,input,bytes);
-    if(description.castableCount>std::size(description.castableFormats)||description.reserved)return false;
-    if(samplerFeedbackFormat(description.format)){
-        FeedbackMapLayout layout{};
-        return bytes==sizeof(description)&&feedbackMapLayout(description,layout);
-    }
-    return !description.feedbackRegionWidth&&!description.feedbackRegionHeight&&!description.feedbackRegionDepth;
 }
 
 // Metal owns real resource/heap purgeability. Imported guest mappings are
@@ -145,12 +81,6 @@ bool canPurge(id<MTLAllocation> allocation)
 }
 MTLPurgeableState setAllocationPurgeable(id<MTLAllocation> allocation,MTLPurgeableState state)
 {return [(id<MTLResource>)allocation setPurgeableState:state];}
-}
-
-void DeviceService::useSecondaryObjectNamespace()
-{
-    // Called before the worker connects, before any device or queue exists.
-    nextObjectId.store(UINT64_C(0x0001000000000000), std::memory_order_relaxed);
 }
 
 DeviceService::~DeviceService()
@@ -618,7 +548,7 @@ std::shared_ptr<PrivateHeapSpan> DeviceService::allocatePrivateHeap(std::uint64_
         return span;
     }
     auto arena=std::make_shared<PrivateHeapArena>();
-    arena->capacity=std::max<std::uint64_t>(reserved,UINT64_C(16)*1024*1024<<std::min<std::size_t>(privateArenas_.size(),2));
+    arena->capacity=PrivateHeapRanges::arenaBytes(reserved,privateArenas_.size());
     auto device=device_->native();
     if(arena->capacity>device.maxBufferLength)return {};
     constexpr auto options=MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked;
@@ -1109,42 +1039,18 @@ DeviceReply DeviceService::importSurface(std::uint64_t device, void *storage, NS
 
 bool DeviceService::mappedPayload(const std::uint64_t (&args)[8],std::vector<std::byte> &payload,std::size_t alignment) const
 {
-    if(args[7])return false;
-    if(!args[2])return !args[3]&&!args[4];
-    if(!payload.empty()||!args[4]||args[3]%alignment||args[4]%alignment||args[4]>payload.max_size())return false;
-    const auto found=buffers_.find(args[2]);
-    if(found==buffers_.end())return false;
-    const auto &source=found->second;
-    if(!source.sliceLifetime||source.transportAnchor||source.descriptorType!=UINT32_MAX||
-        source.native.storageMode!=MTLStorageModeShared||!source.native.contents||
-        source.baseOffset>source.native.length||source.length>source.native.length-source.baseOffset||
-        args[3]>source.length||args[4]>source.length-args[3])return false;
-    const auto *begin=static_cast<const std::byte *>(source.native.contents)+source.baseOffset+args[3];
-    payload=std::vector<std::byte>(begin,begin+args[4]);
-    return true;
-}
-
-bool DeviceService::Recording::append(std::vector<std::byte> payload,std::uint64_t extent,std::uint64_t offset)
-{
-    if(payload.size()&7)return false;
-    if(!extent){
-        if(offset||partialExtent)return false;
-        if(!payload.empty())ranges.emplace_back(std::make_shared<const std::vector<std::byte>>(std::move(payload)));
-        return true;
-    }
-    if(payload.empty()||(extent&7)||(offset&7)||extent>partial.max_size()||
-        offset>extent||payload.size()>extent-offset||offset!=partial.size()||
-        (partialExtent&&partialExtent!=extent))return false;
-    if(!partialExtent){
-        if(offset||extent<=payload.size())return false;
-        partialExtent=static_cast<std::size_t>(extent);
-    }
-    partial.insert(partial.end(),payload.begin(),payload.end());
-    if(partial.size()==partialExtent){
-        ranges.emplace_back(std::make_shared<const std::vector<std::byte>>(std::move(partial)));
-        partial.clear();partialExtent=0;
-    }
-    return true;
+    return copyMappedPayload(args, payload, alignment, [&](ObjectId id, std::uint64_t &length) -> const std::byte * {
+        const auto found = buffers_.find(id);
+        if (found == buffers_.end())
+            return nullptr;
+        const auto &source = found->second;
+        if (!source.sliceLifetime || source.transportAnchor || source.descriptorType != UINT32_MAX ||
+            source.native.storageMode != MTLStorageModeShared || !source.native.contents ||
+            source.baseOffset > source.native.length || source.length > source.native.length - source.baseOffset)
+            return nullptr;
+        length = source.length;
+        return static_cast<const std::byte *>(source.native.contents) + source.baseOffset;
+    });
 }
 
 static bool sparseViewRecord(const SparseTileLayout &layout,const ViewDescription &view,NativeViewRecord &record)
@@ -1417,7 +1323,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             deviceId_ = allocateObjectId();
             reply.values[0] = deviceId_;
-            reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
+            reply.values[1] = RequiredMetalFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){
@@ -1491,7 +1397,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
-            reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
+            reply.values[5]|=RequiredExtendedMetalFeatures&~ExtendedTransportFeatureWriteCombineMapping;
             if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture;
             break;
         }
@@ -1564,9 +1470,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             LinearTextureLayout layout{};LinearSubresourceLayout first{};std::uint64_t bytes=0;
             if(!linearTextureLayout(device_->native(),description,layout,args[1],args[2])||
                 !describeLinearTexture(description,layout,0,first,bytes))return failure(notImplemented);
-            reply.values[0]=first.rowPitch;reply.values[1]=bytes;reply.values[2]=first.imagePitch;
-            reply.values[3]=bytes;std::memcpy(&reply.values[4],layout.planes,sizeof(layout.planes));
-            reply.values[6]=layout.fixedRowPitch;reply.values[7]=layout.fixedImagePitch;
+            encodeLinearTextureLayout(reply,layout,first);
             break;
         }
         case DeviceOperation::CreateLinearTexture: {
@@ -1608,9 +1512,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             try{registerTexture(identity,texture,description);if(staged)mappedTextures_.emplace(identity,staged);}
             catch(...){textures_.erase(identity);compressedCastDescriptions_.erase(identity);texture.release();throw;}
             if(staged)updateResidency(backingAllocation(identity),true);
-            reply.values[0]=identity;reply.values[1]=first.rowPitch;reply.values[2]=first.imagePitch;
-            reply.values[3]=bytes;std::memcpy(&reply.values[4],layout.planes,sizeof(layout.planes));
-            reply.values[6]=layout.fixedRowPitch;reply.values[7]=layout.fixedImagePitch;
+            encodeLinearTextureLayout(reply,layout,first,identity);
             break;
         }
         case DeviceOperation::CreateSampler: {
@@ -1731,9 +1633,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     const bool feedbackView=samplerFeedbackFormat(d.format);
                     if(feedbackView){
                         const auto paired=textures_.find(d.counter);
-                        if(feedback.format!=d.format||d.kind!=ViewKind::UnorderedAccess||d.dimension!=3||
-                            d.firstMip||d.mipCount!=1||d.firstSlice||d.sliceCount!=feedback.slices||d.plane)
-                            return failure(invalidArgument);
+                        if(!feedback.validView(d))return failure(invalidArgument);
                         if(d.counter&&(paired==textures_.end()||paired->second.feedback.format||
                             paired->second.primary.width!=feedback.width||
                             paired->second.primary.height!=feedback.height||
@@ -2042,17 +1942,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             const auto name=std::string_view(static_cast<const char *>(input),inputBytes);
             const auto query=static_cast<StateObjectQuery>(args[2]);
             if(query==StateObjectQuery::ProgramIdentifier||query==StateObjectQuery::WorkGraphMemory){
-                const auto index=object->workGraphIndex(name);
-                if(index==SIZE_MAX)return failure(invalidArgument);
-                if(query==StateObjectQuery::ProgramIdentifier){
-                    const auto &program=object->workGraphs[index];
-                    const WorkGraphProgramIdentifierWire identifier=program->graph.nodes.empty()?WorkGraphProgramIdentifierWire{}:
-                        WorkGraphProgramIdentifierWire{args[1],index,deviceId_,workGraphProgramTag};
-                    std::memcpy(reply.values,&identifier,sizeof(identifier));
-                }else{
-                    const auto &requirements=object->workGraphs[index]->requirements;
-                    std::memcpy(reply.values,&requirements,sizeof(requirements));
-                }
+                if(!object->queryGraph(name,query,args[1],deviceId_,reply.values))return failure(invalidArgument);
             }else if(query==StateObjectQuery::ShaderStackSize)reply.values[0]=object->shaderStackSize(name);
             else{
                 ShaderIdentifierWire identifier{};
@@ -2062,73 +1952,14 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             break;
         }
-        case DeviceOperation::CreateShader: {
-            if (!device_ || args[0] != deviceId_ || args[1] > static_cast<unsigned>(ShaderStage::Amplification) || args[2]>1 ||
-                (args[2]&&!device_->atomic64Lock()) || !inputBytes)
+        case DeviceOperation::CreateShader:
+        case DeviceOperation::SetShaderQueryVariant:
+        case DeviceOperation::SetShaderAttachmentVariant:
+            if (!device_ || args[0] != deviceId_ ||
+                (operation == DeviceOperation::CreateShader && args[2] && !device_->atomic64Lock()) ||
+                !updateShader(shaders_, request, payload, reply))
                 return failure(invalidArgument);
-            auto *bytecode = static_cast<const std::uint8_t *>(input);
-            ShaderSource shader{static_cast<ShaderStage>(args[1]),
-                std::vector<std::uint8_t>(bytecode, bytecode + inputBytes),{},0};
-            shader.usesAtomic64=args[2]!=0;
-            const auto identity = allocateObjectId();
-            shaders_.emplace(identity, std::make_shared<ShaderSource>(std::move(shader)));
-            reply.values[0] = identity;
             break;
-        }
-        case DeviceOperation::SetShaderQueryVariant: {
-            if(!device_||args[0]!=deviceId_||inputBytes<32||(args[2]&~std::uint64_t(
-                QueryVariantCapturesPosition|QueryVariantStreamPrimitiveMask|QueryVariantMeshPrimitiveCounts|QueryVariantMeshNoCull|QueryVariantLogicalVisibility|QueryVariantIndexedCapture|QueryVariantMeshCapture|
-                QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)))return failure(invalidArgument);
-            const auto shader=shaders_.find(args[1]);
-            if(shader==shaders_.end()||!shader->second->queryBytecode.empty())return failure(invalidArgument);
-            const auto stage=shader->second->stage;
-            const auto flags=static_cast<std::uint32_t>(args[2]);
-            const bool meshCull=stage==ShaderStage::Mesh&&(flags&QueryVariantMeshCullCapture);
-            if((flags&QueryVariantMeshCapture)&&(stage!=ShaderStage::Mesh||
-                bool(flags&QueryVariantMeshNoCull)==meshCull||!(flags&QueryVariantMeshPrimitiveCounts)))return failure(invalidArgument);
-            if(meshCull&&!(flags&QueryVariantMeshCapture))return failure(invalidArgument);
-            if(stage==ShaderStage::Geometry){
-                constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask;
-                const auto maximum=(flags&QueryVariantGeometryMaximumMask)>>QueryVariantGeometryMaximumShift;
-                const auto positions=(flags&QueryVariantGeometryPositionMask)>>QueryVariantGeometryPositionShift;
-                if((flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~geometryFlags)||
-                    bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return failure(invalidArgument);
-            }else if(stage==ShaderStage::Mesh){
-                if(flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~QueryVariantMeshCullCapture)
-                    return failure(invalidArgument);
-            }else if((flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask))&&
-                (stage!=ShaderStage::Amplification||!(flags&QueryVariantAmplificationBound)||
-                 (flags>>QueryVariantAmplificationCountShift)>MeshDispatchMaximumGroups))return failure(invalidArgument);
-            if(((args[2]&QueryVariantLogicalVisibility)&&stage!=ShaderStage::Fragment)||
-                ((args[2]&QueryVariantIndexedCapture)&&(stage!=ShaderStage::Vertex||!(args[2]&QueryVariantCapturesPosition)))||
-                ((args[2]&QueryVariantMeshPrimitiveCounts)&&stage!=ShaderStage::Mesh)||
-                ((args[2]&QueryVariantMeshNoCull)&&(stage!=ShaderStage::Mesh||!(args[2]&QueryVariantMeshPrimitiveCounts))))
-                return failure(invalidArgument);
-            const auto *bytes=static_cast<const std::uint8_t *>(input);
-            std::uint32_t magic=0,length=0;std::memcpy(&magic,bytes,4);std::memcpy(&length,bytes+24,4);
-            if(magic!=0x43425844||length!=inputBytes)return failure(invalidArgument);
-            if(shader->second.use_count()!=1)shader->second=std::make_shared<ShaderSource>(*shader->second);
-            shader->second->queryBytecode.assign(bytes,bytes+inputBytes);
-            shader->second->queryFlags=static_cast<std::uint32_t>(args[2]);
-            break;
-        }
-        case DeviceOperation::SetShaderAttachmentVariant: {
-            if(!device_||args[0]!=deviceId_||inputBytes<32||!args[2]||
-                (args[2]&~std::uint64_t(FragmentOmitMask))||args[3]>1)return failure(invalidArgument);
-            const auto shader=shaders_.find(args[1]);
-            if(shader==shaders_.end()||shader->second->stage!=ShaderStage::Fragment||
-                (args[3]&&shader->second->queryBytecode.empty()))return failure(invalidArgument);
-            const auto index=static_cast<std::size_t>(args[2]);
-            const auto &oldVariants=args[3]?shader->second->queryAttachmentBytecode:shader->second->attachmentBytecode;
-            if(!oldVariants[index].empty())return failure(invalidArgument);
-            const auto *bytes=static_cast<const std::uint8_t *>(input);
-            std::uint32_t magic=0,length=0;std::memcpy(&magic,bytes,4);std::memcpy(&length,bytes+24,4);
-            if(magic!=0x43425844||length!=inputBytes)return failure(invalidArgument);
-            if(shader->second.use_count()!=1)shader->second=std::make_shared<ShaderSource>(*shader->second);
-            auto &variants=args[3]?shader->second->queryAttachmentBytecode:shader->second->attachmentBytecode;
-            variants[index].assign(bytes,bytes+inputBytes);
-            break;
-        }
         case DeviceOperation::CreateComputePipeline: {
             const auto shader = shaders_.find(args[1]);
             const auto &root = roots_.lookup(args[2]);
@@ -2158,50 +1989,29 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     if(!i){group->root=child->root;group->description=child->description;group->mode=child->mode;
                         group->vertexPassthrough=child->vertexPassthrough;}
                     else if(group->root!=child->root||group->mode!=child->mode||group->vertexPassthrough!=child->vertexPassthrough||
-                        std::memcmp(reinterpret_cast<const std::byte *>(&group->description)+offsetof(GraphicsPipelineDescription,topology),
-                            reinterpret_cast<const std::byte *>(&child->description)+offsetof(GraphicsPipelineDescription,topology),
-                            sizeof(GraphicsPipelineDescription)-offsetof(GraphicsPipelineDescription,topology)))return failure(invalidArgument);
+                        !compatibleViewPipelines(group->description,child->description))return failure(invalidArgument);
                     group->viewPipelines[i]=child;
                 }
                 const auto identity=allocateObjectId();graphicsPipelines_.emplace(identity,std::move(group));reply.values[0]=identity;break;
             }
-            if (!device_ || args[0] != deviceId_ ||
-                (inputBytes != sizeof(GraphicsPipelineDescription)&&inputBytes!=compactGraphicsPipelineBytes&&inputBytes!=sizeof(GuardBandPipelineWire)&&inputBytes!=sizeof(RasterReplayPipelineWire)))
-                return failure(invalidArgument);
             GraphicsPipelineDescription d{};
-            std::memcpy(&d, input, std::min(inputBytes,sizeof(d)));
-            if(!validGraphicsPipelineFlags(d)||!validDualSourceTargets(d)||invalidIntegerBlendTargets(d)||
+            GraphicsShaderSources stages{};
+            if (!device_ || args[0] != deviceId_ || !decodeGraphicsPipeline(shaders_,request,payload,d,stages) ||
+                invalidIntegerBlendTargets(d) ||
                 ((d.pipelineFlags&NativeViewMapping)&&!(d.pipelineFlags&NativeViewShaderRouting)&&![device_->native() supportsVertexAmplificationCount:2]))return failure(invalidArgument);
             const auto &root = roots_.lookup(d.root);
-            if((d.pipelineFlags&NativeViewShaderRouting)&&(!root||root->viewRoutingOffset==UINT32_MAX))return failure(invalidArgument);
-            auto findShader = [&](std::uint64_t id) -> std::shared_ptr<const ShaderSource> {
-                if (!id) return nullptr;
-                const auto found = shaders_.find(id);
-                return found == shaders_.end() ? nullptr : found->second;
-            };
-            GraphicsShaderSources stages{findShader(d.vertex),findShader(d.fragment),
-                findShader(d.geometry),findShader(d.hull),findShader(d.domain),
-                findShader(d.mesh),findShader(d.amplification),findShader(args[4]),findShader(args[6]),findShader(args[7]),args[6],args[7]};
-            if((d.pipelineFlags&NativeLogicalVisibility)&&(!stages.fragment||!(stages.fragment->queryFlags&QueryVariantLogicalVisibility)))return failure(invalidArgument);
-            if (!root || (d.vertex && !stages.vertex) || (d.fragment && !stages.fragment) ||
-                (d.geometry && !stages.geometry) || (d.hull && !stages.hull) || (d.domain && !stages.domain) ||
-                (d.mesh && !stages.mesh) || (d.amplification && !stages.amplification)||
-                (args[4]&&(!stages.fixedDepthBiasFragment||stages.fixedDepthBiasFragment->stage!=ShaderStage::Fragment)))
-                return failure(invalidArgument);
-            if(args[6]&&(!d.hull||!d.domain||d.geometry||d.mesh||d.streamOutput.count||!stages.statisticsGeometry||
-                stages.statisticsGeometry->stage!=ShaderStage::Geometry))return failure(invalidArgument);
-            if(args[7]&&(!args[6]||!stages.statisticsDomain||stages.statisticsDomain->stage!=ShaderStage::Domain))return failure(invalidArgument);
-            const auto marked=findShader(args[1]),instanceVertex=findShader(args[3]);
+            if(!root || ((d.pipelineFlags&NativeViewShaderRouting)&&root->viewRoutingOffset==UINT32_MAX))return failure(invalidArgument);
+            const auto marked=findShader(shaders_,args[1]),instanceVertex=findShader(shaders_,args[3]);
             GuardBandPipelineWire guard{};
             const bool hasGuard=inputBytes==sizeof(guard);
             if(hasGuard)std::memcpy(&guard,input,sizeof(guard));
-            const auto alternate=findShader(guard.alternateVertex);
+            const auto alternate=findShader(shaders_,guard.alternateVertex);
             RasterReplayWire replay{};
             const bool hasReplay=inputBytes==sizeof(RasterReplayPipelineWire);
             if(hasReplay){
                 RasterReplayPipelineWire request{};std::memcpy(&request,input,sizeof(request));replay=request.replay;
             }
-            const auto replayVertex=findShader(replay.vertex);
+            const auto replayVertex=findShader(shaders_,replay.vertex);
             if(hasReplay!=bool(d.pipelineFlags&NativeConservativeReplay)||
                 (hasReplay&&(!replayVertex||replayVertex->stage!=ShaderStage::Vertex||
                     !replay.elementCount||replay.elementCount>VertexInputElements||replay.recordStride%4||
@@ -2405,14 +2215,9 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         }
         case DeviceOperation::UpdateSparseMappings: {
             auto queue=queues_.find(args[0]);auto sparse=sparseResources_.find(args[1]);
-            if(queue==queues_.end()||sparse==sparseResources_.end()||inputBytes<sizeof(TileMappingHeader))return failure(invalidArgument);
-            TileMappingHeader header{};std::memcpy(&header,input,sizeof(header));
-            if(header.reserved||header.flags>1||inputBytes!=sizeof(header)+std::uint64_t(header.regionCount)*sizeof(TileUpdateRegion)+
-                std::uint64_t(header.rangeCount)*sizeof(TileMappingRange))return failure(invalidArgument);
-            std::vector<TileUpdateRegion> regions(header.regionCount);std::vector<TileMappingRange> ranges(header.rangeCount);
-            const auto *bytes=static_cast<const std::byte *>(input)+sizeof(header);
-            if(!regions.empty())std::memcpy(regions.data(),bytes,regions.size()*sizeof(TileUpdateRegion));
-            if(!ranges.empty())std::memcpy(ranges.data(),bytes+regions.size()*sizeof(TileUpdateRegion),ranges.size()*sizeof(TileMappingRange));
+            if(queue==queues_.end()||sparse==sparseResources_.end())return failure(invalidArgument);
+            std::vector<TileUpdateRegion> regions;std::vector<TileMappingRange> ranges;
+            if(!decodeSparseUpdates(input,inputBytes,regions,ranges))return failure(invalidArgument);
             id<MTLHeap> heap=nil;std::uint64_t heapTiles=0,heapTileBase=0;
             std::shared_ptr<PrivateHeapSpan> privateSpan;
             if(args[2]){
@@ -2688,17 +2493,9 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             break;
         }
         case DeviceOperation::PublishTypedBufferViews: {
-            if(!device_||args[0]!=deviceId_||args[4]!=1)return failure(invalidArgument);
-            if(args[1]||args[2]||args[3]||args[5]||args[6]||args[7]||!inputBytes)return failure(invalidArgument);
+            if(!device_||args[0]!=deviceId_||!validTypedViewRanges(request,payload))return failure(invalidArgument);
             auto *bytes=static_cast<const std::byte *>(input);
             std::size_t offset=0;
-            while(offset<inputBytes){
-                if(inputBytes-offset<sizeof(TypedViewRangeWire))return failure(invalidArgument);
-                TypedViewRangeWire wire{};std::memcpy(&wire,bytes+offset,sizeof(wire));offset+=sizeof(wire);
-                if(!wire.buffer||!wire.count||wire.count>(inputBytes-offset)/sizeof(ViewDescription))return failure(invalidArgument);
-                offset+=std::size_t(wire.count)*sizeof(ViewDescription);
-            }
-            offset=0;
             while(offset<inputBytes){
                 TypedViewRangeWire wire{};std::memcpy(&wire,bytes+offset,sizeof(wire));offset+=sizeof(wire);
                 const auto extent=std::size_t(wire.count)*sizeof(ViewDescription);
@@ -2713,7 +2510,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 (args[3]&&(!args[2]||args[3]!=4096)))
                 return failure(invalidArgument);
             const auto identity = allocateObjectId();
-            if(args[2]&&args[1]<=UINT64_C(64)*1024*1024){
+            if(args[2]&&args[1]<=PrivateHeapRanges::maximumBytes){
                 auto span=allocatePrivateHeap(args[1],args[3]?args[3]:SparsePageBytes);
                 if(!span)return failure(outOfMemory);
                 privateHeaps_.emplace(identity,std::move(span));reply.values[0]=identity;
@@ -2838,75 +2635,20 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             reply.values[0] = identity;
             break;
         }
-        case DeviceOperation::CreateRecording: {
-            if (!device_ || args[0] != deviceId_ || args[1]>1 || args[5]||args[6]||
-                !mappedPayload(args,payload,8))
-                return failure(invalidArgument);
-            const auto id = allocateObjectId();
-            Recording recording{};recording.closed=args[1]!=0;
-            if(!recording.append(std::move(payload)))return failure(invalidArgument);
-            recordings_.emplace(id,std::move(recording));
-            reply.values[0] = id;
-            break;
-        }
-        case DeviceOperation::AppendRecording: {
-            auto recording = recordings_.find(args[0]);
-            if (recording == recordings_.end() || recording->second.closed || args[1]||
-                !mappedPayload(args,payload,8)||payload.empty()||
-                !recording->second.append(std::move(payload),args[5],args[6]))
+        case DeviceOperation::CreateRecording:
+        case DeviceOperation::AppendRecording:
+        case DeviceOperation::CloseRecording:
+            if (!device_ || !mappedPayload(args, payload, 8) ||
+                !updateRecording(recordings_, deviceId_, request, std::move(payload), reply))
                 return failure(invalidArgument);
             break;
-        }
-        case DeviceOperation::CloseRecording: {
-            auto recording = recordings_.find(args[0]);
-            if (recording == recordings_.end() || recording->second.closed || args[1]||args[5]||args[6]||
-                !mappedPayload(args,payload,8)||!recording->second.append(std::move(payload)))
-                return failure(invalidArgument);
-            recording->second.closed = true;
-            break;
-        }
         case DeviceOperation::ExecuteRecordings: {
             auto queue = queues_.find(args[0]);
-            if (queue == queues_.end() || args[2]>1)
+            if (queue == queues_.end())
                 return failure(invalidArgument);
             std::vector<RecordingRange> ranges;
-            auto appendRemote=[&](std::uint64_t id){
-                const auto recording = recordings_.find(id);
-                if (recording == recordings_.end() || !recording->second.closed)
-                    return false;
-                bool begin = true;
-                for (const auto &range : recording->second.ranges) {
-                    ranges.push_back({range, begin});
-                    begin = false;
-                }
-                return true;
-            };
-            if(args[2]){
-                if(args[1]>inputBytes/sizeof(ExecuteRecordingWire))return failure(invalidArgument);
-                auto backing=std::make_shared<const std::vector<std::byte>>(std::move(payload));
-                std::size_t offset=0;
-                for(std::uint64_t i=0;i<args[1];++i){
-                    if(sizeof(ExecuteRecordingWire)>backing->size()-offset)return failure(invalidArgument);
-                    ExecuteRecordingWire wire{};
-                    std::memcpy(&wire,backing->data()+offset,sizeof(wire));offset+=sizeof(wire);
-                    if(wire.remote){
-                        if(wire.bytes||!appendRemote(wire.remote))return failure(invalidArgument);
-                    }else{
-                        if((wire.bytes&7)||wire.bytes>backing->size()-offset)return failure(invalidArgument);
-                        ranges.push_back({backing,true,offset,static_cast<std::size_t>(wire.bytes)});
-                        offset+=static_cast<std::size_t>(wire.bytes);
-                    }
-                }
-                if(offset!=backing->size())return failure(invalidArgument);
-            }else{
-                if(inputBytes%sizeof(std::uint64_t))return failure(invalidArgument);
-                auto *bytes=static_cast<const std::byte *>(input);
-                for(std::size_t offset=0;offset<inputBytes;offset+=sizeof(std::uint64_t)){
-                    std::uint64_t id;
-                    std::memcpy(&id,bytes+offset,sizeof(id));
-                    if(!appendRemote(id))return failure(invalidArgument);
-                }
-            }
+            if (!expandRecordings(recordings_, request, std::move(payload), ranges))
+                return failure(invalidArgument);
             if(!submissionInputs_){
                 VideoCodecTable codecs;
                 for(const auto &entry:videoStreams_)
@@ -2937,36 +2679,23 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             break;
         }
         case DeviceOperation::ReleaseMappedBuffer: {
-            const bool track=args[1]==1;
-            if(args[1]>1||args[2]||args[3]||args[4]||args[5]||args[6]||args[7]||
-                (!track&&inputBytes)||inputBytes%sizeof(std::uint64_t)||
-                inputBytes/sizeof(std::uint64_t)>mappedRetirementBatch||(!args[0]&&(!track||!inputBytes)))
-                return failure(invalidArgument);
-            std::array<std::uint64_t,mappedRetirementBatch> pending{};
-            const auto count=inputBytes/sizeof(std::uint64_t);
-            if(count)std::memcpy(pending.data(),input,inputBytes);
-            for(std::size_t i=0;i<count;++i)
-                if(!retiredMapped_.count(pending[i]))return failure(invalidArgument);
-            if(args[0]){
-                const auto buffer=buffers_.find(args[0]);
-                if(buffer==buffers_.end()||!buffer->second.sliceLifetime||buffer->second.transportAnchor)
-                    return failure(invalidArgument);
-                offered_.erase(args[0]);priorities_.erase(args[0]);
-                releaseViews(args[0]);
+            const auto release = [&](std::uint64_t id, auto retire) {
+                const auto buffer = buffers_.find(id);
+                if (buffer == buffers_.end() || !buffer->second.sliceLifetime || buffer->second.transportAnchor)
+                    return false;
+                offered_.erase(id);
+                priorities_.erase(id);
+                releaseViews(id);
                 invalidateSubmissionInputs(SubmissionChange::Buffers);
-                reply.values[0]=buffer->second.sliceLifetime.use_count()==1;
-                if(track&&!reply.values[0])
-                    retiredMapped_.emplace(args[0],buffer->second.sliceLifetime);
-                if(buffer->second.ownsAllocation)updateResidency(buffer->second.native,false);
-                [buffer->second.native release];buffers_.erase(buffer);
-            }
-            for(std::size_t i=0;i<count;++i){
-                const auto retired=retiredMapped_.find(pending[i]);
-                if(retired==retiredMapped_.end()||retired->second.expired()){
-                    reply.values[1+i/64]|=UINT64_C(1)<<(i%64);
-                    if(retired!=retiredMapped_.end())retiredMapped_.erase(retired);
-                }
-            }
+                retire(buffer->second.sliceLifetime);
+                if (buffer->second.ownsAllocation)
+                    updateResidency(buffer->second.native, false);
+                [buffer->second.native release];
+                buffers_.erase(buffer);
+                return true;
+            };
+            if (!retireMappedBuffer(retiredMapped_, request, input, reply, release))
+                return failure(invalidArgument);
             break;
         }
         case DeviceOperation::ReleaseObject: {

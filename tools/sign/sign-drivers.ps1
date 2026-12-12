@@ -350,6 +350,11 @@ function Update-DriverCatalog($d, [string]$workDir) {
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     Copy-Item $inf (Join-Path $tmp (Split-Path $inf -Leaf)) -Force
     Copy-Item $bin (Join-Path $tmp $binLeaf) -Force
+    foreach ($leaf in $d.required) {
+        if ($leaf -ne $binLeaf -and $leaf -match '\.(sys|dll)$') {
+            Copy-Item (Join-Path $srcDir $leaf) (Join-Path $tmp $leaf) -Force
+        }
+    }
 
     Write-Host "  regenerating catalog ($($d.cabFolder), os=$($cfg.inf2catOs))..."
     & $script:Inf2Cat /driver:"$tmp" /os:$($cfg.inf2catOs) | Out-Null
@@ -412,6 +417,7 @@ $cfg            = Get-Content $ConfigPath -Raw | ConvertFrom-Json
 # arch-specific values (output dirs, inf2cat OS, requested signatures); on x64
 # the config is used as-is.
 if ($Platform -eq 'ARM64') {
+    $cfg.drivers = @($cfg.drivers | Where-Object { $_.cabFolder -ne 'asbvulkan' })
     $cfg.workDir   = $cfg.workDir   -replace 'bin\\Release(?=\\)', 'bin\Release-ARM64'
     $cfg.outDir    = $cfg.outDir    -replace 'bin\\Release(?=\\)', 'bin\Release-ARM64'
     $cfg.symbolDir = $cfg.symbolDir -replace '\\x64\\', '\ARM64\'
@@ -460,7 +466,10 @@ if ($needSign) {
 # in one call. This makes the package SUBMITTED to Microsoft fully EV-signed - binary AND
 # catalog. The cabs are EV-signed in Phase 2. Driver PIN prompts: binaries, catalogs, cabs.
 if (-not $NoCab) {
-    $bins = @($cfg.drivers | ForEach-Object { Get-DriverBinary $_ })
+    $bins = @($cfg.drivers | ForEach-Object {
+        Get-DriverBinary $_
+        if ($_.cabFolder -eq 'asbvulkan') { Join-Path (Resolve-RelPath $_.sourceDir) 'asb_umd12.dll' }
+    })
     $unsigned = @($bins | Where-Object { -not (Test-IsEvSigned $_) })
     if ($unsigned.Count) { Invoke-EvSign $unsigned "driver binaries (sys/dll)" }
     else { Write-Host "Driver binaries already EV-signed (skipping binary PIN)." }

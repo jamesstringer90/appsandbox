@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "webview2_bridge.h"
+#include "hcs_vm.h"
 
 /* Run the AppSandbox headless daemon (appsandbox.exe --headless).
    Owns the core for the process lifetime and serves a local HTTP API.
@@ -15,6 +16,10 @@ BOOL asb_api_start(HINSTANCE instance, HWND owner);
 void asb_api_stop(void);
 LRESULT asb_api_dispatch(void *request);
 BOOL asb_api_busy(void);
+void asb_api_append_gpu_choices(JsonBuilder *json);
+const wchar_t *asb_api_read_gpu_selection(const wchar_t *body, int *mode, wchar_t *id, size_t id_cap,
+                                          int *memory_mb, const wchar_t *os_type, BOOL is_template,
+                                          DWORD ram_mb, const VmInstance *vm);
 void asb_api_append_network_choices(JsonBuilder *json);
 
 #endif /* HEADLESS_H */

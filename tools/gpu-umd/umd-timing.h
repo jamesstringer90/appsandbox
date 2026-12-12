@@ -38,7 +38,8 @@ class AsbUmdTiming
             TraceLoggingHexUInt32(static_cast<uint32_t>(status), "Status"),
             TraceLoggingUInt64(locked, "LockAcquiredQpc"),
             TraceLoggingUInt64(published, "PublishedQpc"),
-            TraceLoggingUInt64(notified, "NotifyReturnedQpc"));
+            TraceLoggingUInt64(notified, "NotifyReturnedQpc"),
+            TraceLoggingUInt64(client, "Client"), TraceLoggingUInt64(sequence, "Sequence"));
         SetLastError(error);
     }
     HRESULT finish(HRESULT value)
@@ -62,6 +63,7 @@ class AsbUmdTiming
     }
     bool enabled;
     uint64_t start = 0, locked = 0, published = 0, notified = 0;
+    uint64_t client = 0, sequence = 0;
 
   private:
     const char *name_;

@@ -73,8 +73,6 @@ static id g_clipboard_refs[ASB_MAX_VMS];
 /* Windows-guest backend: QemuVm (the VzVm peer) + its ivshmem transport, per VM. */
 static id g_qemu_refs[ASB_MAX_VMS];
 static id g_transport_refs[ASB_MAX_VMS];
-static const int minimumMetalMemoryMb = 2048;
-static const int defaultMetalMemoryMb = 2048;
 
 static int metal_memory_ceiling_mb(void) {
     NSString *helper = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Helpers/asb-gpu-launch"];
@@ -83,33 +81,29 @@ static int metal_memory_ceiling_mb(void) {
 }
 
 static int available_metal_memory_mb(int ram_mb, AsbVmId exclude) {
-    int64_t remaining = MIN([HostInfo hostRamMb], [HostInfo metalWorkingSetMb]);
-    remaining -= ram_mb;
+    int64_t reserved = ram_mb;
     for (int i = 0; i < g_vm_count; ++i) {
         if (g_vms[i].unique_id == exclude || (!g_vms[i].starting && !g_vms[i].running)) continue;
-        remaining -= g_vms[i].ram_mb;
-        remaining -= [(QemuVm *)g_qemu_refs[i] metalMemoryMb];
+        reserved += g_vms[i].ram_mb;
+        reserved += [(QemuVm *)g_qemu_refs[i] metalMemoryMb];
     }
-    return (int)MAX((int64_t)0, MIN(remaining, metal_memory_ceiling_mb()));
+    return asb_api_available_gpu_memory_mb(MIN([HostInfo hostRamMb], [HostInfo metalWorkingSetMb]),
+                                            reserved, metal_memory_ceiling_mb());
 }
 
 NSArray<NSDictionary *> *asb_mac_gpu_choices(void) {
     int ceiling = metal_memory_ceiling_mb();
-    return ceiling >= minimumMetalMemoryMb ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
-        @"minMemoryMb": @(minimumMetalMemoryMb), @"maxMemoryMb": @(ceiling),
-        @"defaultMemoryMb": @(defaultMetalMemoryMb)}] : @[];
-}
-
-static int configured_metal_memory_mb(int memory_mb) {
-    return memory_mb ? memory_mb : defaultMetalMemoryMb;
+    return ceiling >= ASB_API_MIN_GPU_MEMORY_MB ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
+        @"minMemoryMb": @(ASB_API_MIN_GPU_MEMORY_MB), @"maxMemoryMb": @(ceiling),
+        @"defaultMemoryMb": @(ASB_API_DEFAULT_GPU_MEMORY_MB)}] : @[];
 }
 
 static NSString *validate_metal_memory(int memory_mb, int ram_mb, AsbVmId exclude) {
-    memory_mb = configured_metal_memory_mb(memory_mb);
-    if (memory_mb < minimumMetalMemoryMb)
+    memory_mb = asb_api_gpu_memory_mb(memory_mb);
+    if (memory_mb < ASB_API_MIN_GPU_MEMORY_MB)
         return @"Dedicated GPU memory must be at least 2 GB (2048 MiB).";
     int available = available_metal_memory_mb(ram_mb, exclude);
-    if (available < minimumMetalMemoryMb)
+    if (available < ASB_API_MIN_GPU_MEMORY_MB)
         return @"The 2 GB minimum for App Sandbox Metal GPU is not available. Free host memory or use Software (WARP).";
     if (memory_mb > available)
         return [NSString stringWithFormat:@"Only %d MiB of GPU memory is available. Choose a lower GPU memory value.", available];
@@ -1795,7 +1789,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
         : isWindows ? QemuStorageVirtioScsi : QemuStorageNvme;
     vm->gpu_mode = gpu_mode;
     vm->windows_gpu_pv = gpu_id && [@(gpu_id) isEqualToString:ASB_MAC_METAL_GPU_ID];
-    vm->gpu_memory_mb = vm->windows_gpu_pv ? configured_metal_memory_mb(gpu_memory_mb) : 0;
+    vm->gpu_memory_mb = vm->windows_gpu_pv ? asb_api_gpu_memory_mb(gpu_memory_mb) : 0;
     vm->network_mode = network_mode;
     vm_mac_address(vm);
     vm->test_mode = test_mode;   /* honored at start (Windows guest); not forced */
@@ -1939,7 +1933,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
                 post_alert(vm_id, "%s", memoryError.UTF8String);
                 return BACKEND_ERR_INVALID_ARG;
             }
-            metalMemoryMb = configured_metal_memory_mb(g_vms[idx].gpu_memory_mb);
+            metalMemoryMb = asb_api_gpu_memory_mb(g_vms[idx].gpu_memory_mb);
         }
         g_vms[idx].display_suppressed = NO;
         uint64_t runId = g_vms[idx].run_id = ++g_next_run_id;
@@ -2463,7 +2457,7 @@ int asb_mac_vm_set_gpu(AsbVmId vm_id, int mode, NSString *gpu_id, int memory_mb)
     BOOL previousMetal = vm->windows_gpu_pv;
     vm->gpu_mode = mode;
     vm->windows_gpu_pv = [gpu_id isEqualToString:ASB_MAC_METAL_GPU_ID];
-    vm->gpu_memory_mb = vm->windows_gpu_pv ? configured_metal_memory_mb(memory_mb) : 0;
+    vm->gpu_memory_mb = vm->windows_gpu_pv ? asb_api_gpu_memory_mb(memory_mb) : 0;
     if (!save_vm_list()) {
         vm->gpu_mode = previousMode;
         vm->windows_gpu_pv = previousMetal;
@@ -2500,7 +2494,7 @@ int asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value) {
         long amount = strtol(value, &end, 10);
         if (*value < '0' || *value > '9' || *end || amount < 0 || amount > INT_MAX)
             return BACKEND_ERR_INVALID_ARG;
-        number = configured_metal_memory_mb((int)amount);
+        number = asb_api_gpu_memory_mb((int)amount);
         if (asb_mac_validate_gpu_memory_edit(&g_vms[idx], number)) return BACKEND_ERR_INVALID_ARG;
         return asb_mac_vm_set_gpu(vm_id, g_vms[idx].gpu_mode, ASB_MAC_METAL_GPU_ID, number);
     } else if (strcmp(field, "networkMode") == 0) {
@@ -2644,7 +2638,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"gpuMode":         @(vm->gpu_mode),
         @"gpuId":           metalSelected ? ASB_MAC_METAL_GPU_ID : @"",
         @"gpuName":         gpuName,
-        @"gpuMemoryMb":     @(metalSelected ? configured_metal_memory_mb(vm->gpu_memory_mb) : 0),
+        @"gpuMemoryMb":     @(metalSelected ? asb_api_gpu_memory_mb(vm->gpu_memory_mb) : 0),
         @"gpuAcceptedMemoryMb": @(metalWorkerReady ? qemu.metalMemoryMb : 0),
         @"gpuWorkerReady":  @(metalWorkerReady),
         @"networkMode":     @(vm->network_mode),

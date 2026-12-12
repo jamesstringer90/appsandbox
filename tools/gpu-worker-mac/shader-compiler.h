@@ -1,7 +1,7 @@
 #pragma once
 
 #include "metal-core.h"
-#include "../transport/device-protocol.h"
+#include "../transport/worker-graph.h"
 #include <metal_irconverter/metal_irconverter.h>
 #include <memory>
 #include <string>
@@ -90,41 +90,8 @@ id<MTLFunction> compileRaytracingFunction(const MetalDevice &,const RaytracingCo
 bool useRaytracingEdgeFilter(const MetalDevice &);
 id<MTLFunction> synthesizeIndirectRayFunction(const MetalDevice &,IRShaderStage,bool,std::uint32_t);
 
-struct WorkGraphOutputDefinition {
-    WorkGraphOutputWire wire{};
-    std::string name;
-    std::vector<std::uint32_t> targets;
-};
-struct WorkGraphNodeDefinition {
-    WorkGraphNodeWire wire{};
-    std::string name,shader;
-    std::vector<std::uint32_t> inputs,sharedInputs;
-    std::vector<WorkGraphOutputDefinition> outputs;
-};
-struct WorkGraphDefinition {
-    WorkGraphWire wire{};
-    std::string name;
-    std::vector<std::uint32_t> entries;
-    std::vector<WorkGraphNodeDefinition> nodes;
-};
-struct WorkGraphLibraryInput {
-    const std::uint8_t *bytecode=nullptr;
-    std::size_t bytes=0;
-    std::vector<std::pair<std::string,std::string>> exports;
-    std::shared_ptr<const std::vector<std::uint8_t>> storage;
-};
 struct WorkGraphNodeBindings {
     IRRootSignature *globalRoot=nullptr,*localRoot=nullptr;
-};
-struct NativeWorkGraphNode {
-    std::uint32_t threadgroup[3]{},grid[3]{};
-    std::uint32_t ordinal=0,arrayBase=0,gridElements=0,gridOffset=0,gridElementSize=0,recordBytes=0,maxRecords=0;
-    bool dynamicGrid=false,recursive=false;
-    std::uint32_t recordIndexOffset=UINT32_MAX,trackingCounterOffset=UINT32_MAX;
-    std::uint32_t recursionDepth=0;
-    std::uint64_t recursionOutput=0;
-    struct Output {std::uint32_t maxRecords;std::vector<std::uint32_t> targets;};
-    std::vector<Output> outputs;
 };
 struct NativeWorkGraphMetadata {
     std::vector<std::shared_ptr<NodeShaderDescriptor>> descriptors;

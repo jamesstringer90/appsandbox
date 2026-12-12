@@ -1,8 +1,6 @@
-#include "native-diagnostics.h"
 #include "gpupv-rpc.h"
 #include "gpu-clock.h"
-#include "backend-wire.h"
-#include "metal-bridge-protocol.h"
+#include "worker-memory.h"
 #include "texture-resources.h"
 #include "asb-mach-rendezvous.h"
 
@@ -23,230 +21,6 @@ constexpr std::uint32_t invalidArgument = 0x80070057;
 constexpr std::uint32_t outOfMemory = 0x8007000e;
 constexpr std::uint32_t notImplemented = 0x80004001;
 
-bool readHeader(const std::byte *pool, std::size_t bytes, AsbSurfacePoolHeader &header,
-                std::uint32_t *dataOffset = nullptr)
-{
-    if (!pool || bytes < sizeof(header))
-        return false;
-    asb_gpu_read(&header, pool, sizeof(header));
-    asb_gpu_barrier();
-    return header.magic == ASB_SURFACE_POOL_MAGIC && header.epoch &&
-           header.bytes == bytes && header.version == ASB_STANDARD_SURFACE_VERSION &&
-           header.process_magic == ASB_PROCESS_POOL_MAGIC &&
-           asb_surface_pool_header_layout(&header, dataOffset) &&
-           (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) == ASB_SURFACE_POOL_REQUIRED_FEATURES;
-}
-
-std::uint64_t processIdentity(const std::byte *pool, std::uint32_t processOffset,
-                              std::uint32_t pid, std::uint64_t exact = 0)
-{
-    if (!pool || !pid || !processOffset)
-        return 0;
-    std::uint64_t newest = 0;
-    for (unsigned i = 0; i < ASB_PROCESS_POOL_SLOTS; ++i) {
-        auto *entry = reinterpret_cast<const AsbGpuProcessSlot *>(
-            pool + processOffset + i * sizeof(AsbGpuProcessSlot));
-        const auto key = __atomic_load_n(&entry->key, __ATOMIC_ACQUIRE);
-        if (!key || (exact && key != exact))
-            continue;
-        AsbGpuProcessSlot slot{};
-        asb_gpu_read(&slot, entry, sizeof(slot));
-        if (slot.key == key && slot.process_id == pid &&
-            __atomic_load_n(&entry->key, __ATOMIC_ACQUIRE) == key)
-            newest = std::max(newest, key);
-    }
-    return newest;
-}
-
-bool textureSurfaceKind(std::uint32_t kind)
-{
-    return kind == 1 || kind == 2 || kind == ASB_SURFACE_KIND_STAGING;
-}
-
-// Existing GPU-PV allocation-lease contract. A native reader holds a pin
-// until the RPC frame has been completed or rejected.
-class PoolPin {
-public:
-    PoolPin(std::shared_ptr<void> owner, const GpuPvRpc::Notify &notify, std::uint64_t epoch)
-        : owner_(std::move(owner)), notify_(notify), epoch_(epoch) {}
-    PoolPin(PoolPin &&other) noexcept
-        :owner_(std::move(other.owner_)),entry_(std::exchange(other.entry_,nullptr)),surface_(other.surface_),
-         notify_(std::move(other.notify_)),epoch_(other.epoch_),dataOffset_(other.dataOffset_){}
-    PoolPin(const PoolPin &) = delete;
-    PoolPin &operator=(const PoolPin &) = delete;
-    ~PoolPin()
-    {
-        if (!entry_)
-            return;
-        auto prior = __atomic_fetch_sub(&entry_->native_lease, 1, __ATOMIC_ACQ_REL);
-        if ((prior >> 32) != surface_.resource_key || !(prior & ASB_SURFACE_LEASE_COUNT))
-            asb_gpu_abort();
-        if ((surface_.flags&ASB_SURFACE_SYSTEM_MEMORY) &&
-            (prior & ASB_SURFACE_LEASE_COUNT)==1) {
-            AsbGpuControlMessage message{ASB_GPU_CONTROL_MAGIC, ASB_GPU_CONTROL_VERSION,
-                ASB_GPU_CONTROL_SYSTEM_HEAP_RELEASED, epoch_, std::uint64_t(surface_.slot) + 1,
-                surface_.resource_key, 0, 0, surface_.epoch, 0};
-            notify_(message);
-        }
-        if ((prior & (ASB_SURFACE_LEASE_CLOSED | ASB_SURFACE_LEASE_COUNT)) ==
-            (ASB_SURFACE_LEASE_CLOSED | 1)) {
-            AsbGpuControlMessage message{ASB_GPU_CONTROL_MAGIC, ASB_GPU_CONTROL_VERSION,
-                ASB_GPU_CONTROL_SURFACE_RETIRED, epoch_, std::uint64_t(surface_.slot) + 1,
-                surface_.resource_key, 0, 0, surface_.epoch, 0};
-            notify_(message);
-        }
-    }
-
-    bool live() const noexcept
-    {
-        if(!entry_)return false;
-        const auto lease=__atomic_load_n(&entry_->native_lease,__ATOMIC_ACQUIRE);
-        return (lease>>32)==surface_.resource_key&&!(lease&ASB_SURFACE_LEASE_CLOSED)&&(lease&ASB_SURFACE_LEASE_COUNT);
-    }
-
-    std::byte *acquireFrame(std::size_t bytes, const AsbGpuControlMessage &message)
-    {
-        const auto key = static_cast<std::uint32_t>(message.object >> 32);
-        const auto slot = static_cast<std::uint32_t>(message.object);
-        const auto offset = message.value >> 32;
-        const auto length = static_cast<std::uint32_t>(message.value);
-        auto *base = acquire(bytes, key, slot);
-        if (!base)
-            return nullptr;
-        if (message.type == ASB_GPU_CONTROL_BLIT) {
-            if (offset || length > surface_.bytes) return nullptr;
-        } else if (!asb_gpu_rpc_range_valid(surface_.bytes, offset, length)) {
-            return nullptr;
-        }
-        return base + offset;
-    }
-
-    std::byte *acquireSurface(std::size_t bytes, const AsbStandardSurface &expected, bool allowStaging = false)
-    {
-        if (!expected.resource_key || expected.resource_key > UINT32_MAX || expected.epoch != epoch_ ||
-            (!allowStaging && expected.kind == ASB_SURFACE_KIND_STAGING))
-            return nullptr;
-        const bool texture = textureSurfaceKind(expected.kind);
-        auto *base = acquire(bytes, static_cast<std::uint32_t>(expected.resource_key), expected.slot, texture);
-        if (!base || std::memcmp(&expected, &surface_, sizeof(expected)))
-            return nullptr;
-        return base;
-    }
-
-    bool acquireSystem(std::size_t bytes,std::uint32_t key,std::uint32_t slot,std::uint64_t length,
-                       AsbStandardSurface &surface)
-    {
-        if(!pin(bytes,key,slot))return false;
-        AsbSurfacePoolEntry snapshot{};
-        asb_gpu_read(&snapshot,entry_,sizeof(snapshot));
-        asb_gpu_barrier();
-        const auto &value=snapshot.surface;
-        if(!live()||value.magic!=ASB_STANDARD_SURFACE_MAGIC||value.version!=ASB_STANDARD_SURFACE_VERSION||
-            value.kind!=ASB_SURFACE_KIND_BUFFER||value.flags!=(ASB_SURFACE_SYSTEM_MEMORY|ASB_SURFACE_EXISTING_SYSMEM|ASB_SURFACE_WRITE_WATCH)||
-            value.width||value.height||value.format||value.row_pitch||value.resource_key!=key||value.slot!=slot||
-            value.epoch!=epoch_||snapshot.offset||value.bytes!=length||!length||(length&65535))return false;
-        surface_=surface=value;
-        return true;
-    }
-
-    bool acquireExternal(std::size_t bytes, std::uint32_t key, std::uint32_t slot, std::uint64_t length)
-    {
-        AsbSurfacePoolEntry snapshot{};
-        if (!pin(bytes, key, slot) || !externalSnapshot(snapshot, length, ASB_SURFACE_RESERVED))
-            return false;
-        surface_ = snapshot.surface;
-        return true;
-    }
-
-    bool publishedExternal(const AsbStandardSurface &expected) const
-    {
-        AsbSurfacePoolEntry snapshot{};
-        return externalSnapshot(snapshot, surface_.bytes, 0) &&
-            !std::memcmp(&expected, &snapshot.surface, sizeof(expected));
-    }
-
-private:
-    bool pin(std::size_t bytes, std::uint32_t key, std::uint32_t slot)
-    {
-        auto *pool = static_cast<std::byte *>(owner_.get());
-        AsbSurfacePoolHeader header{};
-        if (!readHeader(pool, bytes, header, &dataOffset_) || header.epoch != epoch_ ||
-            !key || slot >= header.slots || entry_)
-            return false;
-        auto *entry = reinterpret_cast<AsbSurfacePoolEntry *>(
-            pool + sizeof(header) + slot * sizeof(AsbSurfacePoolEntry));
-        std::uint64_t lease = __atomic_load_n(&entry->native_lease, __ATOMIC_ACQUIRE);
-        for (;;) {
-            if ((lease >> 32) != key || (lease & ASB_SURFACE_LEASE_CLOSED) ||
-                (lease & ASB_SURFACE_LEASE_COUNT) == ASB_SURFACE_LEASE_COUNT)
-                return false;
-            if (__atomic_compare_exchange_n(&entry->native_lease, &lease, lease + 1, false,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                break;
-        }
-        entry_ = entry;
-        surface_.resource_key = key;
-        surface_.slot = slot;
-        surface_.epoch = epoch_;
-        return true;
-    }
-
-    bool externalSnapshot(AsbSurfacePoolEntry &snapshot, std::uint64_t length, std::uint32_t flags) const
-    {
-        if (!entry_ || !length || (length & (SparsePageBytes - 1)))
-            return false;
-        asb_gpu_read(&snapshot, entry_, sizeof(snapshot));
-        asb_gpu_barrier();
-        const auto lease = __atomic_load_n(&entry_->native_lease, __ATOMIC_ACQUIRE);
-        const auto &surface = snapshot.surface;
-        return (lease >> 32) == surface_.resource_key && !(lease & ASB_SURFACE_LEASE_CLOSED) &&
-            (lease & ASB_SURFACE_LEASE_COUNT) &&
-            surface.magic == ASB_STANDARD_SURFACE_MAGIC && surface.version == ASB_STANDARD_SURFACE_VERSION &&
-            surface.kind == ASB_SURFACE_KIND_BUFFER &&
-            (surface.flags & ~ASB_SURFACE_CPU_WRITE_COMBINE) == (ASB_SURFACE_EXTERNAL_HEAP | flags) &&
-            !surface.width && !surface.height && !surface.format && !surface.row_pitch &&
-            surface.resource_key == surface_.resource_key && surface.slot == surface_.slot &&
-            surface.epoch == epoch_ && !snapshot.offset && surface.bytes == length;
-    }
-
-    std::byte *acquire(std::size_t bytes, std::uint32_t key, std::uint32_t slot, bool texture = false)
-    {
-        if (!pin(bytes, key, slot))
-            return nullptr;
-        AsbSurfacePoolEntry snapshot{};
-        asb_gpu_read(&snapshot, entry_, sizeof(snapshot));
-        asb_gpu_barrier();
-        const auto &surface = snapshot.surface;
-        const auto texel = asb_surface_format_bytes(surface.format);
-        const bool staging = surface.kind == ASB_SURFACE_KIND_STAGING;
-        const bool validKind = texture
-            ? (textureSurfaceKind(surface.kind) && texel && surface.width && surface.height &&
-               surface.row_pitch >= std::uint64_t(surface.width) * texel && !(surface.row_pitch & 255) &&
-               std::uint64_t(surface.row_pitch) * surface.height <= surface.bytes &&
-               (staging ? surface.format == 88 && !surface.flags :
-                   !(surface.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS))))
-            : (surface.kind == ASB_SURFACE_KIND_BUFFER && !(surface.flags & ~ASB_SURFACE_CPU_WRITE_COMBINE) && !surface.width && !surface.height &&
-               !surface.format && !surface.row_pitch);
-        if (surface.magic != ASB_STANDARD_SURFACE_MAGIC ||
-            surface.version != ASB_STANDARD_SURFACE_VERSION ||
-            !validKind || surface.resource_key != key ||
-            surface.slot != slot || surface.epoch != epoch_ ||
-            !surface.bytes || (surface.bytes % (texture && (surface.kind == 2 || staging) ? 4096 : 65536)) ||
-            surface.bytes > (texture ? ASB_STANDARD_SURFACE_MAX_BYTES : bytes - dataOffset_) ||
-            snapshot.offset < dataOffset_ || (snapshot.offset % 65536) ||
-            snapshot.offset > bytes || ((surface.bytes + 65535) & ~UINT64_C(65535)) > bytes - snapshot.offset)
-            return nullptr;
-        surface_ = surface;
-        return static_cast<std::byte *>(owner_.get()) + snapshot.offset;
-    }
-
-    std::shared_ptr<void> owner_;
-    AsbSurfacePoolEntry *entry_ = nullptr;
-    AsbStandardSurface surface_{};
-    GpuPvRpc::Notify notify_;
-    std::uint64_t epoch_;
-    std::uint32_t dataOffset_ = 0;
-};
 }
 
 struct GpuPvRpc::PendingPipeline {
@@ -270,7 +44,7 @@ GpuPvRpc::GpuPvRpc(std::shared_ptr<void> pool, std::size_t poolBytes, Notify not
       poolBytes_(poolBytes), budget_(std::move(budget)), notify_(std::move(notify)), viewer_(std::move(viewer)), heapInbox_(heapInbox),pipelineWake_(wake)
 {
     AsbSurfacePoolHeader header{};
-    if (readHeader(pool_, poolBytes_, header, &dataOffset_)) {
+    if (readPoolHeader(pool_, poolBytes_, header, &dataOffset_)) {
         epoch_ = header.epoch;
         slots_ = header.slots;
         processOffset_ = header.process_offset;
@@ -281,7 +55,7 @@ GpuPvRpc::GpuPvRpc(std::shared_ptr<void> pool, std::size_t poolBytes, Notify not
         queueBridge_ = std::make_unique<QueueBridge>(epoch_, notify_,std::move(wake));
         if(viewer_)viewer_->setProcessIdentity([owner=poolOwner_,bytes=poolBytes_,epoch=epoch_](std::uint32_t pid){
             const auto *pool=static_cast<const std::byte *>(owner.get());AsbSurfacePoolHeader live{};
-            return readHeader(pool,bytes,live)&&live.epoch==epoch?processIdentity(pool,live.process_offset,pid):UINT64_C(0);
+            return readPoolHeader(pool,bytes,live)&&live.epoch==epoch?processIdentity(pool,live.process_offset,pid):UINT64_C(0);
         });
     }
 }
@@ -300,15 +74,13 @@ bool GpuPvRpc::pollPipelineCompilations()
         if(!pending.completion->ready.load(std::memory_order_acquire)){++it;continue;}
         const auto message=pending.message;
         AsbSurfacePoolHeader header{};
-        if(!readHeader(pool_,poolBytes_,header)||header.epoch!=epoch_)return false;
+        if(!readPoolHeader(pool_,poolBytes_,header)||header.epoch!=epoch_)return false;
         if(processIdentity(pool_, processOffset_,message.status,message.reserved)==pending.processKey){
             AsbGpuRpcFrame live{};
             asb_gpu_read(&live,pending.address,sizeof(live));
             if(!pending.pin->live()||std::memcmp(&live,&pending.frame,offsetof(AsbGpuRpcFrame,reply))||
                 std::memcmp(live.padding,pending.frame.padding,sizeof(live.padding))){
-                auto receipt=message;
-                receipt.type=ASB_GPU_CONTROL_COMPLETE;receipt.object=0;
-                receipt.value=ASB_GPU_RPC_NOT_ACCEPTED;receipt.status=invalidArgument;receipt.reserved=0;
+                const auto receipt = asb_gpu_rpc_receipt(&message, invalidArgument, 0, ASB_GPU_RPC_NOT_ACCEPTED);
                 if(!notify_(receipt))return false;
             }else{
                 DeviceReply reply{};
@@ -375,7 +147,7 @@ bool GpuPvRpc::prepareExternalHeap(const AsbGpuControlMessage &message)
         processIdentity(pool_, processOffset_, found->second.processId, found->second.processKey) == found->second.processKey &&
         !preparedExternalHeaps_.count(message.sequence)) {
         AsbSurfacePoolHeader header{};
-        if (!readHeader(pool_, poolBytes_, header) || header.epoch != epoch_ ||
+        if (!readPoolHeader(pool_, poolBytes_, header) || header.epoch != epoch_ ||
             !(header.features & ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP))
             reply.status = notImplemented;
         else if (queueBridge_->clientFailed(message.client))
@@ -517,7 +289,7 @@ bool GpuPvRpc::prepareSystemHeap(const AsbGpuControlMessage &message,int fd,
     };
     if(systemHeaps_.count(identity))return false;
     AsbSurfacePoolHeader header{};
-    if(!readHeader(pool_,poolBytes_,header)||!(header.features&ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY))
+    if(!readPoolHeader(pool_,poolBytes_,header)||!(header.features&ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY))
         return false;
     struct stat info{};
     const auto length=static_cast<std::size_t>(message.object);
@@ -611,7 +383,7 @@ DeviceReply GpuPvRpc::openExternalHeap(std::uint64_t client, DeviceService &devi
 bool GpuPvRpc::reapExitedProcesses()
 {
     AsbSurfacePoolHeader header{};
-    const bool live = readHeader(pool_, poolBytes_, header) && header.epoch == epoch_;
+    const bool live = readPoolHeader(pool_, poolBytes_, header) && header.epoch == epoch_;
     try {
         for (auto it = clients_.begin(); it != clients_.end();) {
             if (!live || processIdentity(pool_, processOffset_, it->second.processId, it->second.processKey) != it->second.processKey) {
@@ -623,7 +395,7 @@ bool GpuPvRpc::reapExitedProcesses()
     } catch (const std::bad_alloc &) {
         return false;
     }
-    pruneMemoryAccounts();
+    memoryAccounts_.prune();
     return true;
 }
 
@@ -699,25 +471,6 @@ bool GpuPvRpc::handleBlit(const AsbGpuControlMessage &message)
     } catch (const std::bad_alloc &) { return reject(outOfMemory); }
 }
 
-void GpuPvRpc::pruneMemoryAccounts()
-{
-    for (auto it=memoryAccounts_.begin();it!=memoryAccounts_.end();) {
-        if (it->second.expired()) it=memoryAccounts_.erase(it);
-        else ++it;
-    }
-}
-
-std::shared_ptr<NativeMemoryAccount> GpuPvRpc::memoryAccount(std::uint64_t processKey)
-{
-    if (!budget_) return {};
-    if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
-        if (auto account=it->second.lock()) return account;
-    pruneMemoryAccounts();
-    auto account=std::make_shared<NativeMemoryAccount>(budget_,sharedBudget_);
-    memoryAccounts_.emplace(processKey,account);
-    return account;
-}
-
 bool GpuPvRpc::handleMemoryQuery(const AsbGpuControlMessage &message)
 {
     auto receipt = message;
@@ -729,11 +482,9 @@ bool GpuPvRpc::handleMemoryQuery(const AsbGpuControlMessage &message)
         receipt.status = invalidArgument;
         return notify_(receipt);
     }
+    const auto account = memoryAccounts_.find(processKey);
     if (message.value) {
-        if(sharedBudget_){
-            if(const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
-                if(const auto account=it->second.lock())receipt.value=account->sharedUsed();
-        }
+        if (sharedBudget_ && account) receipt.value = account->sharedUsed();
         return notify_(receipt);
     }
     id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
@@ -741,10 +492,7 @@ bool GpuPvRpc::handleMemoryQuery(const AsbGpuControlMessage &message)
     const auto limit = budget_->capacity;
     receipt.object = std::min<std::uint64_t>(metal.recommendedMaxWorkingSetSize, limit);
     [metal release];
-    std::uint64_t usage = 0;
-    if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
-        if (const auto account=it->second.lock()) usage=account->residentUsed();
-    receipt.value = usage;
+    if (account) receipt.value = account->residentUsed();
     std::fprintf(stderr, "GPU-PV memory: pid=%llu budget=%llu usage=%llu\n",
         static_cast<unsigned long long>(message.object), static_cast<unsigned long long>(receipt.object),
         static_cast<unsigned long long>(receipt.value));
@@ -789,7 +537,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
         } catch (const std::bad_alloc &) {
             return false;
         }
-        pruneMemoryAccounts();
+        memoryAccounts_.prune();
         return true;
     }
     if (message.type == ASB_GPU_CONTROL_PREPARE_EXTERNAL_HEAP)
@@ -813,45 +561,17 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
         return queueBridge_ && queueBridge_->handle(message);
     if (!message.client || !message.sequence || !message.status)
         return false;
-    auto receipt = message;
-    receipt.type = ASB_GPU_CONTROL_COMPLETE;
-    receipt.reserved = 0;
-    receipt.object = 0;
-    receipt.value = 0;
-    receipt.status = 0;
     PoolPin pin(poolOwner_, notify_, epoch_);
     auto *address = pin.acquireFrame(poolBytes_, message);
-    if (!address) {
-        receipt.status = invalidArgument;
-        receipt.value = ASB_GPU_RPC_NOT_ACCEPTED;
-        return notify_(receipt);
-    }
+    if (!address)
+        return notify_(asb_gpu_rpc_receipt(&message, invalidArgument, 0, ASB_GPU_RPC_NOT_ACCEPTED));
     AsbGpuRpcFrame frame{};
     asb_gpu_read(&frame, address, sizeof(frame));
-    const auto bytes = static_cast<std::uint32_t>(message.value);
-    if (frame.magic != ASB_GPU_RPC_MAGIC || frame.version != ASB_GPU_RPC_VERSION ||
-        frame.epoch != epoch_ || frame.client != message.client ||
-        frame.sequence != message.sequence || frame.frame_bytes != bytes ||
-        frame.input_bytes > bytes - ASB_GPU_RPC_DATA_OFFSET ||
-        frame.output_capacity > bytes - ASB_GPU_RPC_DATA_OFFSET ||
-        (frame.completed && frame.completed != frame.sequence) ||
-        frame.reserved[0] || frame.reserved[1] ||
-        std::any_of(std::begin(frame.padding), std::end(frame.padding),
-                    [](std::uint8_t byte) { return byte != 0; })) {
-        receipt.status = invalidArgument;
-        receipt.value = ASB_GPU_RPC_NOT_ACCEPTED;
-        return notify_(receipt);
-    }
     DeviceRequest request{};
-    std::memcpy(&request, frame.request, sizeof(request));
-    if (request.client != message.client || request.epoch != epoch_ ||
-        request.sequence != message.sequence || request.dataBytes != frame.input_bytes) {
-        receipt.status = invalidArgument;
-        receipt.value = ASB_GPU_RPC_NOT_ACCEPTED;
-        return notify_(receipt);
-    }
+    if (!asb_gpu_rpc_decode_request(&message, &frame, &request))
+        return notify_(asb_gpu_rpc_receipt(&message, invalidArgument, 0, ASB_GPU_RPC_NOT_ACCEPTED));
     if (frame.completed == frame.sequence)
-        return notify_(receipt);
+        return notify_(asb_gpu_rpc_receipt(&message, 0, 0, 0));
     const auto pipelineKey=std::make_pair(message.client,message.sequence);
     if(const auto pending=pendingPipelines_.find(pipelineKey);pending!=pendingPipelines_.end())
         return !std::memcmp(&pending->second->message,&message,sizeof(message));
@@ -887,7 +607,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                     reply.status = outOfMemory;
                 else
                     found = clients_.emplace(message.client,
-                        Client{key, message.status, std::make_unique<DeviceService>(viewer_,message.status,key,memoryAccount(key))}).first;
+                        Client{key, message.status, std::make_unique<DeviceService>(viewer_,message.status,key,memoryAccounts_.acquire(key,budget_,sharedBudget_))}).first;
             }
             if (!reply.status) {
                 std::vector<std::byte> input(frame.input_bytes);
@@ -900,38 +620,12 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                     AsbStandardSurface surface{};
                     if (args[5] == ASB_D3D_SHARED_BUFFER_EXTERNAL_HEAP) {
                         reply = openExternalHeap(message.client, *found->second.device, request, input);
-                    } else if (input.size() != sizeof(surface) || args[1] < 2 ||
-                        args[1] > ASB_D3D_BUFFER_CPU_READ_WRITE || args[6] || args[7] ||
-                        args[5] > ASB_D3D_SHARED_BUFFER_ALIGNMENT_ANCHOR ||
-                        (args[4] && (args[5] || !args[3] || args[1] != ASB_D3D_BUFFER_CPU_READ_WRITE))) {
+                    } else if (!decodeSharedBuffer(request, input, surface)) {
                         reply.status = invalidArgument;
+                    } else if (surface.flags & ASB_SURFACE_SYSTEM_MEMORY) {
+                        reply = openSystemHeap(message.client, found->second, request, surface);
                     } else {
-                        std::memcpy(&surface, input.data(), sizeof(surface));
-                        if(surface.flags&ASB_SURFACE_SYSTEM_MEMORY){
-                            reply=openSystemHeap(message.client,found->second,request,surface);
-                        }else{
-                            const auto length = args[3] ? args[3] : surface.bytes;
-                            const bool anchor = args[5] == ASB_D3D_SHARED_BUFFER_ALIGNMENT_ANCHOR;
-                            const bool aligned = anchor || args[5] == ASB_D3D_SHARED_BUFFER_ALIGNED;
-                            if (!length || (length & 65535) || (args[2] & (args[4] ? 16383 : 65535)) ||
-                                (!args[3] && args[2]) || args[2] > surface.bytes ||
-                                length > surface.bytes - args[2] ||
-                                (aligned && (args[1] != ASB_D3D_BUFFER_CPU_READ_WRITE || args[2] ||
-                                             !args[3] || surface.bytes - length < 65536))) {
-                                reply.status = invalidArgument;
-                            } else {
-                                auto lease = std::make_shared<PoolPin>(poolOwner_, notify_, epoch_);
-                                auto *base = lease->acquireSurface(poolBytes_, surface);
-                                if (!base)
-                                    reply.status = invalidArgument;
-                                else if (args[4])
-                                    reply = found->second.device->importSharedBufferSlice(args[0], args[4],
-                                        base + args[2], length);
-                                else
-                                    reply = found->second.device->importSharedBuffer(args[0], base + args[2],
-                                        aligned ? surface.bytes : length, length, aligned, std::move(lease), anchor);
-                            }
-                        }
+                        reply = openPoolBuffer<16384>(*found->second.device, request, surface, poolOwner_, poolBytes_, notify_);
                     }
                 } else if (request.opcode == ASB_D3D_RELEASE) {
                     // The inherited pool allocator retires its alignment
@@ -1006,16 +700,11 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                     if (!reply.status) {
                         if (operation == DeviceOperation::CreateDevice) {
                             AsbSurfacePoolHeader header{};
-                            const bool validPool=readHeader(pool_, poolBytes_, header)&&header.epoch==epoch_;
-                            if(!validPool||!(header.features&ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED))
-                                reply.values[1]&=~TransportFeatureSharedAlpha8;
-                            if (validPool) {
-                                reply.values[5] |= ExtendedTransportFeatureWriteCombineMapping;
-                                if (header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY)
-                                    reply.values[5] |= ExtendedTransportFeatureSystemMemory;
-                                if (nativeAllocation_ && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION))
-                                    reply.values[5] |= ExtendedTransportFeatureNativeAllocation;
-                                reply.values[1] |= TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
+                            const bool validPool=readPoolHeader(pool_, poolBytes_, header)&&header.epoch==epoch_;
+                            if (!validPool)
+                                reply.values[1] &= ~TransportFeatureSharedAlpha8;
+                            else {
+                                applyPoolFeatures(reply, header, nativeAllocation_);
                                 if ((header.features & ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP) &&
                                     MACH_PORT_VALID(heapInbox_) && found->second.device->supportsExternalHeap(reply.values[0]))
                                     reply.values[1] |= TransportFeatureExternalHeap;
@@ -1084,15 +773,9 @@ bool GpuPvRpc::completeRpc(const AsbGpuControlMessage &message,std::uint32_t opc
         opcode == static_cast<std::uint32_t>(DeviceOperation::QueryDeviceInfo)) {
         std::fprintf(stderr, "GPU-PV RPC: pid=%u op=0x%x status=0x%08x\n", message.status, opcode, reply.status);
     }
-    std::memcpy(address + offsetof(AsbGpuRpcFrame, reply), &reply, sizeof(reply));
-    asb_gpu_barrier();
-    reinterpret_cast<volatile AsbGpuRpcFrame *>(address)->completed = message.sequence;
-    asb_gpu_barrier();
-    auto receipt=message;
-    receipt.type=ASB_GPU_CONTROL_COMPLETE;
-    receipt.object=reply.status?0:nativeObject;receipt.value=reply.status?0:nativeBytes;
-    receipt.status=0;receipt.reserved=0;
-    return notify_(receipt);
+    asb_gpu_rpc_publish_reply(address, message.sequence, &reply);
+    return notify_(asb_gpu_rpc_receipt(&message, 0, reply.status ? 0 : nativeObject,
+                                     reply.status ? 0 : nativeBytes));
 }
 
 } // namespace asb

@@ -1,6 +1,6 @@
 #pragma once
 #import <Metal/Metal.h>
-#include "../transport/device-protocol.h"
+#include "../transport/sparse-tiles.h"
 #include <vector>
 #include <map>
 #include <memory>
@@ -8,7 +8,6 @@
 namespace asb {
 class MetalDevice;
 class NativeMemoryCharge;
-constexpr std::uint64_t SparsePageBytes=65536;
 // Metadata only for retaining the native heap while virtual pages point
 // to it. Actual page-table changes are always made by Metal4.
 struct SparseBackingSpan { std::uint64_t end,heap; };
@@ -27,14 +26,7 @@ struct SparseResidencyOperation {
     NSUInteger destinationOffset=0,sourceOffset=0,bytes=0;
     std::uint8_t value=0;
 };
-struct SparseTileLayout {
-    bool buffer=false;
-    std::uint32_t mipLevels=1,arraySlices=1,firstPacked=1,tailTiles=0;
-    std::uint64_t totalTiles=0;
-    MTLSize shape{};
-    // Standard mip tile dimensions, followed by exactly one physical
-    // tail level when the native texture has packed mips.
-    std::vector<MTLSize> levels;
+struct SparseTileLayout : SparseTileLayoutBase {
     std::shared_ptr<const SparseBacking> backing;
     std::shared_ptr<SparseResidencyBuffer> residency;
     const SparseBackingMap &backingSpans() const {
@@ -42,17 +34,10 @@ struct SparseTileLayout {
         return backing?backing->spans:empty;
     }
 };
-struct SparseTileRun {
-    std::uint32_t x,y,z,level,slice,count;
-};
-
-bool bufferTileLayout(std::uint64_t bytes,SparseTileLayout &);
 bool textureTileLayout(id<MTLTexture>,bool packed,SparseTileLayout &);
 bool initializeSparseResidency(const MetalDevice &,SparseTileLayout &);
 id<MTLBuffer> newSparseBuffer(id<MTLDevice>,const TextureDescription &,SparseTileLayout &);
 id<MTLTexture> newSparseTexture(id<MTLDevice>,const TextureDescription &,SparseTileLayout &);
-bool expandSparseRegion(const SparseTileLayout &,const TileCoordinateWire &,const TileRegionWire &,
-    std::vector<SparseTileRun> &);
 bool buildSparseUpdates(const SparseTileLayout &,const std::vector<TileUpdateRegion> &,
     const std::vector<TileMappingRange> &,std::uint64_t heapTiles,
     std::vector<MTL4UpdateSparseBufferMappingOperation> &,

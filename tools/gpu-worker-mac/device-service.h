@@ -25,7 +25,6 @@ struct NativeSharedHeap;
 // One service owns the objects of a single bound Windows GPU-PV client.
 class DeviceService {
 public:
-    static void useSecondaryObjectNamespace();
     DeviceService(std::shared_ptr<ViewerBridge> viewer,std::uint32_t pid,std::uint64_t key,
         std::shared_ptr<NativeMemoryAccount> account)
         :viewer_(std::move(viewer)),viewerPid_(pid),viewerKey_(key),account_(std::move(account)){}
@@ -77,13 +76,6 @@ private:
     std::uint32_t viewerPid_=0;
     std::uint64_t viewerKey_=0;
     std::shared_ptr<NativeMemoryAccount> account_;
-    struct Recording {
-        std::vector<std::shared_ptr<const std::vector<std::byte>>> ranges;
-        std::vector<std::byte> partial;
-        std::size_t partialExtent=0;
-        bool closed = false;
-        bool append(std::vector<std::byte> payload,std::uint64_t extent=0,std::uint64_t offset=0);
-    };
     std::uint64_t deviceId_ = 0;
     std::shared_ptr<MetalDevice> device_;
     std::shared_ptr<SubmissionInputs> submissionInputs_;
@@ -124,7 +116,7 @@ private:
     std::unordered_map<std::uint64_t,RetiredHeap<HeapResource>> retiredSparseHeaps_;
     std::vector<std::shared_ptr<SubmissionQueue>> retiredQueues_;
     RootTable roots_;
-    std::unordered_map<std::uint64_t, std::shared_ptr<ShaderSource>> shaders_;
+    ShaderTable shaders_;
     ComputePipelineTable computePipelines_;
     GraphicsPipelineTable graphicsPipelines_;
     StateObjectTable stateObjects_;
@@ -147,7 +139,7 @@ private:
     // Descriptors can be copied as plain records in the guest. Retain the
     // actual sampler states for the lifetime of the device.
     SamplerTable samplers_;
-    std::unordered_map<std::uint64_t, Recording> recordings_;
+    CommandRecordings recordings_;
     struct OfferedAllocation { std::uint32_t priority; bool purgeable; };
     std::unordered_map<std::uint64_t,OfferedAllocation> offered_;
     std::unordered_map<std::uint64_t,std::uint32_t> priorities_;

@@ -24,6 +24,8 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *,int,void *,const AsbApi
 #define ASB_API_DEFAULT_PORT 51152
 #define ASB_API_MIN_RAM_MB 4096
 #define ASB_API_DEFAULT_RAM_MAX_MB 12288
+#define ASB_API_MIN_GPU_MEMORY_MB 2048
+#define ASB_API_DEFAULT_GPU_MEMORY_MB 2048
 #define ASB_API_MIN_HDD_GB 64
 #define ASB_API_MIN_LINUX_HDD_GB 40
 #define ASB_API_DEFAULT_HDD_GB 64
@@ -36,6 +38,18 @@ static inline unsigned asb_api_default_ram_mb(uint64_t host_ram_mb)
     if (ram>ASB_API_DEFAULT_RAM_MAX_MB) ram=ASB_API_DEFAULT_RAM_MAX_MB;
     if (ram<ASB_API_MIN_RAM_MB) ram=ASB_API_MIN_RAM_MB;
     return (unsigned)(ram-ram%2);
+}
+
+static inline int asb_api_gpu_memory_mb(int memory_mb)
+{
+    return memory_mb ? memory_mb : ASB_API_DEFAULT_GPU_MEMORY_MB;
+}
+
+static inline int asb_api_available_gpu_memory_mb(int64_t host_mb, int64_t reserved_mb, int ceiling_mb)
+{
+    if (ceiling_mb <= 0 || reserved_mb >= host_mb) return 0;
+    int64_t available = host_mb - reserved_mb;
+    return available < ceiling_mb ? (int)available : ceiling_mb;
 }
 
 static inline const char *asb_api_validate_ram_mb(int ram_mb)

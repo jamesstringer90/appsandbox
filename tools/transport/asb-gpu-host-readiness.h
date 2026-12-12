@@ -1,5 +1,9 @@
 #pragma once
 
+#define ASB_GPU_LAUNCH_TIMEOUT_MS 30000u
+#define ASB_GPU_SHUTDOWN_TIMEOUT_MS 2000u
+
+#ifndef _WIN32
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -39,13 +43,10 @@ static inline uint64_t asb_gpu_primary_ready_epoch(const char *path, uint64_t by
     uint32_t data;
     AsbGpuBudgetPage page;
     return asb_gpu_read_pool_header(path, &header) && header.bytes == bytes &&
-           header.version == ASB_STANDARD_SURFACE_VERSION && header.process_magic == ASB_PROCESS_POOL_MAGIC &&
-           (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) == ASB_SURFACE_POOL_REQUIRED_FEATURES &&
-           asb_surface_pool_header_layout(&header, &data) &&
+           asb_surface_pool_valid(&header, bytes, &data) &&
            bytes <= INT64_MAX - ASB_GPU_BUDGET_PAGE_SIZE &&
            asb_gpu_read_pool_data(path, bytes, bytes + ASB_GPU_BUDGET_PAGE_SIZE, &page, sizeof(page)) &&
-           page.magic == ASB_GPU_BUDGET_MAGIC && page.epoch == header.epoch &&
-           page.capacity && page.capacity <= bytes - data &&
+           asb_gpu_budget_valid(&header, data, &page) &&
            (!dedicated || page.capacity == dedicated) &&
            (page.ready_adapters & 1u) ? page.epoch : 0;
 }
@@ -55,3 +56,4 @@ static inline int asb_gpu_control_socket_ready(const char *path, uid_t owner)
     struct stat info;
     return lstat(path, &info) == 0 && S_ISSOCK(info.st_mode) && info.st_uid == owner;
 }
+#endif

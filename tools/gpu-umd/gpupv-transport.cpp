@@ -1,4 +1,5 @@
 #include "gpupv-transport.h"
+#include "../transport/dxil-compiler.h"
 #include "gpu-rpc.h"
 #include "ddi-trace.h"
 #include "shader-ingress.h"
@@ -10,13 +11,13 @@
 namespace asb {
 
 HRESULT GpuPvTransport::call(DeviceOperation operation, const std::uint64_t (&args)[8],
-                             const void *input, UINT bytes, DeviceReply &reply)
+                             const void *input, UINT bytes, DeviceReply &reply, void *output, UINT capacity)
 {
     static_assert(sizeof(DeviceRequest) == sizeof(AsbD3DRequest));
     static_assert(sizeof(DeviceReply) == sizeof(AsbD3DReply));
     AsbD3DReply result{};
     const auto status = transport_.call(static_cast<std::uint32_t>(operation), args,
-                                        input, bytes, &result);
+                                        input, bytes, &result, output, capacity);
     std::memcpy(&reply, &result, sizeof(reply));
     if (FAILED(status) || operation == DeviceOperation::CreateDevice || operation == DeviceOperation::QueryDeviceInfo)
         traceDdi("GpuPvRpc", static_cast<UINT>(operation), bytes, status);
@@ -25,8 +26,8 @@ HRESULT GpuPvTransport::call(DeviceOperation operation, const std::uint64_t (&ar
 
 HRESULT GpuPvTransport::open()
 {
-    if (device_)
-        return S_OK;
+    if (device_ || FAILED(negotiation_))
+        return negotiation_;
     HRESULT status = transport_.open();
     traceDdi("GpuPvTransport.open", 0, 0, status);
     if (FAILED(status))
@@ -46,17 +47,25 @@ HRESULT GpuPvTransport::open()
     DeviceReply reply{};
     status = call(DeviceOperation::CreateDevice, args, nullptr, 0, reply);
     if (SUCCEEDED(status)) {
-        if (!reply.values[0])
-            return E_UNEXPECTED;
-        if ((reply.values[1]&RequiredTransportFeatures)!=RequiredTransportFeatures ||
-            (reply.values[5]&RequiredExtendedTransportFeatures)!=RequiredExtendedTransportFeatures)
-            return DXGI_ERROR_UNSUPPORTED;
+        const bool hdv = transport_.usesHdv();
+        const auto missing = (hdv ? RequiredTransportFeatures : RequiredMetalFeatures) & ~reply.values[1];
+        const auto missingExtended = (hdv ? RequiredExtendedTransportFeatures : RequiredExtendedMetalFeatures) & ~reply.values[5];
+        if (!reply.values[0] || missing || missingExtended) {
+            negotiation_ = reply.values[0] ? DXGI_ERROR_UNSUPPORTED : E_UNEXPECTED;
+            traceDdi("GpuPvTransport.missingFeatures", missing, missingExtended, negotiation_);
+            return negotiation_;
+        }
+        if (hdv) {
+            waveWidth_ = static_cast<UINT>(reply.values[7]);
+            totalLanes_ = static_cast<UINT>(reply.values[7] >> 32);
+            if (waveWidth_ < 4 || waveWidth_ > 128 || (waveWidth_ & (waveWidth_ - 1)) ||
+                totalLanes_ < waveWidth_ || totalLanes_ % waveWidth_)
+                return negotiation_ = DXGI_ERROR_UNSUPPORTED;
+        }
         device_ = reply.values[0];
         transportFeatures_ = reply.values[1];
         extendedTransportFeatures_ = reply.values[5];
-        MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
-        if(GlobalMemoryStatusEx(&memory))
-            shaderObjectBudget_=static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
+        shaderObjectBudget_=dxil::shaderCacheBudget();
         if((transportFeatures_&TransportFeatureLargeSamplerHeaps)&&reply.values[2]>=4000&&
             reply.values[2]<=UINT32_MAX/(directSamplerMetadataRegister+1)&&reply.values[3]>=2048&&reply.values[3]<=reply.values[2]){
             samplerHeapCapacity_=static_cast<std::uint32_t>(reply.values[2]);
@@ -110,7 +119,8 @@ HRESULT GpuPvTransport::createBuffer(std::uint64_t length, BufferStorage storage
 }
 
 HRESULT GpuPvTransport::createMappedBuffer(std::uint64_t length, MappedBuffer &buffer,
-                                           bool alignGpuAddress, bool externalHeap, bool writeCombine)
+                                           bool alignGpuAddress, bool externalHeap, bool writeCombine, void *pages,
+                                           bool existing)
 {
     if (!device_ || buffer.object || buffer.allocation.allocation || !length ||
         (externalHeap && (!alignGpuAddress || !externalHeapSupported())) ||
@@ -119,7 +129,7 @@ HRESULT GpuPvTransport::createMappedBuffer(std::uint64_t length, MappedBuffer &b
     AsbD3DReply reply{};
     const auto allocate=[&]{return transport_.create_shared_allocation(device_, length,
         ASB_D3D_BUFFER_CPU_READ_WRITE, &buffer.allocation, &reply, alignGpuAddress, alignGpuAddress,
-        externalHeap,writeCombine);};
+        externalHeap,writeCombine,pages,existing);};
     auto status = allocate();
     if(status==E_OUTOFMEMORY){
         bool reclaimed=false;
@@ -142,6 +152,13 @@ HRESULT GpuPvTransport::createMappedBuffer(std::uint64_t length, MappedBuffer &b
          buffer.allocation.surface.bytes != buffer.allocation.logicalBytes))) {
         releaseMappedBuffer(buffer);
         return E_UNEXPECTED;
+    }
+    if (existing) {
+        status = transport_.bind_existing_heap(buffer.allocation);
+        if (FAILED(status)) {
+            releaseMappedBuffer(buffer);
+            return status;
+        }
     }
     return S_OK;
 }
@@ -189,7 +206,7 @@ HRESULT GpuPvTransport::releaseMappedBuffer(MappedBuffer &buffer)
         retired = SUCCEEDED(remote) && reply.values[0] == 1;
         if (SUCCEEDED(status)) status = remote;
     }
-    if (buffer.allocation.allocation) {
+    if (buffer.allocation.allocation || (buffer.allocation.cpu && !(buffer.allocation.surface.flags & ASB_SURFACE_EXISTING_SYSMEM))) {
         // The host's Metal deallocator owns the native storage pin. Closing
         // the Windows mapping cannot recycle it while the GPU retains it.
         const auto freed = transport_.free_shared_buffer(&buffer.allocation, retired);
@@ -376,12 +393,22 @@ HRESULT GpuPvTransport::createSampler(const D3D12_SAMPLER_DESC &description,UINT
     return status;
 }
 
-HRESULT GpuPvTransport::importSurface(const AsbStandardSurface &surface, ObjectId &texture)
+HRESULT GpuPvTransport::importSurface(const AsbStandardSurface &surface, ObjectId &texture, const TextureDescription *initial)
 {
     texture = 0;
     const std::uint64_t args[8] = {device_};
     AsbD3DReply result{};
-    const auto status = transport_.call(ASB_D3D_OPEN_PRIMARY_SURFACE, args, &surface, sizeof(surface), &result);
+    const void *input = &surface;
+    UINT bytes = sizeof(surface);
+    std::array<std::byte, sizeof(surface) + sizeof(TextureDescription)> payload;
+    if (initial && (surface.flags & ASB_SURFACE_UNORDERED_ACCESS)) {
+        const auto length = textureDescriptionWireBytes(*initial);
+        std::memcpy(payload.data(), &surface, sizeof(surface));
+        std::memcpy(payload.data() + sizeof(surface), initial, length);
+        bytes += length;
+        input = payload.data();
+    }
+    const auto status = transport_.call(ASB_D3D_OPEN_PRIMARY_SURFACE, args, input, bytes, &result);
     if (SUCCEEDED(status)) texture = result.values[0];
     return SUCCEEDED(status) && !texture ? E_UNEXPECTED : status;
 }
@@ -393,13 +420,12 @@ HRESULT GpuPvTransport::queryAllocation(const TextureDescription &description,
     bytes = UINT64_MAX;
     alignment = 65536;
     const bool tiled=tiledPlacementSupported()&&description.layout==D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-    const std::uint64_t args[8] = {device_, requestedAlignment,tiled?1u:0u};
-    DeviceReply reply{};
-    const auto status = call(DeviceOperation::QueryAllocation, args, &description,
-                             textureDescriptionWireBytes(description), reply);
+    QuerySizes sizes{};
+    const auto status = querySizes(DeviceOperation::QueryAllocation, &description,
+                                   textureDescriptionWireBytes(description), sizes, requestedAlignment, tiled);
     if (SUCCEEDED(status)) {
-        bytes = reply.values[0];
-        alignment = reply.values[1];
+        bytes = sizes[0];
+        alignment = sizes[1];
     }
     return status;
 }
@@ -420,34 +446,50 @@ HRESULT GpuPvTransport::queryRaytracingPrebuild(const void *input,UINT bytes,Ray
 {
     sizes={};
     if(!input||bytes<sizeof(RaytracingInputsWire))return E_INVALIDARG;
-    const auto connected=transport_.connection_status();
-    if(FAILED(connected))return connected;
+    QuerySizes values{};
+    const auto status = querySizes(DeviceOperation::QueryRaytracingPrebuild, input, bytes, values);
+    if (SUCCEEDED(status)) sizes = {values[0], values[1], values[2]};
+    return status;
+}
+
+HRESULT GpuPvTransport::querySizes(DeviceOperation operation, const void *input, UINT bytes, QuerySizes &sizes,
+                                   std::uint64_t alignment, bool tiled)
+{
+    const auto connected = transport_.connection_status();
+    if (FAILED(connected)) return connected;
+    const std::uint64_t args[8] = {device_, alignment, tiled ? 1u : 0u};
+    const std::uint64_t prefix[] = {static_cast<std::uint64_t>(operation), alignment, args[2]};
+    const auto budget = shaderObjectBudget_ / 16;
+    const auto cost = std::size_t(bytes) + sizeof(prefix) + sizeof(QuerySizes) + sizeof(std::string) + sizeof(void *) * 4;
     std::string key;
-    const auto budget=shaderObjectBudget_/16;
-    const auto cost=std::size_t(bytes)+sizeof(RaytracingPrebuildWire)+sizeof(std::string)+sizeof(void *)*4;
-    if(cost<=budget){
-        try{
-            key.assign(static_cast<const char *>(input),bytes);
-            std::lock_guard<std::mutex> guard(raytracingPrebuildMutex_);
-            const auto found=raytracingPrebuildCache_.find(key);
-            if(found!=raytracingPrebuildCache_.end()){
-                sizes=found->second;
-                traceDdi("RaytracingPrebuildCacheHit",bytes,sizes.resultBytes);
+    if (cost <= budget) {
+        try {
+            key.reserve(sizeof(prefix) + bytes);
+            key.assign(reinterpret_cast<const char *>(prefix), sizeof(prefix));
+            key.append(static_cast<const char *>(input), bytes);
+            std::lock_guard<std::mutex> guard(sizeQueryMutex_);
+            const auto found = sizeQueries_.find(key);
+            if (found != sizeQueries_.end()) {
+                sizes = found->second;
+                traceDdi(operation == DeviceOperation::QueryAllocation ? "AllocationCacheHit" : "RaytracingPrebuildCacheHit",
+                         bytes, sizes[0]);
                 return S_OK;
             }
-        }catch(const std::bad_alloc &){key.clear();}
+        } catch (const std::bad_alloc &) { key.clear(); }
     }
-    const std::uint64_t args[8]={device_};
     DeviceReply reply{};
-    const auto status=call(DeviceOperation::QueryRaytracingPrebuild,args,input,bytes,reply);
-    if(SUCCEEDED(status)){
-        sizes={reply.values[0],reply.values[1],reply.values[2]};
-        if(!key.empty()){
-            try{
-                std::lock_guard<std::mutex> guard(raytracingPrebuildMutex_);
-                if(cost>budget-raytracingPrebuildBytes_){raytracingPrebuildCache_.clear();raytracingPrebuildBytes_=0;}
-                if(raytracingPrebuildCache_.try_emplace(std::move(key),sizes).second)raytracingPrebuildBytes_+=cost;
-            }catch(const std::bad_alloc &){}
+    const auto status = call(operation, args, input, bytes, reply);
+    if (SUCCEEDED(status)) {
+        sizes = {reply.values[0], reply.values[1], reply.values[2]};
+        if (!key.empty() && status == S_OK) {
+            try {
+                std::lock_guard<std::mutex> guard(sizeQueryMutex_);
+                if (cost > budget - sizeQueryBytes_) {
+                    sizeQueries_.clear();
+                    sizeQueryBytes_ = 0;
+                }
+                if (sizeQueries_.try_emplace(std::move(key), sizes).second) sizeQueryBytes_ += cost;
+            } catch (const std::bad_alloc &) {}
         }
     }
     return status;
@@ -591,6 +633,7 @@ HRESULT GpuPvTransport::queryStateObject(ObjectId object,const void *name,UINT b
     const std::uint64_t args[8]={device_,object,static_cast<std::uint64_t>(query)};
     return call(DeviceOperation::QueryStateObject,args,name,bytes,reply);
 }
+
 
 HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT bytes, ObjectId &shader,
     bool afterCoverage,bool capturePosition,const std::vector<std::uint8_t> *visibilityQuery)
@@ -1067,24 +1110,8 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
     return S_OK;
 }
 
-HRESULT GpuPvTransport::execute(std::uint64_t queue, const std::uint64_t *recordings,
-                                UINT count, std::uint64_t &completion)
+HRESULT GpuPvTransport::encodeInline(const InlineRecording *recordings,UINT count,std::vector<std::byte> &payload)
 {
-    completion = 0;
-    if (count > ASB_GPU_RPC_DATA_CAP / sizeof(std::uint64_t) || (count && !recordings))
-        return E_INVALIDARG;
-    const std::uint64_t args[8] = {queue};
-    DeviceReply reply{};
-    const HRESULT status = call(DeviceOperation::ExecuteRecordings, args, recordings,
-                                 static_cast<UINT>(count * sizeof(std::uint64_t)), reply);
-    if (SUCCEEDED(status))
-        completion = reply.values[0];
-    return SUCCEEDED(status) && !completion ? E_UNEXPECTED : status;
-}
-
-HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *recordings,UINT count,std::uint64_t &completion)
-{
-    completion=0;
     if(count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
     if(count&&!recordings)return E_INVALIDARG;
     std::size_t total=std::size_t(count)*sizeof(ExecuteRecordingWire);
@@ -1096,7 +1123,7 @@ HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *reco
             total+=chunk.used;
         }
     }
-    std::vector<std::byte> payload(total);
+    payload.resize(total);
     std::size_t offset=0;
     for(UINT i=0;i<count;++i){
         ExecuteRecordingWire wire{recordings[i].remote,0};
@@ -1107,7 +1134,14 @@ HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *reco
             offset+=chunk.used;
         }
     }
-    const std::uint64_t args[8]={queue,count,1};DeviceReply reply{};
+    return S_OK;
+}
+
+HRESULT GpuPvTransport::execute(ObjectId queue,const std::vector<std::byte> &payload,UINT inlineCount,std::uint64_t &completion)
+{
+    completion=0;
+    if(payload.size()>ASB_GPU_RPC_DATA_CAP)return E_INVALIDARG;
+    const std::uint64_t args[8]={queue,inlineCount,inlineCount?1u:0u};DeviceReply reply{};
     const auto status=call(DeviceOperation::ExecuteRecordings,args,payload.data(),static_cast<UINT>(payload.size()),reply);
     if(FAILED(status))return status;
     completion=reply.values[0];
@@ -1267,7 +1301,9 @@ HRESULT GpuPvTransport::release(std::uint64_t object)
     DeviceReply reply{};
     const HRESULT status = call(DeviceOperation::ReleaseObject, args, nullptr, 0, reply);
     if (SUCCEEDED(status) && object == device_) {
-        std::lock_guard<std::mutex> lock(shaderObjectMutex_);
+        std::scoped_lock lock(shaderObjectMutex_, sizeQueryMutex_);
+        sizeQueries_.clear();
+        sizeQueryBytes_ = 0;
         shaderObjectIds_.clear();shaderObjects_.clear();
         shaderObjectBytes_=0;shaderObjectBudget_=0;shaderObjectAge_=0;
         device_ = 0;
@@ -1283,12 +1319,15 @@ HRESULT GpuPvTransport::queryCompletion(std::uint64_t queue,std::uint64_t &compl
     completion = 0;
     if(mapped.object&&mapped.allocation.cpu){
         auto *wire=static_cast<QueueCompletionWire *>(mapped.allocation.cpu);
-        if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+        const auto load=[](std::uint64_t &value){
+            return static_cast<std::uint64_t>(_InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64 *>(&value),0,0));
+        };
+        if(load(wire->failed))
             return DXGI_ERROR_DEVICE_REMOVED;
-        completion=static_cast<std::uint64_t>(_InterlockedCompareExchange64(
-            reinterpret_cast<volatile LONG64 *>(&wire->completed),0,0));
+        completion=load(wire->completed);
         if(completion>=required){
-            if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+            if(load(wire->failed))
                 return DXGI_ERROR_DEVICE_REMOVED;
             return S_OK;
         }
