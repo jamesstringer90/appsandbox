@@ -2261,6 +2261,84 @@ static bool driverConstantLoad(ModuleText &doc,Fields &entry,std::string_view or
     std::string_view name,std::uint32_t space,std::uint32_t dwords,std::uint32_t minor,
     std::string &types,std::string &declarations,std::string &prolog,std::string &data,std::uint32_t registerRow=0);
 
+static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative)
+{
+    const auto inputReference=[](const RawCall &call){
+        return begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+            begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+            begins(call.name,"@dx.op.attributeAtVertex.");
+    };
+    std::set<std::uint32_t> used;
+    for(const auto &line:doc.lines){
+        RawCall call;std::uint32_t id=0;
+        if(!rawCall(line,call)||!inputReference(call)){
+            if(!conservative){
+                const auto code=rawCode(line);
+                if(!begins(code,"declare ")&&code.find("dx.op.loadInput.")!=std::string_view::npos)return false;
+            }
+            continue;
+        }
+        if(call.args.size()<2||!value32(call.args[1],id))return false;
+        used.insert(id);
+    }
+    struct RetainedInput {std::string ref;Fields row;std::uint32_t start;};
+    std::vector<RetainedInput> retained;
+    std::map<std::uint32_t,std::uint32_t> remapped;
+    std::array<bool,32> occupied{};
+    for(const auto &ref:inputs){
+        Fields row;std::uint32_t id=0,kind=0,mode=0,start=0,rows=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
+            !value8(row[5],mode)||!value32(row[6],rows)||!value32(row[8],start))return false;
+        if((conservative&&kind==15)||(!kind&&!used.count(id)&&mode!=6&&mode!=7))continue;
+        const auto next=static_cast<std::uint32_t>(retained.size());
+        if(!remapped.emplace(id,next).second)return false;
+        row[0]="i32 "+std::to_string(next);
+        if(start!=UINT32_MAX){
+            if(start>=occupied.size()||rows>occupied.size()-start)return false;
+            for(unsigned i=0;i<rows;++i)occupied[start+i]=true;
+        }
+        retained.push_back({ref,std::move(row),start});
+    }
+    std::array<unsigned,32> registers{};
+    unsigned next=0;
+    for(unsigned i=0;i<occupied.size();++i)if(occupied[i])registers[i]=next++;
+    inputs.clear();
+    for(auto &item:retained){
+        if(conservative&&item.start!=UINT32_MAX)item.row[8]="i32 "+std::to_string(registers[item.start]);
+        if(conservative){doc.set(item.ref,item.row);inputs.push_back(item.ref);}
+        else inputs.push_back(doc.add(item.row));
+    }
+    for(auto &line:doc.lines){
+        RawCall call;std::uint32_t id=0;
+        if(!rawCall(line,call)||!inputReference(call))continue;
+        if(call.args.size()<2||!value32(call.args[1],id))return false;
+        const auto found=remapped.find(id);if(found==remapped.end())return false;
+        if(id!=found->second){
+            call.args[1]="i32 "+std::to_string(found->second);
+            line=rawRender(call,call.args,call.result,true);
+        }
+    }
+    return true;
+}
+
+bool pruneVertexInputModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);
+    Fields entries,entry,signatures,inputs;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+        inputs.size()<VertexInputElements)return false;
+    const auto declared=inputs.size();
+    if(!pruneShaderInputs(doc,inputs,false)||inputs.size()==declared)return false;
+    signatures[0]=inputs.empty()?"null":doc.add(inputs);
+    doc.set(entry[2],signatures);
+    for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+    for(const auto &line:doc.lines)variant+=line+"\n";
+    return true;
+}
+
 bool projectForcedTriangleCoverageModule(std::string_view original,std::string_view triangleSemantic,bool allowSampleFrequency,
     unsigned applicationClipPlanes,bool fourSided,bool dynamicPattern,bool polygonFacing,std::string &variant,bool &sampleFrequency,
     bool singleSampleBroadcast,bool suppressFragments,bool conservative,unsigned conservativeSamples,bool logicalVisibility,bool logicalVisibilityAvailable,
@@ -2313,55 +2391,8 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     else if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
     if(conservative&&!inputs.empty()){
-        const auto inputReference=[](const RawCall &call){
-            return begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
-                begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
-                begins(call.name,"@dx.op.attributeAtVertex.");
-        };
-        std::set<std::uint32_t> used;
-        for(const auto &line:doc.lines){
-            RawCall call;std::uint32_t id=0;
-            if(!rawCall(line,call)||!inputReference(call))continue;
-            if(call.args.size()<2||!value32(call.args[1],id))return false;
-            used.insert(id);
-        }
-        struct RetainedInput {std::string ref;Fields row;std::uint32_t start;};
-        std::vector<RetainedInput> retained;
-        std::map<std::uint32_t,std::uint32_t> remapped;
-        std::array<bool,32> occupied{};
-        for(const auto &ref:inputs){
-            Fields row;std::uint32_t id=0,kind=0,mode=0,start=0,rows=0;
-            if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
-                !value8(row[5],mode)||!value32(row[6],rows)||!value32(row[8],start))return false;
-            if(kind==15||(!kind&&!used.count(id)&&mode!=6&&mode!=7))continue;
-            const auto next=static_cast<std::uint32_t>(retained.size());
-            if(!remapped.emplace(id,next).second)return false;
-            row[0]="i32 "+std::to_string(next);
-            if(start!=UINT32_MAX){
-                if(start>=occupied.size()||rows>occupied.size()-start)return false;
-                for(unsigned i=0;i<rows;++i)occupied[start+i]=true;
-            }
-            retained.push_back({ref,std::move(row),start});
-        }
-        std::array<unsigned,32> registers{};
-        unsigned next=0;
-        for(unsigned i=0;i<occupied.size();++i)if(occupied[i])registers[i]=next++;
-        inputs.clear();
-        for(auto &item:retained){
-            if(item.start!=UINT32_MAX)item.row[8]="i32 "+std::to_string(registers[item.start]);
-            doc.set(item.ref,item.row);inputs.push_back(item.ref);
-        }
+        if(!pruneShaderInputs(doc,inputs,true))return false;
         doc.set(signatures[0],inputs);
-        for(auto &line:doc.lines){
-            RawCall call;std::uint32_t id=0;
-            if(!rawCall(line,call)||!inputReference(call))continue;
-            if(call.args.size()<2||!value32(call.args[1],id))return false;
-            const auto found=remapped.find(id);if(found==remapped.end())return false;
-            if(id!=found->second){
-                call.args[1]="i32 "+std::to_string(found->second);
-                line=rawRender(call,call.args,call.result,true);
-            }
-        }
     }
     std::uint32_t position=UINT32_MAX,positionMode=4,sampleIndexId=UINT32_MAX,frontFace=UINT32_MAX,inputId=0,inputReg=0;
     std::map<std::uint32_t,std::uint32_t> interpolants;

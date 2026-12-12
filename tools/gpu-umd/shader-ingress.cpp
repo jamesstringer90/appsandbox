@@ -540,7 +540,7 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
-enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage, StreamOutputControlFlow, EarlyTypedUavStores, GeometryPatchInput };
+enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage, StreamOutputControlFlow, EarlyTypedUavStores, GeometryPatchInput, VertexInputs };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
     std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
@@ -635,6 +635,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         }
         break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
+    case ModuleVariant::VertexInputs:changed=pruneVertexInputModule(disassembly,instrumented);break;
     case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,samples,instrumented);break;
     case ModuleVariant::DomainInputRows:changed=projectDomainInputRowsModule(disassembly,instrumented);break;
     case ModuleVariant::GuardBand:changed=guardBandPositionModule(disassembly,instrumented);break;
@@ -863,7 +864,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool integerRegisterVariant=mode==ModuleVariant::IntegerAttachment&&
         instrumented.find("%asb.integer.output.")!=std::string::npos;
     const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
-        (mode==ModuleVariant::GeometryPatchInput&&samples)||
+        (mode==ModuleVariant::GeometryPatchInput&&samples)||mode==ModuleVariant::VertexInputs||
         (mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
@@ -923,7 +924,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     IDxcBlob *containerRaw=nullptr;status=result->GetResult(&containerRaw);
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> container(containerRaw);
     if(FAILED(status)||!container||container->GetBufferSize()<32||container->GetBufferSize()>maxShaderBytes)return false;
-    if(earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||mode==ModuleVariant::GeometryPatchInput){
+    if(earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||mode==ModuleVariant::GeometryPatchInput||mode==ModuleVariant::VertexInputs){
         // The SDK's original validator checks SSA, DXIL resource operations
         // and shader metadata after component legalization. Never send a
         // rejected alternate to the Metal converter.
@@ -1288,7 +1289,7 @@ bool cacheableShaderVariant(ModuleVariant mode)
     case ModuleVariant::Query:case ModuleVariant::DualSource:case ModuleVariant::NativeLegalization:
     case ModuleVariant::Atomic64:case ModuleVariant::DoubleLibrary:case ModuleVariant::WorkGraphRecords:case ModuleVariant::RasterSamples:
     case ModuleVariant::AttachmentOutputs:case ModuleVariant::IntegerAttachment:case ModuleVariant::ComputeLod:case ModuleVariant::GuardBand:
-    case ModuleVariant::MipMetadata:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:case ModuleVariant::GeometryPatchInput:
+    case ModuleVariant::MipMetadata:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::VertexInputs:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:case ModuleVariant::GeometryPatchInput:
     case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::StreamOutputControlFlow:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:case ModuleVariant::PrimitiveIdLinkage:case ModuleVariant::EarlyTypedUavStores:
         return true;
     default:return false;
@@ -1543,6 +1544,8 @@ bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::DualSource);}
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed)
 {return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,removed,ModuleVariant::AttachmentOutputs,omitted);}
+bool shaderPruneVertexInputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+{UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::VertexInputs);}
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::AttachmentOutputs);}
 bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,

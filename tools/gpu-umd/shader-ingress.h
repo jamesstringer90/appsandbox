@@ -65,6 +65,7 @@ HRESULT shaderViewInstanceVariant(const void *dxil,UINT bytes,ShaderStage stage,
     UINT fragmentIndices=0,std::string_view fragmentSemantic={},const StreamOutputWire *streamOutput=nullptr,
     std::vector<std::uint32_t> *signatureOrder=nullptr);
 bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_t> &variant);
+bool shaderPruneVertexInputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);

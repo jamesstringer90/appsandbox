@@ -415,6 +415,13 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     std::uint32_t rootMetadata,std::array<PipelineShaderInput,8> stages,ObjectId &pipeline,bool legacyRegisterOutput,bool adjacency=false)
 {
     auto &geometryInput=stages[static_cast<unsigned>(ShaderStage::Geometry)];
+    auto &vertexInput=stages[static_cast<unsigned>(ShaderStage::Vertex)];
+    std::vector<std::uint8_t> prunedVertex;
+    if(wire.elementCount==VertexInputElements&&vertexInput.bytecode&&
+        shaderPruneVertexInputsVariant(*vertexInput.bytecode,prunedVertex)){
+        vertexInput.bytecode=&prunedVertex;
+        wire.vertex=0;
+    }
     std::vector<std::uint8_t> passthroughGeometry,passthroughFragment;
     if(!stages[static_cast<unsigned>(ShaderStage::Hull)].bytecode&&!stages[static_cast<unsigned>(ShaderStage::Domain)].bytecode&&
         (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&
