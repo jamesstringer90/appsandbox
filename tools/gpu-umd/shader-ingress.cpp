@@ -843,7 +843,9 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     }
     }
     if(!changed){if(cacheable)*cacheable=true;return false;}
-    if(mode==ModuleVariant::LegacyRegisterLinkage||disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos){
+    const bool legacyModule=disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos||
+        (mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute&&disassembly.find("target triple =")==std::string_view::npos);
+    if(mode==ModuleVariant::LegacyRegisterLinkage||legacyModule){
         if(disassembly.find("target triple =")==std::string_view::npos)
             instrumented.insert(0,"target triple = \"dxil-ms-dx\"\n");
         if(disassembly.find("target datalayout =")==std::string_view::npos)
@@ -867,7 +869,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         instrumented.find("%asb.integer.output.")!=std::string::npos;
     const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
         (mode==ModuleVariant::GeometryPatchInput&&samples)||mode==ModuleVariant::VertexInputs||
-        (mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos);
+        (mode==ModuleVariant::MipMetadata&&legacyModule);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
     const bool rovLoop=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeRovLoop);
@@ -1304,6 +1306,7 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     std::string key;
     const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
     append(static_cast<std::uint32_t>(stage));append(static_cast<std::uint32_t>(mode));append(samples);append(bytes);
+    if(mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute)append(std::uint8_t(1));
     key.append(static_cast<const char *>(dxil),bytes);
     append(std::uint64_t(semantic.size()));if(!semantic.empty())key.append(semantic);
     append(std::uint8_t(samplers!=nullptr));
