@@ -21,6 +21,7 @@ private:
     id<MTLCommandBuffer> &submission_;
     id<MTLFence> fence_;
     id<MTLBlitCommandEncoder> encoder_=nil;
+    bool waited_=false;
 };
 SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
     const CopyTextureCommand &command, const BufferTable &buffers, const TextureTable &textures,

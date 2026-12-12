@@ -4873,9 +4873,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!batch&&directBlit.finish())waitNext=true;
                 if(!prepareMapped(command.source.resource,false)||!prepareMapped(command.destination.resource,true))
                     return {SubmissionStatus::MetalFailure,0};
+                const bool readback=command.source.layout==0x40&&command.destination.layout!=0x40;
                 const auto encodeRegion=[&]{
+                    const bool wait=waitNext||(priorGPU&&(capturedPredicate.buffer||readback));
                     return encodeTextureRegion(submission,command,buffers,textures,lifetime->orderingFence,
-                        capturedPredicate.buffer?priorGPU:waitNext,indirect_.get(),capturedPredicate.buffer,batch,
+                        wait,indirect_.get(),capturedPredicate.buffer,batch,
                         resolves_.get(),&lifetime->transientStorage,&utilityBatch,modern?&textureBlit:nullptr);
                 };
                 auto status=encodeRegion();
@@ -4896,7 +4898,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {status,0};
                 }
                 waitNext=false;
-                if(viewer_&&!capturedPredicate.buffer&&command.source.layout==0x40&&command.destination.layout!=0x40){
+                if(viewer_&&!capturedPredicate.buffer&&readback){
                     auto source=textures.find(command.source.resource);
                     auto destination=buffers.find(command.destination.resource);
                     if(source!=textures.end()&&destination!=buffers.end()&&destination->second.native.storageMode==MTLStorageModeShared){

@@ -597,7 +597,13 @@ bool encodeMappedTexture(id<MTLCommandBuffer> command,const MappedTexture &mappe
 
 id<MTLBlitCommandEncoder> NativeBlitBatch::acquire(bool wait)
 {
-    if(!encoder_)encoder_=beginBlit(submission_,fence_,wait);
+    if(!encoder_){
+        encoder_=beginBlit(submission_,fence_,wait);
+        waited_=wait;
+    }else if(wait&&!waited_){
+        [encoder_ waitForFence:fence_];
+        waited_=true;
+    }
     return encoder_;
 }
 
