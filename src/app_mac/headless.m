@@ -785,13 +785,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
         else error=asb_api_parse_input(&json,actions,&count);
     }
     for (int i=0;i<count && !error;++i) {
-        if (!strcasecmp(target->os_type,"macOS")) {
-            if (actions[i].type==INPUT_UNICODE) { error=120;break; }
-            if (actions[i].type==INPUT_KEY_PHYSICAL) {
-                InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
-                    actions[i].extended?INPUT_KEY_EXTENDED:0};
-                if (asb_mac_key_code(&packet)<0) { error=120;break; }
-            }
+        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=120;break; }
+        if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
+            InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
+                actions[i].extended?INPUT_KEY_EXTENDED:0};
+            if (asb_mac_key_code(&packet)<0) { error=120;break; }
         }
         if (actions[i].type==ASB_API_TEXT) for (const wchar_t *p=actions[i].text;*p && !error;++p) {
             InputPacket packets[8];unsigned n;error=asb_mac_text_packets((uint32_t)*p,packets,&n);
