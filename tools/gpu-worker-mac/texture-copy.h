@@ -35,7 +35,7 @@ SubmissionStatus encodeWholeTextureCopy(id<MTLCommandBuffer> submission,
     id<MTLTexture> source, id<MTLTexture> destination, id<MTLFence> fence, bool wait,
     id<MTL4ComputeCommandEncoder> modern=nil);
 SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer>,const CopyTilesCommand &,const SparseTileLayout &,
-    const BufferTable &,const TextureTable &,id<MTLFence>,bool,IndirectOperations *,id<MTLBuffer>);
+    const BufferTable &,const TextureTable &,id<MTLFence>,bool,IndirectOperations *,id<MTLBuffer>,NativeTransientStorage &);
 SubmissionStatus encodeMultisampleResolve(id<MTLCommandBuffer> submission,
     const ResolveRegionCommand &command, const BufferTable &buffers,const TextureTable &textures, id<MTLFence> fence, bool wait,
     ResolvePipelines *resolver, IndirectOperations *indirect, id<MTLBuffer> predicate, bool &encoded,

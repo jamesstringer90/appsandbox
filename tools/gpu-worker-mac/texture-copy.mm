@@ -857,7 +857,7 @@ bool encodeTextureViewSync(id<MTLCommandBuffer> submission,const TextureViewBack
 }
 SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer> submission,const CopyTilesCommand &c,
     const SparseTileLayout &layout,const BufferTable &buffers,const TextureTable &textures,
-    id<MTLFence> fence,bool wait,IndirectOperations *indirect,id<MTLBuffer> predicate)
+    id<MTLFence> fence,bool wait,IndirectOperations *indirect,id<MTLBuffer> predicate,NativeTransientStorage &storage)
 {
     if(c.reserved||(c.flags&~7u)||(c.flags&6u)==6u||c.format>=192)
         return SubmissionStatus::InvalidRecording;
@@ -905,6 +905,7 @@ SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer> submission,const Copy
         return SubmissionStatus::UnsupportedCommand;
     const auto pitch=layout.shape.width/bw*bb;
     if(pitch*(layout.shape.height/bh)!=SparsePageBytes)return SubmissionStatus::UnsupportedCommand;
+    NativeTransientStorage::Allocation zeroPage;
     for(const auto &run:runs){
         // Microsoft defines CopyTiles on packed mipmaps as undefined;
         // the ordinary texture-copy path accesses them without this layout.
@@ -917,6 +918,28 @@ SubmissionStatus encodeSparseTileCopy(id<MTLCommandBuffer> submission,const Copy
             if(x>=mipWidth||y>=mipHeight)return SubmissionStatus::InvalidResource;
             const auto width=static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.shape.width,mipWidth-x));
             const auto height=static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.shape.height,mipHeight-y));
+            if(!toTiles&&(width<layout.shape.width||height<layout.shape.height)&&unmappedSparseTile(layout,run,i)){
+                const auto &dst=linear->second;
+                if(dst.baseOffset>dst.native.length||dst.length>dst.native.length-dst.baseOffset)
+                    return SubmissionStatus::InvalidResource;
+                const auto offset=dst.baseOffset+linearOffset;
+                if(predicate){
+                    if(!zeroPage.buffer){
+                        zeroPage=storage.allocate(native.device,SparsePageBytes,16);
+                        if(!zeroPage.buffer)return SubmissionStatus::MetalFailure;
+                        std::memset(static_cast<std::byte *>(zeroPage.buffer.contents)+zeroPage.offset,0,SparsePageBytes);
+                    }
+                    if(!indirect||!indirect->conditionalCopy(submission,zeroPage.buffer,zeroPage.offset,dst.native,
+                        offset,SparsePageBytes,predicate,fence,wait))return SubmissionStatus::MetalFailure;
+                }else{
+                    auto encoder=beginBlit(submission,fence,wait);
+                    if(!encoder)return SubmissionStatus::MetalFailure;
+                    [encoder fillBuffer:dst.native range:NSMakeRange(offset,SparsePageBytes) value:0];
+                    endBlit(encoder,fence);
+                }
+                linearOffset+=SparsePageBytes;wait=true;
+                continue;
+            }
             TextureCopyLocation placed{};placed.resource=c.buffer;placed.offset=linearOffset;
             placed.layout=2;placed.format=resourceFormat;placed.width=width;placed.height=height;placed.depth=1;
             placed.rowPitch=static_cast<std::uint32_t>(pitch);placed.slicePitch=SparsePageBytes;

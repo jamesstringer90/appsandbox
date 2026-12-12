@@ -291,6 +291,16 @@ void copyBacking(SparseBackingMap &destination,const SparseBackingMap &source,
 }
 }
 
+bool unmappedSparseTile(const SparseTileLayout &layout,const SparseTileRun &run,std::uint32_t offset)
+{
+    std::uint64_t first=0;
+    if(!layout.residency||offset>=run.count||
+        !flatTile(layout,run.level,run.slice,MTLOriginMake(run.x,run.y,run.z),run.count,first))return false;
+    const auto &spans=layout.backingSpans();
+    const auto next=spans.upper_bound(first+offset);
+    return next==spans.begin()||std::prev(next)->second.end<=first+offset;
+}
+
 bool stageSparseBackingUpdate(const SparseTileLayout &layout,std::uint64_t heap,
     const std::vector<MTL4UpdateSparseBufferMappingOperation> &buffer,
     const std::vector<MTL4UpdateSparseTextureMappingOperation> &texture,SparseBackingMap &output,std::vector<SparseResidencyOperation> &residency)

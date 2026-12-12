@@ -4924,7 +4924,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     layout=&ordinary;
                 }
                 const auto status=encodeSparseTileCopy(submission,command,*layout,buffers,textures,
-                    lifetime->orderingFence,priorGPU,indirect_.get(),capturedPredicate.buffer);
+                    lifetime->orderingFence,priorGPU,indirect_.get(),capturedPredicate.buffer,lifetime->transientStorage);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
                 priorGPU=true;waitNext=false;
                 break;
