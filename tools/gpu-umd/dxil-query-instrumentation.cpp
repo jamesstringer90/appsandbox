@@ -245,7 +245,7 @@ struct VertexCapture {
 };
 
 struct GeometryStreamCapture {
-    std::uint32_t verticesPerPrimitive=0,streamMask=0,maxVertices=0,rasterMask=0,instances=0;
+    std::uint32_t verticesPerPrimitive=0,streamMask=0,maxVertices=0,rasterMask=0,instances=0,clipCount=0;
     bool payload=false;
     std::map<std::size_t,std::string> operations;
     std::map<std::size_t,std::uint32_t> emissions;
@@ -533,13 +533,15 @@ bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
 }
 
 bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture,bool geometryClip)
 {
     if(!capture.maxVertices||capture.maxVertices>1024)return false;
     Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||signatures[1]=="null"||
         !doc.get(signatures[1],outputs))return false;
-    std::array<std::uint32_t,4> ids{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX},masks{};
+    struct Output {std::uint32_t stream,first,rows,columns;};
+    std::map<std::uint32_t,Output> fields;
+    std::array<std::uint32_t,4> clips{},masks{};
     std::uint32_t rasterMask=0,unsupported=0;
     for(const auto &ref:outputs){
         Fields row;std::uint32_t kind=0,id=0,stream=0;
@@ -553,11 +555,16 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
             }
         }
         if(stream>=4||!(capture.streamMask&(1u<<stream)))return false;
-        if(kind==6||kind==7){unsupported|=1u<<stream;continue;}
         std::uint32_t component=0,rows=0,columns=0;
-        if(ids[stream]!=UINT32_MAX||!value8(row[2],component)||component!=9||!value32(row[6],rows)||rows!=1||
-            !value8(row[7],columns)||columns!=4){unsupported|=1u<<stream;continue;}
-        ids[stream]=id;rasterMask|=1u<<stream;
+        if(kind==7||(kind==6&&!geometryClip)||!value8(row[2],component)||component!=9||
+            !value32(row[6],rows)||!rows||!value8(row[7],columns)||!columns||columns>4||
+            (kind==3&&((rasterMask&(1u<<stream))||rows!=1||columns!=4))||
+            (kind==6&&rows>(QueryGeometryMaxClipDistances-clips[stream])/columns)){
+            unsupported|=1u<<stream;continue;
+        }
+        if(!fields.emplace(id,Output{stream,kind==3?0u:4+clips[stream],rows,columns}).second)return false;
+        if(kind==3)rasterMask|=1u<<stream;
+        else clips[stream]+=rows*columns;
     }
     rasterMask&=~unsupported;
     if(!rasterMask)return false;
@@ -574,20 +581,23 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
         Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
         if(nesting||end>=line.size()||!tuple("!{"+std::string(line.substr(open+1,end-open-1))+"}",args)||
             args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
-        unsigned stream=0;while(stream<4&&(!(rasterMask&(1u<<stream))||ids[stream]!=id))++stream;
-        if(stream==4)continue;
-        if(!value32(args[2],row)||row||!value8(args[3],column)||column>=4||!begins(args[4],"float ")){
+        const auto field=fields.find(id);if(field==fields.end())continue;
+        const auto &[stream,first,rows,columns]=field->second;
+        if(!value32(args[2],row)||row>=rows||!value8(args[3],column)||column>=columns||!begins(args[4],"float ")){
             unsupported|=1u<<stream;continue;
         }
+        column+=first+row*columns;
         const auto name="%asb.query.gs.bits."+std::to_string(i);
         stores.emplace(i,std::make_pair(stream,"  "+name+" = bitcast "+args[4]+" to i32\n  store i32 "+name+", i32* "+slotName(stream,0,column)+", align 4\n"));
         masks[stream]|=1u<<column;
     }
-    for(unsigned stream=0;stream<4;++stream)if(masks[stream]!=15)unsupported|=1u<<stream;
+    for(unsigned stream=0;stream<4;++stream)if(masks[stream]!=(1u<<(4+clips[stream]))-1)unsupported|=1u<<stream;
     rasterMask&=~unsupported;if(!rasterMask)return false;
+    for(unsigned stream=0;stream<4;++stream)if(rasterMask&(1u<<stream))
+        capture.clipCount=std::max(capture.clipCount,clips[stream]);
     std::string allocas,initializers;
     for(unsigned stream=0;stream<4;++stream)if(rasterMask&(1u<<stream))
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c){
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c){
             const auto name=slotName(stream,v,c);allocas+="  "+name+" = alloca i32, align 4\n";
             initializers+="  store i32 0, i32* "+name+", align 4\n";
         }
@@ -614,7 +624,7 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
         op+="  "+stem+".inRange = icmp ult i32 "+stem+".slot, %asb.query.gs.capacity\n";
         op+="  "+stem+".valid = and i1 "+stem+".eligible, "+stem+".inRange\n";
         op+="  "+stem+".safe = select i1 "+stem+".valid, i32 "+stem+".slot, i32 0\n";
-        op+="  "+stem+".bytes = mul i32 "+stem+".safe, "+std::to_string(QueryGeometryRecordStride)+"\n";
+        op+="  "+stem+".bytes = mul i32 "+stem+".safe, "+std::to_string(queryGeometryRecordStride(capture.clipCount))+"\n";
         auto write=[&](unsigned relative,unsigned mask,const std::array<std::string,4> &values){
             const auto address=stem+".address."+std::to_string(relative);
             op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+relative)+"\n";
@@ -624,15 +634,23 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
             op+=", i8 "+std::to_string(mask)+")\n";
         };
         write(0,15,{std::to_string(capture.verticesPerPrimitive),"1","0","0"});
-        std::array<std::array<std::string,4>,3> prior{};
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c){
+        std::array<std::array<std::string,4+QueryGeometryMaxClipDistances>,3> prior{};
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c){
             prior[v][c]=stem+".value."+std::to_string(v)+"."+std::to_string(c);
             op+="  "+prior[v][c]+" = load i32, i32* "+slotName(stream,v,c)+", align 4\n";
         }
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)
-            write(QueryMeshRecordHeaderBytes+v*QueryMeshVertexBytes,15,prior[capture.verticesPerPrimitive-1-v]);
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v){
+            const auto &p=prior[capture.verticesPerPrimitive-1-v];
+            write(QueryMeshRecordHeaderBytes+v*QueryMeshVertexBytes,15,{p[0],p[1],p[2],p[3]});
+        }
         write(QueryMeshRecordHeaderBytes+3*QueryMeshVertexBytes,7,{"0","1","2","undef"});
-        for(unsigned v=1;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c)
+        for(unsigned plane=0;plane<capture.clipCount;++plane){
+            std::array<std::string,4> distances{"0","0","0","0"};
+            if(plane<clips[stream])for(unsigned v=0;v<capture.verticesPerPrimitive;++v)
+                distances[v]=prior[capture.verticesPerPrimitive-1-v][4+plane];
+            write(queryGeometryRecordStride(plane),15,distances);
+        }
+        for(unsigned v=1;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c)
             op+="  store i32 "+prior[v-1][c]+", i32* "+slotName(stream,v,c)+", align 4\n";
     }
     capture.rasterMask=rasterMask;return true;
@@ -1198,7 +1216,7 @@ bool projectFramebufferLogicModule(std::string_view original,std::uint32_t opera
 }
 
 bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::string &instrumented,std::uint32_t *variantFlags,
-    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture,bool captureDrawInstance)
+    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture,bool captureDrawInstance,bool geometryClip)
 {
     instrumented.clear();
     if(!logicalMask.empty()&&(stage!=ShaderStage::Fragment||!afterCoverage))return false;
@@ -1320,13 +1338,14 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         capturedStreams=captureGeometryStreams(doc,entry,insertion,declaration,streamCapture);
         if(streamOutput){
             if(!capturedStreams||!captureGeometryStreamPayload(doc,entry,insertion,declaration,*streamOutput,streamCapture,drawInstanceInput))return false;
-            if(rasterizedStreamOutput&&(!captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture)||
+            if(rasterizedStreamOutput&&(!captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture,false)||
                 !(streamCapture.rasterMask&(1u<<streamOutput->rasterizedStream))))return false;
             if(variantFlags)*variantFlags=streamCapture.maxVertices;
         }else if(capturedStreams&&variantFlags){
             *variantFlags|=streamCapture.verticesPerPrimitive<<QueryVariantStreamPrimitiveShift;
-            if(geometryCapture&&captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture))
-                *variantFlags|=(streamCapture.maxVertices<<QueryVariantGeometryMaximumShift)|(streamCapture.rasterMask<<QueryVariantGeometryPositionShift);
+            if(geometryCapture&&captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture,geometryClip))
+                *variantFlags|=(streamCapture.maxVertices<<QueryVariantGeometryMaximumShift)|(streamCapture.rasterMask<<QueryVariantGeometryPositionShift)|
+                    (streamCapture.clipCount<<QueryVariantGeometryClipShift);
         }
     }
 

@@ -1586,7 +1586,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
             reply.values[5]|=(RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping)|ExtendedTransportFeatureVertexFetch;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureCullDistanceStatistics|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureCullDistanceStatistics|ExtendedTransportFeatureGeometryClipStatistics|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -2210,11 +2210,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 bool(flags&QueryVariantMeshNoCull)==meshCull||!(flags&QueryVariantMeshPrimitiveCounts)))return failure(invalidArgument);
             if(meshCull&&!(flags&QueryVariantMeshCapture))return failure(invalidArgument);
             if(stage==ShaderStage::Geometry){
-                constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask;
+                constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask|QueryVariantGeometryClipMask;
+                const auto clips=(flags&QueryVariantGeometryClipMask)>>QueryVariantGeometryClipShift;
                 const auto maximum=(flags&QueryVariantGeometryMaximumMask)>>QueryVariantGeometryMaximumShift;
                 const auto positions=(flags&QueryVariantGeometryPositionMask)>>QueryVariantGeometryPositionShift;
                 if((flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~geometryFlags)||
-                    bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return failure(invalidArgument);
+                    clips>QueryGeometryMaxClipDistances||(clips&&!positions)||bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return failure(invalidArgument);
             }else if(stage==ShaderStage::Mesh){
                 if(flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~QueryVariantMeshCullCapture)
                     return failure(invalidArgument);

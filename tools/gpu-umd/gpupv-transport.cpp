@@ -833,7 +833,7 @@ HRESULT GpuPvTransport::publishShaderObject(ShaderStage stage,const void *native
             if(visibilityQuery){variant=*visibilityQuery;flags=QueryVariantLogicalVisibility;}
             if(visibilityQuery||ddi::shaderQueryVariant(nativeDxil,nativeBytes,stage,variant,flags,afterCoverage,capturePosition,
                 true,meshStatisticsCaptureSupported(),geometryStatisticsCaptureSupported(),
-                meshCullStatisticsCaptureSupported())){
+                meshCullStatisticsCaptureSupported(),geometryClipStatisticsSupported())){
                 const std::uint64_t variantArgs[8]={device_,shader,flags};
                 DeviceReply variantReply{};
                 const auto variantStatus=call(DeviceOperation::SetShaderQueryVariant,variantArgs,variant.data(),

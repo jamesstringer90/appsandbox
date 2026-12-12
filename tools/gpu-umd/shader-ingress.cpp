@@ -615,7 +615,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(!textView.empty()&&textView.back()=='\0')textView.remove_suffix(1);
         changed=composeGeometryProjectionModule(disassembly,textView,instrumented);break;
     }
-    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0,(samples&64u)!=0);break;
+    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0,(samples&64u)!=0,(samples&128u)!=0);break;
     case ModuleVariant::RasterInputPlan:return rasterInputs&&rasterInterpolation&&
         rasterInputProjectionPlan(disassembly,*rasterInputs,*rasterInterpolation,samples==1,samples==2);
     case ModuleVariant::RasterInput:changed=rasterInputs&&(samples>=2?
@@ -1541,11 +1541,11 @@ HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage 
 }
 
 bool shaderQueryVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,
-    bool afterCoverage,bool capturePosition,bool indexedCapture,bool meshCapture,bool geometryCapture,bool meshCullCapture)
+    bool afterCoverage,bool capturePosition,bool indexedCapture,bool meshCapture,bool geometryCapture,bool meshCullCapture,bool geometryClip)
 {
     const auto options=(afterCoverage?1u:0u)|(capturePosition?0u:2u)|(indexedCapture?4u:0u);
     if(geometryCapture&&stage==ShaderStage::Geometry&&
-        shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|16u))return true;
+        shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|16u|(geometryClip?128u:0u)))return true;
     if(meshCapture&&(stage==ShaderStage::Mesh||stage==ShaderStage::Amplification)&&
         shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|8u|((stage==ShaderStage::Mesh&&meshCullCapture)?32u:0u)))return true;
     return shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options);

@@ -1139,6 +1139,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
             const auto flags=statisticsGeometry->queryFlags;
             result->queryGeometryPrimitiveVertices=(flags&QueryVariantStreamPrimitiveMask)>>QueryVariantStreamPrimitiveShift;
             result->queryCapturesGeometryPrimitives=result->queryGeometryPrimitiveVertices!=0;
+            result->queryGeometryClipCount=(flags&QueryVariantGeometryClipMask)>>QueryVariantGeometryClipShift;
             result->queryGeometryPositionMask=(flags&QueryVariantGeometryPositionMask)>>QueryVariantGeometryPositionShift;
             result->queryGeometryMaxVertices=(flags&QueryVariantGeometryMaximumMask)>>QueryVariantGeometryMaximumShift;
         }

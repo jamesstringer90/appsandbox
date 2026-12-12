@@ -107,7 +107,7 @@ bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool
 bool shaderEarlyTypedUavStoresVariant(const std::vector<std::uint8_t> &,std::uint64_t,std::vector<std::uint8_t> &);
 bool shaderRasterSampleCountVariant(const void *dxil,UINT bytes,UINT samples,std::vector<std::uint8_t> &variant);
 bool shaderQueryVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,
-    bool afterCoverage=false,bool capturePosition=true,bool indexedCapture=false,bool meshCapture=false,bool geometryCapture=false,bool meshCullCapture=false);
+    bool afterCoverage=false,bool capturePosition=true,bool indexedCapture=false,bool meshCapture=false,bool geometryCapture=false,bool meshCullCapture=false,bool geometryClip=false);
 // The actual Apple domain passthrough function has no stream-output
 // callback. A genuine DXC-generated geometry pass-through bridges that
 // missing ARM64 case, preserving the actual domain output signature.

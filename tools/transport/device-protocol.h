@@ -168,6 +168,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureVertexFetch=1ull<<24,
     ExtendedTransportFeatureInstancedStreamOutputCapture=1ull<<25,
     ExtendedTransportFeatureCullDistanceStatistics=1ull<<26,
+    ExtendedTransportFeatureGeometryClipStatistics=1ull<<27,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -736,12 +737,17 @@ constexpr std::uint32_t QueryVariantGeometryMaximumShift=9;
 constexpr std::uint32_t QueryVariantGeometryMaximumMask=0x7ffu<<QueryVariantGeometryMaximumShift;
 constexpr std::uint32_t QueryVariantGeometryPositionShift=20;
 constexpr std::uint32_t QueryVariantGeometryPositionMask=0xfu<<QueryVariantGeometryPositionShift;
+constexpr std::uint32_t QueryVariantGeometryClipShift=24;
+constexpr std::uint32_t QueryVariantGeometryClipMask=0xfu<<QueryVariantGeometryClipShift;
+constexpr std::uint32_t QueryGeometryMaxClipDistances=8;
 constexpr std::uint32_t MeshDispatchMaximumGroups=1u<<22;
 constexpr std::uint32_t QueryMeshRecordHeaderBytes=16;
 constexpr std::uint32_t QueryMeshVertexBytes=16;
 constexpr std::uint32_t QueryMeshPrimitiveBytes=12;
 constexpr std::uint32_t QueryMeshCullPrimitiveBytes=16;
 constexpr std::uint32_t QueryGeometryRecordStride=(QueryMeshRecordHeaderBytes+3*QueryMeshVertexBytes+QueryMeshPrimitiveBytes+15)&~15u;
+constexpr std::uint32_t queryGeometryRecordStride(std::uint32_t clips)
+{return QueryGeometryRecordStride+clips*QueryMeshVertexBytes;}
 
 // Value-only projection of the WDK's already parsed root signature. All
 // enum fields use public D3D12 values. Ranges follow the parameter array,

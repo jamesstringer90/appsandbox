@@ -6104,7 +6104,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!drawPipeline->queryGeometryPrimitiveVertices||drawPipeline->queryGeometryPrimitiveVertices>3)return false;
                     if(tessellationGeometryStatistics){
                         meshStatisticsDraw={0,3,1,drawPipeline->queryGeometryPrimitiveVertices,statisticsDraw.depthClip,0,iaVertices,iaPrimitives};
-                        std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride)&&stride==QueryGeometryRecordStride;
+                        meshStatisticsDraw.clipCount=drawPipeline->queryGeometryClipCount;
+                        std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride);
                     }
                     const auto stream=logicalStatistics.streamOutput.count?logicalStatistics.streamOutput.rasterizedStream:0u;
                     if(stream>=4||!(drawPipeline->queryGeometryPositionMask&(1u<<stream))||!drawPipeline->queryGeometryMaxVertices)return false;
@@ -6116,7 +6117,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!multiply(drawPipeline->geometryInstances)||!multiply(drawPipeline->queryGeometryMaxVertices))return false;
                     meshStatisticsDraw={static_cast<std::uint32_t>(capacity),3,1,drawPipeline->queryGeometryPrimitiveVertices,
                         statisticsDraw.depthClip,stream,iaVertices,iaPrimitives};
-                    std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride)&&stride==QueryGeometryRecordStride;
+                    meshStatisticsDraw.clipCount=drawPipeline->queryGeometryClipCount;
+                    std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride);
                 };
                 auto meshStatisticsGroups=[&](std::uint32_t x,std::uint32_t y,std::uint32_t z){
                     if(x>=65536u||y>=65536u||z>=65536u)return false;

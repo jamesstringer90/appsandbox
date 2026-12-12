@@ -114,6 +114,7 @@ struct MeshStatisticsDraw {
     std::uint32_t geometryStream=UINT32_MAX;
     std::uint64_t iaVertices=0,iaPrimitives=0;
     bool capturesCull=false;
+    std::uint32_t clipCount=0;
 };
 bool meshStatisticsSize(const MeshStatisticsDraw &,std::uint64_t &bytes,std::uint32_t &stride);
 bool initializeMeshStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,const MeshStatisticsDraw &,id<MTLFence>,bool wait);
