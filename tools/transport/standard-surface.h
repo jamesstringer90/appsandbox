@@ -42,11 +42,22 @@
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
 #define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO 1048576u
 #define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
     ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
     ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT | ASB_SURFACE_POOL_FEATURE_FP16 | \
     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE)
+static inline int asb_surface_video_format(uint32_t format)
+{
+    return format == 103 || format == 104;
+}
+
+static inline uint64_t asb_surface_rows(uint32_t format, uint32_t height)
+{
+    return (uint64_t)height + (asb_surface_video_format(format) ? height / 2 : 0);
+}
+
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -54,8 +65,10 @@ static inline uint32_t asb_surface_format_bytes(uint32_t format)
         return 8;
     case 61:
     case 65:
+    case 103:
         return 1;
     case 49:
+    case 104:
         return 2;
     case 24:
     case 28:

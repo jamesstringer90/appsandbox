@@ -18,6 +18,7 @@ public:
         }
     }
     void flag(bool value) { bits(value, 1); }
+    std::size_t position() const noexcept { return bytes_.size() * 8 - ((8u - used_) & 7u); }
     void ue(unsigned value)
     {
         const auto code = value + 1;
@@ -36,6 +37,10 @@ public:
     void appendAligned(std::vector<std::uint8_t> &bytes)
     {
         flag(true);
+        appendEscaped(bytes);
+    }
+    void appendEscaped(std::vector<std::uint8_t> &bytes) const
+    {
         unsigned zeros = 0;
         for (const auto value : bytes_) {
             if (zeros == 2 && value < 4) {

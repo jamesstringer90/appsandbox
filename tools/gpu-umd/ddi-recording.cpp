@@ -46,8 +46,6 @@ HRESULT APIENTRY createCommandList(D3D12DDI_HDEVICE device,
 {
     if (!device.pDrvPrivate || !description || !list.pDrvPrivate)
         return E_INVALIDARG;
-    if (description->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
-        return DXGI_ERROR_UNSUPPORTED;
     auto *owner = static_cast<Device *>(device.pDrvPrivate);
     D3D12DDI_HRTTABLE table{};
     if (runtime.handle) {
@@ -59,6 +57,8 @@ HRESULT APIENTRY createCommandList(D3D12DDI_HDEVICE device,
             table = owner->tables->videoDecodeList;
         else if (description->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_PROCESS)
             table = owner->tables->videoProcessList;
+        else if (description->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
+            table = owner->tables->videoEncodeList;
         else
             table = owner->tables->commandLists[index];
         if (!table.handle)
@@ -692,11 +692,18 @@ HRESULT APIENTRY createQueue(D3D12DDI_HDEVICE handle,
 {
     auto *device = static_cast<Device *>(handle.pDrvPrivate);
     if (!device || !args || !queueHandle.pDrvPrivate || !runtime.handle ||
-        !device->callbacks.pfnCreateContextCb || !device->callbacks.pfnDestroyContextCb ||
+        !device->callbacks.pfnDestroyContextCb ||
         args->NodeMask > 1 || args->QueueCreationFlags != D3D12DDI_COMMAND_QUEUE_CREATION_FLAG_NONE)
         return E_INVALIDARG;
-    if (args->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_0053_VIDEO_ENCODE)
-        return DXGI_ERROR_UNSUPPORTED;
+#if defined(_WIN32)
+    using QueueContext = D3DDDICB_CREATECONTEXT;
+    auto createContext = device->callbacks.pfnCreateContextCb;
+#else
+    using QueueContext = D3DDDICB_CREATECONTEXTVIRTUAL;
+    auto createContext = device->callbacks.pfnCreateContextVirtualCb;
+#endif
+    if (!createContext)
+        return E_INVALIDARG;
     try {
         auto state = std::make_shared<CommandQueueState>();
         state->device = device;
@@ -708,13 +715,13 @@ HRESULT APIENTRY createQueue(D3D12DDI_HDEVICE handle,
         AsbGpuQueueBinding binding{};
         if (!device->transport.queueBinding(state->identity, binding))
             return DXGI_ERROR_UNSUPPORTED;
-        D3DDDICB_CREATECONTEXT context{};
+        QueueContext context{};
         context.EngineAffinity = 1;
         context.Flags.SynchronizationOnly =
             !(args->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_3D);
         context.pPrivateDriverData = &binding;
         context.PrivateDriverDataSize = sizeof(binding);
-        status = device->callbacks.pfnCreateContextCb(runtime, &context);
+        status = createContext(runtime, &context);
         traceDdi("CreateQueue.context", args->QueueFlags, context.hContext != nullptr, status);
         if (FAILED(status) || !context.hContext)
             return FAILED(status) ? status : E_UNEXPECTED;

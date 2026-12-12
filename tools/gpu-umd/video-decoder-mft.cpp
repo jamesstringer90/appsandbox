@@ -1590,9 +1590,15 @@ private:
             GUID major{}, subtype{};
             UINT32 width = 0, height = 0, fps = 0, denominator = 0;
             if (FAILED(candidate->GetGUID(MF_MT_MAJOR_TYPE, &major)) || major != MFMediaType_Video ||
-                FAILED(candidate->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-                FAILED(MFGetAttributeSize(candidate, MF_MT_FRAME_SIZE, &width, &height)) ||
-                FAILED(MFGetAttributeRatio(candidate, MF_MT_FRAME_RATE, &fps, &denominator)) ||
+                FAILED(candidate->GetGUID(MF_MT_SUBTYPE, &subtype))) return MF_E_INVALIDMEDIATYPE;
+            if (candidate == raw && !std::any_of(outputs_.begin(), outputs_.begin() + outputCount_, [&](const auto *supported) {
+                return *supported == subtype;
+            })) return MF_E_INVALIDMEDIATYPE;
+            const auto size = MFGetAttributeSize(candidate, MF_MT_FRAME_SIZE, &width, &height);
+            const auto rate = MFGetAttributeRatio(candidate, MF_MT_FRAME_RATE, &fps, &denominator);
+            if (candidate == raw && !coded && (size == MF_E_ATTRIBUTENOTFOUND || rate == MF_E_ATTRIBUTENOTFOUND))
+                return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if (FAILED(size) || FAILED(rate) ||
                 !width || !height || (width & 1) || (height & 1) || width > 8192 || height > 8192 || !fps || !denominator)
                 return MF_E_INVALIDMEDIATYPE;
             auto &desc = next.description;
@@ -1607,9 +1613,6 @@ private:
             if (SUCCEEDED(candidate->GetUINT32(MF_MT_INTERLACE_MODE, &interlace)) &&
                 interlace != MFVideoInterlace_Unknown && interlace != MFVideoInterlace_Progressive) return MF_E_INVALIDMEDIATYPE;
             if (candidate == raw) {
-                if (!std::any_of(outputs_.begin(), outputs_.begin() + outputCount_, [&](const auto *supported) {
-                    return *supported == subtype;
-                })) return MF_E_INVALIDMEDIATYPE;
                 next.setSurface(decoderSurface(subtype));
                 UINT32 stride = 0;
                 if (SUCCEEDED(candidate->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) next.inputStride = static_cast<LONG>(stride);

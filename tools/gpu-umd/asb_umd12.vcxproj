@@ -53,6 +53,7 @@
   <ItemGroup>
     <ClCompile Include="backend.cpp" />
     <ClInclude Include="backend.h" />
+    <ClInclude Include="platform.h" />
     <ClInclude Include="umd-timing.h" />
     <ClCompile Include="..\transport\command-stream.cpp" />
     <ClInclude Include="..\transport\command-stream.h" />
@@ -75,6 +76,7 @@
     <None Include="$(AsbRepoRoot)vendor\microsoft-gdeflate\LICENSE" />
     <ClCompile Include="ddi-queries.cpp" />
     <ClCompile Include="ddi-video.cpp" />
+    <ClCompile Include="ddi-video-encode.cpp" />
     <ClInclude Include="ddi-video.h" />
     <ClCompile Include="ddi-indirect.cpp" />
     <ClInclude Include="ddi-indirect.h" />

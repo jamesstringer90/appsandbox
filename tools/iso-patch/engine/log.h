@@ -17,8 +17,10 @@
 #ifndef POC_LOG_H
 #define POC_LOG_H
 
-#include <windows.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 typedef enum {
     LOG_DEBUG = 0,
@@ -46,14 +48,15 @@ void log_hex(log_level_t lvl, const char *label, const void *buf, size_t len);
 
 /* Convenience for failed Win32 calls. Logs the call name, the error
  * code, and FormatMessage's English text. */
-void log_win32_fail(const char *file, int line, const char *call,
-                    DWORD err);
+#ifdef _WIN32
+void log_win32_fail(const char *file, int line, const char *call, DWORD err);
+#define LOG_WIN32(call, err)  log_win32_fail(__FILE__, __LINE__, (call), (err))
+#endif
 
 #define LOG_D(...)  log_emit(LOG_DEBUG, __FILE__, __LINE__, __VA_ARGS__)
 #define LOG_I(...)  log_emit(LOG_INFO,  __FILE__, __LINE__, __VA_ARGS__)
 #define LOG_W(...)  log_emit(LOG_WARN,  __FILE__, __LINE__, __VA_ARGS__)
 #define LOG_E(...)  log_emit(LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__)
 #define LOG_HEX(lvl, label, buf, len)  log_hex((lvl), (label), (buf), (len))
-#define LOG_WIN32(call, err)  log_win32_fail(__FILE__, __LINE__, (call), (err))
 
 #endif

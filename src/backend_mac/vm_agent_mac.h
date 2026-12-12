@@ -69,6 +69,7 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
 
 @property (nonatomic, copy, nullable) NSString *gpuPayloadDirectory;
+@property (nonatomic, assign) BOOL linuxGuest;
 
 /* VZ path (macOS guest): reach the agent over a VZVirtioSocketDevice. */
 - (instancetype)initWithName:(NSString *)vmName

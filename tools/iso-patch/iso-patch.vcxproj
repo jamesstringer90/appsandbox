@@ -161,6 +161,9 @@
   <ItemGroup>
     <ClCompile Include="iso-patch.c" />
     <ClCompile Include="ubuntu_vhdx.c" />
+    <ClCompile Include="ubuntu_media.c" />
+    <ClCompile Include="ubuntu_archive.c" />
+    <ClCompile Include="ubuntu_root.c" />
     <ClCompile Include="prefetch_build_deps.c" />
     <ClCompile Include="prefetch_wsl_deps.c" />
     <ClCompile Include="prefetch_repo.c" />
@@ -191,6 +194,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="iso_patch_log.h" />
+    <ClInclude Include="ubuntu_media.h" />
+    <ClInclude Include="ubuntu_root.h" />
     <ClInclude Include="target_arch.h" />
     <ClInclude Include="ubuntu_vhdx.h" />
     <ClInclude Include="prefetch_build_deps.h" />

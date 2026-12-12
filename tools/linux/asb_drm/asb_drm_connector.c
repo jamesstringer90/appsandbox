@@ -12,6 +12,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/math64.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -32,6 +33,20 @@
  * (drm_cvt_mode) on the fly so module-param width/height/refresh changes
  * produce a matching EDID.
  * -------------------------------------------------------------------------- */
+
+static struct drm_display_mode *asb_display_mode(struct drm_device *drm,
+                                                 u32 width, u32 height, u32 refresh)
+{
+	struct drm_display_mode *mode = drm_cvt_mode(drm, roundup(width, 8), height,
+	                                             refresh, false, false, false);
+
+	if (mode) {
+		mode->hdisplay = width;
+		mode->clock = div_u64((u64)mode->htotal * mode->vtotal * refresh, 1000);
+		drm_mode_set_name(mode);
+	}
+	return mode;
+}
 
 static void put_le16(u8 *p, u16 v) { p[0] = v & 0xff; p[1] = v >> 8; }
 
@@ -117,10 +132,8 @@ static void asb_build_edid(struct asb_device *asb, u8 *e, bool hdr)
 
 	/* DTD #1 (bytes 54..71): the preferred mode, computed from CVT. */
 	{
-		struct drm_display_mode *cvt = drm_cvt_mode(NULL, asb->width,
-		                                            asb->height,
-		                                            asb->refresh,
-		                                            false, false, false);
+		struct drm_display_mode *cvt = asb_display_mode(NULL, asb->width,
+		                                                asb->height, asb->refresh);
 		if (cvt) {
 			m = *cvt;
 			drm_mode_destroy(NULL, cvt);
@@ -197,11 +210,8 @@ static int asb_connector_get_modes(struct drm_connector *connector)
 	asb_build_edid(asb, edid, (flags & ASB_DRM_DISPLAY_HDR) != 0);
 	drm_connector_update_edid_property(connector, (const struct edid *)edid);
 
-	m = drm_cvt_mode(connector->dev, roundup(width, 8), height, refresh,
-	                 false, false, false);
+	m = asb_display_mode(connector->dev, width, height, refresh);
 	if (m) {
-		m->hdisplay = width;
-		drm_mode_set_name(m);
 		m->type |= DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
 		drm_mode_probed_add(connector, m);
 		count++;
@@ -214,11 +224,8 @@ static int asb_connector_get_modes(struct drm_connector *connector)
 		    (!(flags & ASB_DRM_DISPLAY_SHARED) &&
 		     (sizes[i].width > 1920 || sizes[i].height > 1080)))
 			continue;
-		m = drm_cvt_mode(connector->dev, roundup(sizes[i].width, 8),
-		                 sizes[i].height, 60, false, false, false);
+		m = asb_display_mode(connector->dev, sizes[i].width, sizes[i].height, 60);
 		if (m) {
-			m->hdisplay = sizes[i].width;
-			drm_mode_set_name(m);
 			m->type |= DRM_MODE_TYPE_DRIVER;
 			drm_mode_probed_add(connector, m);
 			count++;
