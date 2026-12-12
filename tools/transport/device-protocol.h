@@ -256,6 +256,16 @@ struct NativeViewRecord {
 };
 static_assert(sizeof(NativeViewRecord)==64);
 constexpr std::uint32_t DescriptorViewStructuredTriple=UINT32_MAX;
+constexpr std::uint32_t DescriptorViewTypedTriple=UINT32_MAX-1;
+inline bool bufferTripleMetadata(const ViewDescription &view,const std::uint64_t *record,DescriptorViewMetadata &metadata)
+{
+    if(view.kind!=ViewKind::ShaderResource||view.dimension!=1||!record[1])return false;
+    if(view.reserved==StructuredSrvTripleProjection)metadata.format=DescriptorViewStructuredTriple;
+    else if(view.format>=6&&view.format<=8&&!view.flags)metadata.format=DescriptorViewTypedTriple;
+    else return false;
+    metadata.mip.mipCount=static_cast<std::uint32_t>(record[2])/12;
+    return true;
+}
 struct DescriptorMultisampleMetadata {
     std::uint32_t width,layout,height,layers;
 };

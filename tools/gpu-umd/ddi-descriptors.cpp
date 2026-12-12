@@ -384,6 +384,7 @@ void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT
         }
         if(extendedViewMetadataStride(heap.metadataStride)){
             DescriptorViewMetadata extended{mip,view.components,view.format};
+            bufferTripleMetadata(view,words,extended);
             if(samplerFeedbackFormat(view.format)&&view.kind==ViewKind::UnorderedAccess){
                 extended={};
                 FeedbackMapLayout layout{};

@@ -1270,9 +1270,7 @@ std::uint32_t DeviceService::publishTypedBufferViews(std::uint64_t buffer,std::u
         const auto publishRecord=[&](const std::uint64_t *record){
             std::memcpy(destination+i*24,record,24);
             DescriptorViewMetadata metadata{};
-            if(view.reserved==StructuredSrvTripleProjection&&record[1]){
-                metadata.mip.mipCount=static_cast<std::uint32_t>(record[2])/12;metadata.format=DescriptorViewStructuredTriple;
-            }
+            const bool triple=extendedViewMetadataStride(heap.descriptorMetadataStride)&&bufferTripleMetadata(view,record,metadata);
             auto *storage=static_cast<std::byte *>(heap.native.contents)+heap.baseOffset;
             const auto slot=first+i,heapCount=std::uint64_t(heap.descriptorCount);
             if(sparseHeap){
@@ -1281,7 +1279,7 @@ std::uint32_t DeviceService::publishTypedBufferViews(std::uint64_t buffer,std::u
                     sparseRecord.residency[0]?SparseViewResidentMap:0u};
                 std::memcpy(storage+heapCount*24+slot*sizeof(sparse),&sparse,sizeof(sparse));
                 if(sparseTable)std::memcpy(sparseTable+slot*24,sparseRecord.residency,sizeof(sparseRecord.residency));
-            }else if(view.reserved==StructuredSrvTripleProjection)
+            }else if(triple||view.reserved==StructuredSrvTripleProjection)
                 std::memcpy(storage+heapCount*24+slot*sizeof(metadata),&metadata,sizeof(metadata));
         };
         ViewKey key{};std::memcpy(key.data(),&view,sizeof(view));

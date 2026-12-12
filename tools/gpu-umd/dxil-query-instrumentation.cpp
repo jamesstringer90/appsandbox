@@ -10350,7 +10350,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     MetadataAccess metadata;
                     if(!access(emit,bound->second,*range,metadata))return false;
                     const auto data=read(emit,metadata,metadata.address,15);
-                    const auto triple=emit("icmp eq i32 "+extract(emit,data,3)+", "+std::to_string(DescriptorViewStructuredTriple));
+                    const auto triple=emit(std::string(dimensions?"icmp uge i32 ":"icmp eq i32 ")+extract(emit,data,3)+", "+
+                        std::to_string(dimensions?DescriptorViewTypedTriple:DescriptorViewStructuredTriple));
                     const auto count=extract(emit,data,1);
                     if(dimensions){
                         replacement+=rawRender(call,args,call.result,true);
