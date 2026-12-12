@@ -7633,21 +7633,32 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
     }
     const std::uint32_t expected[2]={domain==1?2u:domain==2?3u:4u,domain==1?0u:domain==2?1u:2u};
     std::array<std::size_t,2> leaders{SIZE_MAX,SIZE_MAX};
+    std::uint32_t reversedPair=UINT32_MAX;
     for(unsigned n=0;n<2;++n){
         const auto &group=tessFactors[n];
         if(expected[n]==0){if(!group.empty())return false;continue;}
         if(domainShader&&group.empty())continue;
-        if(group.size()==1&&original[group.front()].rows==expected[n]&&original[group.front()].cols==1)continue;
+        if(group.size()==1&&original[group.front()].rows==expected[n]&&original[group.front()].cols==1){
+            auto &e=original[group.front()];
+            if(domain==1&&e.semanticIndex==1){
+                Fields indices;std::uint32_t second=0;
+                if(!doc.get(e.fields[4],indices)||indices.size()!=2||!value32(indices[1],second)||second)return false;
+                e.fields[4]=doc.add({"i32 0","i32 1"});
+                reversedPair=e.id;
+            }
+            continue;
+        }
         if(group.size()!=expected[n])return false;
-        const auto leader=std::find_if(group.begin(),group.end(),[&](auto index){return original[index].semanticIndex==0;});
-        if(leader==group.end())return false;
+        const auto leader=std::min_element(group.begin(),group.end(),[&](auto a,auto b){return original[a].reg<original[b].reg;});
         leaders[n]=*leader;
         const auto &base=original[*leader];
+        const bool reversed=domain==1&&base.semanticIndex==1;
         std::uint32_t seen=0;
         for(auto index:group){
             const auto &e=original[index];
             if(e.rows!=1||e.cols!=1||e.semanticIndex>=expected[n]||(seen&(1u<<e.semanticIndex))||
-                e.reg!=base.reg+e.semanticIndex||e.col!=base.col||e.fields[1]!=base.fields[1]||
+                e.reg<base.reg||e.reg-base.reg!=(reversed?1u-e.semanticIndex:e.semanticIndex)||
+                e.col!=base.col||e.fields[1]!=base.fields[1]||
                 e.fields[2]!=base.fields[2]||e.fields[5]!=base.fields[5]||e.fields[10]!=base.fields[10])return false;
             seen|=1u<<e.semanticIndex;
         }
@@ -7670,17 +7681,29 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         e.fields[0]="i32 "+std::to_string(id);doc.set(e.ref,e.fields);packed.push_back(e.ref);
     }
     doc.set(signatures[2],packed);
+    unsigned serial=0;
     for(auto &line:doc.lines){
         RawCall call;
         if(!rawCall(line,call)||(!begins(call.name,"@dx.op.storePatchConstant.")&&!begins(call.name,"@dx.op.loadPatchConstant.")))continue;
         std::uint32_t id=0,row=0;if(call.args.size()<4||!value32(call.args[1],id))return false;
         const auto it=remap.find(id);if(it==remap.end())return false;
         call.args[1]="i32 "+std::to_string(it->second.id);
-        if(it->second.row){
+        std::string prefix;
+        if(id==reversedPair){
+            if(value32(call.args[2],row)){
+                if(row>1)return false;
+                call.args[2]="i32 "+std::to_string(row^1u);
+            }else{
+                if(!begins(call.args[2],"i32 %"))return false;
+                const auto name="%asb.isoline.row."+std::to_string(serial++);
+                prefix="  "+name+" = xor "+call.args[2]+", 1\n";
+                call.args[2]="i32 "+name;
+            }
+        }else if(it->second.row){
             if(!value32(call.args[2],row)||row>UINT32_MAX-it->second.row)return false;
             call.args[2]="i32 "+std::to_string(row+it->second.row);
         }
-        line=rawRender(call,call.args,call.result,true);
+        line=prefix+rawRender(call,call.args,call.result,true);
         if(!line.empty()&&line.back()=='\n')line.pop_back();
     }
     return true;
