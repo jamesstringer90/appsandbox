@@ -7282,6 +7282,65 @@ bool combineLegacyTailDispatch(ModuleText &doc)
     doc.lines[bodies.front().begin]=std::move(combined);
     return true;
 }
+
+bool normalizeLegacyTextureAccess(ModuleText &doc,const Fields &resources,bool &changed)
+{
+    std::map<std::pair<unsigned,unsigned>,unsigned> kinds;
+    for(unsigned cls=0;cls<2;++cls){
+        if(resources[cls]=="null")continue;
+        Fields ranges;
+        if(!doc.get(resources[cls],ranges))return false;
+        for(const auto &ref:ranges){
+            Fields row;std::uint32_t id=0,kind=0;
+            if(!doc.get(ref,row)||row.size()<7||!value32(row[0],id)||!value32(row[6],kind))return false;
+            if(kind>=1&&kind<=9)kinds[{cls,id}]=kind;
+        }
+    }
+    if(kinds.empty())return true;
+    std::map<std::string,unsigned,std::less<>> handles,dimensions;
+    for(auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(begins(code,"define ")){handles.clear();dimensions.clear();continue;}
+        constexpr std::string_view extract=" = extractvalue %dx.types.Dimensions ";
+        const auto at=code.find(extract);
+        if(at!=std::string_view::npos){
+            const auto args=code.substr(at+extract.size());
+            const auto comma=args.find(',');
+            const auto found=dimensions.find(trim(args.substr(0,comma)));
+            std::uint32_t lane=0;
+            if(found!=dimensions.end()&&comma!=std::string_view::npos&&
+                number(args.substr(comma+1),lane)&&lane>=found->second&&lane<3){
+                line="  "+std::string(code.substr(0,at))+" = add i32 0, 0";
+                changed=true;
+            }
+            continue;
+        }
+        RawCall call;
+        if(!rawCall(line,call)||call.result.empty()||call.args.size()<2)continue;
+        if(call.name=="@dx.op.createHandle"&&call.args.size()==5){
+            std::uint32_t cls=0,id=0;
+            if(!value8(call.args[1],cls)||!value32(call.args[2],id))return false;
+            const auto found=kinds.find({cls,id});
+            if(found!=kinds.end())handles["%dx.types.Handle "+call.result]=found->second;
+            continue;
+        }
+        const auto found=handles.find(call.args[1]);
+        if(found==handles.end())continue;
+        const auto kind=found->second;
+        if(call.name=="@dx.op.getDimensions"){
+            if(kind==1)dimensions[call.result]=1;
+            else if(kind==2||kind==3||kind==5||kind==6)dimensions[call.result]=2;
+        }else if((kind==5||kind==9)&&begins(call.name,"@dx.op.sample")&&call.args.size()>=10){
+            bool rewrite=false;
+            for(unsigned i=7;i<10;++i){
+                if(call.args[i]!="i32 0")continue;
+                call.args[i]="i32 undef";rewrite=true;
+            }
+            if(rewrite){line=rawRender(call,call.args,call.result,true);changed=true;}
+        }
+    }
+    return true;
+}
 }
 
 bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t &interfaceLayout)
@@ -7297,9 +7356,12 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
         field[1]="["+std::to_string(count)+" x "+std::string(element)+"]"+std::string(suffix);
         return true;
     };
+    bool textureAccess=false;
     if(entry[3]!="null"){
         Fields resources,cbuffers;
         if(!doc.get(entry[3],resources)||resources.size()!=4)return false;
+        if((original.find("@dx.op.getDimensions(")!=std::string_view::npos||original.find("@dx.op.sample")!=std::string_view::npos)&&
+            !normalizeLegacyTextureAccess(doc,resources,textureAccess))return false;
         if(resources[2]!="null"){
             if(!doc.get(resources[2],cbuffers))return false;
             for(const auto &ref:cbuffers){
@@ -7352,7 +7414,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             }
         }
     }
-    if(stage==ShaderStage::Compute&&!interfaceLayout)return true;
+    if(stage==ShaderStage::Compute&&!interfaceLayout&&!textureAccess)return true;
     if(interfaceLayout){
         for(auto &line:doc.lines){
             if(!begins(line,"define internal void @dx.fb.")&&!begins(line,"define internal void @dx.label."))continue;

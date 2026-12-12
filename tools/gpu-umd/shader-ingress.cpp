@@ -1529,8 +1529,7 @@ HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage 
     interfaceLayout=0;
     std::vector<std::uint8_t> variant;
     UINT flags=0;
-    const UINT revision=stage==ShaderStage::Compute?3u:
-        (stage==ShaderStage::Hull||stage==ShaderStage::Domain)?7u:5u;
+    const UINT revision=8u;
     if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,revision))
         return stage==ShaderStage::Compute&&flags==UINT_MAX?S_OK:E_NOTIMPL;
     interfaceLayout=flags;
