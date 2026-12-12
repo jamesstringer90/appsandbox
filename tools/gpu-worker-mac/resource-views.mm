@@ -423,7 +423,8 @@ bool makeTextureView(id<MTLTexture> texture, NativeView &view,bool packed4444)
     const auto &swizzleRow=packed4444&&d.format==DXGI_FORMAT_B4G4R4A4_UNORM?
         formatRecord(DXGI_FORMAT_R8G8B8A8_UNORM):row;
     auto swizzle = shaderRead ? shaderSwizzle(swizzleRow, d.components) : MTLTextureSwizzleChannelsDefault;
-    if (shaderRead && viewMinimumLOD(d) > levels.length - 1) {
+    const auto minimumLOD = shaderRead ? viewMinimumLOD(d) : 0.0f;
+    if (minimumLOD > levels.length - 1) {
         const auto missing = [](MTLTextureSwizzle channel) {
             return channel == MTLTextureSwizzleOne ? MTLTextureSwizzleOne : MTLTextureSwizzleZero;
         };
@@ -459,7 +460,7 @@ bool makeTextureView(id<MTLTexture> texture, NativeView &view,bool packed4444)
         view.record[1] = view.texture.gpuResourceID._impl;
         if (shaderRead) {
             std::uint32_t minLOD;
-            std::memcpy(&minLOD, &d.minLOD, sizeof(minLOD));
+            std::memcpy(&minLOD, &minimumLOD, sizeof(minLOD));
             view.record[2] = minLOD;
         }
     }
