@@ -75,7 +75,10 @@ corresponding source files.
   firmware — BSD-2-Clause-Patent (`SPDX: BSD-2-Clause-Patent`).
 - **Copyright:** the QEMU, GLib, GNU gettext, PCRE2 (University of Cambridge),
   and TianoCore/EDK2 contributors.
-- The macOS host runs Windows guests on a vendored, patched build of **QEMU
+- **Source:** [asb-qemu, 2026-12-12](https://github.com/jamesstringer90/asb-qemu/tree/2026-12-12).
+  The exact revision and runtime dependency versions are recorded in
+  [`vendor/qemu-ivshmem/dist/VERSIONS.txt`](vendor/qemu-ivshmem/dist/VERSIONS.txt).
+- The macOS host runs Windows and Ubuntu guests on a vendored, patched build of **QEMU
   11.1.3** (ivshmem-plain on HVF) together with its GLib / gettext / PCRE2
   runtime and the EDK2 UEFI firmware, embedded under
   `AppSandbox.app/Contents/Resources/qemu/`. QEMU runs as a separate process
