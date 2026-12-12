@@ -972,6 +972,21 @@ void APIENTRY generateMips(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW hand
     } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
 }
 
+void APIENTRY discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *handle,
+    const D3D10_DDI_RECT *rects, UINT count)
+{
+    auto &device = deviceFrom(h);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    if (!handle || (count && !rects)) return device.error(E_INVALIDARG);
+    if (type == D3D10DDI_HT_RESOURCE) {
+        if (!resource(device, D3D10DDI_HRESOURCE{handle})) device.error(E_INVALIDARG);
+    } else if (type == D3D10DDI_HT_RENDERTARGETVIEW || type == D3D10DDI_HT_DEPTHSTENCILVIEW ||
+        type == D3D10DDI_HT_SHADERRESOURCEVIEW || type == D3D11DDI_HT_UNORDEREDACCESSVIEW) {
+        const auto &view = *static_cast<const View *>(handle);
+        if (!view || !view->resource || &view->resource->device != &device) device.error(E_INVALIDARG);
+    } else device.error(E_INVALIDARG);
+}
+
 void APIENTRY clearView(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *handle,
     const FLOAT color[4], const D3D10_DDI_RECT *rects, UINT count)
 {
@@ -1169,8 +1184,8 @@ HRESULT GraphicsState::root(bool compute, const RootBinding *&result)
         const UINT cbSlots = constantSlots + (interfaceLayout ? 1u : 0u);
         ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, cbSlots, 0, 0, 0, 0});
         ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, resourceSlots, 0, 0, 0, cbSlots});
-        if (const auto uavs = uavSlots(stage))
-            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, uavs, 0, 0, 0, cbSlots + resourceSlots});
+        if (compute)
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, unorderedSlots, 0, 0, 0, cbSlots + resourceSlots});
         if (interfaceLayout) {
             ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, constantSlots, 0, 1, 0, 0});
             for (UINT space = 1; space < interfaceLayout; ++space)
@@ -1185,6 +1200,11 @@ HRESULT GraphicsState::root(bool compute, const RootBinding *&result)
             ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, samplerSlots, 0, 1, 0, 0});
             ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, samplerSlots, 0, 2, 0, 0});
         }
+    }
+    if (!compute) {
+        parameters.push_back({D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_SHADER_VISIBILITY_ALL,
+            static_cast<UINT>(ranges.size()), 1, 0, 0, 0, 0});
+        ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, unorderedSlots, 0, 0, 0, 0});
     }
     RootSignatureHeader header{static_cast<UINT>(parameters.size()), static_cast<UINT>(ranges.size()), 0,
         compute ? 0u : UINT(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)};
@@ -1329,6 +1349,8 @@ HRESULT GraphicsState::descriptors(bool compute)
         } else {
             device.commands.SetGraphicsRootDescriptorTable(2 * i, resourceAddress);
             device.commands.SetGraphicsRootDescriptorTable(2 * i + 1, samplerAddress);
+            if (stage == ShaderStage::Fragment)
+                device.commands.SetGraphicsRootDescriptorTable(2 * count, resourceAddress + UINT64(cbSlots + resourceSlots) * stride);
         }
     }
     return S_OK;
@@ -1657,6 +1679,7 @@ void fillGraphicsFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnClearRenderTargetView = clearRTV;
     table.pfnClearDepthStencilView = clearDSV;
     table.pfnClearView = clearView;
+    table.pfnDiscard = discard;
     table.pfnGenMips = generateMips;
     table.pfnDraw = draw;
     table.pfnDrawAuto = drawAuto;

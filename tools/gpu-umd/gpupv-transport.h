@@ -150,6 +150,13 @@ public:
     bool packedBorderGateSupported() const noexcept {return (transportFeatures_&TransportFeaturePackedBorderGate)!=0;}
     bool pointMipReductionSupported() const noexcept {return (transportFeatures_&TransportFeaturePointMipReduction)!=0;}
     bool unclampedViewsSupported() const noexcept {return (transportFeatures_&TransportFeatureUnclampedViews)!=0;}
+    bool projectedRasterizationSupported() const noexcept
+    {
+        return forcedRasterCoverageSupported()&&rasterSamplePatternSupported()&&
+            projectedWireframeSupported()&&composedGeometryRasterSupported()&&
+            aliasedGeometryRasterSupported()&&sampleBroadcastSupported()&&
+            (noOutputSampleCounts()&0xdu)==0xdu;
+    }
     bool interface102Supported() const noexcept
     {
         return (transportFeatures_&TransportFeatureInterface102)&&
