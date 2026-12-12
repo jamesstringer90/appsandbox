@@ -241,14 +241,15 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     if(wire.streamOutput.count&&wire.hull&&wire.domain&&!wire.geometry){
         if(!hull||!domain)return E_INVALIDARG;
         std::vector<std::uint8_t> geometry;
-        if(!tessellationPassthroughVariant(*hull,*domain,geometry))return E_NOTIMPL;
+        const bool points=(wire.pipelineFlags&NativeTessellationPointOutput)!=0;
+        if(!tessellationPassthroughVariant(*hull,*domain,geometry,nullptr,nullptr,nullptr,points))return E_NOTIMPL;
         const auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),
             static_cast<UINT>(geometry.size()),helper);
         if(FAILED(status))return status;
         wire.geometry=helper;
         if(wire.streamOutput.count<31){
             std::vector<std::uint8_t> marked;
-            if(tessellationPassthroughVariant(*hull,*domain,marked,&validity))
+            if(tessellationPassthroughVariant(*hull,*domain,marked,&validity,nullptr,nullptr,points))
                 transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
         }
     }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode&&!capturePatch){
@@ -454,6 +455,17 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             wire.fragment=0;
             pixel={&passthroughFragment,false};
         }
+    }
+    auto &hullInput=stages[static_cast<unsigned>(ShaderStage::Hull)];
+    auto &domainInput=stages[static_cast<unsigned>(ShaderStage::Domain)];
+    std::vector<std::uint8_t> pointHull,pointDomain;
+    if(wire.streamOutput.count&&wire.streamOutput.count<StreamOutputWire::nativeEntries&&!wire.streamOutput.requiresCapture()&&
+        (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&hullInput.bytecode&&domainInput.bytecode&&
+        transport.tessellationPointOutputSupported()&&shaderTessellationOutputPrimitive(*hullInput.bytecode)==1){
+        if(!shaderTessellationPointVariants(*hullInput.bytecode,*domainInput.bytecode,pointHull,pointDomain))return E_NOTIMPL;
+        hullInput.bytecode=&pointHull;domainInput.bytecode=&pointDomain;
+        wire.hull=wire.domain=0;
+        wire.pipelineFlags|=NativeTessellationPointOutput;
     }
     struct StageVariants {
         GpuPvTransport &transport;

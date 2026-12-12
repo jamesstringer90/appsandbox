@@ -145,11 +145,15 @@ void clampTessellationFactor(ClampedTessellationFactor &result,std::uint32_t typ
 
 bool tessellationConfiguration(const NativeShader &vs,const NativeShader &hs,const NativeShader &ds,
     const NativeShader *gs,IRRuntimeTessellationPipelineConfig &config,std::uint64_t &payload,
-    std::uint32_t &maxVerticesPerPatch)
+    std::uint32_t &maxVerticesPerPatch,bool pointOutput,std::uint32_t &streamGroupStride)
 {
     const auto &h=hs.hull;
     const auto output=static_cast<IRRuntimeTessellatorOutputPrimitive>(h.tessellator_output_primitive);
-    const auto mesh=gs?gs->geometry.maxPrimitives:ds.domain.max_input_prims_per_mesh_threadgroup;
+    const auto reflected=gs?gs->geometry.maxPrimitives:ds.domain.max_input_prims_per_mesh_threadgroup;
+    const auto outputs=pointOutput?(output==IRRuntimeTessellatorOutputLine?2u:3u):1u;
+    if(reflected>UINT32_MAX/outputs)return false;
+    streamGroupStride=reflected*outputs;
+    const auto mesh=reflected/outputs;
     const auto overlap=output==IRRuntimeTessellatorOutputPoint?0u:output==IRRuntimeTessellatorOutputLine?1u:2u;
     if(output<IRRuntimeTessellatorOutputPoint||output>IRRuntimeTessellatorOutputTriangleCCW||
         h.tessellator_domain<IRTessellatorDomainIsoline||h.tessellator_domain>IRTessellatorDomainQuad||
@@ -579,7 +583,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
                     if (IRRuntimeValidateTessellationPipeline(output,gsType,h.output_control_point_size,
                         domain.input_control_point_size,h.patch_constants_size,domain.patch_constants_size,
                         h.output_control_point_count,domain.input_control_point_count)&&
-                        tessellationConfiguration(*vs,*hs,*ds,gs.get(),result->tessellation,payload,result->tessellationMaxVerticesPerPatch)) {
+                        tessellationConfiguration(*vs,*hs,*ds,gs.get(),result->tessellation,payload,result->tessellationMaxVerticesPerPatch,
+                            (d.pipelineFlags&NativeTessellationPointOutput)!=0,result->tessellationStreamGroupStride)) {
                         descriptor.payloadMemoryLength=payload;
                         const auto objectThreads=std::uint64_t(h.max_patches_per_object_threadgroup)*h.max_object_threads_per_patch;
                         descriptor.maxTotalThreadsPerObjectThreadgroup=std::min<std::uint64_t>(1024,

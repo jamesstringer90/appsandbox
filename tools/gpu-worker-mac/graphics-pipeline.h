@@ -30,7 +30,7 @@ struct NativeGraphicsPipeline {
     std::array<std::uint32_t,4> compactPayloadBytes{};
     std::uint32_t compactMarkerSlot=UINT32_MAX,compactMarkerOffset=0;
     bool compactInstances=false;
-    std::uint32_t tessellationMaxVerticesPerPatch=0;
+    std::uint32_t tessellationMaxVerticesPerPatch=0,tessellationStreamGroupStride=0;
     GraphicsPipelineDescription description{};
     ViewInstancingWire viewInstancing{};
     std::array<std::shared_ptr<NativeGraphicsPipeline>,MaxViewInstances> viewPipelines;

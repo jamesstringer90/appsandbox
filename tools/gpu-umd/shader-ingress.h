@@ -122,6 +122,8 @@ bool cullDistancePipelineVariants(const std::vector<std::uint8_t> &producer,Shad
     std::vector<std::uint8_t> &projectedVertex,std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain);
 std::uint32_t shaderHullInputCount(const std::vector<std::uint8_t> &hull);
 std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull);
+bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain);
 bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint32_t count,
     std::vector<std::uint8_t> &variant);
 bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,
@@ -137,6 +139,6 @@ bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geome
 bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,ShaderOutputWire &marker);
 bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,
     const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &geometry,ShaderOutputWire *validity=nullptr,
-    const std::vector<std::uint8_t> *fragment=nullptr,std::vector<std::uint8_t> *linkedDomain=nullptr);
+    const std::vector<std::uint8_t> *fragment=nullptr,std::vector<std::uint8_t> *linkedDomain=nullptr,bool tessellatedPoints=false);
 
 } // namespace asb::ddi

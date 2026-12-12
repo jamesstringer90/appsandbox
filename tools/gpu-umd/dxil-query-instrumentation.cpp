@@ -330,8 +330,9 @@ bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
     return true;
 }
 
-bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::uint32_t &id)
+bool appendStreamLink(ModuleText &doc,Fields &entry,bool output,std::uint32_t &id,bool location=false)
 {
+    const std::string semantic=location?"!\"ASB_TESS_LOCATION\"":"!\"ASB_STREAM_OUTPUT_INSTANCE\"";
     Fields signatures,rows;
     if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     auto &signature=signatures[output?1:0];
@@ -339,7 +340,7 @@ bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::u
     std::uint32_t nextId=0,nextRow=0;
     for(const auto &ref:rows){
         Fields row;std::uint32_t element=0,start=0,count=0;
-        if(!doc.get(ref,row)||row.size()!=11||row[1]=="!\"ASB_STREAM_OUTPUT_INSTANCE\""||
+        if(!doc.get(ref,row)||row.size()!=11||row[1]==semantic||
             !value32(row[0],element)||element==UINT32_MAX||!value32(row[6],count)||!value32(row[8],start))return false;
         nextId=std::max(nextId,element+1);
         if(start<32){
@@ -349,8 +350,8 @@ bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::u
     }
     if(nextRow>=32||nextId==UINT32_MAX)return false;
     id=nextId;
-    rows.push_back(doc.add({"i32 "+std::to_string(id),"!\"ASB_STREAM_OUTPUT_INSTANCE\"","i8 5","i8 0",
-        doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(nextRow),"i8 0","null"}));
+    rows.push_back(doc.add({"i32 "+std::to_string(id),semantic,location?"i8 9":"i8 5","i8 0",
+        doc.add({"i32 0"}),"i8 0","i32 1",location?"i8 2":"i8 1","i32 "+std::to_string(nextRow),"i8 0","null"}));
     signature=doc.add(rows);
     doc.set(entry[2],signatures);
     return true;
@@ -1319,7 +1320,7 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         if(entry[4]=="null")entry[4]=doc.add(props);else doc.set(entry[4],props);
     }
     std::uint32_t drawInstanceInput=UINT32_MAX;
-    if((rasterizedStreamOutput||captureDrawInstance)&&!appendStreamOutputInstance(doc,entry,false,drawInstanceInput))return false;
+    if((rasterizedStreamOutput||captureDrawInstance)&&!appendStreamLink(doc,entry,false,drawInstanceInput))return false;
     doc.set(entryNames[0],entry);
 
     VertexCapture capture;
@@ -1778,6 +1779,21 @@ std::string_view rawCode(std::string_view line)
 {
     const auto comment=line.find(';');
     return trim(line.substr(0,comment));
+}
+bool rawBlockLabel(std::string_view line,std::string &block)
+{
+    const auto code=rawCode(line);
+    if(!code.empty()&&code.back()==':'){
+        block="%"+std::string(trim(code.substr(0,code.size()-1)));
+        return true;
+    }
+    const auto label=trim(line);
+    if(!begins(label,"; <label>:"))return false;
+    const auto id=label.substr(10);
+    const auto digits=id.substr(0,id.find_first_not_of("0123456789"));
+    if(digits.empty())return false;
+    block="%"+std::string(digits);
+    return true;
 }
 bool rawCall(std::string_view text,RawCall &out,bool library=false)
 {
@@ -7835,7 +7851,7 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         }
         if(seen!=(1u<<expected[n])-1u)return false;
     }
-    struct Remap {std::uint32_t id,row;};
+    struct Remap {std::uint32_t id,row;bool reverse=false;};
     std::map<std::uint32_t,Remap> remap;
     Fields packed;
     for(std::size_t n=0;n<original.size();++n){
@@ -7849,8 +7865,11 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
             e.fields[4]=doc.add(indices);e.fields[6]="i32 "+std::to_string(expected[group]);
             e.fields[8]="i32 "+std::to_string(group?expected[0]:0u);
             e.fields[9]="i8 0";
-            for(auto index:tessFactors[group])
-                if(!remap.emplace(original[index].id,Remap{id,original[index].reg-e.reg}).second)return false;
+            for(auto index:tessFactors[group]){
+                const auto &factor=original[index];
+                const bool reverse=domain==1&&factor.rows==2&&factor.semanticIndex==1;
+                if(!remap.emplace(factor.id,Remap{id,factor.semanticIndex,reverse}).second)return false;
+            }
         }else if(!remap.emplace(e.id,Remap{id,0}).second)return false;
         e.fields[0]="i32 "+std::to_string(id);doc.set(e.ref,e.fields);packed.push_back(e.ref);
     }
@@ -7870,12 +7889,13 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         if(it->second.row){
             const auto offset=it->second.row;
             if(value32(call.args[2],row)){
-                if(row>UINT32_MAX-offset)return false;
-                call.args[2]="i32 "+std::to_string(row+offset);
+                if(it->second.reverse?row>offset:row>UINT32_MAX-offset)return false;
+                call.args[2]="i32 "+std::to_string(it->second.reverse?offset-row:row+offset);
             }else{
                 if(!begins(call.args[2],"i32 %"))return false;
                 const auto name="%asb.patch.row."+std::to_string(serial++);
-                prefix="  "+name+" = add "+call.args[2]+", "+std::to_string(offset)+"\n";
+                prefix="  "+name+(it->second.reverse?" = sub i32 1, "+call.args[2].substr(4):
+                    " = add "+call.args[2]+", "+std::to_string(offset))+"\n";
                 call.args[2]="i32 "+name;
             }
         }
@@ -8196,6 +8216,66 @@ bool projectGeometryPatchInputModule(std::string_view original,std::uint32_t end
         return true;
     }
     return false;
+}
+
+bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,std::string &variant)
+{
+    variant.clear();
+    const bool hull=stage==ShaderStage::Hull;
+    if((!hull&&stage!=ShaderStage::Domain)||domain<1||domain>3)return false;
+    ModuleText doc(original);Fields entries,entry,props;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],props)||props.size()%2)return false;
+    const bool legacy=original.find("!\"dxbc2dxil ")!=std::string_view::npos;
+    bool found=false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=(hull?3u:2u))continue;
+        Fields state;std::uint32_t kind=0;
+        if(found||!doc.get(props[i+1],state)||state.size()!=(hull?7u:2u)||
+            !value32(state[hull?3:0],kind)||kind!=domain)return false;
+        if(hull){
+            if(state[5]!="i32 1")return false;
+            state[5]=domain==1?"i32 2":"i32 3";
+            doc.set(props[i+1],state);
+        }
+        found=true;
+    }
+    if(!found||(legacy&&!normalizeLegacyTessellationStage(doc,entry,stage)))return false;
+    std::uint32_t output=0;
+    if(!hull&&!appendStreamLink(doc,entry,true,output,true))return false;
+    if(legacy&&!normalizeLegacyModule(doc))return false;
+    if(hull){
+        for(const auto &line:doc.lines)variant+=line+"\n";
+        return true;
+    }
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    std::string prefix="asb.tess.coord.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    bool inEntry=false,declared=false;
+    std::size_t serial=0;
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"!dx.viewIdState ="))continue;
+        if(begins(text,"define "))inEntry=text.find(symbol)!=std::string_view::npos;
+        if(text=="}")inEntry=false;
+        if(inEntry&&text=="ret void")for(unsigned i=0;i<2;++i){
+            const auto value="%"+prefix+std::to_string(serial++),col=std::to_string(i);
+            variant+="  "+value+" = call float @dx.op.domainLocation.f32(i32 105, i8 "+col+")\n"
+                "  call void @dx.op.storeOutput.f32(i32 5, i32 "+std::to_string(output)+", i32 0, i8 "+col+", float "+value+")\n";
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            if(original.find("@dx.op.domainLocation.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.domainLocation.f32(i32, i8) nounwind readnone\n";
+            if(original.find("@dx.op.storeOutput.f32(")==std::string_view::npos)
+                variant+="declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind\n";
+            declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return serial&&declared;
 }
 
 bool projectHullInputCountModule(std::string_view original,std::uint32_t count,std::string &variant)
@@ -8745,7 +8825,7 @@ bool forwardStreamOutputInstanceModule(std::string_view original,std::string &va
     Fields entries,entry;
     std::uint32_t instance=UINT32_MAX,output=0;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
-        !findOrAddVertexSystemInputs(doc,entry,nullptr,&instance)||!appendStreamOutputInstance(doc,entry,true,output))return false;
+        !findOrAddVertexSystemInputs(doc,entry,nullptr,&instance)||!appendStreamLink(doc,entry,true,output))return false;
     const auto at=entry[0].find('@');
     if(at==std::string::npos)return false;
     const auto symbol=entry[0].substr(at)+"(";
@@ -8803,10 +8883,7 @@ bool limitGeometryEmissionsModule(std::string_view original,std::string &variant
     bool backwardBranch=false;
     for(std::size_t i=begin;i<end;++i){
         const auto code=rawCode(doc.lines[i]);
-        if(!code.empty()&&code.back()==':'){
-            block="%"+std::string(code.substr(0,code.size()-1));
-            visitedBlocks.insert(block);
-        }
+        if(rawBlockLabel(doc.lines[i],block))visitedBlocks.insert(block);
         rawReferences(code,[&](std::string_view ref){
             const auto before=trim(code.substr(0,ref.data()-code.data()));
             if(before.size()>=5&&before.substr(before.size()-5)=="label"&&visitedBlocks.find(ref)!=visitedBlocks.end())
@@ -9340,11 +9417,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             std::string block="%"+std::to_string(entrySlot);
             for(std::size_t i=begin+1;i<end;++i){
                 auto text=rawCode(doc.lines[i]);
-                if(!text.empty()&&text.back()==':')block="%"+std::string(trim(text.substr(0,text.size()-1)));
-                else if(begins(trim(doc.lines[i]),"; <label>:")){
-                    auto label=trim(doc.lines[i]);label.remove_prefix(10);
-                    block="%"+std::string(label.substr(0,label.find_first_of(" 	")));
-                }
+                rawBlockLabel(doc.lines[i],block);
                 RawCall call;
                 if(rawCall(doc.lines[i],call)&&!call.result.empty()&&
                     (begins(call.name,"@dx.op.sampleLevel.")||(border&&ordinarySample(call))||

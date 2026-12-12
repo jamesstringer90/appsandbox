@@ -2089,11 +2089,10 @@ bool tessellationCompactionPlan(const NativeGraphicsPipeline &base,const NativeG
     std::uint32_t minimumVertices=0,overlap=0;
     if(!asbTessellationIndirectConfiguration(IRRuntimePrimitiveTypeTriangle,MTLIndexTypeUInt32,false,
         &config,&info,&objectThreads,&meshThreads,&minimumVertices,&overlap)||!info.meshThreadgroupPrimitiveStride)return false;
-    const auto mesh=config.gsMaxInputPrimitivesPerMeshThreadgroup;
     const auto stride=info.meshThreadgroupPrimitiveStride;
     const auto vertices=patches*native.tessellationMaxVerticesPerPatch;
     const auto groups=(vertices+stride-1)/stride;
-    const auto raw=groups*mesh+patches;
+    const auto raw=groups*native.tessellationStreamGroupStride+patches;
     if(!raw||raw>UINT32_MAX)return false;
     const auto primitive=native.streamOutputPrimitiveVertices;
     if(!primitive||primitive>3)return false;
@@ -7199,7 +7198,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
                     const auto geometryMode=(logicalStatistics.pipelineFlags&NativeCullDistanceGeometry)?GeometryStatisticsMode::CullDistance:
-                        syntheticTessellationStatistics||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
+                        syntheticTessellationStatistics||(logicalStatistics.pipelineFlags&NativeTessellationPointOutput)||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
                         geometryStatistics||rasterGeometryStatistics?GeometryStatisticsMode::Emissions:GeometryStatisticsMode::None;
                     for(const auto &active:statistics)
                         if(!accumulateStatistics(submission,*active.heap,active.index,statisticsScratch.buffer,
