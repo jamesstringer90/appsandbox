@@ -7285,6 +7285,46 @@ bool combineLegacyTailDispatch(ModuleText &doc)
     return true;
 }
 
+bool widenLegacyFloatTemporaries(ModuleText &doc)
+{
+    struct Conversion {std::size_t index,uses=0,extension=0;};
+    constexpr std::string_view narrow=" = fptrunc float ",suffix=" to half";
+    std::map<std::string,Conversion,std::less<>> conversions;
+    bool changed=false;
+    std::size_t begin=0;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto code=rawCode(doc.lines[i]);
+        if(begins(code,"define ")){begin=i+1;conversions.clear();continue;}
+        const auto at=code.find(narrow);
+        if(at!=std::string_view::npos&&code.substr(code.size()-suffix.size())==suffix)
+            conversions.emplace(std::string(code.substr(0,at)),Conversion{i});
+        if(code!="}"||conversions.empty())continue;
+        for(auto j=begin;j<i;++j){
+            const auto line=rawCode(doc.lines[j]);
+            const auto eq=line.find(" = ");
+            const auto op=eq==std::string_view::npos?line:line.substr(eq+3);
+            rawReferences(op,[&](std::string_view ref){
+                const auto found=conversions.find(ref);
+                if(found==conversions.end())return;
+                ++found->second.uses;
+                if(eq!=std::string_view::npos&&op=="fpext half "+found->first+" to float")found->second.extension=j;
+            });
+        }
+        for(const auto &[name,conversion]:conversions){
+            if(conversion.uses!=1||!conversion.extension)continue;
+            const auto source=rawCode(doc.lines[conversion.index]);
+            const auto operand=name.size()+narrow.size();
+            const auto value=source.substr(operand,source.size()-operand-suffix.size());
+            const auto destination=rawCode(doc.lines[conversion.extension]);
+            doc.lines[conversion.index]="  "+name+" = bitcast float "+std::string(value)+" to i32";
+            doc.lines[conversion.extension]="  "+std::string(destination.substr(0,destination.find(" = ")))+" = bitcast i32 "+name+" to float";
+            changed=true;
+        }
+        conversions.clear();
+    }
+    return changed;
+}
+
 bool normalizeLegacyTextureAccess(ModuleText &doc,const Fields &resources,bool &changed)
 {
     std::map<std::pair<unsigned,unsigned>,unsigned> kinds;
@@ -7416,7 +7456,8 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             }
         }
     }
-    if(stage==ShaderStage::Compute&&!interfaceLayout&&!textureAccess)return true;
+    const bool widened=original.find("fptrunc float ")!=std::string_view::npos&&widenLegacyFloatTemporaries(doc);
+    if(stage==ShaderStage::Compute&&!interfaceLayout&&!textureAccess&&!widened)return true;
     if(interfaceLayout){
         for(auto &line:doc.lines){
             if(!begins(line,"define internal void @dx.fb.")&&!begins(line,"define internal void @dx.label."))continue;
