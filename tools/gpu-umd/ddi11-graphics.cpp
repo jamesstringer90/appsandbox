@@ -1140,6 +1140,7 @@ struct GraphicsState::DescriptorBatch {
     explicit DescriptorBatch(Device &owner) : device(owner) {}
     ~DescriptorBatch() {
         if (resources.mapped.object) device.transport.releaseMappedBuffer(resources.mapped);
+        if (resources.sparseBacking.object) device.transport.releaseMappedBuffer(resources.sparseBacking);
         if (samplers.mapped.object) device.transport.releaseMappedBuffer(samplers.mapped);
     }
     Device &device;
@@ -1269,8 +1270,9 @@ try {
     if (FAILED(status)) return status;
     const auto slot = batch->resourceUsed++;
     const auto offset = UINT64(slot) * batch->resources.stride;
-    ddi::writeNativeViewRecord(device.transport, batch->resources, slot, view->description, view->record,
+    status = ddi::writeNativeViewRecord(device.transport, batch->resources, slot, view->description, view->record,
         &view->resource->description);
+    if (FAILED(status)) return status;
     device.commands.ClearUnorderedAccessView(opcode, batch->resources.mapped.gpuAddress + offset,
         view->resource->identity, view->record.view, values, count, rects);
     return S_OK;
@@ -1327,7 +1329,7 @@ HRESULT GraphicsState::descriptors(bool compute)
             auto result = view->resolve();
             if (SUCCEEDED(result)) result = device.keep(view->resource);
             if (SUCCEEDED(result) && view->counter) result = device.keep(view->counter);
-            if (SUCCEEDED(result)) ddi::writeNativeViewRecord(device.transport, batch->resources, base + slot,
+            if (SUCCEEDED(result)) result = ddi::writeNativeViewRecord(device.transport, batch->resources, base + slot,
                 view->description, view->record, &view->resource->description);
             return result;
         };

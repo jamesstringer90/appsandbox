@@ -171,12 +171,11 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
     }
 }
 
-static HRESULT ensureSparseDescriptorBacking(DescriptorHeap &heap)
+static HRESULT ensureSparseDescriptorBacking(GpuPvTransport &transport,DescriptorHeap &heap)
 {
     if(!heap.compactSparse||heap.sparseBacking.object)return S_OK;
     MappedBuffer backing{};
     const auto bytes=std::uint64_t(heap.count)*24;
-    auto &transport=heap.device->transport;
     auto status=transport.createMappedBuffer(bytes,backing);
     if(FAILED(status))return status;
     std::memset(backing.allocation.cpu,0,static_cast<SIZE_T>(bytes));
@@ -368,9 +367,13 @@ void APIENTRY createSampler96(D3D12DDI_HDEVICE handle,const D3D12DDIARG_CREATE_S
     createSamplerImpl(handle,&projected,static_cast<UINT>(desc->pSamplerDesc->Flags),destination);
 }
 
-void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT slot,
+HRESULT writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT slot,
     const ViewDescription &view, const NativeViewRecord &native, const TextureDescription *source)
 {
+    if(native.residency[0]){
+        const auto status=ensureSparseDescriptorBacking(transport,heap);
+        if(FAILED(status))return status;
+    }
     auto *record=heap.cpu()+SIZE_T(slot)*heap.stride;
     const auto &words=native.view;
     const bool attachment=view.kind==ViewKind::RenderTarget||view.kind==ViewKind::DepthStencil;
@@ -408,7 +411,7 @@ void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT
                 const DescriptorMultisampleMetadata multisample{static_cast<std::uint32_t>(source->width),layout.packed(),
                     source->height,std::min<std::uint32_t>(view.sliceCount,source->depthOrArraySize-view.firstSlice)};
                 std::memcpy(metadata,&multisample,sizeof(multisample));
-                return;
+                return S_OK;
             }
         }
         if(extendedViewMetadataStride(heap.metadataStride)){
@@ -427,6 +430,7 @@ void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT
             std::memcpy(metadata,&extended,sizeof(extended));
         }else std::memcpy(metadata,&mip,sizeof(mip));
     }
+    return S_OK;
 }
 
 namespace {
@@ -487,7 +491,7 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
         const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
         const bool sparse=source&&source->sparseTotalTiles&&heap->metadataStride==sizeof(DescriptorSparseViewMetadata);
         if(sparse){
-            const auto status=ensureSparseDescriptorBacking(*heap);
+            const auto status=ensureSparseDescriptorBacking(device.transport,*heap);
             if(FAILED(status)){device.error(status);return;}
         }
         try{
@@ -517,12 +521,9 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
             return;
         }
     }
-    if(native.residency[0]){
-        const auto status=ensureSparseDescriptorBacking(*heap);
-        if(FAILED(status)){device.error(status);return;}
-    }
     const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
-    writeNativeViewRecord(device.transport,*heap,slot,view,native,source?&source->description:nullptr);
+    const auto status=writeNativeViewRecord(device.transport,*heap,slot,view,native,source?&source->description:nullptr);
+    if(FAILED(status))device.error(status);
 }
 
 ViewDescription baseView(ViewKind kind, D3D12DDI_RESOURCE_DIMENSION dimension, DXGI_FORMAT format)
@@ -810,7 +811,7 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
     if(dstHeap->compactSparse&&!dstHeap->sparseBacking.object&&srcHeap->metadataStride==sizeof(DescriptorSparseViewMetadata)){
         for(UINT i=0;i<count;++i){
             if(!(sparseDescriptorFlags(*srcHeap,srcSlot+i)&(SparseViewResidentMap|SparseViewPendingMap)))continue;
-            const auto status=ensureSparseDescriptorBacking(*dstHeap);
+            const auto status=ensureSparseDescriptorBacking(device.transport,*dstHeap);
             if(FAILED(status))return status;
             break;
         }

@@ -69,7 +69,7 @@ struct DescriptorHeap {
 
 HRESULT initializeDescriptorHeapStorage(GpuPvTransport &, D3D12DDI_DESCRIPTOR_HEAP_TYPE, UINT count, bool shaderVisible, DescriptorHeap &);
 void clearResourceDescriptorRange(DescriptorHeap &, UINT first, UINT count);
-void writeNativeViewRecord(GpuPvTransport &, DescriptorHeap &, UINT slot, const ViewDescription &, const NativeViewRecord &, const TextureDescription *);
+HRESULT writeNativeViewRecord(GpuPvTransport &, DescriptorHeap &, UINT slot, const ViewDescription &, const NativeViewRecord &, const TextureDescription *);
 struct NativeSamplerRecord {
     D3D12_SAMPLER_DESC description{};
     std::uint64_t words[3]{}, companion[3]{}, packedCompanion[3]{};
