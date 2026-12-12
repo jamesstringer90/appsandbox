@@ -45,7 +45,10 @@ bool rasterInputProjectionPlan(std::string_view original,std::vector<RasterInput
     std::vector<RasterInputInterpolation> &,bool interpolationOnly=false,bool acceptEither=false);
 bool projectRasterInputModule(std::string_view original,std::vector<RasterInputProjection> &,std::string &variant,bool allocateInputs=false);
 bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &,std::string &variant,bool passthrough);
-bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,std::string &variant);
+bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint32_t partition,
+    std::string &variant,std::uint32_t &flags);
+bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,
+    std::uint32_t capturedRows,std::string &variant);
 bool projectHullInputCountModule(std::string_view original,std::uint32_t count,std::string &variant);
 bool projectGeometryPatchInputModule(std::string_view original,std::uint32_t endpointField,std::string &variant);
 bool projectDomainInputRowsModule(std::string_view original,std::string &variant);
@@ -90,9 +93,9 @@ bool specializeViewIdModule(std::string_view original,ShaderStage stage,std::uin
 bool hoistInputDerivativeModule(std::string_view original,std::string &variant);
 bool pruneDualSourceModule(std::string_view original,std::string &variant);
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed);
-bool pruneVertexInputModule(std::string_view original,std::string &variant);
+bool pruneVertexInputModule(std::string_view original,std::string &variant,bool trailingOnly);
 bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant);
-bool pruneVertexOutputModule(std::string_view original,std::string &variant);
+bool pruneControlPointOutputModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t retainedRows);
 bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required);
 bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant);
 bool projectFramebufferLogicModule(std::string_view,std::uint32_t,std::string_view,std::string &);

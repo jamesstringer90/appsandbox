@@ -121,9 +121,14 @@ bool cullDistancePipelineVariants(const std::vector<std::uint8_t> &producer,Shad
     std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment,
     std::vector<std::uint8_t> &projectedVertex,std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain);
 std::uint32_t shaderHullInputCount(const std::vector<std::uint8_t> &hull);
-std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull);
+std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull,std::uint32_t *domain=nullptr);
+bool shaderPruneControlPointVariants(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> &consumer,std::vector<std::uint8_t> &projectedProducer,
+    std::vector<std::uint8_t> &projectedConsumer);
+bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain);
 bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
-    std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain);
+    const StreamOutputWire &streamOutput,std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain);
 bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint32_t count,
     std::vector<std::uint8_t> &variant);
 bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,

@@ -462,10 +462,27 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     if(wire.streamOutput.count&&wire.streamOutput.count<StreamOutputWire::nativeEntries&&!wire.streamOutput.requiresCapture()&&
         (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&hullInput.bytecode&&domainInput.bytecode&&
         transport.tessellationPointOutputSupported()&&shaderTessellationOutputPrimitive(*hullInput.bytecode)==1){
-        if(!shaderTessellationPointVariants(*hullInput.bytecode,*domainInput.bytecode,pointHull,pointDomain))return E_NOTIMPL;
+        if(!shaderTessellationPointVariants(*hullInput.bytecode,*domainInput.bytecode,wire.streamOutput,pointHull,pointDomain))return E_NOTIMPL;
         hullInput.bytecode=&pointHull;domainInput.bytecode=&pointDomain;
         wire.hull=wire.domain=0;
         wire.pipelineFlags|=NativeTessellationPointOutput;
+    }
+    std::vector<std::uint8_t> controlVertex,controlHull,patchHull,patchDomain;
+    if((wire.pipelineFlags&NativeTessellationPointOutput)&&hullInput.bytecode&&domainInput.bytecode&&
+        shaderPruneControlPointVariants(ShaderStage::Hull,*hullInput.bytecode,*domainInput.bytecode,patchHull,patchDomain)){
+        hullInput.bytecode=&patchHull;
+        if(!patchDomain.empty())domainInput.bytecode=&patchDomain;
+        wire.hull=wire.domain=0;
+    }
+    if(vertexInput.bytecode&&hullInput.bytecode&&shaderPruneControlPointVariants(ShaderStage::Vertex,
+        *vertexInput.bytecode,*hullInput.bytecode,controlVertex,controlHull)){
+        vertexInput.bytecode=&controlVertex;wire.vertex=0;
+        if(!controlHull.empty()){hullInput.bytecode=&controlHull;wire.hull=0;}
+    }
+    std::vector<std::uint8_t> isolineHull,isolineDomain;
+    if(hullInput.bytecode&&domainInput.bytecode&&shaderIsolineVariants(*hullInput.bytecode,*domainInput.bytecode,isolineHull,isolineDomain)){
+        hullInput.bytecode=&isolineHull;domainInput.bytecode=&isolineDomain;
+        wire.hull=wire.domain=0;
     }
     struct StageVariants {
         GpuPvTransport &transport;

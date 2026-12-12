@@ -540,7 +540,7 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
-enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage, StreamOutputControlFlow, EarlyTypedUavStores, GeometryPatchInput, VertexInputs, TessellationPoints };
+enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage, StreamOutputControlFlow, EarlyTypedUavStores, GeometryPatchInput, VertexInputs, TessellationPoints, Isoline };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
     std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
@@ -634,10 +634,11 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             instrumented.assign(disassembly);changed=true;
         }
         break;
-    case ModuleVariant::TessellationPoints:changed=projectTessellationPointsModule(disassembly,stage,samples,instrumented);break;
+    case ModuleVariant::Isoline:changed=projectIsolineModule(disassembly,stage,samples,instrumented,variantFlags);break;
+    case ModuleVariant::TessellationPoints:changed=projectTessellationPointsModule(disassembly,stage,samples&255u,samples>>8,instrumented);break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
     case ModuleVariant::VertexInputs:
-        changed=samples?projectVertexFetchModule(disassembly,samples,instrumented):pruneVertexInputModule(disassembly,instrumented);
+        changed=samples?projectVertexFetchModule(disassembly,samples,instrumented):pruneVertexInputModule(disassembly,instrumented,stage!=ShaderStage::Vertex);
         break;
     case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,samples,instrumented);break;
     case ModuleVariant::DomainInputRows:changed=projectDomainInputRowsModule(disassembly,instrumented);break;
@@ -793,7 +794,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     }
     case ModuleVariant::RasterSamples:changed=specializeRasterSampleCountModule(disassembly,samples,instrumented);break;
     case ModuleVariant::EarlyTypedUavStores:changed=projectEarlyTypedUavStoresModule(disassembly,scalarUavSlots,instrumented);break;
-    case ModuleVariant::AttachmentOutputs:changed=stage==ShaderStage::Vertex?pruneVertexOutputModule(disassembly,instrumented):
+    case ModuleVariant::AttachmentOutputs:changed=stage!=ShaderStage::Fragment?
+        pruneControlPointOutputModule(disassembly,stage,instrumented,samples):
         pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
     case ModuleVariant::IntegerAttachment:changed=projectOutputComponentModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
@@ -870,6 +872,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         instrumented.find("%asb.integer.output.")!=std::string::npos;
     const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
         (mode==ModuleVariant::GeometryPatchInput&&samples)||mode==ModuleVariant::VertexInputs||
+        (mode==ModuleVariant::AttachmentOutputs&&stage!=ShaderStage::Fragment&&samples)||
         (mode==ModuleVariant::MipMetadata&&legacyModule);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
@@ -880,7 +883,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool atomicLibrary=mode==ModuleVariant::Atomic64&&samples!=0;
     const bool earlyTypedStores=mode==ModuleVariant::EarlyTypedUavStores;
     const bool aliasedLine=mode==ModuleVariant::LineCoverage&&(samples&7u)==static_cast<UINT>(LineCoverageMode::Aliased);
-    if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
+    if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::Isoline||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
         discardedUav||rovLoop||meshOutputRows||geometryEmissionLimit||sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
         IDxcOptimizer *optimizerRaw=nullptr;status=factory(CLSID_DxcOptimizer,IID_PPV_ARGS(&optimizerRaw));
         std::unique_ptr<IDxcOptimizer,ReleaseCom<IDxcOptimizer>> optimizer(optimizerRaw);
@@ -891,6 +894,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         LPCWSTR atomicPasses[]={L"-always-inline",L"-globaldce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilemit"};
         LPCWSTR recordPasses[]={L"-always-inline",L"-hlsl-dxilemit"};
         LPCWSTR atomicLibraryPasses[]={L"-always-inline",L"-strip-dead-prototypes",L"-hlsl-dxilemit"};
+        LPCWSTR controlPointPasses[]={L"-dce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilemit"};
         LPCWSTR metadataPasses[]={L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR interfacePasses[]={L"-always-inline",L"-globaldce",L"-globalopt",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR rovPasses[]={L"-loop-rotate",L"-instcombine",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
@@ -900,6 +904,9 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         LPCWSTR streamOutputPasses[]={L"-loop-rotate",L"-loop-unroll",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         status=mode==ModuleVariant::LegacyRegisterLinkage&&variantFlags?
             optimizer->RunOptimizer(module.get(),interfacePasses,static_cast<UINT>(std::size(interfacePasses)),&optimizedRaw,nullptr):
+            ((mode==ModuleVariant::TessellationPoints&&stage==ShaderStage::Domain&&(samples>>8))||
+                (mode==ModuleVariant::AttachmentOutputs&&stage==ShaderStage::Hull))?
+            optimizer->RunOptimizer(module.get(),controlPointPasses,static_cast<UINT>(std::size(controlPointPasses)),&optimizedRaw,nullptr):
             mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
             mode==ModuleVariant::StreamOutputControlFlow?optimizer->RunOptimizer(module.get(),streamOutputPasses,static_cast<UINT>(std::size(streamOutputPasses)),&optimizedRaw,nullptr):
             meshOutputRows?optimizer->RunOptimizer(module.get(),meshOutputPasses,static_cast<UINT>(std::size(meshOutputPasses)),&optimizedRaw,nullptr):
@@ -929,7 +936,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     IDxcBlob *containerRaw=nullptr;status=result->GetResult(&containerRaw);
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> container(containerRaw);
     if(FAILED(status)||!container||container->GetBufferSize()<32||container->GetBufferSize()>maxShaderBytes)return false;
-    if(earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||mode==ModuleVariant::GeometryPatchInput||mode==ModuleVariant::VertexInputs){
+    if(earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::Isoline||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||mode==ModuleVariant::GeometryPatchInput||mode==ModuleVariant::VertexInputs){
         // The SDK's original validator checks SSA, DXIL resource operations
         // and shader metadata after component legalization. Never send a
         // rejected alternate to the Metal converter.
@@ -1294,7 +1301,7 @@ bool cacheableShaderVariant(ModuleVariant mode)
     case ModuleVariant::Query:case ModuleVariant::DualSource:case ModuleVariant::NativeLegalization:
     case ModuleVariant::Atomic64:case ModuleVariant::DoubleLibrary:case ModuleVariant::WorkGraphRecords:case ModuleVariant::RasterSamples:
     case ModuleVariant::AttachmentOutputs:case ModuleVariant::IntegerAttachment:case ModuleVariant::ComputeLod:case ModuleVariant::GuardBand:
-    case ModuleVariant::MipMetadata:case ModuleVariant::TessellationPoints:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::VertexInputs:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:case ModuleVariant::GeometryPatchInput:
+    case ModuleVariant::MipMetadata:case ModuleVariant::Isoline:case ModuleVariant::TessellationPoints:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::VertexInputs:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:case ModuleVariant::GeometryPatchInput:
     case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::StreamOutputControlFlow:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:case ModuleVariant::PrimitiveIdLinkage:case ModuleVariant::EarlyTypedUavStores:
         return true;
     default:return false;
@@ -2106,11 +2113,12 @@ HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &dxil,
         variant,flags,ModuleVariant::FramebufferLogic,operation,nullptr,widths)?S_OK:E_NOTIMPL;
 }
 
-std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull)
+std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull,std::uint32_t *domain)
 {
     const std::uint8_t *psv=nullptr;std::size_t psvBytes=0;
     if(!containerPart(hull,0x30565350u,psv,psvBytes)||psvBytes<20||readWord(psv)<16||
         readWord(psv)>psvBytes-4)return 0;
+    if(domain)*domain=readWord(psv+12);
     return readWord(psv+16);
 }
 namespace {
@@ -2599,7 +2607,7 @@ bool projectConservativeStreamOutput(StreamOutputWire &wire,const std::vector<Si
 
 bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32_t primitive,
     std::string_view cullSemantic,const std::vector<std::uint8_t> *fragment,std::vector<std::uint8_t> &geometry,
-    std::string_view clipSemantic={},const std::vector<std::uint32_t> *producerOrder=nullptr,ShaderOutputWire *validity=nullptr,bool tessellatedPoints=false,
+    std::string_view clipSemantic={},const std::vector<std::uint32_t> *producerOrder=nullptr,ShaderOutputWire *validity=nullptr,std::uint32_t pointDomain=0,
     std::vector<RasterInputProjection> *rasterInputs=nullptr,const std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,
     bool lineExpansion=false,bool depthClip=true,float lineWidth=1.0f,std::string_view lineSemantic={},
     std::string_view coverageSemantic={},bool sampleFrequency=false,unsigned applicationClipPlanes=0,bool applicationGeometry=false,bool conservative=false,bool frontCCW=false,bool drawableProjection=false,
@@ -2632,8 +2640,9 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
     }
     std::vector<SignatureField> fields;
     if(!signature(producer,0x3147534fu,fields,false,applicationGeometry,conservative))return false;
+    const bool tessellatedPoints=pointDomain!=0;
     if(tessellatedPoints){
-        if((primitive!=2&&primitive!=3)||fields.empty()||!sameName(fields.back().name,"ASB_TESS_LOCATION")||
+        if(pointDomain>3||primitive!=(pointDomain==1?2u:3u)||fields.empty()||!sameName(fields.back().name,"ASB_TESS_LOCATION")||
             fields.back().component!=3||fields.back().mask!=3||fields.back().index)return false;
         stream="PointStream";
     }
@@ -2932,6 +2941,18 @@ int64_t asbCross(int2 a,int2 b)
     return int64_t(a.x)*int64_t(b.y)-int64_t(a.y)*int64_t(b.x);
 }
 )hlsl";
+    if(pointDomain==2)source+=R"hlsl(
+bool asbOwnsBoundaryPoint(int2 a,int2 b,int2 c)
+{
+    int3 x=int3(a.x,b.x,c.x),y=int3(a.y,b.y,c.y);
+    int3 edge;
+    if(all(x==0))edge=65536-y;
+    else if(all(y==0))edge=x;
+    else if(all(x+y==65536))edge=y;
+    else return false;
+    return edge.x<edge.y&&((edge.z==0&&(edge.y<65536||edge.x==0))||(edge.z==65536&&edge.x>0));
+}
+)hlsl";
     if(tessellatedPoints&&!line)source+=R"hlsl(
 bool asbPositive(int2 edge,int2 p)
 {
@@ -2943,9 +2964,9 @@ bool asbOwnsPoint(float2 a,float2 b,float2 c)
     int2 p=int2(round(a*65536.0f));
     int2 u=int2(round(b*65536.0f))-p,v=int2(round(c*65536.0f))-p;
     int64_t area=asbCross(u,v);
-    return area!=0&&asbPositive(u,p)==(area>0)&&asbPositive(v,p)==(area<0);
-}
 )hlsl";
+    if(pointDomain==2)source+="    if(area==0)return asbOwnsBoundaryPoint(p,p+u,p+v);\n";
+    if(tessellatedPoints&&!line)source+="    return area!=0&&asbPositive(u,p)==(area>0)&&asbPositive(v,p)==(area<0);\n}\n";
     if(tessellatedPoints&&line)source+="bool asbOwnsPoint(float2 a,float2 b){return a.x<b.x||(a.x==1.0f&&b.x<a.x);}\n";
     const auto outputVertices=sampleFrequency?(conservative?3:4)*projectedRasterSamples/projectedNativeSampleGroup:
         conservative?3:lineExpansion||forcedCoverage?4:vertices;
@@ -3526,17 +3547,56 @@ bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::v
     return shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,variant,flags,ModuleVariant::DomainInputRows);
 }
 
-bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
-    std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain)
+bool shaderPruneControlPointVariants(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> &consumer,std::vector<std::uint8_t> &projectedProducer,
+    std::vector<std::uint8_t> &projectedConsumer)
 {
-    const std::uint8_t *psv=nullptr;std::size_t bytes=0;
-    if(shaderTessellationOutputPrimitive(hull)!=1||!containerPart(hull,0x30565350u,psv,bytes))return false;
-    const auto kind=readWord(psv+12);
+    if(producerStage!=ShaderStage::Vertex&&producerStage!=ShaderStage::Hull)return false;
+    const auto consumerStage=producerStage==ShaderStage::Vertex?ShaderStage::Hull:ShaderStage::Domain;
+    std::vector<SignatureField> inputs,outputs;
+    if(!signature(producer,0x3147534fu,outputs)||outputs.size()<VertexInputElements||
+        !signature(consumer,0x31475349u,inputs))return false;
+    UINT flags=0;
+    if(inputs.size()>=VertexInputElements){
+        if(!shaderModuleVariant(consumer.data(),static_cast<UINT>(consumer.size()),consumerStage,projectedConsumer,
+            flags,ModuleVariant::VertexInputs))return false;
+        inputs.clear();
+        if(!signature(projectedConsumer,0x31475349u,inputs))return false;
+    }
+    if(inputs.back().reg>=outputs.back().reg)return false;
+    outputs.clear();
+    return shaderModuleVariant(producer.data(),static_cast<UINT>(producer.size()),producerStage,projectedProducer,
+        flags,ModuleVariant::AttachmentOutputs,inputs.back().reg+1)&&
+        signature(projectedProducer,0x3147534fu,outputs)&&sameSignature(outputs,inputs);
+}
+bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain)
+{
+    std::uint32_t kind=0;
+    if(shaderTessellationOutputPrimitive(hull,&kind)!=2||kind!=1)return false;
+    UINT partition=0,flags=0;
+    return shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,projectedHull,partition,
+        ModuleVariant::Isoline)&&shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,
+            projectedDomain,flags,ModuleVariant::Isoline,partition);
+}
+bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    const StreamOutputWire &streamOutput,std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain)
+{
+    std::uint32_t kind=0;
+    if(shaderTessellationOutputPrimitive(hull,&kind)!=1)return false;
+    std::uint32_t rows=0;
+    if(streamOutput.rasterizedStream==UINT32_MAX){
+        for(unsigned i=0;i<streamOutput.count;++i){
+            const auto output=streamOutput.entry(i);
+            if(output.reg>=32)return false;
+            rows=std::max(rows,output.reg+1);
+        }
+    }
     UINT flags=0;
     return shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,pointHull,flags,
         ModuleVariant::TessellationPoints,kind)&&shaderTessellationOutputPrimitive(pointHull)==(kind==1?2u:3u)&&
         shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,pointDomain,flags,
-            ModuleVariant::TessellationPoints,kind);
+            ModuleVariant::TessellationPoints,kind|(rows<<8));
 }
 bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint32_t count,
     std::vector<std::uint8_t> &variant)
@@ -3665,7 +3725,9 @@ bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,
     const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &geometry,ShaderOutputWire *validity,
     const std::vector<std::uint8_t> *fragment,std::vector<std::uint8_t> *linkedDomain,bool tessellatedPoints)
 {
-    if(!geometryStreamVariant(domain,shaderTessellationOutputPrimitive(hull),{},fragment,geometry,{},nullptr,validity,tessellatedPoints))return false;
+    std::uint32_t kind=0;
+    const auto primitive=shaderTessellationOutputPrimitive(hull,&kind);
+    if(!geometryStreamVariant(domain,primitive,{},fragment,geometry,{},nullptr,validity,tessellatedPoints?kind:0))return false;
     if(!linkedDomain)return true;
     linkedDomain->clear();
     const bool routed=signatureSystemValue(domain,0x3147534fu,4)||signatureSystemValue(domain,0x3147534fu,5);

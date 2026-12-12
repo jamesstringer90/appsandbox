@@ -773,13 +773,17 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
 }
 
 static bool pruneShaderOutputModule(std::string_view original,bool dualSource,
-    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr,bool vertex=false)
+    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr,
+    ShaderStage stage=ShaderStage::Fragment,std::uint32_t retainedRows=0)
 {
     removedAspects=0;
     if(earlyDepthRequired)*earlyDepthRequired=false;
+    const bool vertex=stage==ShaderStage::Vertex;
+    const auto shader=vertex?"!\"vs\"":stage==ShaderStage::Hull?"!\"hs\"":stage==ShaderStage::Domain?"!\"ds\"":"!\"ps\"";
+    if(stage==ShaderStage::Hull&&original.find("@dx.op.loadOutputControlPoint.")!=std::string_view::npos)return false;
     ModuleText doc(original);Fields modelName,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
-       !doc.get(modelName[0],model)||model.size()!=3||model[0]!=(vertex?"!\"vs\"":"!\"ps\"")||
+       !doc.get(modelName[0],model)||model.size()!=3||model[0]!=shader||
        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
        signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
@@ -807,7 +811,7 @@ static bool pruneShaderOutputModule(std::string_view original,bool dualSource,
             !value32(element[8],startRow)||
             (!value8(element[9],startCol)&&!(startRow==UINT32_MAX&&element[9]=="i8 -1"))||
             !rows||!cols||cols>4)return false;
-        bool drop=vertex;
+        bool drop=retainedRows?(!kind&&startRow>=retainedRows):vertex;
         // SemanticKind::Target is 16 in Microsoft's DXIL metadata.
         if(!vertex&&dualSource&&kind==16){
             Fields indices;std::uint32_t slot=0;
@@ -865,7 +869,9 @@ static bool pruneShaderOutputModule(std::string_view original,bool dualSource,
         if(it->second.removed)line.clear();
         else if(it->second.id!=id)line.replace(first+1,next-first-1," i32 "+std::to_string(it->second.id));
     }
-    if(packedRemoved&&doc.has("!dx.viewIdState")){
+    if(retainedRows){
+        for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    }else if(packedRemoved&&doc.has("!dx.viewIdState")){
         Fields viewNames,node;
         if(!doc.get("!dx.viewIdState",viewNames)||viewNames.size()!=1||!doc.get(viewNames[0],node)||node.size()!=1)return false;
         auto data=std::string_view(node[0]);const auto typeEnd=data.find(']');
@@ -922,10 +928,11 @@ bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,
     return pruneShaderOutputModule(original,false,FragmentOmitMask,variant,removed,&required);
 }
 
-bool pruneVertexOutputModule(std::string_view original,std::string &variant)
+bool pruneControlPointOutputModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t retainedRows)
 {
     std::uint32_t removed=0;
-    return pruneShaderOutputModule(original,false,0,variant,removed,nullptr,true);
+    return (stage==ShaderStage::Vertex||(stage==ShaderStage::Hull&&retainedRows))&&
+        pruneShaderOutputModule(original,false,0,variant,removed,nullptr,stage,retainedRows);
 }
 
 bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant)
@@ -2326,7 +2333,7 @@ static bool driverConstantLoad(ModuleText &doc,Fields &entry,std::string_view or
     std::string_view name,std::uint32_t space,std::uint32_t dwords,std::uint32_t minor,
     std::string &types,std::string &declarations,std::string &prolog,std::string &data,std::uint32_t registerRow=0);
 
-static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative)
+static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative,bool trailingOnly=false)
 {
     const auto inputReference=[](const RawCall &call){
         return begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
@@ -2346,6 +2353,16 @@ static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative)
         if(call.args.size()<2||!value32(call.args[1],id))return false;
         used.insert(id);
     }
+    std::uint32_t retainedRows=0;
+    if(trailingOnly){
+        for(const auto &ref:inputs){
+            Fields row;std::uint32_t id=0,kind=0,start=0,rows=0;
+            if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
+                !value32(row[6],rows)||!value32(row[8],start)||start>=32||!rows||rows>32-start)return false;
+            if(kind||used.count(id))retainedRows=std::max(retainedRows,start+rows);
+        }
+        if(!retainedRows||retainedRows>=32)return false;
+    }
     struct RetainedInput {std::string ref;Fields row;std::uint32_t start;};
     std::vector<RetainedInput> retained;
     std::map<std::uint32_t,std::uint32_t> remapped;
@@ -2354,7 +2371,7 @@ static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative)
         Fields row;std::uint32_t id=0,kind=0,mode=0,start=0,rows=0;
         if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
             !value8(row[5],mode)||!value32(row[6],rows)||!value32(row[8],start))return false;
-        if((conservative&&kind==15)||(!kind&&!used.count(id)&&mode!=6&&mode!=7))continue;
+        if((conservative&&kind==15)||(!kind&&!used.count(id)&&mode!=6&&mode!=7&&start>=retainedRows))continue;
         const auto next=static_cast<std::uint32_t>(retained.size());
         if(!remapped.emplace(id,next).second)return false;
         row[0]="i32 "+std::to_string(next);
@@ -2543,7 +2560,7 @@ bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std
     return typesWritten&&declarationsWritten;
 }
 
-bool pruneVertexInputModule(std::string_view original,std::string &variant)
+bool pruneVertexInputModule(std::string_view original,std::string &variant,bool trailingOnly)
 {
     variant.clear();
     ModuleText doc(original);
@@ -2552,7 +2569,7 @@ bool pruneVertexInputModule(std::string_view original,std::string &variant)
         !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
         inputs.size()<VertexInputElements)return false;
     const auto declared=inputs.size();
-    if(!pruneShaderInputs(doc,inputs,false)||inputs.size()==declared)return false;
+    if(!pruneShaderInputs(doc,inputs,false,trailingOnly)||inputs.size()==declared)return false;
     signatures[0]=inputs.empty()?"null":doc.add(inputs);
     doc.set(entry[2],signatures);
     for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
@@ -8218,11 +8235,187 @@ bool projectGeometryPatchInputModule(std::string_view original,std::uint32_t end
     return false;
 }
 
-bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,std::string &variant)
+bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint32_t partition,
+    std::string &variant,std::uint32_t &flags)
 {
     variant.clear();
     const bool hull=stage==ShaderStage::Hull;
-    if((!hull&&stage!=ShaderStage::Domain)||domain<1||domain>3)return false;
+    ModuleText doc(original);Fields entries,entry,props,signatures,fields;
+    if((!hull&&stage!=ShaderStage::Domain)||!doc.get("!dx.entryPoints",entries)||entries.size()!=1||
+        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[4],props)||props.size()%2||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[2],fields))return false;
+    std::string stateId;Fields state;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0,domain=0;
+        if(!value32(props[i],tag))return false;
+        if(tag!=(hull?3u:2u))continue;
+        if(!stateId.empty()||!doc.get(props[i+1],state)||state.size()!=(hull?7u:2u)||
+            !value32(state[hull?3:0],domain)||domain!=1)return false;
+        stateId=props[i+1];
+    }
+    if(stateId.empty()||(hull&&!value32(state[4],partition))||!partition||partition>4)return false;
+    const bool fractional=partition>=3,odd=partition==3;
+    if(hull){
+        flags=partition;
+        if(!fractional){variant.assign(original);return true;}
+        state[4]="i32 1";
+        doc.set(stateId,state);
+    }
+    std::uint32_t factors=UINT32_MAX,next=0,reg=0;
+    for(const auto &ref:fields){
+        Fields row;std::uint32_t id=0,kind=0,rows=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id>=128||!value8(row[3],kind)||
+            !value32(row[6],rows)||!value32(row[8],start)||start>=32||rows>32-start||
+            row[1]=="!\"ASB_ISOLINE_DETAIL\"")return false;
+        if(kind==25){
+            if(factors!=UINT32_MAX||rows!=2||row[2]!="i8 9"||row[7]!="i8 1")return false;
+            factors=id;
+        }
+        reg=std::max(reg,start+rows);next=std::max(next,id+1);
+    }
+    if(factors==UINT32_MAX)return false;
+    if(fractional){
+        if(reg>=32||next>=128)return false;
+        fields.push_back(doc.add({"i32 "+std::to_string(next),"!\"ASB_ISOLINE_DETAIL\"","i8 9","i8 0",
+            doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(reg),"i8 0","null"}));
+        signatures[2]=doc.add(fields);doc.set(entry[2],signatures);
+    }
+    std::string prefix="%asb.iso.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    unsigned serial=0;
+    bool changed=false,declared=false,integerUnary=false;
+    std::string code;
+    const auto emit=[&](const std::string &expression){
+        const auto id=prefix+std::to_string(serial++);
+        code+="  "+id+" = "+expression+"\n";return id;
+    };
+    const auto unary=[&](unsigned op,const std::string &operand){
+        return emit("call float @dx.op.unary.f32(i32 "+std::to_string(op)+", float "+operand+")");
+    };
+    const auto load=[&](unsigned id,unsigned row){
+        return emit("call float @dx.op.loadPatchConstant.f32(i32 104, i32 "+std::to_string(id)+
+            ", i32 "+std::to_string(row)+", i8 0)");
+    };
+    const auto clamp=[&](const std::string &value,bool detail){
+        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+value+
+            (detail&&!odd?", float 2.000000e+00)":", float 1.000000e+00)"));
+        return emit("call float @dx.op.binary.f32(i32 36, float "+low+
+            (detail&&odd?", float 6.300000e+01)":", float 6.400000e+01)"));
+    };
+    const auto location=[&](const std::string &coord,unsigned axis){
+        const auto count=unary(28,clamp(load(factors,axis),false));
+        const auto segments=emit("fptoui float "+count+" to i32");
+        const auto index=emit("fptoui float "+unary(26,emit("fmul float "+coord+", "+count))+" to i32");
+        const auto back=emit("sub i32 "+segments+", "+index);
+        const auto flip=emit("icmp ugt i32 "+index+", "+back);
+        const auto half=emit("select i1 "+flip+", i32 "+back+", i32 "+index);
+        const auto step=[&](const std::string &n){
+            const auto bias=emit("lshr i32 "+n+", 1");
+            const auto numerator=emit("add i32 "+bias+", 65536");
+            return emit("udiv i32 "+numerator+", "+n);
+        };
+        auto fixed=emit("mul i32 "+half+", "+step(segments));
+        if(fractional&&!axis){
+            const auto originalDetail=clamp(load(next,0),true);
+            const auto scaled=emit("fmul float "+originalDetail+", 6.553600e+04");
+            const auto detail=emit("fptoui float "+unary(26,scaled)+" to i32");
+            const auto rounded=emit("add i32 "+detail+(odd?", 65537":", 1"));
+            const auto halfFactor=emit("lshr i32 "+rounded+", 1");
+            const auto weight=emit("and i32 "+halfFactor+", 65535");
+            const auto whole=emit("lshr i32 "+halfFactor+", 16");
+            const auto floorCount=emit("shl i32 "+whole+", 1");
+            const auto floorSegments=odd?emit("sub i32 "+floorCount+", 1"):floorCount;
+            const auto base=odd?emit("sub i32 "+whole+", 1"):whole;
+            const auto zero=emit("icmp eq i32 "+base+", 0");
+            const auto safe=emit("select i1 "+zero+", i32 1, i32 "+base);
+            integerUnary=true;
+            const auto leading=emit("call i32 @dx.op.unaryBits.i32(i32 33, i32 "+safe+")");
+            const auto msb=emit("lshr i32 -2147483648, "+leading);
+            const auto tail=emit("xor i32 "+safe+", "+msb);
+            const auto twice=emit("shl i32 "+tail+", 1");
+            const auto split=emit("or i32 "+twice+", 1");
+            const auto threshold=odd?emit("select i1 "+zero+", i32 0, i32 "+split):split;
+            const auto after=emit("icmp ugt i32 "+half+", "+threshold);
+            const auto earlier=emit("and i1 "+after+", "+emit("icmp ne i32 "+weight+", 0"));
+            const auto floorIndex=emit("add i32 "+half+", "+emit("sext i1 "+earlier+" to i32"));
+            const auto lower=emit("mul i32 "+floorIndex+", "+step(floorSegments));
+            const auto difference=emit("sub i32 "+fixed+", "+lower);
+            const auto blend=emit("mul i32 "+difference+", "+weight);
+            const auto delta=emit("ashr i32 "+emit("add i32 "+blend+", 32768")+", 16");
+            fixed=emit("add i32 "+lower+", "+delta);
+        }
+        const auto middle=emit("icmp eq i32 "+index+", "+back);
+        const auto mirror=emit("sub i32 65536, "+fixed);
+        const auto position=emit("select i1 "+flip+", i32 "+mirror+", i32 "+fixed);
+        const auto value=emit("select i1 "+middle+", i32 32768, i32 "+position);
+        return emit("uitofp i32 "+value+" to float");
+    };
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"!dx.viewIdState ="))continue;
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            if(original.find("@dx.op.unary.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.unary.f32(i32, float) nounwind readnone\n";
+            if(integerUnary&&original.find("@dx.op.unaryBits.i32(")==std::string_view::npos)
+                variant+="declare i32 @dx.op.unaryBits.i32(i32, i32) nounwind readnone\n";
+            if(original.find("@dx.op.binary.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.binary.f32(i32, float, float) nounwind readnone\n";
+            if(!hull&&original.find("@dx.op.loadPatchConstant.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.loadPatchConstant.f32(i32, i32, i32, i8) nounwind readnone\n";
+            declared=true;
+        }
+        RawCall call;
+        if(!rawCall(line,call)){variant+=line+"\n";continue;}
+        code.clear();
+        if(!hull&&call.name=="@dx.op.domainLocation.f32"){
+            std::uint32_t axis=0;
+            if(call.args.size()!=2||!value8(call.args[1],axis)||axis>1||call.result.empty())return false;
+            const auto input=prefix+std::to_string(serial++);
+            code+=rawRender(call,call.args,input,true);
+            const auto value=location(input,axis);
+            variant+=code+"  "+call.result+" = fmul float "+value+", 0x3EF0000000000000\n";
+            changed=true;continue;
+        }
+        std::uint32_t id=0,row=0;
+        if(fractional&&call.name==(hull?"@dx.op.storePatchConstant.f32":"@dx.op.loadPatchConstant.f32")&&
+            call.args.size()==(hull?5u:4u)&&value32(call.args[1],id)&&id==factors){
+            if(!value32(call.args[2],row))return false;
+            if(!row){
+                call.args[1]="i32 "+std::to_string(next);call.args[2]="i32 0";
+                variant+=rawRender(call,call.args,call.result,true);
+                if(hull){
+                    if(!begins(call.args[4],"float "))return false;
+                    const auto originalValue=call.args[4].substr(6);
+                    const auto positive=emit("fcmp ogt float "+originalValue+", 0.000000e+00");
+                    const auto scaled=emit("fmul float "+clamp(originalValue,true)+", 6.553600e+04");
+                    const auto detail=emit("fptoui float "+unary(26,scaled)+" to i32");
+                    const auto rounded=emit("add i32 "+detail+(odd?", 196607":", 131071"));
+                    const auto whole=emit("lshr i32 "+rounded+", 17");
+                    const auto twice=emit("shl i32 "+whole+", 1");
+                    const auto segments=odd?emit("sub i32 "+twice+", 1"):twice;
+                    const auto count=emit("uitofp i32 "+segments+" to float");
+                    const auto value=emit("select i1 "+positive+", float "+count+", float 0.000000e+00");
+                    call.args[1]="i32 "+std::to_string(id);call.args[4]="float "+value;
+                    variant+=code+rawRender(call,call.args,call.result,true);
+                }
+                changed=true;continue;
+            }
+        }
+        variant+=line+"\n";
+    }
+    return declared&&changed;
+}
+
+bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,
+    std::uint32_t capturedRows,std::string &variant)
+{
+    variant.clear();
+    const bool hull=stage==ShaderStage::Hull;
+    if((!hull&&stage!=ShaderStage::Domain)||domain<1||domain>3||capturedRows>32)return false;
+    std::string pruned;
+    std::uint32_t removed=0;
+    if(!hull&&capturedRows&&capturedRows<32&&pruneShaderOutputModule(original,false,0,pruned,removed,nullptr,stage,capturedRows))
+        original=pruned;
     ModuleText doc(original);Fields entries,entry,props;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
         !doc.get(entry[4],props)||props.size()%2)return false;
