@@ -9659,13 +9659,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         return emit("call float @dx.op.binary.f32(i32 36, float "+low+", float 0x402FFAE140000000)");
     };
     struct FilterTap {
-        std::string mip,valid="true",face;
+        std::string mip,valid="true",face,weight;
         std::array<std::string,2> coordinate,extent;
     };
     auto filterTap=[&](auto &emit,const SamplingState &sampler,const FilterFootprint &f,
         const std::array<std::string,2> &dimensions,const std::array<std::string,2> &uv,
         const std::array<std::string,2> &offset,
-        const std::string &iterator,bool allCorners,const std::string &cubeFace=std::string{}){
+        const std::string &iterator,bool allCorners,const std::string &cubeFace=std::string{},bool weighted=false){
         auto op=[&](std::string_view name,std::string_view type,const std::string &a,const std::string &b){
             return emit(std::string(name)+" "+std::string(type)+" "+a+", "+b);
         };
@@ -9734,7 +9734,12 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(cubeFace.empty())t.valid=op("and","i1",t.valid,op("or","i1",op("xor","i1",borderMode,"true"),within));
             if(!allCorners){
                 const auto fraction=op("fsub","float",centered,floor);
-                const auto contributes=op("or","i1",op("icmp eq","i32",cornerOffset,"0"),op("fcmp ogt","float",fraction,sparseZero));
+                const auto lower=op("icmp eq","i32",cornerOffset,"0");
+                if(weighted){
+                    const auto weight=select(lower,"float",op("fsub","float",sparseOne,fraction),fraction);
+                    t.weight=q?op("fmul","float",t.weight,weight):weight;
+                }
+                const auto contributes=op("or","i1",lower,op("fcmp ogt","float",fraction,sparseZero));
                 t.valid=op("and","i1",t.valid,contributes);
             }
         }
@@ -10998,7 +11003,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 comparisonDerivativeLayout|=threadedDerivatives&&opcode!=63;
             }
         }
-        auto pointSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
+        auto planarMipSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
             const std::string &reference={},const std::string &border={}){
             const bool array=resource.kind==6||resource.kind==7;
             if(!planarSample||values.empty())return true;
@@ -11017,7 +11022,9 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto addressMask=(7u<<9)|(oneD?0u:7u<<12);
             const auto mask=0x1feu|addressMask|(1u<<20);
             const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
-            auto active=emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(mask))+", "+std::to_string(wrap));
+            auto active=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask)),std::to_string(wrap));
+            const auto trilinear=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask|1u)),std::to_string(wrap|0x15u));
+            active=op("or","i1",active,trilinear);
             if(!comparison){
                 const auto reduction=op("and","i32",state.filter,std::to_string((mask&~0x80u)|1u));
                 active=op("or","i1",active,op("icmp eq","i32",reduction,std::to_string(wrap|0x100u)));
@@ -11040,73 +11047,75 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
             auto dim=[&](unsigned i){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(i));};
             const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
-            if(borderOffset)state.filter=emit("and i32 "+state.filter+", "+std::to_string(addressMask|1u));
-            else state.filter=emit("or i32 "+emit("and i32 "+state.filter+", 1")+", "+std::to_string(wrap));
+            state.filter=op("and","i32",state.filter,std::to_string(addressMask|0x15u));
             const auto lod=explicitLod?requestedLod:comparisonZero?state.bias:std::string{};
             auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,lod,opcode==61?farg(10):"",
                 sampleClamp,minimum,false,false,false,true);
             footprint.direction={sparseZero,sparseZero};
-            auto fetchMip=[&](const std::string &index){
-                const auto tap=filterTap(emit,state,footprint,extents,uv,offsets,index,true);
-                Fields loadArgs={"i32 66",args[1],"i32 "+tap.mip,"i32 "+tap.coordinate[0],oneD?"i32 undef":"i32 "+tap.coordinate[1],
-                    "i32 undef","i32 0",oneD?"i32 undef":"i32 0","i32 undef"};
-                if(array){
-                    const auto axis=oneD?1u:2u;
-                    const auto maximum=emit("uitofp i32 "+emit("sub i32 "+dim(axis)+", 1")+" to float");
-                    const auto slice=binary(36,maximum,binary(35,sparseZero,unary(26,farg(3+axis))));
-                    loadArgs[3+axis]="i32 "+emit("fptoui float "+slice+" to i32");
-                }
-                RawCall fetch=call;fetch.name=loadName;
-                const auto loaded=base+"point.texel."+index;
-                replacement+=rawRender(fetch,loadArgs,loaded,false);
-                declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
-                declarations.insert("declare "+call.type+" "+loadName+
-                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
-                std::map<unsigned,std::string> projected;
-                for(const auto &item:values){
-                    auto value=sampleComponent(loaded,item.first);
-                    if(comparison){
-                        if(component=="half")value=emit("fpext half "+value+" to float");
-                        if(borderOffset)value=emit("select i1 "+tap.valid+", float "+value+", float "+border);
-                        value=compareDepth(function,reference,value);
-                        if(component=="half")value=emit("fptrunc float "+value+" to half");
-                    }
-                    projected[item.first]=value;
-                }
-                return projected;
-            };
-            const auto first=fetchMip("0");
-            const auto second=base+"point.second",merge=base+"point.merge";
-            const auto blend=emit("icmp eq i32 "+footprint.mipCount+", 2");
-            replacement+="  br i1 "+blend+", label "+second+", label "+merge+"\n"+second.substr(1)+":\n";
-            const auto high=fetchMip("1");
-            const auto weight=unary(22,footprint.fixedLod);
-            std::map<unsigned,std::string> projected;
-            for(const auto &item:first){
-                auto a=item.second,b=high.at(item.first);
-                if(item.first==4){
-                    projected[item.first]=emit("and i1 "+a+", "+b);
+            if(oneD){
+                footprint.filterCount=footprint.tapStride=select(footprint.linear,"i32","2","1");
+                footprint.total=op("mul","i32",footprint.tapStride,footprint.mipCount);
+            }
+            const auto loop=base+"tap",iterator=base+"tap.index",next=base+"tap.next";
+            const auto mipFraction=unary(22,footprint.fixedLod);
+            replacement+="  br label "+loop+"\n"+loop.substr(1)+":\n";
+            replacement+="  "+iterator+" = phi i32 [ 0, "+start+" ], [ "+next+", "+loop+" ]\n";
+            std::map<unsigned,std::string> accum,projected;
+            for(const auto &item:values){
+                const auto lane=item.first;
+                const auto stem=base+"tap."+std::to_string(lane);
+                accum[lane]=stem+".accum";projected[lane]=stem+".value";
+                const auto initial=lane==4?std::string("i1 [ true"):"float [ "+sparseZero;
+                replacement+="  "+accum[lane]+" = phi "+initial+", "+start+" ], [ "+projected[lane]+", "+loop+" ]\n";
+            }
+            const auto tap=filterTap(emit,state,footprint,extents,uv,offsets,iterator,false,{},true);
+            const auto upper=op("icmp uge","i32",iterator,footprint.tapStride);
+            const auto blend=op("icmp eq","i32",footprint.mipCount,"2");
+            auto weight=select(blend,"float",select(upper,"float",mipFraction,
+                op("fsub","float",sparseOne,mipFraction)),sparseOne);
+            weight=op("fmul","float",weight,select(footprint.linear,"float",tap.weight,sparseOne));
+            const auto contributes=op("fcmp ogt","float",weight,sparseZero);
+            Fields loadArgs={"i32 66",args[1],"i32 "+tap.mip,"i32 "+tap.coordinate[0],oneD?"i32 undef":"i32 "+tap.coordinate[1],
+                "i32 undef","i32 0",oneD?"i32 undef":"i32 0","i32 undef"};
+            if(array){
+                const auto axis=oneD?1u:2u;
+                const auto maximum=emit("uitofp i32 "+emit("sub i32 "+dim(axis)+", 1")+" to float");
+                const auto slice=binary(36,maximum,binary(35,sparseZero,unary(26,farg(3+axis))));
+                loadArgs[3+axis]="i32 "+emit("fptoui float "+slice+" to i32");
+            }
+            RawCall fetch=call;fetch.name=loadName;
+            const auto loaded=base+"texel";
+            replacement+=rawRender(fetch,loadArgs,loaded,false);
+            declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
+            declarations.insert("declare "+call.type+" "+loadName+
+                "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+            for(const auto &item:values){
+                const auto lane=item.first;
+                auto value=sampleComponent(loaded,lane);
+                if(lane==4){
+                    const auto resident=select(contributes,"i1",value,"true");
+                    replacement+="  "+projected[lane]+" = and i1 "+accum[lane]+", "+resident+"\n";
                     continue;
                 }
-                if(component=="half"){
-                    a=emit("fpext half "+a+" to float");
-                    b=emit("fpext half "+b+" to float");
+                if(component=="half")value=emit("fpext half "+value+" to float");
+                if(comparison){
+                    if(borderOffset)value=select(tap.valid,"float",value,border);
+                    value=compareDepth(function,reference,value);
                 }
-                const auto delta=emit("fsub float "+b+", "+a);
-                auto value=emit("fadd float "+a+", "+emit("fmul float "+delta+", "+weight));
-                if(component=="half")value=emit("fptrunc float "+value+" to half");
-                projected[item.first]=value;
+                const auto weighted=select(contributes,"float",op("fmul","float",value,weight),sparseZero);
+                replacement+="  "+projected[lane]+" = fadd float "+accum[lane]+", "+weighted+"\n";
             }
-            replacement+="  br label "+merge+"\n"+merge.substr(1)+":\n";
-            for(auto &item:projected){
-                const auto type=item.first==4?std::string("i1"):component;
-                item.second=emit("phi "+type+" [ "+first.at(item.first)+", "+start+" ], [ "+item.second+", "+second+" ]");
-            }
+            replacement+="  "+next+" = add i32 "+iterator+", 1\n";
+            const auto more=op("icmp ult","i32",next,footprint.total);
+            const auto finish=base+"tap.finish";
+            replacement+="  br i1 "+more+", label "+loop+", label "+finish+"\n"+finish.substr(1)+":\n";
+            if(component=="half")for(auto &item:projected)if(item.first!=4)
+                item.second=emit("fptrunc float "+item.second+" to half");
             replacement+="  br label "+done+"\n"+done.substr(1)+":\n";
             auto &block=finalBlocks.at(blocks.at(lineIndex));
             for(auto &item:values){
                 const auto type=item.first==4?std::string("i1"):component;
-                item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], [ "+projected.at(item.first)+", "+merge+" ]");
+                item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], [ "+projected.at(item.first)+", "+finish+" ]");
             }
             block=done;
             return true;
@@ -11195,7 +11204,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(halfResult)result=emit("fptrunc float "+result+" to half");
             finalBlocks[blocks.at(lineIndex)]=join;
             std::map<unsigned,std::string> values{{0,result}};
-            if(!pointSample(values,compareFunction,reference,borderColor))return false;
+            if(!planarMipSample(values,compareFunction,reference,borderColor))return false;
             result=values.at(0);
             for(const auto &use:sampleUses.at(lineIndex))if(use.lane<4)
                 doc.lines[use.line]="  "+use.result+" = select i1 true, "+type+" "+result+", "+type+" "+result;
@@ -11845,7 +11854,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             finalBlocks[block]=viewJoin;
         }
-        if(!pointSample(merged))return false;
+        if(!planarMipSample(merged))return false;
         if(!merged.empty())for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
             const auto &value=merged.at(use.lane);
             if(use.lane==4)rewriteStatus(use,value);
