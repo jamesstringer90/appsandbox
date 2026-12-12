@@ -1320,7 +1320,7 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
             append(range.stride);append(std::uint8_t(range.sampler));append(std::uint8_t(range.border));
             append(std::uint8_t(range.uav));append(std::uint8_t(range.multisample));append(std::uint8_t(range.packedBorder));append(std::uint8_t(range.pointReduction));append(range.unclampedViewSpace);
             append(std::uint8_t(range.structuredTriple));append(std::uint8_t(range.sparse));append(std::uint8_t(range.root));append(std::uint8_t(range.local));
-            if(range.border)append(std::uint8_t(8));
+            if(range.border)append(std::uint8_t(9));
         }
     }
     append(std::uint8_t(feedback!=nullptr));

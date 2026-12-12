@@ -11611,7 +11611,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto swizzle=extract(emit,viewData,2);
                 const auto correctType=integer?uintBorder:emit("xor i1 "+uintBorder+", true");
                 const auto enabled=emit("and i1 "+emit("and i1 "+custom+", "+present)+", "+correctType);
-                std::string unsigned8,unsigned16,signed8,signed16,packed,stencil;
+                std::string unsigned8,unsigned16,signed8,signed16,packed,stencil,reductionBorder;
                 if(integer){
                     const auto format=extract(emit,viewData,3);
                     auto formats=[&](std::initializer_list<unsigned> values){
@@ -11623,6 +11623,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     unsigned8=formats({30,50,62,22,47});unsigned16=formats({12,36,57});
                     signed8=formats({32,52,64});signed16=formats({14,38,59});packed=formats({25});
                 }else{
+                    reductionBorder=emit("icmp ne i32 "+emit("and i32 "+bits+", "+std::to_string(SamplerMetadataReductionBorder))+", 0");
                     const auto rangeBits=emit("and i32 "+swizzle+", "+std::to_string(DescriptorViewUNorm|DescriptorViewSNorm));
                     const auto normalized=emit("icmp ne i32 "+rangeBits+", 0");
                     const auto signedRange=emit("icmp eq i32 "+rangeBits+", "+std::to_string(DescriptorViewSNorm));
@@ -11691,7 +11692,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         const auto weight=emit("select i1 "+white+", float "+negative+", float "+difference);
                         const auto fromWhite=emit("fsub float "+mapped+", 1.000000e+00");
                         const auto delta=emit("select i1 "+white+", float "+fromWhite+", float "+mapped);
-                        value=emit("fadd float "+first+", "+emit("fmul float "+weight+", "+delta));
+                        const auto weighted=emit("fadd float "+first+", "+emit("fmul float "+weight+", "+delta));
+                        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+first+", float "+mapped+")");
+                        const auto reduced=emit("call float @dx.op.binary.f32(i32 36, float "+second+", float "+low+")");
+                        value=emit("select i1 "+reductionBorder+", float "+reduced+", float "+weighted);
                         if(halfResult)value=emit("fptrunc float "+value+" to half");
                         if(packedProjection){
                             const auto chooseWhite=emit("fcmp oeq float "+mapped+", 1.000000e+00");
