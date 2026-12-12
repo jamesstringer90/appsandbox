@@ -912,6 +912,8 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
                 if(ids.hull)projected.hull=ids.hull;
                 if(ids.domain)projected.domain=ids.domain;
                 projected.geometry=ids.geometry;
+                if(stage!=ShaderStage::Geometry&&transport.cullDistanceStatisticsSupported())
+                    projected.pipelineFlags|=NativeCullDistanceGeometry;
                 if(ids.fragment)projected.fragment=ids.fragment;
                 status=publishGraphicsPipelineCore(transport,projected,ids.hull?&projectedHull:hull,
                     ids.domain?&projectedDomain:stage==ShaderStage::Domain?&projectedProducer:domain,

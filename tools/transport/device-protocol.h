@@ -167,6 +167,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureGeometryPatchProjection=1ull<<23,
     ExtendedTransportFeatureVertexFetch=1ull<<24,
     ExtendedTransportFeatureInstancedStreamOutputCapture=1ull<<25,
+    ExtendedTransportFeatureCullDistanceStatistics=1ull<<26,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -527,6 +528,7 @@ constexpr std::uint32_t NativeVertexPassthroughGeometry=1u<<21,NativeFramebuffer
 constexpr std::uint32_t NativeListPrimitiveRestart=1u<<24;
 constexpr std::uint32_t NativeGeometryPatchProjection=1u<<25;
 constexpr std::uint32_t NativeVertexFetch=1u<<26,NativeVertexFetchPair=1u<<27;
+constexpr std::uint32_t NativeCullDistanceGeometry=1u<<28;
 constexpr std::array<std::uint32_t,2> vertexFetchSpaces{UINT32_MAX-12,UINT32_MAX-3};
 inline std::uint32_t vertexFetchCount(const GraphicsPipelineDescription &d) noexcept
 {
@@ -627,8 +629,10 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
     const bool expanded=(d.pipelineFlags&NativeLineExpansion)!=0;
     const bool projectedAlpha=expanded&&d.raster.antialiasedLine&&!d.raster.multisample&&!perSample&&d.geometry;
     return !(d.pipelineFlags&~(DynamicDepthBias|DynamicIndexStripCut|NativeLineExpansion|NativeForcedRasterCoverage|
-        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeVertexPassthroughGeometry|NativeFramebufferLogic|NativeVertexRasterDisabled|NativeListPrimitiveRestart|NativeGeometryPatchProjection|NativeVertexFetch|NativeVertexFetchPair))&&d.floatDepthBias<=1u&&
+        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeVertexPassthroughGeometry|NativeFramebufferLogic|NativeVertexRasterDisabled|NativeListPrimitiveRestart|NativeGeometryPatchProjection|NativeVertexFetch|NativeVertexFetchPair|NativeCullDistanceGeometry))&&d.floatDepthBias<=1u&&
         validVertexFetch(d)&&
+        (!(d.pipelineFlags&NativeCullDistanceGeometry)||(d.vertex&&d.geometry&&!d.mesh&&!d.amplification&&
+            !d.streamOutput.count&&!usesSyntheticRasterGeometry(d)&&!(d.pipelineFlags&NativeGeometryPatchProjection)))&&
         (!(d.pipelineFlags&NativeGeometryPatchProjection)||(d.vertex&&d.geometry&&d.hull&&d.domain&&!d.mesh&&!d.amplification&&d.topology==4))&&
         (!(d.pipelineFlags&NativeListPrimitiveRestart)||(!d.mesh&&!d.hull&&!d.domain))&&
         (!(d.pipelineFlags&NativeFramebufferLogic)||(d.fragment&&d.colorCount&&d.sampleCount==1))&&

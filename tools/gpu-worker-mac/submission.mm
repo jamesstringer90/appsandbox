@@ -7196,10 +7196,12 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!meshGroupStatistics&&!noClipStatistics&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
+                    const auto geometryMode=(logicalStatistics.pipelineFlags&NativeCullDistanceGeometry)?GeometryStatisticsMode::CullDistance:
+                        syntheticTessellationStatistics||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
+                        geometryStatistics||rasterGeometryStatistics?GeometryStatisticsMode::Emissions:GeometryStatisticsMode::None;
                     for(const auto &active:statistics)
                         if(!accumulateStatistics(submission,*active.heap,active.index,statisticsScratch.buffer,
-                            lifetime->orderingFence,true,geometryStatistics||rasterGeometryStatistics,
-                            syntheticTessellationStatistics||(directCapture&&projectedStreamOutput)))return {SubmissionStatus::MetalFailure,0};
+                            lifetime->orderingFence,true,geometryMode))return {SubmissionStatus::MetalFailure,0};
                 }
                 if(streamQueryDraw){
                     const auto &declaration=logicalStreamOutput;

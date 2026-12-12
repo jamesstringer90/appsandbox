@@ -42,8 +42,9 @@ bool accumulateVisibility(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint
 bool resolveVisibility(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t type,std::uint32_t first,
     std::uint32_t count,id<MTLBuffer> destination,NSUInteger offset,id<MTLFence>,bool wait);
 bool resetStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,NSUInteger offset,id<MTLFence>,bool wait);
+enum class GeometryStatisticsMode : std::uint32_t { None, Emissions, Synthetic, CullDistance };
 bool accumulateStatistics(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t index,id<MTLBuffer>,
-    id<MTLFence>,bool wait,bool geometryEmissions=false,bool syntheticGeometry=false);
+    id<MTLFence>,bool wait,GeometryStatisticsMode=GeometryStatisticsMode::None);
 bool resolveStatistics(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t type,std::uint32_t first,
     std::uint32_t count,id<MTLBuffer> destination,NSUInteger offset,id<MTLFence>,bool wait);
 bool resetStreamOutput(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t index,

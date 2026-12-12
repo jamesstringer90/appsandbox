@@ -22,10 +22,11 @@ kernel void normalize_binary_visibility(device const ulong* source [[buffer(0)]]
 // mesh/amplification fields of PIPELINE_STATISTICS1. Legacy resolves
 // compact the first eleven fields into their specified 88-byte stride.
 kernel void accumulate_pipeline_statistics(device const ulong* source [[buffer(0)]],
-    device ulong* destination [[buffer(1)]],constant uint& geometryEmissions [[buffer(2)]],uint tid [[thread_position_in_grid]]) {
+    device ulong* destination [[buffer(1)]],constant uint& geometryMode [[buffer(2)]],uint tid [[thread_position_in_grid]]) {
     ulong value=source[tid];
-    if(geometryEmissions==2&&(tid==3||tid==4))return;
-    if(tid==4&&geometryEmissions==1)for(uint stream=0;stream<4;++stream)value+=source[14+stream];
+    if(geometryMode>=2&&(tid==3||tid==4))return;
+    if(geometryMode==3&&tid==5)value=source[3];
+    if(tid==4&&geometryMode==1)for(uint stream=0;stream<4;++stream)value+=source[14+stream];
     destination[tid]+=value;
 }
 kernel void resolve_pipeline_statistics(device const ulong* source [[buffer(0)]],
@@ -503,16 +504,15 @@ bool resetStatistics(id<MTLCommandBuffer> submission,id<MTLBuffer> buffer,NSUInt
 }
 
 bool accumulateStatistics(id<MTLCommandBuffer> submission,const NativeQueryHeap &heap,std::uint32_t index,
-    id<MTLBuffer> sample,id<MTLFence> fence,bool wait,bool geometryEmissions,bool syntheticGeometry)
+    id<MTLBuffer> sample,id<MTLFence> fence,bool wait,GeometryStatisticsMode geometry)
 {
     if(!heap.statistics||!heap.statisticsAccumulator||index>=heap.count||!sample||
-        sample.length<(geometryEmissions?QueryCaptureHeaderOffset:PipelineStatisticsFields*8))return false;
+        sample.length<(geometry!=GeometryStatisticsMode::None?QueryCaptureHeaderOffset:PipelineStatisticsFields*8))return false;
     auto encoder=[submission computeCommandEncoder];if(!encoder)return false;
     if(wait)[encoder waitForFence:fence];
     [encoder setComputePipelineState:heap.statisticsAccumulator];
     [encoder setBuffer:sample offset:0 atIndex:0];
     [encoder setBuffer:heap.statistics offset:std::uint64_t(index)*PipelineStatisticsFields*8 atIndex:1];
-    const std::uint32_t geometry=syntheticGeometry?2u:geometryEmissions?1u:0u;
     [encoder setBytes:&geometry length:sizeof(geometry) atIndex:2];
     [encoder dispatchThreads:MTLSizeMake(PipelineStatisticsFields,1,1)
         threadsPerThreadgroup:MTLSizeMake(PipelineStatisticsFields,1,1)];
