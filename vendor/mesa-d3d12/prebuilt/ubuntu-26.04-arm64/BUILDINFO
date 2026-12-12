@@ -1,11 +1,11 @@
-ubuntu: 26.04.1
+ubuntu: 26.04
 arch: arm64
-built-on: 2026-12-12T13:37:59Z
+built-on: 2026-12-12T19:59:42Z
 mesa-version: 26.2.6
 source-repository: https://github.com/jamesstringer90/asb-mesa.git
 source-revision: c71d1f4421d0238c3a58dff63ae71bd916428f50
 source-tag: 2026-12-12
-archive-sha256: 100b691c49b1dd5967d8390d78dea404e9cf892f281a015912fa2c3287ddaf6e
+archive-sha256: 5f22c1881a71383d14188015a6214450bac60876c37467b5161603b85e70c2e8
 prefix: /opt/wsl-mesa
 buildtype: release
 strip: true
