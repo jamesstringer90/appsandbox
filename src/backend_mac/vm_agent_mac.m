@@ -285,8 +285,9 @@
             return;
         }
 
-        NSMutableDictionary *shares;
-        NSMutableDictionary *expected;
+        NSDictionary *shares;
+        NSDictionary *expected;
+        NSCharacterSet *invalidHash = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
         NSMutableArray<NSString *> *descriptors = [NSMutableArray array];
         if (self.linuxGuest) {
             NSString *driver = [directory stringByAppendingPathComponent:@"driver"];
@@ -295,7 +296,6 @@
             NSDictionary *binaries = [manifest isKindOfClass:NSDictionary.class] ? manifest[@"binaries"] : nil;
             NSArray<NSString *> *files = @[@"asb_umd12.so", @"libdxcompiler.so", @"libdxcore.so"];
             NSMutableDictionary *hashes = [NSMutableDictionary dictionary];
-            NSCharacterSet *invalidHash = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
             for (NSString *name in files) {
                 id hash = [binaries isKindOfClass:NSDictionary.class] ? binaries[name] : nil;
                 if (![hash isKindOfClass:NSString.class] || [hash length] != 64 ||
@@ -312,8 +312,8 @@
             for (unsigned i = 0; i < sizeof(digest); ++i)
                 [manifestHash appendFormat:@"%02x", digest[i]];
             hashes[@"source-version.json"] = manifestHash;
-            shares = [@{@"AppSandbox.Drv.Metal": driver} mutableCopy];
-            expected = [@{@"AppSandbox.Drv.Metal": hashes} mutableCopy];
+            shares = @{@"AppSandbox.Drv.Metal": driver};
+            expected = @{@"AppSandbox.Drv.Metal": hashes};
             [descriptors addObject:[NSString stringWithFormat:
                 @"AppSandbox.Drv.Metal|/usr/lib/wsl/drivers/asbmetal.inf_arm64_development|%@",
                 [[files arrayByAddingObject:@"source-version.json"] componentsJoinedByString:@";"]]];
@@ -326,7 +326,6 @@
             NSMutableDictionary *layerHashes = [NSMutableDictionary dictionary];
             NSDictionary *groups = @{@"gpu": driverHashes, @"win-mesa-gl": layerHashes};
             BOOL valid = [manifest isKindOfClass:NSDictionary.class];
-            NSCharacterSet *invalidHash = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
             for (id entry in valid ? manifest : @{}) {
                 NSArray<NSString *> *parts = [entry isKindOfClass:NSString.class]
                     ? [entry componentsSeparatedByString:@"/"] : nil;
@@ -339,19 +338,17 @@
                 }
                 hashes[parts.lastObject] = hash;
             }
-            if (!valid || !driverHashes.count || !layerHashes.count) {
+            NSString *codecHash = driverHashes[@"asb_video_decoder.dll"];
+            [driverHashes removeObjectForKey:@"asb_video_decoder.dll"];
+            if (!valid || !codecHash || !driverHashes.count || !layerHashes.count) {
                 [self logFmt:@"[%@] Current GPU payload manifest is missing or invalid.", self.vmName];
                 shutdown(fd, SHUT_RDWR);
                 return;
             }
-            shares = [@{@"AppSandbox.Drv.Metal": driver, @"AppSandbox.GlLayers": layers} mutableCopy];
-            expected = [@{@"AppSandbox.Drv.Metal": driverHashes, @"AppSandbox.GlLayers": layerHashes} mutableCopy];
-            NSString *codecHash = driverHashes[@"asb_video_decoder.dll"];
-            if (codecHash) {
-                [driverHashes removeObjectForKey:@"asb_video_decoder.dll"];
-                shares[@"AppSandbox.VideoCodecs"] = driver;
-                expected[@"AppSandbox.VideoCodecs"] = @{@"asb_video_decoder.dll": codecHash};
-            }
+            shares = @{@"AppSandbox.Drv.Metal": driver, @"AppSandbox.GlLayers": layers,
+                       @"AppSandbox.VideoCodecs": driver};
+            expected = @{@"AppSandbox.Drv.Metal": driverHashes, @"AppSandbox.GlLayers": layerHashes,
+                         @"AppSandbox.VideoCodecs": @{@"asb_video_decoder.dll": codecHash}};
             NSArray *driverFiles = [driverHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
             NSArray *runtimeFiles = [layerHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
 
@@ -361,7 +358,7 @@
             [descriptors addObject:[NSString stringWithFormat:
                 @"AppSandbox.GlLayers|C:\\Windows\\AppSandbox\\d3dlayers|%@",
                 [runtimeFiles componentsJoinedByString:@";"]]];
-            if (codecHash) [descriptors addObject:@"AppSandbox.VideoCodecs|C:\\Windows\\AppSandbox\\video|asb_video_decoder.dll"];
+            [descriptors addObject:@"AppSandbox.VideoCodecs|C:\\Windows\\AppSandbox\\video|asb_video_decoder.dll"];
         }
 
         [self stopGpuServer];

@@ -1544,7 +1544,7 @@ static void bw_progress(int pct, const char *msg) {
 }
 
 static NSArray<NSString *> *bw_gpu_driver_files(void) {
-    return @[@"asb_umd12.dll", @"asb-dxcompiler-arm64.dll", @"asb-dxcompiler-x64.dll"];
+    return @[@"asb_umd12.dll", @"asb_video_decoder.dll", @"asb-dxcompiler-arm64.dll", @"asb-dxcompiler-x64.dll"];
 }
 
 static NSArray<NSString *> *bw_gpu_mesa_files(void) {
@@ -1581,13 +1581,6 @@ static BOOL bw_validate_gpu_payload(NSString *resources) {
                 return NO;
             }
         }
-    }
-    NSString *codecEntry = @"gpu/asb_video_decoder.dll";
-    id codecHash = hashes[codecEntry];
-    if (codecHash && (![codecHash isKindOfClass:NSString.class] ||
-        ![bw_sha256_file([resources stringByAppendingPathComponent:codecEntry]) isEqualToString:codecHash])) {
-        emit_error(@"The cached Windows ARM64 video codec payload failed validation");
-        return NO;
     }
     return YES;
 }
@@ -1638,11 +1631,6 @@ static int cmd_stage_windows_gpu(NSString *zip, NSString *directory) {
                 return 3;
             }
         }
-    }
-    NSDictionary *hashes = bw_gpu_hashes(directory);
-    if (hashes[@"gpu/asb_video_decoder.dll"] && !bw_extract_gpu_entry(zip, directory, @"gpu/asb_video_decoder.dll")) {
-        emit_error(@"The cached Windows ARM64 release is missing its video codec payload");
-        return 3;
     }
     if (!bw_validate_gpu_payload(directory)) return 3;
     emit_done(directory);
