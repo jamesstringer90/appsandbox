@@ -11247,6 +11247,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const bool halfResult=call.type=="%dx.types.ResRet.f16";
             const std::string resultType=halfResult?"half":"float";
             const bool volume=!staticState&&resource.kind==4&&range->unclampedViewSpace!=UINT32_MAX;
+            const auto hasOffset=[](const std::string &arg){return arg!="i32 undef"&&arg!="i32 0";};
+            const bool volumeOffset=volume&&std::any_of(args.begin()+7,args.begin()+10,hasOffset);
             if(staticState||volume)replacement+="  br label "+prepare+"\n";
             else{
                 const auto reductionActive=emit("icmp ne i32 "+emit("and i32 "+flagValue+", 4")+", 0");
@@ -11287,14 +11289,16 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto viewMin=emit("bitcast i32 "+extract(emit,vm,0)+" to float");
             const auto mipCount=extract(emit,vm,1),components=extract(emit,vm,2);
             const auto viewMax=fi(op("sub","i32",mipCount,"1"));
-            std::string volumeBlend;
+            std::string volumeSample,volumeBlend;
             auto reductionEnabled=resourceMetadata.valid;
             if(!staticState){
                 reductionEnabled=op("and","i1",metadata.valid,reductionEnabled);
                 auto enabled=testBit(stateFlags,SamplerMetadataPointMipReduction);
                 if(volume){
-                    volumeBlend=op("and","i1",testBit(stateFlags,SamplerMetadataVolumeMipBlend),op("fcmp ogt","float",viewMin,zero));
-                    enabled=op("or","i1",enabled,volumeBlend);
+                    volumeSample=testBit(stateFlags,SamplerMetadataVolumeMip);
+                    if(!volumeOffset)volumeSample=op("and","i1",volumeSample,op("fcmp ogt","float",viewMin,zero));
+                    volumeBlend=op("and","i1",volumeSample,testBit(filter,1));
+                    enabled=op("or","i1",enabled,volumeSample);
                 }
                 reductionEnabled=op("and","i1",reductionEnabled,enabled);
             }
@@ -11369,7 +11373,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         const auto nondegenerate=op("fcmp ogt","float",sub(mul(xx,yy),mul(xy,xy)),zero);
                         const auto finite=emit("call i1 @dx.op.isSpecialFloat.f32(i32 10, float "+eigen+")");
                         const auto useEigen=op("and","i1",nondegenerate,finite);
-                        majorMetric=select(volume?op("and","i1",useEigen,emit("xor i1 "+volumeBlend+", true")):useEigen,"float",eigen,majorMetric);
+                        majorMetric=select(volume?op("and","i1",useEigen,emit("xor i1 "+volumeSample+", true")):useEigen,"float",eigen,majorMetric);
                     }
                     ideal=unary(23,unary(24,majorMetric));
                 }
@@ -11446,7 +11450,21 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             tapArgs[0]="i32 62";tapArgs[2]="%dx.types.Handle "+firstSampler;
             if(planar&&!explicitLod)for(unsigned q=0;q<2;++q)
                 tapArgs[3+q]="float "+add(farg(3+q),mul(distance,direction[q]));
-            tapArgs.push_back("float "+(volume?add(selectedMip,fi(iterator)):selectedMip));
+            const auto tapMip=volume?add(selectedMip,fi(iterator)):selectedMip;
+            if(volumeOffset){
+                const auto level=emit("fptoui float "+tapMip+" to i32");
+                const auto size=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+tapResource+", i32 "+level+")");
+                for(unsigned axis=0;axis<3;++axis)if(hasOffset(args[7+axis])){
+                    const auto extent=fi(emit("extractvalue %dx.types.Dimensions "+size+", "+std::to_string(axis)));
+                    const auto offset=emit("sitofp "+args[7+axis]+" to float");
+                    const auto texel=mul(farg(3+axis),extent);
+                    const auto center=select(volumeSample,"float",add(unary(27,texel),half),texel);
+                    tapArgs[3+axis]="float "+div(add(center,offset),extent);
+                    tapArgs[7+axis]="i32 0";
+                }
+                declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
+            }
+            tapArgs.push_back("float "+tapMip);
             const auto first=base+"reduction.first",other=base+"reduction.other";
             replacement+=rawRender(tap,tapArgs,first,false);
             if(otherSampler!=firstSampler){
@@ -11460,7 +11478,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 auto value=sampleComponent(first,lane);
                 std::string reduced;
                 if(lane==4){
-                    if(volume)value=select(volumeBlend,type,sampleComponent(other,lane),value);
+                    if(volume)value=select(volumeSample,type,sampleComponent(other,lane),value);
                     reduced=op("and","i1",accum[lane],value);
                 }else{
                     if(otherSampler!=firstSampler){
@@ -11476,7 +11494,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                             auto borderValue=select(op("fcmp uno","float",low,high),"float",low,clamped);
                             if(halfResult)borderValue=emit("fptrunc float "+borderValue+" to half");
                             value=select(arbitrary,type,borderValue,opaqueValue);
-                            if(volume)value=select(volumeBlend,type,otherValue,value);
+                            if(volume)value=select(volumeSample,type,otherValue,value);
                         }else value=opaqueValue;
                     }
                     const auto a=halfResult?emit("fpext half "+accum[lane]+" to float"):accum[lane];
