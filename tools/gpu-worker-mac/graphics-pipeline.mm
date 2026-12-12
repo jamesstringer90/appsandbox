@@ -294,7 +294,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(broadcast&&(!singleSampleBroadcastRaster(d)||!device.native().areProgrammableSamplePositionsSupported||
         d.sampleCount>projectedRasterSamples||d.depth.stencilEnable||d.depth.depthBounds))return nullptr;
     auto result = std::make_shared<NativeGraphicsPipeline>();
-    result->requiresStreamOutputCapture=!captureStreamOutput&&d.streamOutput.requiresCapture();
+    result->requiresStreamOutputCapture=!captureStreamOutput&&(d.streamOutput.requiresCapture()||requiresPatchStreamCapture(d));
     result->vertexUsesUav=stages.vertex&&shaderUsesUav(stages.vertex->bytecode);
     for(const auto &shader:{stages.vertex,stages.fragment,stages.geometry,stages.hull,stages.domain,stages.mesh,stages.amplification}){
         if(!shader)continue;
@@ -856,7 +856,8 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     const StreamOutputCaptureSources &sources,NativeGraphicsPipeline &pipeline)
 {
     const bool rasterized=d.streamOutput.rasterizedStream!=UINT32_MAX;
-    if(!sources.geometry||sources.geometry->stage!=ShaderStage::Geometry||!d.geometry||d.hull||d.domain||
+    const bool projected=requiresPatchStreamCapture(d);
+    if(!sources.geometry||sources.geometry->stage!=ShaderStage::Geometry||!d.geometry||((d.hull||d.domain)&&!projected)||
         !stages.vertex||!root.queryRoot||!pipeline.streamOutputPrimitiveVertices||
         (rasterized?(!sources.vertex||sources.vertex->stage!=ShaderStage::Vertex):sources.vertexId!=0))return;
     StreamOutputCaptureLayout layout{};
@@ -877,7 +878,7 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     }
     std::uint32_t error=0;
     auto capture=createGraphicsPipeline(device,description,captureStages,captureRoot,error,true);
-    if(!capture||capture->mode!=GraphicsMode::Geometry||!capture->meshDescriptor||
+    if(!capture||capture->mode!=(projected?GraphicsMode::Tessellation:GraphicsMode::Geometry)||!capture->meshDescriptor||
         capture->streamOutputPrimitiveVertices!=pipeline.streamOutputPrimitiveVertices||
         bool(capture->meshDescriptor.rasterizationEnabled)!=rasterized)return;
     if(pipeline.requiresStreamOutputCapture&&!rasterized){
@@ -1105,6 +1106,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
         for(unsigned i=0;i<selected.size();++i){
             if(!originals[i])continue;
             if((originals[i]->stage==ShaderStage::Geometry&&usesSyntheticRasterGeometry(d))||
+                ((d.pipelineFlags&NativeGeometryPatchProjection)&&(originals[i]->stage==ShaderStage::Hull||originals[i]->stage==ShaderStage::Domain))||
                 (originals[i]->stage==ShaderStage::Fragment&&(d.pipelineFlags&NativeSyntheticPixel))){
                 selected[i]=originals[i];continue;
             }

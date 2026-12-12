@@ -1568,7 +1568,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
             reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -2259,7 +2259,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             std::memcpy(&d, input, std::min(inputBytes,sizeof(d)));
             if(d.streamOutput.wide()){
                 StreamOutputCaptureLayout layout{};
-                if(!args[1]||args[2]||!args[5]||args[5]>1024||!d.geometry||d.hull||d.domain||
+                if(!args[1]||args[2]||!args[5]||args[5]>1024||!d.geometry||((d.hull||d.domain)&&!requiresPatchStreamCapture(d))||
                     !streamOutputCaptureLayout(d.streamOutput,layout))return failure(invalidArgument);
             }
             if(!validGraphicsPipelineFlags(d)||!validDualSourceTargets(d)||invalidIntegerBlendTargets(d)||

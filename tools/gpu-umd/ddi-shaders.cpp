@@ -235,6 +235,7 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     if(!(wire.pipelineFlags&NativeConservativeRaster)&&wire.blend.alphaToCoverage&&fragment&&shaderWritesCoverage(*fragment))wire.blend.alphaToCoverage=0;
     ObjectId helper=0,compactGeometry=0;
     UINT streamCaptureVertices=0;
+    const bool capturePatch=requiresPatchStreamCapture(wire);
     ShaderOutputWire validity{};
     if(wire.streamOutput.count&&wire.hull&&wire.domain&&!wire.geometry){
         if(!hull||!domain)return E_INVALIDARG;
@@ -249,11 +250,11 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
             if(tessellationPassthroughVariant(*hull,*domain,marked,&validity))
                 transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
         }
-    }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode){
+    }else if(wire.streamOutput.count&&wire.streamOutput.count<31&&wire.hull&&wire.domain&&wire.geometry&&geometryCode&&!capturePatch){
         std::vector<std::uint8_t> marked;
         if(shaderStreamOutputMarkerVariant(*geometryCode,marked,validity))
             transport.createShader(ShaderStage::Geometry,marked.data(),static_cast<UINT>(marked.size()),compactGeometry);
-    }else if(wire.geometry&&!wire.hull&&!wire.domain&&geometryCode&&wire.streamOutput.count&&
+    }else if(wire.geometry&&((!wire.hull&&!wire.domain)||capturePatch)&&geometryCode&&wire.streamOutput.count&&
         transport.streamOutputCaptureSupported(wire.streamOutput.rasterizedStream!=UINT32_MAX)){
         std::vector<std::uint8_t> captured;
         if(shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices)){
@@ -459,14 +460,33 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         if(!stages[i].bytecode)return E_INVALIDARG;
         const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];
         std::vector<std::uint8_t> projected;
-        if(!shaderGeometryPatchInputVariant(source,projected))return E_NOTIMPL;
+        auto &hull=variants.code[static_cast<unsigned>(ShaderStage::Hull)];
+        auto &domain=variants.code[static_cast<unsigned>(ShaderStage::Domain)];
+        if(!shaderGeometryPatchInputVariant(source,projected,hull,domain))return E_NOTIMPL;
+        if(!hull.empty()){
+            if(!transport.geometryPatchProjectionSupported())return DXGI_ERROR_UNSUPPORTED;
+            if(wire.pipelineFlags&NativeListPrimitiveRestart){
+                wire.pipelineFlags&=~NativeListPrimitiveRestart;
+                wire.stripCut=0;
+            }
+            wire.pipelineFlags|=NativeGeometryPatchProjection;
+            for(const auto stage:{ShaderStage::Hull,ShaderStage::Domain}){
+                const auto index=static_cast<unsigned>(stage);
+                const auto &code=variants.code[index];
+                const auto status=transport.createShader(stage,code.data(),static_cast<UINT>(code.size()),
+                    variants.ids[index]);
+                if(FAILED(status))return status;
+                *stageIds[index]=variants.ids[index];
+            }
+        }
         ObjectId id=0;
         const auto status=transport.createShader(ShaderStage::Geometry,projected.data(),static_cast<UINT>(projected.size()),id);
         if(FAILED(status))return status;
         if(variants.ids[i])transport.release(variants.ids[i]);
         variants.ids[i]=id;variants.code[i]=std::move(projected);wire.geometry=id;
     }
-    if(wire.geometry&&wire.hull&&wire.domain&&wire.streamOutput.count&&wire.streamOutput.rasterizedStream==UINT32_MAX){
+    if(wire.geometry&&wire.hull&&wire.domain&&wire.streamOutput.count&&wire.streamOutput.rasterizedStream==UINT32_MAX&&
+        !requiresPatchStreamCapture(wire)){
         const auto i=static_cast<unsigned>(ShaderStage::Geometry);
         if(stages[i].bytecode){
             const auto &source=variants.code[i].empty()?*stages[i].bytecode:variants.code[i];

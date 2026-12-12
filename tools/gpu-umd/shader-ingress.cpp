@@ -635,7 +635,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         }
         break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
-    case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,instrumented);break;
+    case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,samples,instrumented);break;
     case ModuleVariant::DomainInputRows:changed=projectDomainInputRowsModule(disassembly,instrumented);break;
     case ModuleVariant::GuardBand:changed=guardBandPositionModule(disassembly,instrumented);break;
     case ModuleVariant::DualSource:changed=pruneDualSourceModule(disassembly,instrumented);break;
@@ -863,6 +863,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     const bool integerRegisterVariant=mode==ModuleVariant::IntegerAttachment&&
         instrumented.find("%asb.integer.output.")!=std::string::npos;
     const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
+        (mode==ModuleVariant::GeometryPatchInput&&samples)||
         (mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
         (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
@@ -3406,11 +3407,65 @@ bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint
         ModuleVariant::HullInputCount,count)&&shaderHullInputCount(variant)==count;
 }
 
-bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant)
+bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,
+    std::vector<std::uint8_t> &hull,std::vector<std::uint8_t> &domain)
 {
+    hull.clear();domain.clear();
+    const std::uint8_t *psv=nullptr;std::size_t size=0;
+    if(!containerPart(geometry,0x30565350u,psv,size)||size<16||readWord(psv)<12||readWord(psv)>size-4)return false;
+    const auto primitive=readWord(psv+4);
+    if(primitive<8||primitive>39)return false;
+    const auto width=primitive-7;
     UINT flags=0;
-    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
-        ModuleVariant::GeometryPatchInput);
+    if(width<geometryPatchInputPrimitives.size()&&geometryPatchInputPrimitives[width])
+        return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
+            ModuleVariant::GeometryPatchInput);
+    const auto rows=(width+1)/2;
+    std::vector<SignatureField> fields;
+    if(!signature(geometry,0x31475349u,fields,true)||fields.size()>32/rows)return false;
+    std::string control="struct Control {\n",payload="struct Payload {\n",assign;
+    unsigned endpoint=UINT_MAX;
+    for(unsigned i=0;i<fields.size();++i){
+        const auto &field=fields[i];const auto *base=signatureFieldType(field);
+        if(!base||field.reg!=i||!identifier(field.name)||field.minPrecision||field.systemValue||
+            (field.mask&(field.mask+1)))return false;
+        unsigned cols=0;for(auto m=field.mask;m;m>>=1)++cols;
+        const auto name="value"+std::to_string(i);
+        const auto type=std::string(base)+(cols==1?"":std::to_string(cols));
+        control+=type+" "+name+" : "+field.name+std::to_string(field.index)+";\n";
+        if(endpoint==UINT_MAX&&cols<4)endpoint=i;
+        const auto outputType=endpoint==i?std::string(base)+std::to_string(cols+1):type;
+        payload+=outputType+" "+name+"["+std::to_string(rows)+"] : ASB_PATCH"+std::to_string(i*rows)+";\n";
+        const auto value="p[index]."+name;
+        assign+="o."+name+"[i]="+(endpoint==i?outputType+"("+value+",side)":value)+";\n";
+    }
+    if(endpoint==UINT_MAX)return false;
+    const auto count=std::to_string(width);
+    control+="};\nstruct Factors { float edges[2] : SV_TessFactor; };\n";
+    const auto hs=control+
+        "Factors factors(InputPatch<Control,"+count+"> p){ Factors f; f.edges[0]=1; f.edges[1]=1; return f; }\n"
+        "[domain(\"isoline\")][partitioning(\"integer\")][outputtopology(\"line\")][maxtessfactor(1.0)]"
+        "[outputcontrolpoints("+count+")][patchconstantfunc(\"factors\")]\n"
+        "Control main(InputPatch<Control,"+count+"> p, uint i:SV_OutputControlPointID){ return p[i]; }\n";
+    const auto ds=control+payload+"};\n[domain(\"isoline\")]\n"
+        "Payload main(Factors f, float2 uv:SV_DomainLocation, const OutputPatch<Control,"+count+"> p){\n"
+        "Payload o; uint side=uint(uv.x); [unroll] for(uint i=0;i<"+std::to_string(rows)+";i++){\n"
+        "uint index=min(2*i+side,"+count+"u-1);\n"+assign+"} return o; }\n";
+    const auto factory=assemblerFactory();if(!factory)return false;
+    const auto compile=[&](const std::string &source,const wchar_t *profile,std::vector<std::uint8_t> &bytes){
+        const auto blob=compileGeneratedShader(factory,source,profile,true);
+        if(!blob)return false;
+        const auto *start=static_cast<const std::uint8_t *>(blob->GetBufferPointer());
+        bytes.assign(start,start+blob->GetBufferSize());return true;
+    };
+    if(!compile(hs,L"hs_6_0",hull)||!compile(ds,L"ds_6_0",domain)||shaderHullInputCount(hull)!=width||
+        !shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
+            ModuleVariant::GeometryPatchInput,endpoint+1))return false;
+    std::vector<SignatureField> hullInputs,hullOutputs,domainInputs,domainOutputs,geometryInputs;
+    return signature(hull,0x31475349u,hullInputs)&&sameSignature(fields,hullInputs)&&
+        signature(hull,0x3147534fu,hullOutputs)&&signature(domain,0x31475349u,domainInputs)&&sameSignature(hullOutputs,domainInputs)&&
+        signature(domain,0x3147534fu,domainOutputs)&&signature(variant,0x31475349u,geometryInputs,true)&&
+        sameSignature(domainOutputs,geometryInputs);
 }
 
 bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,

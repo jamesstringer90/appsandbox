@@ -7668,7 +7668,7 @@ bool projectMeshOutputRowsModule(std::string_view original,std::string &variant,
     return true;
 }
 
-bool projectGeometryPatchInputModule(std::string_view original,std::string &variant)
+bool projectGeometryPatchInputModule(std::string_view original,std::uint32_t endpointField,std::string &variant)
 {
     variant.clear();
     ModuleText doc(original);Fields models,model,entries,entry,props;
@@ -7683,8 +7683,66 @@ bool projectGeometryPatchInputModule(std::string_view original,std::string &vari
         if(!doc.get(props[i+1],geometry)||geometry.size()!=5||!value32(geometry[0],primitive)||primitive<firstPatch)
             return false;
         const auto width=primitive-firstPatch+1;
-        if(width>=geometryPatchInputPrimitives.size()||!geometryPatchInputPrimitives[width])return false;
-        geometry[0]="i32 "+std::to_string(geometryPatchInputPrimitives[width]);
+        if(!endpointField){
+            if(width>=geometryPatchInputPrimitives.size()||!geometryPatchInputPrimitives[width])return false;
+            geometry[0]="i32 "+std::to_string(geometryPatchInputPrimitives[width]);
+        }else{
+            Fields signatures,inputs;
+            if(width>32||!doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+                endpointField>inputs.size())return false;
+            const auto rows=(width+1)/2,endpoint=endpointField-1;
+            if(inputs.size()>32/rows)return false;
+            std::vector<Fields> fields(inputs.size());
+            std::vector<std::uint32_t> columns(inputs.size()),dynamic(inputs.size());
+            for(unsigned j=0;j<inputs.size();++j){
+                auto &field=fields[j];std::uint32_t id=0,count=0,start=0,column=0;
+                if(!doc.get(inputs[j],field)||field.size()!=11||!value32(field[0],id)||id!=j||
+                    !value32(field[6],count)||count!=1||!value8(field[7],columns[j])||!columns[j]||
+                    columns[j]+(j==endpoint)>4||!value32(field[8],start)||start!=j||!value8(field[9],column)||column)return false;
+            }
+            std::uint32_t tagType=0;
+            if(!value8(fields[endpoint][2],tagType)||(tagType!=4&&tagType!=5&&tagType!=9))return false;
+            const bool floating=tagType==9;
+            const std::string tagFunction=floating?"float @dx.op.loadInput.f32":"i32 @dx.op.loadInput.i32";
+            if(original.find(tagFunction+"(")==std::string_view::npos)
+                doc.lines.push_back("declare "+tagFunction+"(i32, i32, i32, i8, i32) nounwind readnone");
+            const auto tagLoad=tagFunction+
+                "(i32 4, i32 "+std::to_string(endpoint)+", i32 0, i8 "+std::to_string(columns[endpoint])+", i32 0)";
+            for(std::size_t line=0;line<doc.lines.size();++line){
+                RawCall call;
+                if(!rawCall(doc.lines[line],call)||!begins(call.name,"@dx.op.loadInput."))continue;
+                std::uint32_t id=0,column=0,cp=0;
+                if(call.args.size()!=5||!value32(call.args[1],id)||id>=inputs.size()||call.args[2]!="i32 0"||
+                    !value8(call.args[3],column)||column>=columns[id]||!begins(call.args[4],"i32 "))return false;
+                const auto stem="%asb.patch."+std::to_string(line);
+                std::string code="  "+stem+".tag = call "+tagLoad+"\n";
+                if(floating)code+="  "+stem+".first = fptoui float "+stem+".tag to i32\n";
+                std::string side;
+                if(value32(call.args[4],cp)){
+                    if(cp>=width)return false;
+                    call.args[2]="i32 "+std::to_string(cp/2);
+                    side=std::to_string(cp&1u);
+                }else{
+                    dynamic[id]|=1u<<column;
+                    code+="  "+stem+".row = lshr "+call.args[4]+", 1\n  "+stem+".side = and "+call.args[4]+", 1\n";
+                    call.args[2]="i32 "+stem+".row";side=stem+".side";
+                }
+                code+="  "+stem+".axis = xor i32 "+stem+(floating?".first, ":".tag, ")+side+"\n";
+                call.args[4]="i32 "+stem+".axis";
+                doc.lines[line]=code+rawRender(call,call.args,call.result,true);
+            }
+            for(unsigned j=0;j<inputs.size();++j){
+                auto &field=fields[j];Fields indices;
+                for(unsigned r=0;r<rows;++r)indices.push_back("i32 "+std::to_string(j*rows+r));
+                field[1]="!\"ASB_PATCH\"";field[4]=doc.add(indices);field[6]="i32 "+std::to_string(rows);
+                field[7]="i8 "+std::to_string(columns[j]+(j==endpoint));field[8]=indices.front();
+                field[10]=dynamic[j]?doc.add({"i32 2","i32 "+std::to_string(dynamic[j])}):"null";
+                inputs[j]=doc.add(field);
+            }
+            signatures[0]=doc.add(inputs);doc.set(entry[2],signatures);
+            for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+            geometry[0]="i32 2";
+        }
         doc.set(props[i+1],geometry);
         if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
         for(const auto &line:doc.lines)variant+=line+"\n";

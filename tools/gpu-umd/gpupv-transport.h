@@ -168,6 +168,7 @@ public:
     bool maskedDepthFragmentSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMaskedDepthFragment)!=0;}
     bool vertexRasterDisabledSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexRasterDisabled)!=0;}
     bool listPrimitiveRestartSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureListPrimitiveRestart)!=0;}
+    bool geometryPatchProjectionSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryPatchProjection)!=0;}
     bool passthroughUsesAdjacency(std::uint32_t topology) const noexcept {
         return topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||
             !(extendedTransportFeatures_&ExtendedTransportFeatureTriangleAdjacencyProjection);
