@@ -37,14 +37,23 @@ EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxVDD", "tools\vdd\AppSandboxVDD.vcxproj", "{E1F2A3B4-C5D6-7890-ABCD-EF1234567890}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Package", "tools\vdd\Package\Package.vcxproj", "{F2E3D4C5-B6A7-8901-CDEF-234567890ABC}"
+	ProjectSection(ProjectDependencies) = postProject
+		{E1F2A3B4-C5D6-7890-ABCD-EF1234567890} = {E1F2A3B4-C5D6-7890-ABCD-EF1234567890}
+	EndProjectSection
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxVAD", "tools\vad\AppSandboxVAD.vcxproj", "{A1B2C3D4-5678-9ABC-DEF0-AABBCCDDEEFF}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VADPackage", "tools\vad\Package\VADPackage.vcxproj", "{B2C3D4E5-6789-ABCD-EF01-AABBCCDDEEFF}"
+	ProjectSection(ProjectDependencies) = postProject
+		{A1B2C3D4-5678-9ABC-DEF0-AABBCCDDEEFF} = {A1B2C3D4-5678-9ABC-DEF0-AABBCCDDEEFF}
+	EndProjectSection
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxSHM", "tools\ivshmem\AppSandboxSHM.vcxproj", "{9F1B25AD-3EBA-4111-8B37-B92AAFA2547F}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxSHMPackage", "tools\ivshmem\Package\AppSandboxSHMPackage.vcxproj", "{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}"
+	ProjectSection(ProjectDependencies) = postProject
+		{9F1B25AD-3EBA-4111-8B37-B92AAFA2547F} = {9F1B25AD-3EBA-4111-8B37-B92AAFA2547F}
+	EndProjectSection
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "appsandbox-input", "tools\agent\appsandbox-input.vcxproj", "{A2B3C4D5-E6F7-8901-ABCD-EF2345678901}"
 EndProject
