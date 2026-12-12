@@ -140,9 +140,64 @@ HRESULT Device::completedValue(UINT64 &value)
     return transport.queryCompletion(queue_, value, completion_, 0);
 }
 
+struct TilePool {
+    struct Span {
+        UINT first, end;
+        ObjectId heap;
+    };
+    explicit TilePool(GpuPvTransport &owner) : transport(owner) {}
+    ~TilePool()
+    {
+        for (const auto &span : spans) if (span.heap) transport.release(span.heap);
+    }
+    void trim()
+    {
+        for (auto &span : spans) {
+            if (span.first < count || !span.heap) continue;
+            bool mapped = true;
+            UINT residency = 0;
+            if (SUCCEEDED(transport.queryObjectResidency(span.heap, residency, &mapped)) && !mapped &&
+                SUCCEEDED(transport.release(span.heap))) span.heap = 0;
+        }
+        while (!spans.empty() && !spans.back().heap) spans.pop_back();
+    }
+    HRESULT resize(UINT64 bytes)
+    try {
+        if (bytes % D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES || bytes / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES > UINT_MAX)
+            return E_INVALIDARG;
+        const auto tiles = static_cast<UINT>(bytes / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+        if (tiles <= count) {
+            count = tiles;
+            trim();
+            return S_OK;
+        }
+        auto next = spans;
+        const UINT end = next.empty() ? 0 : next.back().end;
+        if (tiles > end) next.push_back({end, tiles, 0});
+        for (auto &span : next) {
+            if (span.first >= tiles || span.heap) continue;
+            const auto size = UINT64(span.end - span.first) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+            const auto status = transport.createHeap(size, false, span.heap);
+            if (FAILED(status)) {
+                for (size_t i = 0; i < next.size(); ++i)
+                    if (next[i].heap && (i >= spans.size() || !spans[i].heap)) transport.release(next[i].heap);
+                return status;
+            }
+        }
+        spans.swap(next);
+        count = tiles;
+        return S_OK;
+    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+    GpuPvTransport &transport;
+    UINT count = 0;
+    std::vector<Span> spans;
+};
+
 ResourceStorage::~ResourceStorage()
 {
     if (identity && (!mapped.object || identity != mapped.object)) device.transport.release(identity);
+    if (totalTiles && tilePool) tilePool->trim();
     if (backingHeap) device.transport.release(backingHeap);
     if (mapped.object) device.transport.releaseMappedBuffer(mapped);
     if (streamCounter.object) device.transport.releaseMappedBuffer(streamCounter);
@@ -245,12 +300,22 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
         break;
     default: return DXGI_ERROR_UNSUPPORTED;
     }
-    if (args.MiscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_TILED | D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL |
-        D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER | D3DWDDM2_0DDI_RESOURCE_MISC_HW_PROTECTED |
+    if (args.MiscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER | D3DWDDM2_0DDI_RESOURCE_MISC_HW_PROTECTED |
         D3DWDDM2_0DDI_RESOURCE_MISC_CONTAINS_HW_PROTECTED)) return DXGI_ERROR_UNSUPPORTED;
     if (args.BindFlags & D3D10_DDI_BIND_RENDER_TARGET) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (args.BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (args.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (miscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_TILED | D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL)) {
+        if (mapFlags || args.pInitialDataUP || args.pPrimaryDesc || usage != D3D10_DDI_USAGE_DEFAULT ||
+            (miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || description.sampleCount != 1) return E_INVALIDARG;
+        if (miscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL) {
+            if (!buffer() || bindFlags || (miscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILED)) return E_INVALIDARG;
+            tilePool = std::make_shared<TilePool>(device.transport);
+            return tilePool->resize(description.width);
+        }
+        if (!buffer()) description.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        return device.transport.createSparseResource(description, identity, gpuAddress, totalTiles, packedMips, packedTiles);
+    }
     if ((args.MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || args.pPrimaryDesc || (args.BindFlags & D3D10_DDI_BIND_PRESENT)) {
         if (mapFlags || buffer()) return DXGI_ERROR_UNSUPPORTED;
         description.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -766,6 +831,195 @@ void APIENTRY resolveResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destin
     } catch (const std::bad_alloc &) { device.error(E_OUTOFMEMORY); }
 }
 
+TileCoordinateWire tileCoordinate(const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE &coord)
+{
+    return {coord.X, coord.Y, coord.Z, coord.Subresource};
+}
+
+TileRegionWire tileRegion(const D3DWDDM1_3DDI_TILE_REGION_SIZE &size)
+{
+    return {size.NumTiles, size.bUseBox != FALSE, size.Width, size.Height, size.Depth};
+}
+
+void APIENTRY updateTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE target, UINT regionCount,
+    const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *coords, const D3DWDDM1_3DDI_TILE_REGION_SIZE *sizes,
+    D3D10DDI_HRESOURCE heap, UINT rangeCount, const UINT *rangeFlags, const UINT *offsets,
+    const UINT *counts, UINT flags)
+try {
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, target);
+    const auto poolResource = resource(device, heap);
+    if (!dst || !dst->totalTiles || (!coords && regionCount != 1) || !rangeCount ||
+        (heap.pDrvPrivate && (!poolResource || !(poolResource->miscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL))) ||
+        (flags & ~D3DWDDM1_3DDI_TILE_MAPPING_NO_OVERWRITE)) return device.error(E_INVALIDARG);
+    const auto pool = poolResource ? poolResource->tilePool : nullptr;
+    const auto regionAt = [&](UINT i) {
+        TileUpdateRegion region{};
+        if (coords) region.start = tileCoordinate(coords[i]);
+        if (sizes) region.size = tileRegion(sizes[i]);
+        else region.size.count = coords ? 1u : dst->totalTiles;
+        return region;
+    };
+    UINT64 total = 0;
+    for (UINT i = 0; i < regionCount; ++i) total += regionAt(i).size.count;
+    if (!total) return;
+    if (total > UINT_MAX) return device.error(E_INVALIDARG);
+    struct Range {
+        ObjectId heap;
+        TileMappingRange mapping;
+    };
+    std::vector<Range> ranges;
+    std::vector<ObjectId> heaps;
+    UINT remaining = static_cast<UINT>(total);
+    for (UINT i = 0; i < rangeCount && remaining; ++i) {
+        const UINT mode = rangeFlags ? rangeFlags[i] : 0;
+        UINT count = std::min(remaining, counts ? counts[i] : rangeCount == 1 ? remaining : 1u);
+        if (!count) continue;
+        remaining -= count;
+        if (mode == D3DWDDM_1_3DDI_TILE_RANGE_NULL || mode == D3DWDDM_1_3DDI_TILE_RANGE_SKIP) {
+            ranges.push_back({0, {mode, 0, count, 0}});
+            continue;
+        }
+        const bool reuse = mode == D3DWDDM_1_3DDI_TILE_RANGE_REUSE_SINGLE_TILE;
+        UINT first = offsets ? offsets[i] : 0;
+        if (!pool || (mode && !reuse) || first >= pool->count || (!reuse && count > pool->count - first))
+            return device.error(E_INVALIDARG);
+        auto span = std::upper_bound(pool->spans.begin(), pool->spans.end(), first,
+            [](UINT tile, const TilePool::Span &s) { return tile < s.end; });
+        while (count) {
+            if (span == pool->spans.end() || !span->heap) return device.error(E_UNEXPECTED);
+            const auto n = reuse ? count : std::min(count, span->end - first);
+            if (std::find(heaps.begin(), heaps.end(), span->heap) == heaps.end()) heaps.push_back(span->heap);
+            ranges.push_back({span->heap, {mode, first - span->first, n, 0}});
+            first += n;
+            count -= n;
+            ++span;
+        }
+    }
+    if (remaining || ranges.size() > UINT_MAX) return device.error(E_INVALIDARG);
+    if (heaps.empty()) heaps.push_back(0);
+    const auto status = device.submitMappings([&](ObjectId queue, UINT64 *completion) {
+        for (const auto id : heaps) {
+            const auto rangeAt = [&](UINT i, UINT64, TileMappingRange &range) {
+                const auto &item = ranges[i];
+                range = item.heap == id || (!item.heap && id == heaps.front()) ? item.mapping :
+                    TileMappingRange{D3DWDDM_1_3DDI_TILE_RANGE_SKIP, 0, item.mapping.count, 0};
+                return true;
+            };
+            const auto result = device.transport.updateSparseMappings(queue, dst->identity, id, regionCount,
+                regionAt, static_cast<UINT>(ranges.size()), rangeAt, flags, completion);
+            if (FAILED(result)) return result;
+        }
+        return S_OK;
+    });
+    if (FAILED(status)) return device.error(status);
+    if (dst->tilePool) dst->tilePool->trim();
+    if (heaps.front()) dst->tilePool = pool;
+} catch (const std::bad_alloc &) { deviceFrom(handle).error(E_OUTOFMEMORY); }
+
+void APIENTRY copyTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination,
+    const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *dstCoord, D3D10DDI_HRESOURCE source,
+    const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *srcCoord, const D3DWDDM1_3DDI_TILE_REGION_SIZE *size, UINT flags)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, destination), src = resource(device, source);
+    if (!dst || !src || !dst->totalTiles || !src->totalTiles || !dstCoord || !srcCoord || !size ||
+        (flags & ~D3DWDDM1_3DDI_TILE_MAPPING_NO_OVERWRITE)) return device.error(E_INVALIDARG);
+    if (!size->NumTiles) return;
+    const TileMappingCopy copy{tileCoordinate(*dstCoord), tileCoordinate(*srcCoord), tileRegion(*size), flags};
+    const auto status = device.submitMappings([&](ObjectId queue, UINT64 *completion) {
+        return device.transport.copySparseMappings(queue, dst->identity, src->identity, copy, completion);
+    });
+    if (FAILED(status)) return device.error(status);
+    if (dst->tilePool) dst->tilePool->trim();
+    if (src->tilePool) dst->tilePool = src->tilePool;
+}
+
+void APIENTRY resizeTilePool(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT64 bytes)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto pool = resource(device, h);
+    if (!pool || !(pool->miscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL)) return device.error(E_INVALIDARG);
+    const auto status = pool->tilePool->resize(bytes);
+    if (FAILED(status)) return device.error(status);
+    pool->description.width = bytes;
+}
+
+void APIENTRY getMipPacking(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT *mips, UINT *tiles)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto res = resource(device, h);
+    if (!res) return device.error(E_INVALIDARG);
+    if (mips) *mips = res->packedMips;
+    if (tiles) *tiles = res->packedTiles;
+}
+
+void recordTileBarrier(Device &device)
+{
+    BarrierCommand barrier{};
+    barrier.kind = static_cast<UINT>(BarrierKind::Ranged);
+    barrier.subresource = UINT_MAX;
+    device.commands.ResourceBarrier(barrier);
+}
+
+HRESULT recordTiles(Device &device, const Resource &tiled, const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *coord,
+    const D3DWDDM1_3DDI_TILE_REGION_SIZE *size, const Resource &buffer, UINT64 offset, UINT flags)
+try {
+    if (!tiled || !tiled->totalTiles || !coord || !size || !buffer || !buffer->buffer() || !buffer->identity ||
+        buffer->mapActive() || offset > buffer->description.width ||
+        size->NumTiles > (buffer->description.width - offset) / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES ||
+        (flags & ~7u) || (flags & 6u) == 6u) return E_INVALIDARG;
+    if (!size->NumTiles) return S_OK;
+    auto status = device.keep(tiled);
+    if (SUCCEEDED(status)) status = device.keep(buffer);
+    if (FAILED(status)) return status;
+    device.commands.CopyTiles(tiled->identity, buffer->identity, offset, tileCoordinate(*coord),
+        tileRegion(*size), flags, tiled->description.format);
+    recordTileBarrier(device);
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+void APIENTRY copyTiles(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE target,
+    const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *coord, const D3DWDDM1_3DDI_TILE_REGION_SIZE *size,
+    D3D10DDI_HRESOURCE linear, UINT64 offset, UINT flags)
+{
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    device.error(recordTiles(device, resource(device, target), coord, size, resource(device, linear), offset, flags));
+}
+
+void APIENTRY updateTiles(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE target,
+    const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *coord, const D3DWDDM1_3DDI_TILE_REGION_SIZE *size,
+    const void *data, UINT flags)
+try {
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    const auto dst = resource(device, target);
+    if (!dst || !dst->totalTiles || !coord || !size || !data || (flags & ~3u)) return device.error(E_INVALIDARG);
+    if (!size->NumTiles) return;
+    if (size->NumTiles > dst->totalTiles) return device.error(E_INVALIDARG);
+    auto src = std::make_shared<ResourceStorage>(device);
+    src->description.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    src->description.width = UINT64(size->NumTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+    const auto status = device.transport.createMappedBuffer(src->description.width, src->mapped);
+    if (FAILED(status)) return device.error(status);
+    src->identity = src->mapped.object;
+    std::memcpy(src->mapped.allocation.cpu, data, static_cast<SIZE_T>(src->description.width));
+    device.error(recordTiles(device, dst, coord, size, src, 0,
+        flags | D3DWDDM1_3DDI_TILE_COPY_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE));
+} catch (const std::bad_alloc &) { deviceFrom(handle).error(E_OUTOFMEMORY); }
+
+void APIENTRY tiledResourceBarrier(D3D10DDI_HDEVICE handle, D3D11DDI_HANDLETYPE, void *, D3D11DDI_HANDLETYPE, void *)
+try {
+    auto &device = deviceFrom(handle);
+    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    recordTileBarrier(device);
+} catch (const std::bad_alloc &) { deviceFrom(handle).error(E_OUTOFMEMORY); }
+
 void APIENTRY getResourceLayout(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT count,
     D3DKMT_HANDLE *allocation, D3DWDDM2_0DDI_TEXTURE_LAYOUT *layout, UINT *swizzleTransition,
     D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT *subresources)
@@ -864,6 +1118,13 @@ void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnResourceCopy = copyResource;
     table.pfnResourceResolveSubresource = resolveResource;
     table.pfnGetResourceLayout = getResourceLayout;
+    table.pfnUpdateTileMappings = updateTileMappings;
+    table.pfnCopyTileMappings = copyTileMappings;
+    table.pfnResizeTilePool = resizeTilePool;
+    table.pfnGetMipPacking = getMipPacking;
+    table.pfnCopyTiles = copyTiles;
+    table.pfnUpdateTiles = updateTiles;
+    table.pfnTiledResourceBarrier = tiledResourceBarrier;
     table.pfnResourceUpdateSubresourceUP = updateResource;
     table.pfnDefaultConstantBufferUpdateSubresourceUP = updateResource;
     table.pfnFlush = flushDevice;
@@ -1081,7 +1342,16 @@ HRESULT APIENTRY queryResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *args)
         const auto res = dxgiResource(device, args->pResources[i]);
         if (!res) return E_INVALIDARG;
         UINT value = 0;
-        if (res->allocation && device.kernel->pfnQueryResidencyCb) {
+        if (res->miscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL) {
+            value = 1;
+            for (const auto &span : res->tilePool->spans) {
+                if (span.first >= res->tilePool->count) break;
+                UINT part = 0;
+                const auto status = device.transport.queryObjectResidency(span.heap, part);
+                if (FAILED(status)) return status;
+                value = std::max(value, part);
+            }
+        } else if (res->allocation && device.kernel->pfnQueryResidencyCb) {
             D3DDDI_RESIDENCYSTATUS residency{};
             D3DDDICB_QUERYRESIDENCY callback{};
             callback.NumAllocations = 1;

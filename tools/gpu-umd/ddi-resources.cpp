@@ -1065,29 +1065,21 @@ void APIENTRY updateTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE rh
     if(!resource||resource->device!=&device||!resource->sparseTotalTiles||
         (heap&&(!heapIdentity||heap->state->device!=&device))||
         (!coordinates&&regionCount!=1)||!rangeCount){device.error(E_INVALIDARG);return;}
-    const auto bytes=std::uint64_t(sizeof(TileMappingHeader))+std::uint64_t(regionCount)*sizeof(TileUpdateRegion)+
-        std::uint64_t(rangeCount)*sizeof(TileMappingRange);
-    if(bytes>ASB_GPU_RPC_DATA_CAP){device.error(E_INVALIDARG);return;}
-    try{
-        std::vector<std::byte> wire(static_cast<SIZE_T>(bytes));TileMappingHeader header{regionCount,rangeCount,static_cast<UINT>(flags),0};
-        std::memcpy(wire.data(),&header,sizeof(header));auto *cursor=wire.data()+sizeof(header);
-        std::uint64_t total=0;
-        for(UINT i=0;i<regionCount;++i){
-            TileUpdateRegion region{};if(coordinates)region.start=tileCoordinate(coordinates[i]);
-            if(sizes)region.size=tileRegion(sizes[i]);else region.size.count=coordinates?1u:resource->sparseTotalTiles;
-            total+=region.size.count;
-            std::memcpy(cursor,&region,sizeof(region));cursor+=sizeof(region);
-        }
-        if(!tileCounts&&rangeCount==1&&total>UINT32_MAX){device.error(E_INVALIDARG);return;}
-        for(UINT i=0;i<rangeCount;++i){
-            TileMappingRange range{rangeFlags?static_cast<UINT>(rangeFlags[i]):0u,heapOffsets?heapOffsets[i]:0u,
-                tileCounts?tileCounts[i]:(rangeCount==1?static_cast<UINT>(total):1u),0};
-            std::memcpy(cursor,&range,sizeof(range));cursor+=sizeof(range);
-        }
-        std::lock_guard<std::mutex> lock(queue->execution);
-        device.error(device.transport.updateSparseMappings(queue->state->identity,resource->identity,
-            heapIdentity,wire.data(),static_cast<UINT>(wire.size())));
-    }catch(const std::bad_alloc &){device.error(E_OUTOFMEMORY);}
+    const auto regionAt=[&](UINT i){
+        TileUpdateRegion region{};
+        if(coordinates)region.start=tileCoordinate(coordinates[i]);
+        if(sizes)region.size=tileRegion(sizes[i]);else region.size.count=coordinates?1u:resource->sparseTotalTiles;
+        return region;
+    };
+    const auto rangeAt=[&](UINT i,UINT64 total,TileMappingRange &range){
+        if(!tileCounts&&rangeCount==1&&total>UINT32_MAX)return false;
+        range={rangeFlags?static_cast<UINT>(rangeFlags[i]):0u,heapOffsets?heapOffsets[i]:0u,
+            tileCounts?tileCounts[i]:(rangeCount==1?static_cast<UINT>(total):1u),0};
+        return true;
+    };
+    std::lock_guard<std::mutex> lock(queue->execution);
+    device.error(device.transport.updateSparseMappings(queue->state->identity,resource->identity,heapIdentity,
+        regionCount,regionAt,rangeCount,rangeAt,static_cast<UINT>(flags)));
 }
 void APIENTRY copyTileMappings(D3D12DDI_HCOMMANDQUEUE qh,D3D12DDI_HRESOURCE dh,const D3D12DDI_TILED_RESOURCE_COORDINATE *dstCoord,
     D3D12DDI_HRESOURCE sh,const D3D12DDI_TILED_RESOURCE_COORDINATE *srcCoord,const D3D12DDI_TILE_REGION_SIZE *size,

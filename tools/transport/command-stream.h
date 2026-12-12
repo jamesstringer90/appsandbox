@@ -521,6 +521,7 @@ public:
     void CopyBufferRegion(ObjectId, UINT64, ObjectId, UINT64, UINT64, bool atomic=false);
     void ResolveSubresource(ObjectId destination, UINT destinationSubresource, ObjectId source, UINT sourceSubresource, DXGI_FORMAT format);
     void CopyResource(ObjectId, ObjectId, std::uint32_t, std::uint32_t);
+    void CopyTiles(ObjectId, ObjectId, UINT64, const TileCoordinateWire &, const TileRegionWire &, UINT, UINT);
     void BlitColor(ObjectId destination, UINT destinationSubresource, const D3D12_BOX &destinationBox,
         ObjectId source, UINT sourceSubresource, const D3D12_BOX &sourceBox);
     void ResourceBarrier(const BarrierCommand &);

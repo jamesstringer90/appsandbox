@@ -7512,6 +7512,14 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
             version.size()!=2||!value32(version[0],major)||!value32(version[1],minor))return false;
         if(major==1&&minor<2)doc.set("!dx.valver",{doc.add({"i32 1","i32 2"})});
     }
+    if(original.find("@dx.icb = internal addrspace(5) constant ")!=std::string_view::npos){
+        constexpr std::string_view space=" addrspace(5)";
+        for(auto &line:doc.lines){
+            if(begins(line,"!")||begins(line,";"))continue;
+            for(auto pos=line.find(space);pos!=std::string::npos;pos=line.find(space,pos))
+                line.erase(pos,space.size());
+        }
+    }
     if(interfaceLayout)combineLegacyTailDispatch(doc);
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;

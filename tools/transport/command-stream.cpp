@@ -326,6 +326,19 @@ void CommandStream::CopyResource(ObjectId destination, ObjectId source, std::uin
     command.sourceFormat = srcFormat;
 }
 
+void CommandStream::CopyTiles(ObjectId resource, ObjectId buffer, UINT64 offset, const TileCoordinateWire &start,
+    const TileRegionWire &size, UINT flags, UINT format)
+{
+    auto &packet = reserveCommand<CopyTilesCommand>(CommandOpcode::CopyTiles);
+    packet.resource = resource;
+    packet.buffer = buffer;
+    packet.bufferOffset = offset;
+    packet.start = start;
+    packet.size = size;
+    packet.flags = flags;
+    packet.format = format;
+}
+
 void CommandStream::ResourceBarrier(const BarrierCommand &source)
 {
     auto &command = reserveCommand<BarrierCommand>(CommandOpcode::ResourceBarrier);

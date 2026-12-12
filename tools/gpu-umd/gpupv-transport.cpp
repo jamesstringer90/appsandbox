@@ -990,16 +990,18 @@ HRESULT GpuPvTransport::createSparseResource(const TextureDescription &descripti
         if(!id||!totalTiles)return E_UNEXPECTED;
     }return status;
 }
-HRESULT GpuPvTransport::updateSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *data,UINT bytes)
+HRESULT GpuPvTransport::submitSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *data,UINT bytes,UINT64 *completion)
 {
     const std::uint64_t args[8]={queue,resource,heap};DeviceReply reply{};
     const auto status=call(DeviceOperation::UpdateSparseMappings,args,data,bytes,reply);
+    if(SUCCEEDED(status)&&reply.values[0]&&completion)*completion=reply.values[0];
     return SUCCEEDED(status)&&!reply.values[0]?E_UNEXPECTED:status;
 }
-HRESULT GpuPvTransport::copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &copy)
+HRESULT GpuPvTransport::copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &copy,UINT64 *completion)
 {
     const std::uint64_t args[8]={queue,destination,source};DeviceReply reply{};
     const auto status=call(DeviceOperation::CopySparseMappings,args,&copy,sizeof(copy),reply);
+    if(SUCCEEDED(status)&&reply.values[0]&&completion)*completion=reply.values[0];
     return SUCCEEDED(status)&&!reply.values[0]?E_UNEXPECTED:status;
 }
 HRESULT GpuPvTransport::reclaimObject(ObjectId object,bool &discarded)
@@ -1008,11 +1010,15 @@ HRESULT GpuPvTransport::reclaimObject(ObjectId object,bool &discarded)
     const auto status=call(DeviceOperation::ReclaimObject,args,nullptr,0,reply);
     if(SUCCEEDED(status))discarded=reply.values[0]!=0;return status;
 }
-HRESULT GpuPvTransport::queryObjectResidency(ObjectId object,UINT &value)
+HRESULT GpuPvTransport::queryObjectResidency(ObjectId object,UINT &value,bool *sparseMapped)
 {
-    const std::uint64_t args[8]={device_,object};DeviceReply reply{};
+    const std::uint64_t args[8]={device_,object,sparseMapped?1u:0u};DeviceReply reply{};
     const auto status=call(DeviceOperation::QueryObjectResidency,args,nullptr,0,reply);
-    if(SUCCEEDED(status))value=static_cast<UINT>(reply.values[0]);return status;
+    if(SUCCEEDED(status)){
+        value=static_cast<UINT>(reply.values[0]);
+        if(sparseMapped)*sparseMapped=reply.values[1]!=2;
+    }
+    return status;
 }
 HRESULT GpuPvTransport::setObjectPriority(ObjectId object,UINT priority)
 {

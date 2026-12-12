@@ -11,6 +11,7 @@
 namespace asb::ddi11 {
 
 struct ResourceStorage;
+struct TilePool;
 struct NativeQuery;
 struct NativeQuerySegment;
 class GraphicsState;
@@ -25,6 +26,11 @@ public:
     HRESULT initialize();
     HRESULT flush();
     HRESULT wait(bool noWait);
+    template<class F> HRESULT submitMappings(F submit)
+    {
+        const auto status = flush();
+        return FAILED(status) ? status : submit(queue_, &submitted_);
+    }
     HRESULT completedValue(UINT64 &value);
     UINT64 lastSubmitted() const noexcept { return submitted_; }
     void error(HRESULT status, const char *where = __builtin_FUNCTION(), UINT line = __builtin_LINE()) const;
@@ -79,6 +85,8 @@ struct ResourceStorage : std::enable_shared_from_this<ResourceStorage> {
     D3D10DDI_HRTRESOURCE runtime{};
     UINT usage = 0, mapFlags = 0, bindFlags = 0, miscFlags = 0, structureStride = 0;
     FLOAT minLOD = 0;
+    UINT totalTiles = 0, packedMips = 0, packedTiles = 0;
+    std::shared_ptr<TilePool> tilePool;
     bool ownsAllocation = false;
     std::vector<UINT> mappedSubresources;
     bool mapActive(UINT subresource=UINT_MAX) const noexcept

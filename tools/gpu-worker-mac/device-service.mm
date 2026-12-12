@@ -2668,6 +2668,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             // membership (the D3D12 logical-residency contract), not a
             // fabricated physical VRAM measurement.
             reply.values[0]=[residency_ containsAllocation:allocation]?1u:3u;
+            if(args[2] && heaps_.count(args[1]))reply.values[1]=sparseHeapUsed(args[1])?1u:2u;
             break;
         }
         case DeviceOperation::SetObjectPriority: {

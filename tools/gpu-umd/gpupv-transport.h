@@ -39,8 +39,33 @@ public:
     HRESULT createLinearTexture(ObjectId buffer,UINT64 offset,const TextureDescription &,
         ObjectId &texture,LinearTextureLayout &);
     HRESULT createSparseResource(const TextureDescription &,ObjectId &,UINT64 &,UINT &,UINT &,UINT &);
-    HRESULT updateSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *,UINT);
-    HRESULT copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &);
+    template<class RegionAt, class RangeAt>
+    HRESULT updateSparseMappings(ObjectId queue, ObjectId resource, ObjectId heap,
+        UINT regionCount, RegionAt regionAt, UINT rangeCount, RangeAt rangeAt, UINT flags, UINT64 *completion=nullptr)
+    try {
+        const auto bytes=sizeof(TileMappingHeader)+UINT64(regionCount)*sizeof(TileUpdateRegion)+
+            UINT64(rangeCount)*sizeof(TileMappingRange);
+        if (!rangeCount || bytes>ASB_GPU_RPC_DATA_CAP) return E_INVALIDARG;
+        std::vector<std::byte> wire(static_cast<SIZE_T>(bytes));
+        TileMappingHeader header{regionCount,rangeCount,flags,0};
+        std::memcpy(wire.data(),&header,sizeof(header));
+        auto *cursor=wire.data()+sizeof(header);
+        UINT64 total=0;
+        for (UINT i=0;i<regionCount;++i) {
+            const TileUpdateRegion region=regionAt(i);
+            total+=region.size.count;
+            std::memcpy(cursor,&region,sizeof(region));
+            cursor+=sizeof(region);
+        }
+        for (UINT i=0;i<rangeCount;++i) {
+            TileMappingRange range{};
+            if (!rangeAt(i,total,range)) return E_INVALIDARG;
+            std::memcpy(cursor,&range,sizeof(range));
+            cursor+=sizeof(range);
+        }
+        return submitSparseMappings(queue,resource,heap,wire.data(),static_cast<UINT>(bytes),completion);
+    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+    HRESULT copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &,UINT64 *completion=nullptr);
     HRESULT reserveSurface(AsbStandardSurface &surface) { return transport_.reserve_surface(&surface); }
     HRESULT cancelSurface(const AsbStandardSurface &surface) { return transport_.cancel_surface(surface); }
     HRESULT importNativeHeap(const AsbStandardSurface &surface,ObjectId &heap)
@@ -79,7 +104,7 @@ public:
     HRESULT setResidency(bool resident, UINT count, const ObjectId *objects);
     HRESULT offerObject(ObjectId object,UINT priority);
     HRESULT reclaimObject(ObjectId object,bool &discarded);
-    HRESULT queryObjectResidency(ObjectId object,UINT &status);
+    HRESULT queryObjectResidency(ObjectId object,UINT &status,bool *sparseMapped=nullptr);
     HRESULT setObjectPriority(ObjectId object,UINT priority);
     HRESULT trimOffered(UINT64 bytes);
     HRESULT createQueryHeap(UINT type, UINT count, ObjectId &heap);
@@ -198,6 +223,7 @@ public:
     }
 
 private:
+    HRESULT submitSparseMappings(ObjectId,ObjectId,ObjectId,const void *,UINT,UINT64 *);
     HRESULT call(DeviceOperation operation, const std::uint64_t (&args)[8],
                  const void *input, UINT bytes, DeviceReply &reply);
     struct ShaderObject {

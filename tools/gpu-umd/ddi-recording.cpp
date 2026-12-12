@@ -655,11 +655,10 @@ void APIENTRY copyTiles(D3D12DDI_HCOMMANDLIST lh,D3D12DDI_HRESOURCE rh,
     }
     if(!size->NumTiles)return;
     list->record([&](CommandStream &stream){
-        auto &packet=stream.reserveCommand<CopyTilesCommand>(CommandOpcode::CopyTiles);
-        packet.resource=resource->identity;packet.buffer=buffer->identity;packet.bufferOffset=offset;
-        packet.start={coord->X,coord->Y,coord->Z,coord->Subresource};
-        packet.size={size->NumTiles,size->UseBox!=FALSE,size->Width,size->Height,size->Depth};
-        packet.flags=static_cast<UINT>(flags);packet.format=resource->description.format;
+        stream.CopyTiles(resource->identity,buffer->identity,offset,
+            {coord->X,coord->Y,coord->Z,coord->Subresource},
+            {size->NumTiles,size->UseBox!=FALSE,size->Width,size->Height,size->Depth},
+            static_cast<UINT>(flags),resource->description.format);
     });
 }
 

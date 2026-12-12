@@ -42,8 +42,16 @@ HRESULT APIENTRY getCaps(D3D10DDI_HADAPTER h, const D3D10_2DDIARG_GETCAPS *args)
         return cap(*args, D3D11_1DDI_ARCHITECTURE_INFO_DATA{adapter->tileBased});
     case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:
         return cap(*args, D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA{});
-    case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1:
-        return cap(*args, D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1{});
+    case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: {
+        D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 options{};
+        if (adapter->features & NativeFeatureSparseResources) {
+            const bool reduction = (adapter->features & NativeFeatureSamplerReduction) &&
+                adapter->transport.pointMipReductionSupported();
+            options.TiledResourcesSupportFlags = adapter->transport.sparseResidencySupported() && reduction ?
+                D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED : D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED;
+        }
+        return cap(*args, options);
+    }
     case D3DWDDM2_0DDICAPS_D3D11_OPTIONS2:
         return cap(*args, D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA{});
     case D3DWDDM2_0DDICAPS_D3D11_OPTIONS3:
@@ -109,6 +117,7 @@ void APIENTRY checkFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT *support)
     if (info.vertexFormat && !(info.properties & 8)) *support |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER;
     if (info.properties & 0x10000) *support |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
     if (info.pixelFormat) *support |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
+    if (info.tiled) *support |= D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED;
     *support &= ddi::legalFormatFlags(format);
     for (const auto &profile : profiles)
         if (profile.mode == VideoPacketMode::DxvaAv1 && profileFormat(profile, format) &&
@@ -123,10 +132,14 @@ void APIENTRY checkMultisample(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT coun
     auto &device = *static_cast<Device *>(h.pDrvPrivate);
     if (!levels) return device.error(E_INVALIDARG);
     *levels = 0;
-    if (!count || count >= 32 || flags) return;
+    if (!count || count >= 32 || (flags & ~D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE)) return;
     FormatInfo info{};
     const auto status = device.transport.queryFormatInfo(format, info);
     if (FAILED(status)) return device.error(status);
+    if (flags) {
+        *levels = count == 1 && info.tiled && (ddi::legalFormatFlags(format) & D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED);
+        return;
+    }
     if (count == 1 || format == DXGI_FORMAT_UNKNOWN ||
         (ddi::legalFormatFlags(format) & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET))
         *levels = (info.sampleCounts >> count) & 1u;
