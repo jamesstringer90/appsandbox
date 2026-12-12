@@ -1950,7 +1950,7 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
     StreamOutputCapacity capacity{};
     for(auto &stream:capacity.stream)stream=UINT32_MAX;
     for(unsigned n=0;n<declaration.count;++n){
-        const auto &entry=declaration.entries[n];
+        const auto entry=declaration.entry(n);
         if(entry.slot>=4||entry.slot>=declaration.strideCount||entry.stream>=4||
             !declaration.strides[entry.slot]||declaration.strides[entry.slot]>UINT32_MAX/primitiveVertices||
             (capacity.stream[entry.slot]!=UINT32_MAX&&capacity.stream[entry.slot]!=entry.stream))return false;
@@ -5552,7 +5552,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::shared_ptr<NativeGraphicsPipeline> adjacencyPipeline;
                 if(!computeCommand&&!meshCommand&&boundGraphicsPipeline&&
                     render.topology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ&&render.topology<=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&
-                    !(boundGraphicsPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry))
+                    (!(boundGraphicsPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry)||
+                        boundGraphicsPipeline->requiresStreamOutputCapture))
                     adjacencyPipeline=boundGraphicsPipeline->topologyVariant(VertexAdjacencyVariantKey);
                 const auto &graphicsPipeline=adjacencyPipeline?adjacencyPipeline:boundGraphicsPipeline;
                 if(segmented&&(!indirectCommand||nativeIndirectDispatch)&&!meshCommand){
@@ -5851,7 +5852,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
                 const auto capturePrimitives=uncompactedPipeline->streamCaptureVertices?
                     graphicsInputPrimitiveCount({count,1,0,0,static_cast<std::uint32_t>(render.topology),0}):0u;
-                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||rasterizedStream)&&count&&
+                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances&&(instances==1||rasterizedStream||!capturePrimitives)&&count&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
@@ -5859,8 +5860,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto recordsPerPrimitive=std::uint64_t(uncompactedPipeline->geometryInstances)*
                         uncompactedPipeline->streamCaptureVertices;
                     const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
-                    if(capturePrimitives&&recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
-                        recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/capturePrimitives/instances){
+                    if(recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
+                        (capturePrimitives?recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/capturePrimitives/instances:
+                            uncompactedPipeline->requiresStreamOutputCapture)){
                         const auto records=capturePrimitives*recordsPerPrimitive*instances;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
@@ -5869,7 +5871,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             uncompactedPipeline->streamOutputCaptureStatistics;
                     }
                 }
-                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture&&(indirectCommand||(instances&&capturePrimitives)))
+                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture)
                     return {SubmissionStatus::UnsupportedCommand,0};
                 const bool rasterizedCapture=directCapture&&rasterizedStream;
                 if(rasterizedCapture&&(!streamCaptureScratch.buffer||streamCaptureScratch.buffer.length<directBytes)){
@@ -7095,7 +7097,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     IRRuntimeDrawPrimitives(encoder,MTLPrimitiveTypeTriangle,0,vertices,1,0);
                 }
                 if(!coalesce)closeDirectRender();
-                if(directCapture){
+                if(directCapture&&directRecords){
                     if(!context.streamOutputScan)context.streamOutputScan=newStreamOutputCompactionPipeline(queue_.device,false);
                     if(!context.streamOutputScatter)context.streamOutputScatter=newStreamOutputCompactionPipeline(queue_.device,true);
                     auto &resources=streamState.compactionResources;
@@ -7158,7 +7160,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         accounting.boundMask=streamState.boundMask;
                         for(unsigned i=0;i<4;++i)accounting.counterAddresses[i]=streamState.arguments.counters[i];
                         for(unsigned n=0;n<declaration.count;++n){
-                            const auto &entry=declaration.entries[n];
+                            const auto entry=declaration.entry(n);
                             if(entry.stream!=accounting.stream)continue;
                             if(entry.slot>=4||entry.slot>=declaration.strideCount||
                                 declaration.strides[entry.slot]>UINT32_MAX/primitiveVertices)

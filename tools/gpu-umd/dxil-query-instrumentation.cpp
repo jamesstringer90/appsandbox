@@ -356,7 +356,7 @@ bool appendStreamOutputInstance(ModuleText &doc,Fields &entry,bool output,std::u
     return true;
 }
 
-bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
+bool captureGeometryStreamPayload(ModuleText &doc,const Fields &entry,
     std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture,
     std::uint32_t drawInstanceInput)
 {
@@ -389,7 +389,7 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
     std::array<std::uint32_t,4> sizes{};
     std::vector<Component> components;
     for(std::uint32_t i=0;i<wire.count;++i){
-        const auto &d=wire.entries[i];
+        const auto d=wire.entry(i);
         if(!(capture.streamMask&(1u<<d.stream)))return false;
         for(unsigned c=0;c<4;++c)if(d.mask&(1u<<c)){
             const auto offset=sizes[d.slot];
@@ -405,6 +405,13 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         }
     }
     const auto stride=layout.stride;
+    const bool projectOutputs=!rasterized&&wire.requiresCapture()&&outputs.size()>1&&
+        !(capture.streamMask&(capture.streamMask-1));
+    if(projectOutputs){
+        signatures[1]=doc.add({outputs.front()});
+        doc.set(entry[2],signatures);
+        for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    }
     auto name=[](std::size_t i){return "%asb.query.so.payload."+std::to_string(i);};
     std::map<std::size_t,std::string> operations;
     for(std::size_t i=insertion;i<declaration;++i){
@@ -417,6 +424,7 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
         if(nesting||end>=line.size()||!tuple("!{"+std::string(line.substr(open+1,end-open-1))+"}",args)||
             args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
+        if(projectOutputs&&id!=elements.front().id)doc.lines[i].clear();
         bool used=false;for(const auto &c:components)used|=c.id==id;
         if(!used)continue;
         if(!value32(args[2],row)||!value8(args[3],column)||column>=4)return false;
@@ -6647,7 +6655,7 @@ bool projectViewRoutingModule(std::string_view original,ShaderStage stage,const 
             ids[i]=rasterIds[i]=id;
             if(streamOutput&&streamOutput->count&&mask){
                 for(std::uint32_t j=0;j<streamOutput->count;++j){
-                    const auto &so=streamOutput->entries[j];
+                    const auto so=streamOutput->entry(j);
                     if(so.stream==stream&&so.reg==start&&(so.mask&mask)){preserveStream[i]=true;break;}
                 }
             }

@@ -411,8 +411,24 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
 }
 
 HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDescription wire,const std::vector<std::byte> &rootWire,
-    std::uint32_t rootMetadata,const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline,bool legacyRegisterOutput)
+    std::uint32_t rootMetadata,std::array<PipelineShaderInput,8> stages,ObjectId &pipeline,bool legacyRegisterOutput,bool adjacency=false)
 {
+    auto &geometryInput=stages[static_cast<unsigned>(ShaderStage::Geometry)];
+    std::vector<std::uint8_t> passthroughGeometry,passthroughFragment;
+    if(!stages[static_cast<unsigned>(ShaderStage::Hull)].bytecode&&!stages[static_cast<unsigned>(ShaderStage::Domain)].bytecode&&
+        (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&
+        ((wire.pipelineFlags&NativeVertexPassthroughGeometry)||(geometryInput.streamOutputOnly&&wire.streamOutput.requiresCapture()))){
+        const auto *vertex=stages[static_cast<unsigned>(ShaderStage::Vertex)].bytecode;
+        auto &pixel=stages[static_cast<unsigned>(ShaderStage::Fragment)];
+        if(!vertex||!shaderPassthroughGeometryVariant(*vertex,pixel.bytecode,wire.topology,adjacency,
+            passthroughGeometry,passthroughFragment))return E_NOTIMPL;
+        geometryInput={&passthroughGeometry,false};
+        wire.pipelineFlags|=NativeVertexPassthroughGeometry;
+        if(!passthroughFragment.empty()){
+            wire.fragment=0;
+            pixel={&passthroughFragment,false};
+        }
+    }
     struct StageVariants {
         GpuPvTransport &transport;
         std::array<ObjectId,8> ids{};
@@ -1067,6 +1083,7 @@ HRESULT loadLibrary(PipelineLibrary &lib,const void *data,SIZE_T size)
         CacheEntryHeader e{};auto p=std::make_shared<CachedPipeline>();
         if(!take(&e,sizeof(e))||e.compute>1||!e.rootBytes||e.rootBytes>ASB_GPU_RPC_DATA_CAP||
             (e.stageMask&~255u)||!take(&p->graphics,graphicsBytes)||!validGraphicsPipelineFlags(p->graphics)||
+            !p->graphics.streamOutput.validCounts()||
             (p->graphics.pipelineFlags&(NativeViewMapping|NativeViewShaderRouting))||e.rootBytes>remain)return E_INVALIDARG;
         if(p->graphics.root||p->graphics.vertex||p->graphics.fragment||p->graphics.geometry||
             p->graphics.hull||p->graphics.domain||p->graphics.mesh||p->graphics.amplification)return E_INVALIDARG;
@@ -1076,7 +1093,7 @@ HRESULT loadLibrary(PipelineLibrary &lib,const void *data,SIZE_T size)
         for(unsigned j=0;j<p->stages.size();++j)if(e.stageMask&(1u<<j)){
             CachedShaderHeader sw{};
             if(!take(&sw,sizeof(sw))||sw.signatureCount>128||sw.streamOutputOnly>1||sw.reserved||
-                sw.streamOutput.count>31||sw.streamOutput.strideCount>4||sw.streamOutput.signatureCount>128||
+                !sw.streamOutput.validCounts()||
                 sw.bytecodeBytes>ASB_GPU_RPC_DATA_CAP||sw.bytecodeBytes>remain||(!sw.bytecodeBytes&&!sw.streamOutputOnly)||
                 (sw.streamOutputOnly&&(j!=static_cast<unsigned>(ShaderStage::Geometry)||!sw.streamOutput.count)))return E_INVALIDARG;
             auto &s=p->stages[j];s.present=true;s.streamOutputOnly=sw.streamOutputOnly!=0;
@@ -1239,9 +1256,9 @@ void createShaderStage(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_
 
 HRESULT publishGraphicsPipelineShared(GpuPvTransport &transport,GraphicsPipelineDescription wire,
     const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,
-    const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline)
+    const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline,bool adjacency)
 {
-    return publishGraphicsPipelineImpl(transport,wire,rootWire,rootMetadata,stages,pipeline,true);
+    return publishGraphicsPipelineImpl(transport,wire,rootWire,rootMetadata,stages,pipeline,true,adjacency);
 }
 
 HRESULT publishComputePipelineShared(GpuPvTransport &transport,const std::vector<std::uint8_t> &code,
@@ -1447,7 +1464,7 @@ void APIENTRY createStreamOutputShader(D3D12DDI_HDEVICE h,
                     (d->NumStrides&&!d->BufferStridesInBytes)||d->RasterizedStream!=so.rasterizedStream){
                     device->error(E_INVALIDARG);return;
                 }
-                for(UINT i=0;i<so.count;++i){const auto &x=d->pOutputStreamDecl[i];const auto &y=so.entries[i];
+                for(UINT i=0;i<so.count;++i){const auto &x=d->pOutputStreamDecl[i];const auto y=so.entry(i);
                     if(x.Stream!=y.stream||x.OutputSlot!=y.slot||x.RegisterIndex!=y.reg||x.RegisterMask!=y.mask){
                         device->error(E_INVALIDARG);return;
                     }}
@@ -1742,9 +1759,11 @@ HRESULT createPipelineImpl(D3D12DDI_HDEVICE h,const Desc *desc,D3D12DDI_HPIPELIN
             wire.streamOutput=geometry->streamOutput;
             const auto *source=geometry->streamOutputOnly ? (domain?domain:vertex) : geometry;
             if (!source) return E_INVALIDARG;
-            wire.streamOutput.signatureCount=source->signatureCount;
-            std::memcpy(wire.streamOutput.signature,source->signature,
-                source->signatureCount*sizeof(ShaderOutputWire));
+            if(!wire.streamOutput.wide()){
+                wire.streamOutput.signatureCount=source->signatureCount;
+                std::memcpy(wire.streamOutput.signature,source->signature,
+                    source->signatureCount*sizeof(ShaderOutputWire));
+            }
         }
         if (layout) {
             wire.elementCount = layout->count;

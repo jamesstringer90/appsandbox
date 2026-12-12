@@ -161,6 +161,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureVertexRasterDisabled=1ull<<18,
     ExtendedTransportFeatureRasterizedStreamOutputCapture=1ull<<19,
     ExtendedTransportFeatureListPrimitiveRestart=1ull<<20,
+    ExtendedTransportFeatureWideStreamOutput=1ull<<21,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -395,11 +396,35 @@ struct ShaderOutputWire {
 constexpr std::uint32_t VertexInputSlots = 32;
 constexpr std::uint32_t VertexInputElements = 32;
 struct StreamOutputWire {
+    static constexpr std::uint32_t nativeEntries=31,maxEntries=4*128;
+    struct CaptureEntry { std::uint8_t stream,slot,reg,mask; };
     std::uint32_t count,strideCount,rasterizedStream,signatureCount;
     std::uint32_t strides[4];
-    StreamOutputEntryWire entries[31];
+    StreamOutputEntryWire entries[nativeEntries];
     ShaderOutputWire signature[128];
+    static_assert(maxEntries*sizeof(CaptureEntry)==sizeof(signature));
+    bool wide() const {return count>nativeEntries;}
+    bool validCounts() const
+    {
+        return count<=maxEntries&&strideCount<=4&&signatureCount<=(wide()?0u:128u);
+    }
+    StreamOutputEntryWire entry(std::uint32_t i) const
+    {
+        if(!wide())return entries[i];
+        CaptureEntry e;
+        std::memcpy(&e,reinterpret_cast<const std::byte *>(signature)+i*sizeof(e),sizeof(e));
+        return {e.stream,e.slot,e.reg==UINT8_MAX?UINT32_MAX:e.reg,e.mask};
+    }
+    void setCaptureEntry(std::uint32_t i,CaptureEntry e)
+    {
+        std::memcpy(reinterpret_cast<std::byte *>(signature)+i*sizeof(e),&e,sizeof(e));
+    }
+    bool requiresCapture() const
+    {
+        return wide()||std::any_of(entries,entries+count,[](const auto &e){return e.reg==UINT32_MAX;});
+    }
 };
+static_assert(sizeof(StreamOutputWire)==2576);
 struct StreamOutputCaptureLayout {
     std::uint32_t payloadBytes[4]{},payloadOffsets[4]{},slotStreams[4]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
     std::uint32_t skippedWords[4][4]{};
@@ -409,16 +434,19 @@ constexpr std::array<std::uint8_t,7> geometryPatchInputPrimitives{0,1,2,3,6,0,7}
 inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputCaptureLayout &layout)
 {
     layout={};
-    if(!wire.count||wire.count>31||wire.strideCount>4||
+    if(!wire.count||!wire.validCounts()||
         (wire.rasterizedStream>=4&&wire.rasterizedStream!=UINT32_MAX))return false;
+    std::uint32_t streamEntries[4]{},components=0;
     for(std::uint32_t i=0;i<wire.count;++i){
-        const auto &entry=wire.entries[i];
+        const auto entry=wire.entry(i);
         if(entry.stream>=4||entry.slot>=wire.strideCount||!entry.mask||entry.mask>15||
+            ++streamEntries[entry.stream]>128||(entry.reg!=UINT32_MAX&&entry.reg>=32)||
             (entry.reg==UINT32_MAX&&(entry.mask&(entry.mask+1)))||
             (layout.slotStreams[entry.slot]!=UINT32_MAX&&layout.slotStreams[entry.slot]!=entry.stream))return false;
         layout.slotStreams[entry.slot]=entry.stream;
         for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c)){
             const auto word=layout.payloadBytes[entry.slot]/4;
+            if(word>=128||(entry.reg!=UINT32_MAX&&++components>128))return false;
             if(entry.reg==UINT32_MAX)layout.skippedWords[entry.slot][word/32]|=1u<<(word%32);
             layout.payloadBytes[entry.slot]+=4;
         }
@@ -555,7 +583,7 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
         (!(d.pipelineFlags&NativeListPrimitiveRestart)||(!d.mesh&&!d.hull&&!d.domain))&&
         (!(d.pipelineFlags&NativeFramebufferLogic)||(d.fragment&&d.colorCount&&d.sampleCount==1))&&
         (!(d.pipelineFlags&NativeVertexPassthroughGeometry)||(d.vertex&&d.geometry&&!d.hull&&!d.domain&&!d.mesh&&
-            !d.amplification&&(d.topology==2||d.topology==3)))&&
+            !d.amplification&&(d.topology==2||d.topology==3||(d.topology==1&&d.streamOutput.requiresCapture()))))&&
         (!(d.pipelineFlags&NativeRasterInputProjection)||(d.vertex&&d.geometry&&d.fragment&&!d.hull&&!d.domain&&!d.mesh&&
             !d.amplification&&!d.streamOutput.count&&(d.topology==2||d.topology==3)&&
             !(d.pipelineFlags&(NativeLineExpansion|NativeForcedRasterCoverage|NativeConservativeRaster))))&&

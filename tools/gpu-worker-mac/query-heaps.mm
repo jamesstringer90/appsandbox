@@ -567,7 +567,7 @@ bool initializeStreamOutputCapture(id<MTLCommandBuffer> submission,id<MTLBuffer>
     std::uint32_t stride,std::uint32_t instances,id<MTLFence> fence,bool wait)
 {
     const auto bytes=std::uint64_t(records)*stride;
-    if(!scratch||!records||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
+    if(!scratch||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
         QueryCaptureDataOffset+bytes>scratch.length||(instances&&records%instances))return false;
     const std::uint32_t header[4]={instances?records/instances:0,records,stride,instances};
     auto buffer=[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
@@ -576,7 +576,7 @@ bool initializeStreamOutputCapture(id<MTLCommandBuffer> submission,id<MTLBuffer>
     if(!encoder){[buffer release];return false;}
     if(wait)[encoder waitForFence:fence];
     [encoder copyFromBuffer:buffer sourceOffset:0 toBuffer:scratch destinationOffset:QueryCaptureHeaderOffset size:sizeof(header)];
-    [encoder fillBuffer:scratch range:NSMakeRange(QueryCaptureDataOffset,bytes) value:0];
+    if(bytes)[encoder fillBuffer:scratch range:NSMakeRange(QueryCaptureDataOffset,bytes) value:0];
     [encoder updateFence:fence];[encoder endEncoding];[buffer release];
     return true;
 }

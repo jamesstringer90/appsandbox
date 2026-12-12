@@ -279,14 +279,14 @@ void APIENTRY createStreamShader(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATEGEO
         if (args->pShaderCode && !completeStreamOutputSignature(args->pShaderCode, output))
             return device.error(E_INVALIDARG);
         if (output.size() > std::size(shader->streamOutput.signature)) return device.error(E_INVALIDARG);
-        shader->streamOutput.signatureCount = static_cast<UINT>(output.size());
+        if (!shader->streamOutput.wide()) shader->streamOutput.signatureCount = static_cast<UINT>(output.size());
         for (UINT i = 0; i != shader->streamOutput.signatureCount; ++i) {
             const auto &entry = output[i];
             shader->streamOutput.signature[i] = {UINT(entry.SystemValue), entry.Register, entry.Mask, entry.Stream};
         }
         if (args->pShaderCode) {
             signature.pOutputSignature = output.data();
-            signature.NumOutputSignatureEntries = shader->streamOutput.signatureCount;
+            signature.NumOutputSignatureEntries = static_cast<UINT>(output.size());
             const auto status = compileShader(*shader, args->pShaderCode, &signature, nullptr);
             if (FAILED(status)) return device.error(status);
         }
@@ -1431,17 +1431,6 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
         const auto &shader = stages[stageIndex(stage)].shader;
         if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity};
     }
-    std::vector<std::uint8_t> passthroughGeometry,projectedFragment;
-    if (passthrough) {
-        const auto vertex = inputs[stageIndex(ShaderStage::Vertex)].bytecode;
-        if (!vertex || !ddi::shaderPassthroughGeometryVariant(*vertex,
-            inputs[stageIndex(ShaderStage::Fragment)].bytecode,description.topology,adjacency,passthroughGeometry,projectedFragment)) return E_NOTIMPL;
-        inputs[stageIndex(ShaderStage::Geometry)] = {&passthroughGeometry,false};
-        if(!projectedFragment.empty()){
-            description.fragment=0;
-            inputs[stageIndex(ShaderStage::Fragment)]={&projectedFragment,false};
-        }
-    }
     std::vector<std::uint8_t> typedUavFragment;
     auto &pixel=inputs[stageIndex(ShaderStage::Fragment)];
     if(scalarUavSlots&&pixel.bytecode&&ddi::shaderEarlyTypedUavStoresVariant(*pixel.bytecode,scalarUavSlots,typedUavFragment)){
@@ -1449,7 +1438,7 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
         pixel={&typedUavFragment,false};
     }
     const auto status = ddi::publishGraphicsPipelineShared(device.transport, description, rootBinding.wire,
-        rootBinding.metadata, inputs, result);
+        rootBinding.metadata, inputs, result, adjacency);
     if (SUCCEEDED(status)) {
         try { graphicsPipelines_.emplace(key, result); }
         catch (const std::bad_alloc &) { device.transport.release(result); return E_OUTOFMEMORY; }

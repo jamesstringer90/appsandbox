@@ -275,8 +275,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         !valid(stages.domain,ShaderStage::Domain) || !valid(stages.mesh,ShaderStage::Mesh) ||
         !valid(stages.amplification,ShaderStage::Amplification) ||
         bool(stages.hull) != bool(stages.domain) || (mesh && (geometry || tessellated || streamOutput)) ||
-        (streamOutput && ((tessellated&&!geometry) || d.streamOutput.count>31 || d.streamOutput.strideCount>4 ||
-            d.streamOutput.signatureCount>128 || (d.streamOutput.rasterizedStream>3 && d.streamOutput.rasterizedStream!=UINT32_MAX))) ||
+        (streamOutput && ((tessellated&&!geometry) || !d.streamOutput.validCounts() ||
+            (d.streamOutput.rasterizedStream>3 && d.streamOutput.rasterizedStream!=UINT32_MAX))) ||
         (!mesh && stages.amplification) || d.elementCount > VertexInputElements || d.colorCount > 8 ||
         !d.sampleCount || !nativeSampleQuality(device.native(),d.sampleCount,d.sampleQuality) || d.topology > 4 ||
         (!mesh && (!d.topology || ((tessellated||geometryPatches) != (d.topology == 4)))) ||
@@ -294,8 +294,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(broadcast&&(!singleSampleBroadcastRaster(d)||!device.native().areProgrammableSamplePositionsSupported||
         d.sampleCount>projectedRasterSamples||d.depth.stencilEnable||d.depth.depthBounds))return nullptr;
     auto result = std::make_shared<NativeGraphicsPipeline>();
-    result->requiresStreamOutputCapture=!captureStreamOutput&&std::any_of(d.streamOutput.entries,
-        d.streamOutput.entries+d.streamOutput.count,[](const auto &entry){return entry.reg==UINT32_MAX;});
+    result->requiresStreamOutputCapture=!captureStreamOutput&&d.streamOutput.requiresCapture();
     result->vertexUsesUav=stages.vertex&&shaderUsesUav(stages.vertex->bytecode);
     for(const auto &shader:{stages.vertex,stages.fragment,stages.geometry,stages.hull,stages.domain,stages.mesh,stages.amplification}){
         if(!shader)continue;
@@ -335,6 +334,11 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         if (d.depthFormat >= 192)
             return nullptr;
         depthFormat = formatRecord(static_cast<DXGI_FORMAT>(d.depthFormat)).depthStencilPixelFormat;
+    }
+    if(result->requiresStreamOutputCapture&&d.streamOutput.rasterizedStream==UINT32_MAX&&geometry&&!tessellated){
+        result->mode=GraphicsMode::Geometry;
+        result->streamOutputPrimitiveVertices=geometryOutputVertices(stages.geometry->bytecode.data(),stages.geometry->bytecode.size());
+        return result->streamOutputPrimitiveVertices?result:nullptr;
     }
     const auto family = static_cast<IRGPUFamily>(FindMaximumGPUFamily(device.native()));
     const auto compatibility = nativeCompilerCompatibility(device.native());
@@ -872,7 +876,12 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     std::uint32_t error=0;
     auto capture=createGraphicsPipeline(device,description,captureStages,captureRoot,error,true);
     if(!capture||capture->mode!=GraphicsMode::Geometry||!capture->meshDescriptor||
+        capture->streamOutputPrimitiveVertices!=pipeline.streamOutputPrimitiveVertices||
         bool(capture->meshDescriptor.rasterizationEnabled)!=rasterized)return;
+    if(pipeline.requiresStreamOutputCapture&&!rasterized){
+        pipeline.geometryInstances=capture->geometryInstances;
+        pipeline.geometryPatchWidth=capture->geometryPatchWidth;
+    }
     pipeline.streamCaptureVertices=sources.maxVertices;
     pipeline.streamOutputCapture=std::move(capture);
 

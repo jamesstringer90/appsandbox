@@ -1476,11 +1476,11 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
             append(std::uint8_t(streamOutput!=nullptr));
             if(streamOutput){
                 const auto &so=*streamOutput;
-                if(so.count>std::size(so.entries)||so.strideCount>std::size(so.strides)||so.signatureCount>std::size(so.signature))
+                if(!so.validCounts())
                     return run(resultReusable);
                 append(so.count);append(so.strideCount);append(so.rasterizedStream);append(so.signatureCount);
                 for(UINT i=0;i<so.strideCount;++i)append(so.strides[i]);
-                for(UINT i=0;i<so.count;++i){const auto &entry=so.entries[i];append(entry.stream);append(entry.slot);append(entry.reg);append(entry.mask);}
+                for(UINT i=0;i<so.count;++i){const auto entry=so.entry(i);append(entry.stream);append(entry.slot);append(entry.reg);append(entry.mask);}
                 for(UINT i=0;i<so.signatureCount;++i){const auto &entry=so.signature[i];append(entry.systemValue);append(entry.reg);append(entry.mask);append(entry.stream);}
             }
         }
@@ -3186,7 +3186,8 @@ bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
     std::vector<std::uint8_t> &projectedFragment)
 {
     projectedFragment.clear();
-    const auto primitive=topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE?(adjacency?6u:2u):
+    const auto primitive=topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT&&!adjacency?1u:
+        topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE?(adjacency?6u:2u):
         topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE?(adjacency?7u:3u):0u;
     if(!primitive||!geometryStreamVariant(producer,primitive,{},fragment,geometry))return false;
     if(!fragment||!signatureSystemValue(*fragment,0x31475349u,7))return true;

@@ -8,7 +8,7 @@ namespace asb::ddi {
 template<class Entry> bool projectStreamOutput(StreamOutputWire &so,UINT count,const Entry *entries,
     UINT strideCount,const UINT *strides,UINT rasterizedStream)
 {
-    if(!count||count>31||!entries||strideCount>4||(strideCount&&!strides)||
+    if(!count||count>StreamOutputWire::maxEntries||!entries||strideCount>4||(strideCount&&!strides)||
         (rasterizedStream>3&&rasterizedStream!=UINT32_MAX))return false;
     StreamOutputWire wire{};
     wire.count=count;wire.strideCount=strideCount;wire.rasterizedStream=rasterizedStream;
@@ -16,8 +16,14 @@ template<class Entry> bool projectStreamOutput(StreamOutputWire &so,UINT count,c
     for(UINT i=0;i<count;++i){
         const auto &e=entries[i];
         if(e.Stream>=4||e.OutputSlot>=4||!e.RegisterMask||(e.RegisterMask&~15u))return false;
-        wire.entries[i]={e.Stream,e.OutputSlot,e.RegisterIndex,e.RegisterMask};
+        if(wire.wide()){
+            if(e.RegisterIndex>=32&&e.RegisterIndex!=UINT32_MAX)return false;
+            wire.setCaptureEntry(i,{static_cast<std::uint8_t>(e.Stream),static_cast<std::uint8_t>(e.OutputSlot),
+                static_cast<std::uint8_t>(e.RegisterIndex),static_cast<std::uint8_t>(e.RegisterMask)});
+        }else wire.entries[i]={e.Stream,e.OutputSlot,e.RegisterIndex,e.RegisterMask};
     }
+    StreamOutputCaptureLayout layout{};
+    if(wire.wide()&&!streamOutputCaptureLayout(wire,layout))return false;
     so=wire;return true;
 }
 

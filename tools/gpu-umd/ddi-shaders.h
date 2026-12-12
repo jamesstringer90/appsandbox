@@ -36,7 +36,7 @@ inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, boo
         d.streamOutput.rasterizedStream = UINT32_MAX;
 }
 HRESULT publishGraphicsPipelineShared(GpuPvTransport &, GraphicsPipelineDescription, const std::vector<std::byte> &,
-    std::uint32_t, const std::array<PipelineShaderInput,8> &, ObjectId &);
+    std::uint32_t, const std::array<PipelineShaderInput,8> &, ObjectId &, bool adjacency);
 HRESULT publishComputePipelineShared(GpuPvTransport &, const std::vector<std::uint8_t> &, ObjectId,
     const std::vector<std::byte> &, std::uint32_t, ObjectId &);
 struct CachedPipeline;
