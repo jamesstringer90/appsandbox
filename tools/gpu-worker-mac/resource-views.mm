@@ -423,7 +423,7 @@ bool makeTextureView(id<MTLTexture> texture, NativeView &view,bool packed4444)
     const auto &swizzleRow=packed4444&&d.format==DXGI_FORMAT_B4G4R4A4_UNORM?
         formatRecord(DXGI_FORMAT_R8G8B8A8_UNORM):row;
     auto swizzle = shaderRead ? shaderSwizzle(swizzleRow, d.components) : MTLTextureSwizzleChannelsDefault;
-    if (shaderRead && d.dimension == 5 && d.minLOD > levels.location + levels.length - 1) {
+    if (shaderRead && viewMinimumLOD(d) > levels.length - 1) {
         const auto missing = [](MTLTextureSwizzle channel) {
             return channel == MTLTextureSwizzleOne ? MTLTextureSwizzleOne : MTLTextureSwizzleZero;
         };

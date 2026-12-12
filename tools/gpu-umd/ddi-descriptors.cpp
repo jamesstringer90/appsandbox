@@ -3,7 +3,6 @@
 #include "gpu-rpc.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -396,7 +395,7 @@ void writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT
         if(view.kind==ViewKind::ShaderResource&&view.resource&&source&&view.dimension>=2&&view.dimension<=5){
             const auto levels=source->mipLevels;
             if(view.firstMip<levels){
-                mip.minLOD=static_cast<float>(std::round(std::max(0.0,double(view.minLOD)-view.firstMip)*256.0)/256.0);
+                mip.minLOD=viewMinimumLOD(view);
                 mip.mipCount=std::min<std::uint32_t>(view.mipCount,levels-view.firstMip);
             }
         }

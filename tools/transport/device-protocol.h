@@ -6,6 +6,7 @@
 #include <vector>
 #include <unordered_set>
 #include <algorithm>
+#include <cmath>
 #include <array>
 
 namespace asb {
@@ -226,6 +227,11 @@ inline bool structuredSrvTriple(const ViewDescription &d) noexcept
     d.structureStride&&d.structureStride%12==0&&d.structureStride%16!=0;}
 inline bool validViewProjection(const ViewDescription &d) noexcept
 {return !d.reserved||(d.reserved==StructuredSrvTripleProjection&&structuredSrvTriple(d));}
+
+inline float viewMinimumLOD(const ViewDescription &view) noexcept
+{
+    return static_cast<float>(std::round(std::max(0.0,double(view.minLOD)-view.firstMip)*256.0)/256.0);
+}
 
 struct DescriptorMipMetadata {
     float minLOD;
