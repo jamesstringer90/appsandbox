@@ -70,6 +70,8 @@ bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTrans
     GraphicsPipelineDescription &wire,std::vector<std::uint8_t> &variant);
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
+HRESULT shaderLegacyVertexOutputs(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
+    std::vector<std::uint8_t> &variant);
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);
 HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &);
 bool shaderWritesCoverage(const std::vector<std::uint8_t> &dxil);

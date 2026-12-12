@@ -432,6 +432,14 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         }
         if(vertexInput.bytecode==&prunedVertex)wire.vertex=0;
     }
+    std::vector<std::uint8_t> linkedVertex;
+    const auto *fragmentInput=stages[static_cast<unsigned>(ShaderStage::Fragment)].bytecode;
+    if(legacyRegisterOutput&&vertexInput.bytecode&&fragmentInput&&!geometryInput.bytecode&&!wire.hull&&!wire.domain&&
+        !wire.streamOutput.count&&!(wire.pipelineFlags&NativeVertexRasterDisabled)){
+        const auto status=shaderLegacyVertexOutputs(*vertexInput.bytecode,*fragmentInput,linkedVertex);
+        if(FAILED(status))return status;
+        if(status==S_OK){vertexInput.bytecode=&linkedVertex;wire.vertex=0;}
+    }
     std::vector<std::uint8_t> passthroughGeometry,passthroughFragment;
     if(!stages[static_cast<unsigned>(ShaderStage::Hull)].bytecode&&!stages[static_cast<unsigned>(ShaderStage::Domain)].bytecode&&
         (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&

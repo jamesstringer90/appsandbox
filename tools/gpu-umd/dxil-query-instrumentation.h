@@ -93,7 +93,7 @@ bool pruneVertexInputModule(std::string_view original,std::string &variant);
 bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant);
 bool pruneVertexOutputModule(std::string_view original,std::string &variant);
 bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required);
-bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t projection,std::string &variant);
+bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant);
 bool projectFramebufferLogicModule(std::string_view,std::uint32_t,std::string_view,std::string &);
 bool projectLineCoverageModule(std::string_view original,std::string_view lineSemantic,bool maskArea,bool modulateAlpha,bool aliased,std::string &variant);
 inline constexpr unsigned ForcedRasterCanonicalPlanes=6,ForcedRasterMaxApplicationPlanes=8;

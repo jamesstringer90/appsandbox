@@ -794,7 +794,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     case ModuleVariant::EarlyTypedUavStores:changed=projectEarlyTypedUavStoresModule(disassembly,scalarUavSlots,instrumented);break;
     case ModuleVariant::AttachmentOutputs:changed=stage==ShaderStage::Vertex?pruneVertexOutputModule(disassembly,instrumented):
         pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
-    case ModuleVariant::IntegerAttachment:changed=projectIntegerAttachmentModule(disassembly,samples,instrumented);break;
+    case ModuleVariant::IntegerAttachment:changed=projectOutputComponentModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::ComputeLod:changed=samplers&&legalizeComputeLodModule(disassembly,*samplers,instrumented);break;
     case ModuleVariant::MipMetadata:{
@@ -1466,7 +1466,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
     if(sidecar||!dxil||!bytes||bytes>maxShaderBytes||(!view&&!cacheableShaderVariant(mode))||rasterInputs||rasterInterpolation||
         (!view&&(order||requiresView||viewRouting||linkedIndices||streamOutput||!viewSemantic.empty()||
         !fragmentSemantic.empty()||rasterStream||linkage||fragmentIndices))||
-        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&mode!=ModuleVariant::FramebufferLogic&&!semantic.empty())||!clip.empty())return run(resultReusable);
+        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&mode!=ModuleVariant::FramebufferLogic&&mode!=ModuleVariant::IntegerAttachment&&!semantic.empty())||!clip.empty())return run(resultReusable);
     std::string key;
     ShaderViewResult viewResult;
     try{
@@ -2000,6 +2000,30 @@ bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs)
         else if(kind==69)outputs|=FragmentOmitStencil;
     }
     return true;
+}
+
+HRESULT shaderLegacyVertexOutputs(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
+    std::vector<std::uint8_t> &variant)
+{
+    std::vector<SignatureField> outputs,inputs;
+    if(!signature(vertex,0x3147534fu,outputs)||!signature(fragment,0x31475349u,inputs))return S_FALSE;
+    std::string registers;
+    for(const auto &input:inputs){
+        if(input.systemValue||input.minPrecision)continue;
+        const auto output=std::find_if(outputs.begin(),outputs.end(),[&](const auto &field){
+            return !field.systemValue&&!field.minPrecision&&field.reg==input.reg&&field.mask==input.mask&&
+                field.index==input.index&&sameName(field.name,input.name);
+        });
+        if(output==outputs.end()||output->component==input.component)continue;
+        if(registers.empty())registers.resize(128);
+        unsigned col=0;
+        while(!(input.mask&(1u<<col)))++col;
+        registers[input.reg*4+col]=static_cast<char>(input.component);
+    }
+    if(registers.empty())return S_FALSE;
+    UINT flags=0;
+    return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,
+        ModuleVariant::IntegerAttachment,0,nullptr,registers)?S_OK:E_NOTIMPL;
 }
 
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &description,

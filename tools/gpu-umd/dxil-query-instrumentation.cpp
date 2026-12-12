@@ -909,30 +909,41 @@ bool pruneVertexOutputModule(std::string_view original,std::string &variant)
     return pruneShaderOutputModule(original,false,0,variant,removed,nullptr,true);
 }
 
-bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t projection,std::string &variant)
+bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant)
 {
     variant.clear();
+    const bool vertex=!registers.empty();
+    if(vertex&&(registers.size()!=128||projection))return false;
     const auto signedness=projection&0xffffu,widths=projection>>16;
     ModuleText doc(original);Fields models,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",models)||models.size()!=1||
-        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!=(vertex?"!\"vs\"":"!\"ps\"")||
         !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
         !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
         signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
     std::uint32_t changed=0,projectedWidths=0;
-    std::set<std::uint32_t> floatOutputs;
+    std::set<std::uint32_t> floatOutputs,integerOutputs;
     std::map<std::uint32_t,unsigned> signedOutputs;
     for(const auto &ref:outputs){
         Fields element,indices;
         std::uint32_t kind=0,component=0,slot=0;
         if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind)||!value8(element[2],component))return false;
-        if(kind!=16)continue;
-        if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
-        const auto target=(signedness>>(2*slot))&3u;
-        const auto width=(widths>>(2*slot))&3u;
+        if(kind!=(vertex?0u:16u))continue;
+        std::uint32_t target=0,width=0;
+        if(vertex){
+            std::uint32_t reg=0,col=0,rows=0;
+            if(!value32(element[8],reg)||!value8(element[9],col)||reg>=32||col>=4||!value32(element[6],rows))return false;
+            slot=4*reg+col;
+            target=static_cast<unsigned char>(registers[slot]);
+            if(target&&rows!=1)return false;
+        }else{
+            if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
+            target=(signedness>>(2*slot))&3u;
+            width=(widths>>(2*slot))&3u;
+        }
         if(!target&&!width)continue;
-        if(target>2||width>2||(component!=4&&component!=5&&component!=9))return false;
-        const auto type=target?(target==1?5u:4u):component;
+        if(target>(vertex?3u:2u)||width>2||(component!=4&&component!=5&&component!=9))return false;
+        const auto type=target?(target==1?5u:target==2?4u:9u):component;
         std::uint32_t id=0;
         if(!value32(element[0],id))return false;
         if(width){
@@ -942,11 +953,15 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t proj
         if(!target)continue;
         if(type==component)return false;
         if(component==9&&!floatOutputs.insert(id).second)return false;
+        if(type==9&&!integerOutputs.insert(id).second)return false;
         element[2]="i8 "+std::to_string(type);doc.set(ref,element);
-        changed|=target<<(2*slot);
+        if(vertex)++changed;
+        else changed|=target<<(2*slot);
     }
-    if(changed!=signedness||projectedWidths!=widths)return false;
-    if(!floatOutputs.empty()||!signedOutputs.empty()){
+    if(vertex){
+        if(changed!=std::count_if(registers.begin(),registers.end(),[](char type){return type!=0;}))return false;
+    }else if(changed!=signedness||projectedWidths!=widths)return false;
+    if(!floatOutputs.empty()||!integerOutputs.empty()||!signedOutputs.empty()){
         if(original.find("%asb.integer.output.")!=std::string_view::npos)return false;
         for(std::size_t i=0;i<doc.lines.size();++i){
             auto &line=doc.lines[i];
@@ -958,10 +973,16 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t proj
             if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
                 args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
             const bool bitcast=floatOutputs.count(id)!=0;
+            const bool toFloat=integerOutputs.count(id)!=0;
             const auto clamp=signedOutputs.find(id);
-            if(!bitcast&&clamp==signedOutputs.end())continue;
+            if(!bitcast&&!toFloat&&clamp==signedOutputs.end())continue;
             if(floating!=bitcast||!begins(args[4],bitcast?"float ":"i32 "))return false;
             const auto name="%asb.integer.output."+std::to_string(i);
+            if(toFloat){
+                line="  "+name+" = bitcast "+args[4]+" to float\n  call void @dx.op.storeOutput.f32("+
+                    args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", float "+name+")";
+                continue;
+            }
             std::string prefix,value=args[4];
             if(bitcast){
                 prefix="  "+name+" = bitcast "+value+" to i32\n";
@@ -978,8 +999,13 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t proj
     }
     bool binaryDeclaration=signedOutputs.empty()||original.find("declare i32 @dx.op.binary.i32(")!=std::string_view::npos;
     bool declaration=floatOutputs.empty()||original.find("declare void @dx.op.storeOutput.i32(")!=std::string_view::npos;
+    bool floatDeclaration=integerOutputs.empty()||original.find("declare void @dx.op.storeOutput.f32(")!=std::string_view::npos;
     for(const auto &line:doc.lines){
         const auto code=trim(line);
+        if(!floatDeclaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind\n";
+            floatDeclaration=true;
+        }
         if(!binaryDeclaration&&(begins(code,"attributes ")||begins(code,"!"))){
             variant+="declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone\n";
             binaryDeclaration=true;
@@ -990,7 +1016,7 @@ bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t proj
         }
         variant+=line;variant+='\n';
     }
-    return declaration&&binaryDeclaration;
+    return declaration&&binaryDeclaration&&floatDeclaration;
 }
 
 bool projectFramebufferLogicModule(std::string_view original,std::uint32_t operation,
