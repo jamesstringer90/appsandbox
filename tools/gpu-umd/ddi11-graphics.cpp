@@ -1492,10 +1492,13 @@ HRESULT GraphicsState::rasterBindings()
         if (SUCCEEDED(status)) status = device.keep(depthTarget->resource);
         if (FAILED(status)) return status;
         depthIdentity = depthTarget->record.view[0];
-        depthAccess = depthTarget->description.flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH ? RenderReadOnlyDepth : RenderDepth;
+        depthAccess = RenderDepth;
+        if (depthTarget->description.flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH) depthAccess |= RenderReadOnlyDepth;
         if (depthTarget->description.format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-            depthTarget->description.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
-            depthAccess |= depthTarget->description.flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL ? RenderReadOnlyStencil : RenderStencil;
+            depthTarget->description.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+            depthAccess |= RenderStencil;
+            if (depthTarget->description.flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL) depthAccess |= RenderReadOnlyStencil;
+        }
     }
     auto &attachment = device.commands.reserveCommand<RenderTargetsCommand>(CommandOpcode::OMSetRenderTargets,
         sizeof(RenderTargetsCommand) + targetCount * sizeof(ObjectId));
