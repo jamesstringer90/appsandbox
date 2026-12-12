@@ -7648,22 +7648,13 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
     }
     const std::uint32_t expected[2]={domain==1?2u:domain==2?3u:4u,domain==1?0u:domain==2?1u:2u};
     std::array<std::size_t,2> leaders{SIZE_MAX,SIZE_MAX};
-    std::uint32_t reversedPair=UINT32_MAX;
     for(unsigned n=0;n<2;++n){
         const auto &group=tessFactors[n];
-        if(expected[n]==0){if(!group.empty())return false;continue;}
-        if(domainShader&&group.empty())continue;
-        if(group.size()==1&&original[group.front()].rows==expected[n]&&original[group.front()].cols==1){
-            auto &e=original[group.front()];
-            if(domain==1&&e.semanticIndex==1){
-                Fields indices;std::uint32_t second=0;
-                if(!doc.get(e.fields[4],indices)||indices.size()!=2||!value32(indices[1],second)||second)return false;
-                e.fields[4]=doc.add({"i32 0","i32 1"});
-                reversedPair=e.id;
-            }
+        if(group.empty()){
+            if(expected[n]&&!domainShader)return false;
             continue;
         }
-        if(group.size()!=expected[n])return false;
+        if(!expected[n])return false;
         const auto leader=std::min_element(group.begin(),group.end(),[&](auto a,auto b){return original[a].reg<original[b].reg;});
         leaders[n]=*leader;
         const auto &base=original[*leader];
@@ -7671,12 +7662,20 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         std::uint32_t seen=0;
         for(auto index:group){
             const auto &e=original[index];
-            if(e.rows!=1||e.cols!=1||e.semanticIndex>=expected[n]||(seen&(1u<<e.semanticIndex))||
-                e.reg<base.reg||e.reg-base.reg!=(reversed?1u-e.semanticIndex:e.semanticIndex)||
-                e.col!=base.col||e.fields[1]!=base.fields[1]||
-                e.fields[2]!=base.fields[2]||e.fields[5]!=base.fields[5]||e.fields[10]!=base.fields[10])return false;
-            seen|=1u<<e.semanticIndex;
+            Fields indices;
+            if(!e.rows||e.rows>expected[n]||e.cols!=1||e.col!=base.col||
+                e.fields[1]!=base.fields[1]||e.fields[2]!=base.fields[2]||e.fields[5]!=base.fields[5]||
+                e.fields[10]!=base.fields[10]||!doc.get(e.fields[4],indices)||indices.size()!=e.rows||
+                e.reg-base.reg>expected[n]-e.rows)return false;
+            for(unsigned row=0;row<e.rows;++row){
+                std::uint32_t semantic=0;
+                const auto offset=e.reg-base.reg+row;
+                if(!value32(indices[row],semantic)||semantic!=(reversed?1u-offset:offset)||
+                    (seen&(1u<<semantic)))return false;
+                seen|=1u<<semantic;
+            }
         }
+        if(seen!=(1u<<expected[n])-1u)return false;
     }
     struct Remap {std::uint32_t id,row;};
     std::map<std::uint32_t,Remap> remap;
@@ -7690,12 +7689,18 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
             Fields indices;
             for(std::uint32_t row=0;row<expected[group];++row)indices.push_back("i32 "+std::to_string(row));
             e.fields[4]=doc.add(indices);e.fields[6]="i32 "+std::to_string(expected[group]);
+            e.fields[8]="i32 "+std::to_string(group?expected[0]:0u);
+            e.fields[9]="i8 0";
             for(auto index:tessFactors[group])
-                if(!remap.emplace(original[index].id,Remap{id,original[index].semanticIndex}).second)return false;
+                if(!remap.emplace(original[index].id,Remap{id,original[index].reg-e.reg}).second)return false;
         }else if(!remap.emplace(e.id,Remap{id,0}).second)return false;
         e.fields[0]="i32 "+std::to_string(id);doc.set(e.ref,e.fields);packed.push_back(e.ref);
     }
     doc.set(signatures[2],packed);
+    if(std::any_of(original.begin(),original.end(),[](const auto &e){return !e.kind;})){
+        bool native16=false;
+        if(!shaderNativeLowPrecision(doc,entry,native16)||!repackProjectedInputSignature(doc,packed,native16))return false;
+    }
     unsigned serial=0;
     for(auto &line:doc.lines){
         RawCall call;
@@ -7704,19 +7709,17 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
         const auto it=remap.find(id);if(it==remap.end())return false;
         call.args[1]="i32 "+std::to_string(it->second.id);
         std::string prefix;
-        if(id==reversedPair){
+        if(it->second.row){
+            const auto offset=it->second.row;
             if(value32(call.args[2],row)){
-                if(row>1)return false;
-                call.args[2]="i32 "+std::to_string(row^1u);
+                if(row>UINT32_MAX-offset)return false;
+                call.args[2]="i32 "+std::to_string(row+offset);
             }else{
                 if(!begins(call.args[2],"i32 %"))return false;
-                const auto name="%asb.isoline.row."+std::to_string(serial++);
-                prefix="  "+name+" = xor "+call.args[2]+", 1\n";
+                const auto name="%asb.patch.row."+std::to_string(serial++);
+                prefix="  "+name+" = add "+call.args[2]+", "+std::to_string(offset)+"\n";
                 call.args[2]="i32 "+name;
             }
-        }else if(it->second.row){
-            if(!value32(call.args[2],row)||row>UINT32_MAX-it->second.row)return false;
-            call.args[2]="i32 "+std::to_string(row+it->second.row);
         }
         line=prefix+rawRender(call,call.args,call.result,true);
         if(!line.empty()&&line.back()=='\n')line.pop_back();
@@ -7733,7 +7736,11 @@ static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry
         std::uint32_t tag=0;if(!value32(props[i],tag))return false;
         if(tag!=(ds?2u:3u))continue;
         if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
-        if(!ds&&state[6]=="float 0.000000e+00"){state[6]="float 6.400000e+01";doc.set(props[i+1],state);}
+        if(!ds){
+            if(state[4]=="i32 2")state[4]="i32 1";
+            if(state[6]=="float 0.000000e+00")state[6]="float 6.400000e+01";
+            doc.set(props[i+1],state);
+        }
     }
     return normalizeLegacyTessellationPatchSignature(doc,entry,domain,ds);
 }
