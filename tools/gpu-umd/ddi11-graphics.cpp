@@ -1534,9 +1534,12 @@ HRESULT GraphicsState::rasterBindings()
     auto &indexPacket = device.commands.reserveCommand<IndexBufferCommand>(CommandOpcode::IASetIndexBuffer);
     if (index.resource) {
         const auto &resource = *index.resource;
-        if (!resource.gpuAddress || index.offset > resource.description.width ||
-            resource.description.width - index.offset > UINT_MAX) return E_INVALIDARG;
         indexPacket.present = TRUE;
+        if (index.offset >= resource.description.width) {
+            indexPacket.view = {0, 0, indexFormat};
+            return S_OK;
+        }
+        if (!resource.gpuAddress || resource.description.width - index.offset > UINT_MAX) return E_INVALIDARG;
         indexPacket.view = {resource.gpuAddress + index.offset, static_cast<UINT>(resource.description.width - index.offset), indexFormat};
         return device.keep(index.resource);
     }
