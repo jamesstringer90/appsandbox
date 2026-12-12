@@ -1244,8 +1244,7 @@ int main(int argc, char **argv)
     if (argc==2 && !strcmp(argv[1],"--file-transfer-service")) {
         char home[ASB_FILES_PATH_MAX];uid_t uid;gid_t gid;
         if (geteuid()!=0 || !find_primary_user(home,sizeof(home),&uid,&gid)) return 1;
-        int listener=vsock_bind_listen_privileged(ASB_CH_FILES);
-        return listener<0?1:asb_files_posix_run(listener,home,uid,gid);
+        return asb_files_posix_run(STDERR_FILENO+1,home,uid,gid);
     }
 
     memset(&sa, 0, sizeof(sa));

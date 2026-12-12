@@ -871,7 +871,7 @@ static void *posix_bridge_thread(void *opaque) {
             struct pollfd wait={.fd=fd,.events=(out_offset==out_size?POLLIN:0)|
                 (in_offset<in_size?POLLOUT:0)};
             if (poll(&wait,1,1)<0 && errno!=EINTR) break;
-            if (wait.revents&(POLLERR|POLLHUP|POLLNVAL)) break;
+            if (wait.revents&(POLLERR|POLLNVAL)) break;
         }
     }
 done:
