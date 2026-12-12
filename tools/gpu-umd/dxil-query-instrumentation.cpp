@@ -11454,11 +11454,12 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(volumeOffset){
                 const auto level=emit("fptoui float "+tapMip+" to i32");
                 const auto size=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+tapResource+", i32 "+level+")");
+                const auto point=op("icmp eq","i32",op("and","i32",filter,"20"),"0");
                 for(unsigned axis=0;axis<3;++axis)if(hasOffset(args[7+axis])){
                     const auto extent=fi(emit("extractvalue %dx.types.Dimensions "+size+", "+std::to_string(axis)));
                     const auto offset=emit("sitofp "+args[7+axis]+" to float");
                     const auto texel=mul(farg(3+axis),extent);
-                    const auto center=select(volumeSample,"float",add(unary(27,texel),half),texel);
+                    const auto center=select(point,"float",add(unary(27,texel),half),texel);
                     tapArgs[3+axis]="float "+div(add(center,offset),extent);
                     tapArgs[7+axis]="i32 0";
                 }

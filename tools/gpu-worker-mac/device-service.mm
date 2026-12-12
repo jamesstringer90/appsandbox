@@ -1777,7 +1777,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 if(packed)metadata=SamplerMetadataCustomBorder|SamplerMetadataPackedOpaqueBlack;
                 if(!custom&&args[2]==3&&!flags&&(description.Filter==D3D12_FILTER_MIN_MAG_MIP_POINT||
                     description.Filter==D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT||description.Filter==D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_POINT||
-                    description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR)){
+                    description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR||description.Filter==D3D12_FILTER_MIN_MAG_MIP_LINEAR)){
                     metadata=SamplerMetadataVolumeMip;
                     if(description.MipLODBias!=0||description.MinLOD>0||description.MaxLOD<D3D12_REQ_MIP_LEVELS){
                         companion=description;
