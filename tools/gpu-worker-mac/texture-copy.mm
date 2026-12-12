@@ -819,7 +819,9 @@ bool encodeTextureViewSync(id<MTLCommandBuffer> submission,const TextureViewBack
             backing.ordinary.width>UINT32_MAX)return false;
         BufferTable buffers{{1,{backing.baseBuffer,static_cast<NSUInteger>(backing.bufferOffset),
             static_cast<NSUInteger>(backing.bufferBytes)}}};
-        TextureTable textures{{2,{backing.ordinary,backing.ordinaryFormat}}};
+        NativeTextureStorage texture{backing.ordinary,backing.ordinaryFormat};
+        texture.packed4444=backing.packed4444;
+        TextureTable textures{{2,texture}};
         TextureCopyLocation base{},ordinary{};
         base.resource=1;base.layout=1;base.format=backing.baseFormat;
         base.width=base.physicalWidth=static_cast<std::uint32_t>(backing.ordinary.width);

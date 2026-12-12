@@ -813,7 +813,10 @@ bool DeviceService::makeResourceBufferView(const BufferResource &buffer,const Bu
         return false;
     const bool rgb96=rgb96TextureFormat(d.format);
     if(rgb96&&stride!=12)return false;
-    if(!rgb96&&buffer.native.sparseBufferTier==MTLBufferSparseTierNone){
+    TextureDescription ordinary{};
+    ordinary.format=d.format;
+    const bool packed4444=nativePacked4444(ordinary);
+    if(!rgb96&&!packed4444&&buffer.native.sparseBufferTier==MTLBufferSparseTierNone){
         const auto alignment=[buffer.native.device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
         if(!alignment||(alignment&(alignment-1))||bytes>UINT64_MAX-(alignment-1))return false;
         const auto pitch=(bytes+alignment-1)&-std::uint64_t(alignment);
@@ -840,15 +843,14 @@ bool DeviceService::makeResourceBufferView(const BufferResource &buffer,const Bu
         backing->bufferBytes=bytes;
         backing->bufferSlice=buffer.sliceLifetime;
         backing->bufferMemory=buffer.memory;
+        backing->packed4444=packed4444;
         backing->baseFormat=backing->ordinaryFormat=d.format;
         backing->resource=d.resource;
-        TextureDescription ordinary{};
         ordinary.width=d.elementCount;
         ordinary.height=1;
         ordinary.dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         ordinary.depthOrArraySize=ordinary.mipLevels=1;
         ordinary.sampleCount=1;
-        ordinary.format=d.format;
         ordinary.flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         auto *descriptor=newTextureDescriptor(device_->native(),ordinary);
         if(!descriptor)return false;
