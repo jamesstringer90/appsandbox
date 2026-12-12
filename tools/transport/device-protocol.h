@@ -242,7 +242,7 @@ struct DescriptorSamplerMetadata {
     std::uint32_t flags,reserved;
 };
 static_assert(sizeof(DescriptorSamplerMetadata)==sizeof(DescriptorMipMetadata));
-constexpr std::uint32_t DescriptorViewUNorm=1u<<16,DescriptorViewSNorm=1u<<17;
+constexpr std::uint32_t DescriptorViewUNorm=1u<<16,DescriptorViewSNorm=1u<<17,DescriptorViewSampleShift=18;
 struct DescriptorViewMetadata {
     DescriptorMipMetadata mip;
     std::uint32_t components,format;

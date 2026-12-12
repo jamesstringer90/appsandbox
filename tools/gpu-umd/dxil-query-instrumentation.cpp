@@ -9095,7 +9095,11 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         original.find("@dx.op.sampleGrad.")!=std::string_view::npos||original.find("@dx.op.textureGather.")!=std::string_view::npos);
     const bool structuredTriple=std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.structuredTriple;})&&
         (original.find("@dx.op.bufferLoad.")!=std::string_view::npos||original.find("@dx.op.getDimensions(")!=std::string_view::npos);
-    const bool direct=(feedback||sparse||multisample||packedSample||sampleLevel||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
+    const bool sampleCounts=original.find("@dx.op.getDimensions(")!=std::string_view::npos&&
+        std::any_of(ranges.begin(),ranges.end(),[](const auto &r){
+            return !r.sampler&&!r.root&&(!r.uav||r.space==directDescriptorMetadataBinding)&&extendedViewMetadataStride(r.stride);
+        });
+    const bool direct=(feedback||sparse||multisample||sampleCounts||packedSample||sampleLevel||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
         std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.space==directDescriptorMetadataBinding;});
     const bool border=packedStaticBorder||std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.border;});
     std::string directSamplerType="%struct.ASB_DirectSampler";
@@ -9111,7 +9115,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             begins(call.name,"@dx.op.sampleBias.")||begins(call.name,"@dx.op.sampleGrad.")||
             begins(call.name,"@dx.op.sampleCmpLevelZero.")||begins(call.name,"@dx.op.sampleCmp.")||gather(call);
     };
-    if(ranges.empty()||(!feedback&&!sparse&&!multisample&&!packedSample&&!structuredTriple&&!expandedComparison&&!lodQueries&&original.find("@dx.op.textureLoad.")==std::string_view::npos&&
+    if(ranges.empty()||(!feedback&&!sparse&&!multisample&&!sampleCounts&&!packedSample&&!structuredTriple&&!expandedComparison&&!lodQueries&&original.find("@dx.op.textureLoad.")==std::string_view::npos&&
         !sampleLevel&&
         (!border||(original.find("@dx.op.sample.")==std::string_view::npos&&
             original.find("@dx.op.sampleBias.")==std::string_view::npos&&original.find("@dx.op.sampleGrad.")==std::string_view::npos&&
@@ -9303,7 +9307,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         declarations.insert("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32)");
         return emit("extractvalue %dx.types.CBufRet.i32 "+data+", "+std::to_string(lane));
     };
-    if(sampleLevel||border||feedback||structuredTriple||sparse||expandedComparison){
+    if(sampleLevel||border||feedback||structuredTriple||sampleCounts||sparse||expandedComparison){
         for(std::size_t begin=0;begin<doc.lines.size();++begin){
             if(!begins(trim(doc.lines[begin]),"define "))continue;
             std::size_t end=begin+1;
@@ -9326,6 +9330,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 if(rawCall(doc.lines[i],call)&&!call.result.empty()&&
                     (begins(call.name,"@dx.op.sampleLevel.")||(border&&ordinarySample(call))||
                         (expandedComparison&&(begins(call.name,"@dx.op.sampleCmpGrad.")||begins(call.name,"@dx.op.sampleCmpBias.")))||
+                        (sampleCounts&&call.name=="@dx.op.getDimensions")||
                         (structuredTriple&&begins(call.name,"@dx.op.bufferLoad.")))){
                     if(!block.empty())blocks.emplace(i,std::make_pair(begin,block));
                     auto name=call.result;
@@ -9970,7 +9975,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         }
         if(opcode==217&&call.name=="@dx.op.createHandleFromBinding"&&args.size()==4){
             Fields fields;std::uint32_t lower=0,upper=0,space=0,cls=0;
-            const bool zeroBinding=(feedback||sparse||direct||sampleLevel||multisample||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
+            const bool zeroBinding=(feedback||sparse||direct||sampleLevel||multisample||sampleCounts||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
             if((zeroBinding||(dataFields(args[1],"%dx.types.ResBind ",fields)&&fields.size()==4&&
                 value32(fields[0],lower)&&value32(fields[1],upper)&&value32(fields[2],space)&&
                 value8(fields[3],cls)))&&begins(args[2],"i32 ")){
@@ -10539,17 +10544,20 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             line=std::move(replacement);
             continue;
         }
-        if(structuredTriple&&args.size()>1&&!call.result.empty()){
+        if((structuredTriple||sampleCounts)&&args.size()>1&&!call.result.empty()){
             const auto bound=handles.find(handle(args[1]));
-            if(bound!=handles.end()&&bound->second.resource.kind==10&&!bound->second.resource.uav){
+            if(bound!=handles.end()&&!bound->second.resource.uav){
+                const auto kind=bound->second.resource.kind;
                 const auto *range=findRange(bound->second);
                 const bool dimensions=opcode==72&&call.name=="@dx.op.getDimensions"&&args.size()==3;
                 const bool load=opcode==68&&begins(call.name,"@dx.op.bufferLoad.")&&args.size()==4&&begins(args[2],"i32 ");
                 const auto uses=sampleUses.find(lineIndex);
                 const auto nameSuffix=call.name.substr(call.name.rfind('.')+1);
                 const std::string component=nameSuffix=="i32"?"i32":nameSuffix=="f32"?"float":nameSuffix=="i16"?"i16":nameSuffix=="f16"?"half":"";
-                if(range&&range->structuredTriple&&(dimensions||(load&&!component.empty()&&uses!=sampleUses.end()&&
-                    !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex)))){
+                const bool sampleCount=sampleCounts&&dimensions&&(kind==3||kind==8)&&range&&extendedViewMetadataStride(range->stride)&&
+                    uses!=sampleUses.end()&&std::any_of(uses->second.begin(),uses->second.end(),[](const auto &use){return use.lane==3;});
+                if(sampleCount||(kind==10&&range&&range->structuredTriple&&(dimensions||(load&&!component.empty()&&uses!=sampleUses.end()&&
+                    !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex))))){
                     const auto base="%"+prefix+std::to_string(serial++)+".";
                     std::string replacement=std::move(statusPrelude);
                     unsigned n=0;
@@ -10560,6 +10568,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     MetadataAccess metadata;
                     if(!access(emit,bound->second,*range,metadata))return false;
                     const auto data=read(emit,metadata,metadata.address,15);
+                    if(sampleCount){
+                        const auto count=emit("lshr i32 "+extract(emit,data,2)+", "+std::to_string(DescriptorViewSampleShift));
+                        for(const auto &use:uses->second)if(use.lane==3)
+                            doc.lines[use.line]="  "+use.result+" = select i1 "+metadata.valid+", i32 "+count+", i32 0";
+                        line=replacement+rawRender(call,args,call.result,true);
+                        continue;
+                    }
                     const auto triple=emit(std::string(dimensions?"icmp uge i32 ":"icmp eq i32 ")+extract(emit,data,3)+", "+
                         std::to_string(dimensions?DescriptorViewTypedTriple:DescriptorViewStructuredTriple));
                     const auto count=extract(emit,data,1);

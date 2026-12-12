@@ -1314,6 +1314,8 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     append(std::uint8_t(ranges!=nullptr));
     if(ranges){
         if(std::any_of(ranges->begin(),ranges->end(),[](const auto &range){return range.structuredTriple;}))append(std::uint8_t(1));
+        if(std::any_of(ranges->begin(),ranges->end(),[](const auto &range){return !range.sampler&&extendedViewMetadataStride(range.stride);}))
+            append(std::uint8_t(DescriptorViewSampleShift));
         append(std::uint64_t(ranges->size()));
         for(const auto &range:*ranges){
             append(range.table);append(range.space);append(range.first);append(range.count);append(range.offset);

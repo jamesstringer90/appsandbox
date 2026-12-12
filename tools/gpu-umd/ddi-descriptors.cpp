@@ -417,7 +417,7 @@ HRESULT writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, U
         if(extendedViewMetadataStride(heap.metadataStride)){
             DescriptorViewMetadata extended{mip,view.components,view.format};
             if(mip.mipCount){
-                extended.components=(view.components&~(DescriptorViewUNorm|DescriptorViewSNorm))|borderRange(view.format);
+                extended.components=(view.components&0xffffu)|borderRange(view.format)|(source->sampleCount<<DescriptorViewSampleShift);
                 if(view.format==DXGI_FORMAT_R8G8_B8G8_UNORM||view.format==DXGI_FORMAT_G8R8_G8B8_UNORM){
                     for(UINT i=0;i<4;++i){
                         if(D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i,view.components)!=D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3)continue;
