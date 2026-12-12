@@ -346,8 +346,7 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
             if (SUCCEEDED(status)) status = device.transport.createPlacedBuffer(backingHeap, 0,
                 description.width, identity, gpuAddress, description.flags);
         } else status = device.transport.createBuffer(description.width, BufferStorage::Private, identity, gpuAddress);
-    } else if (mapFlags) {
-        if (description.sampleCount != 1) return E_INVALIDARG;
+    } else if (mapFlags && description.sampleCount == 1) {
         status = device.transport.queryLinearTextureLayout(description, linear);
         if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(linear.bytes, mapped);
         if (SUCCEEDED(status)) {
@@ -355,7 +354,11 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
                 identity = mapped.object;
             } else status = device.transport.createLinearTexture(mapped.object, 0, description, identity, linear);
         }
-    } else status = device.transport.createTexture(description, identity);
+    } else {
+        if (mapFlags && (usage != D3D10_DDI_USAGE_DYNAMIC || mapFlags != D3D10_DDI_CPU_ACCESS_WRITE ||
+            bindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args.pInitialDataUP)) return E_INVALIDARG;
+        status = device.transport.createTexture(description, identity);
+    }
     return FAILED(status) ? status : initializeData(args);
 }
 
