@@ -339,8 +339,8 @@ static MTLTextureDescriptor *newTextureDescriptorImpl(id<MTLDevice> device,
         const auto allowedFlags=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|
             (source.format==DXGI_FORMAT_AYUV?D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET:0);
         if(sparse||source.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||!source.width||(source.width%pixels)||
-            source.mipLevels!=1||source.sampleCount!=1||source.sampleQuality||source.castableCount||
-            (source.flags&~allowedFlags))return nil;
+            !source.mipLevels||(source.mipLevels!=1&&source.format!=DXGI_FORMAT_AYUV)||
+            source.sampleCount!=1||source.sampleQuality||source.castableCount||(source.flags&~allowedFlags))return nil;
         auto physical=source;
         physical.width/=pixels;
         physical.format=packed;
