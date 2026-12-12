@@ -11091,8 +11091,9 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto extent=emit("uitofp i32 "+op("lshr","i32",extents[0],last)+" to float");
                 auto margin=[&](const std::string &coord){return binary(36,coord,op("fsub","float",sparseOne,coord));};
                 const auto distance=op("fmul","float",extent,binary(36,margin(uv[0]),margin(uv[1])));
-                const auto edge=op("and","i1",footprint.linear,op("fcmp olt","float",distance,sparseHalf));
-                const auto correct=comparison?op("or","i1",edge,op("fcmp ogt","float",minimum,sparseZero)):edge;
+                const auto edge=op("fcmp olt","float",distance,sparseHalf);
+                const auto correct=comparison?op("or","i1",op("fcmp ogt","float",minimum,sparseZero),
+                    op("and","i1",edge,op("icmp ne","i32",op("and","i32",state.filter,"20"),"0"))):edge;
                 tapStart=base+"cube.taps";
                 replacement+="  br i1 "+correct+", label "+tapStart+", label "+done+"\n"+tapStart.substr(1)+":\n";
                 cubeView=unclampedHandle(emit,bound->second,*range);
