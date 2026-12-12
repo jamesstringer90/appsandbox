@@ -798,20 +798,38 @@ void DeviceService::registerTexture(std::uint64_t identity,const NativeTextureSt
 bool DeviceService::makeResourceBufferView(const BufferResource &buffer,const BufferResource *counter,NativeView &view)
 {
     const auto &d=view.description;
-    if(d.kind!=ViewKind::RenderTarget||!rgb96TextureFormat(d.format))
-        return makeBufferView(buffer,counter,view);
+    if(d.kind!=ViewKind::RenderTarget)return makeBufferView(buffer,counter,view);
     if(counter||d.flags||!d.elementCount||!(buffer.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
         return false;
     const auto &row=formatRecord(static_cast<DXGI_FORMAT>(d.format));
     const auto stride=row.ordinaryCastClass;
-    if(stride!=12||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)
+    if(!stride||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)
         return false;
     const auto first=d.firstElement*stride,bytes=std::uint64_t(d.elementCount)*stride;
-    if(first>buffer.length||bytes>buffer.length-first||first>UINT64_MAX-buffer.baseOffset||bytes>UINT32_MAX)
+    if(first>buffer.length||bytes>buffer.length-first||first>UINT64_MAX-buffer.baseOffset)
         return false;
     const auto offset=buffer.baseOffset+first;
     if(!buffer.native||offset>buffer.native.length||bytes>buffer.native.length-offset)
         return false;
+    const bool rgb96=rgb96TextureFormat(d.format);
+    if(rgb96&&stride!=12)return false;
+    if(!rgb96&&buffer.native.sparseBufferTier==MTLBufferSparseTierNone){
+        const auto alignment=[buffer.native.device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
+        if(!alignment||(alignment&(alignment-1))||bytes>UINT64_MAX-(alignment-1))return false;
+        const auto pitch=(bytes+alignment-1)&-std::uint64_t(alignment);
+        if(!(offset%alignment)&&pitch<=buffer.native.length-offset){
+            auto descriptor=[MTLTextureDescriptor new];
+            descriptor.textureType=MTLTextureType2D;descriptor.pixelFormat=row.primaryPixelFormat;
+            descriptor.width=d.elementCount;descriptor.height=1;descriptor.resourceOptions=buffer.native.resourceOptions;
+            descriptor.usage=MTLTextureUsageRenderTarget;descriptor.allowGPUOptimizedContents=NO;
+            view.texture=[buffer.native newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
+            [descriptor release];
+            if(!view.texture)return false;
+            view.record[0]=view.identity;view.record[1]=d.resource;view.record[2]=d.flags;
+            return true;
+        }
+    }
+    if(bytes>UINT32_MAX)return false;
     const auto key=std::make_tuple(d.resource,static_cast<std::uint32_t>(d.firstElement),
         static_cast<std::uint32_t>(d.firstElement>>32),d.elementCount,d.format);
     auto found=viewBackings_.find(key);
