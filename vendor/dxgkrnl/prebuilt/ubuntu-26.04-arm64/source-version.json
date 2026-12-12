@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-dxgkrnl.git",
-  "branch": "wip-ubuntu-on-mac",
+  "tag": "2026-12-12",
   "revision": "afca5ac974e173f70b0ccdac5504928aa78c8bbc",
   "upstreamTag": "linux-msft-wsl-6.18.58.1",
   "moduleVersion": "2.0.11.20261211",

@@ -4,8 +4,7 @@ built-on: 2026-12-12T13:37:59Z
 mesa-version: 26.2.6
 source-repository: https://github.com/jamesstringer90/asb-mesa.git
 source-revision: c71d1f4421d0238c3a58dff63ae71bd916428f50
-source-branch: wip-ubuntu-on-mac
-cache-tag: 2026-12-08
+source-tag: 2026-12-12
 archive-sha256: 100b691c49b1dd5967d8390d78dea404e9cf892f281a015912fa2c3287ddaf6e
 prefix: /opt/wsl-mesa
 buildtype: release
