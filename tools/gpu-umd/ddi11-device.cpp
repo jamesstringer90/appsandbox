@@ -216,6 +216,10 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
     description.width = mip.TexelWidth;
     description.height = mip.TexelHeight;
     description.format = args.Format;
+    if (args.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || args.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        description.format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    else if (args.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || args.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        description.format = DXGI_FORMAT_R24G8_TYPELESS;
     description.mipLevels = static_cast<UINT16>(args.MipLevels);
     description.depthOrArraySize = static_cast<UINT16>(args.ArraySize);
     description.sampleCount = args.SampleDesc.Count;
