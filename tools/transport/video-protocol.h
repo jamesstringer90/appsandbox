@@ -11,11 +11,12 @@ constexpr std::uint32_t videoFourcc(char a, char b, char c, char d)
 }
 
 enum class VideoDirection : std::uint32_t { Decode, Encode };
-enum class VideoPacketMode : std::uint64_t { Sample, DxvaAvc, DxvaVp9, SamplePresentation, DxvaHevc, DxvaAv1 };
+enum class VideoPacketMode : std::uint64_t { Sample, DxvaAvc, DxvaVp9, SamplePresentation, DxvaHevc, DxvaAv1, NativeEncode };
 constexpr bool nativeVideoPacket(VideoPacketMode mode) noexcept
 {
     return mode == VideoPacketMode::DxvaAvc || mode == VideoPacketMode::DxvaVp9 ||
-        mode == VideoPacketMode::DxvaHevc || mode == VideoPacketMode::DxvaAv1;
+        mode == VideoPacketMode::DxvaHevc || mode == VideoPacketMode::DxvaAv1 ||
+        mode == VideoPacketMode::NativeEncode;
 }
 constexpr std::uint64_t VideoCodecNativeDecodeStatistics = 1ull << 0;
 constexpr std::uint64_t VideoCodecNativeVp9 = 1ull << 1;
@@ -30,6 +31,8 @@ constexpr std::uint64_t VideoCodecConfigurationQuery = 1ull << 9;
 constexpr std::uint64_t VideoCodecNativeAv1 = 1ull << 10;
 constexpr std::uint64_t VideoCodecMftEncodeConfiguration = 1ull << 11;
 constexpr std::uint64_t VideoCodecMftProperties = 1ull << 12;
+constexpr std::uint64_t VideoCodecYuv420Processing = 1ull << 13;
+constexpr std::uint64_t VideoCodecNativeEncode = 1ull << 14;
 enum VideoDecodeSessionOption : std::uint64_t {
     VideoDecodeRealtimeSpecified = 1ull << 0,
     VideoDecodeRealtime = 1ull << 1,
@@ -95,10 +98,17 @@ struct VideoEncoderConfiguration {
     std::uint32_t options = 0, quality = 0, keyFrameInterval = 0, cabac = 0, qualityVsSpeed = 0, bufferBytes = 0, lowLatency = 0, maxBitRate = 0, fixedQp = 0;
     std::uint32_t minQp = 0, maxQp = 51;
     std::uint32_t aspectWidth = 1, aspectHeight = 1;
+    float initialDelayPercent = 90;
+    std::uint32_t predictedQp = UINT32_MAX;
 
     static constexpr std::size_t baseBytes = 44;
+    static bool validBytes(std::size_t bytes) noexcept {
+        return bytes == baseBytes || bytes == offsetof(VideoEncoderConfiguration, aspectWidth) ||
+            bytes == offsetof(VideoEncoderConfiguration, initialDelayPercent) || bytes == sizeof(VideoEncoderConfiguration);
+    }
     std::size_t wireBytes() const noexcept {
-        return options & VideoEncoderAspectRatio ? sizeof(*this) :
+        if (initialDelayPercent != 90 || predictedQp != UINT32_MAX) return sizeof(*this);
+        return options & VideoEncoderAspectRatio ? offsetof(VideoEncoderConfiguration, initialDelayPercent) :
             options & (VideoEncoderMinQp | VideoEncoderMaxQp) ? offsetof(VideoEncoderConfiguration, aspectWidth) : baseBytes;
     }
 
@@ -108,7 +118,8 @@ struct VideoEncoderConfiguration {
 };
 static_assert(offsetof(VideoEncoderConfiguration, minQp) == VideoEncoderConfiguration::baseBytes);
 static_assert(offsetof(VideoEncoderConfiguration, aspectWidth) == 52);
-static_assert(sizeof(VideoEncoderConfiguration) == 60);
+static_assert(offsetof(VideoEncoderConfiguration, initialDelayPercent) == 60);
+static_assert(sizeof(VideoEncoderConfiguration) == 68);
 
 enum VideoCodecFlag : std::uint32_t {
     VideoForceKeyFrame = 1u << 0,
@@ -129,6 +140,31 @@ struct VideoCodecReceipt {
     std::uint32_t flags, nativeStatus;
 };
 static_assert(sizeof(VideoCodecReceipt) == 40);
+
+struct AvcLevel {
+    unsigned idc, macroblocksPerSecond, frame, dpb, maxBitRate, maxCpb;
+
+    constexpr bool supports(const VideoCodecDescription &desc, std::uint64_t width, std::uint64_t height,
+        unsigned references) const noexcept {
+        const auto blocks = width * height;
+        return blocks <= frame && width * width <= std::uint64_t(frame) * 8 && height * height <= std::uint64_t(frame) * 8 &&
+            blocks * references <= dpb &&
+            blocks * desc.frameRateNumerator <= std::uint64_t(macroblocksPerSecond) * desc.frameRateDenominator;
+    }
+};
+
+inline constexpr AvcLevel avcLevels[] = {
+    {10, 1485, 99, 396, 64, 175}, {9, 1485, 99, 396, 128, 350},
+    {11, 3000, 396, 900, 192, 500}, {12, 6000, 396, 2376, 384, 1000},
+    {13, 11880, 396, 2376, 768, 2000}, {20, 11880, 396, 2376, 2000, 2000},
+    {21, 19800, 792, 4752, 4000, 4000}, {22, 20250, 1620, 8100, 4000, 4000},
+    {30, 40500, 1620, 8100, 10000, 10000}, {31, 108000, 3600, 18000, 14000, 14000},
+    {32, 216000, 5120, 20480, 20000, 20000}, {40, 245760, 8192, 32768, 20000, 25000},
+    {41, 245760, 8192, 32768, 50000, 62500}, {42, 522240, 8704, 34816, 50000, 62500},
+    {50, 589824, 22080, 110400, 135000, 135000}, {51, 983040, 36864, 184320, 240000, 240000},
+    {52, 2073600, 36864, 184320, 240000, 240000}, {60, 4177920, 139264, 696320, 240000, 240000},
+    {61, 8355840, 139264, 696320, 480000, 480000}, {62, 16711680, 139264, 696320, 800000, 800000},
+};
 
 enum DxvaAvcFlag : std::uint16_t {
     DxvaAvcCabac = 1u << 0,
@@ -273,18 +309,34 @@ static_assert(sizeof(DxvaHevcReference) == 16);
 
 enum DxvaVp9Flag : std::uint8_t { DxvaVp9Inter = 1u, DxvaVp9ShowFrame = 2u, DxvaVp9IntraOnly = 4u };
 
-enum class VideoRgbConversion : std::uint32_t {
-    None, Bt709Limited, Bt709Full, Pq2020Left, Pq2020TopLeft, PqScRgbLeft, PqScRgbTopLeft,
+enum class VideoConversion : std::uint32_t {
+    None, Bt709Limited, Bt709Full, Pq2020Left, Pq2020TopLeft, PqScRgbLeft, PqScRgbTopLeft, Yuv420,
 };
 
-struct ProcessVideoRgbCommand {
+enum EncodeAvcFlag : std::uint32_t {
+    EncodeAvcRetirePrevious = 1u, EncodeAvcTransform8x8 = 2u, EncodeAvcCabac = 4u,
+    EncodeAvcOverrideReferenceCount = 8u,
+};
+
+struct EncodeFrameCommand {
+    std::uint64_t header;
+    std::uint64_t encoder, input, bitstream, metadata;
+    std::uint64_t offset, bytes, metadataOffset;
+    std::uint64_t reference, reconstruction;
+    std::uint32_t referenceSlice, reconstructionSlice;
+    std::uint32_t inputSlice, keyFrame;
+    std::uint32_t pictureOrder, frameNumber, ppsId, idrId, flags, pocType, pocBits, frameBits;
+};
+static_assert(sizeof(EncodeFrameCommand) == 128);
+
+struct ProcessVideoCommand {
     std::uint64_t header, source, destination;
     std::uint32_t sourceSlice, destinationSlice;
-    VideoRgbConversion conversion;
+    VideoConversion conversion;
     std::uint32_t preserveAlpha;
     std::int32_t sourceRect[4], destinationRect[4], targetRect[4];
     float background[4];
 };
-static_assert(sizeof(ProcessVideoRgbCommand) == 104);
+static_assert(sizeof(ProcessVideoCommand) == 104);
 
 }

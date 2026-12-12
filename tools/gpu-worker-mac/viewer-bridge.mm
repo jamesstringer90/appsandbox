@@ -243,6 +243,7 @@ bool ViewerBridge::capture(std::uint32_t pid,std::uint64_t processKey,id<MTLComm
        source.sampleCount!=1||s.sequence==UINT64_MAX||s.outgoing.size()>=ASB_DIRECT_SLOTS)return false;
     const std::uint32_t format=source.pixelFormat==MTLPixelFormatBGRA8Unorm?87:
         source.pixelFormat==MTLPixelFormatRGBA8Unorm?28:
+        source.pixelFormat==MTLPixelFormatRGB10A2Unorm?24:
         source.pixelFormat==MTLPixelFormatRGBA16Float?10:0;
     if(!format)return false;
     try {

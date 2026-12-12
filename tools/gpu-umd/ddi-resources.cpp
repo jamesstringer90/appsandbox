@@ -25,6 +25,7 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
         D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER |
         D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
         D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY |
+        D3D12DDI_RESOURCE_FLAG_0080_VIDEO_ENCODE_REFERENCE_ONLY |
         D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS |
         D3D12DDI_RESOURCE_FLAG_0041_ONLY_NON_RT_DS_TEXTURE_PLACEMENT |
         D3D12DDI_RESOURCE_FLAG_0041_ONLY_RT_DS_TEXTURE_PLACEMENT |
@@ -74,7 +75,10 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
     }
     if (input.Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS)
         output.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-    if (input.Flags & D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY) {
+    constexpr UINT referenceFlags = D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY |
+        D3D12DDI_RESOURCE_FLAG_0080_VIDEO_ENCODE_REFERENCE_ONLY;
+    if (input.Flags & referenceFlags) {
+        if ((input.Flags & referenceFlags) == referenceFlags) return false;
         if (input.ResourceType != D3D12DDI_RT_TEXTURE2D || input.MipLevels != 1 || input.SampleDesc.Count != 1 ||
             (planarVideoPlanes(output.format) == 1 && hevcSurfaceChroma(output.format) == 1) ||
             (input.Flags & (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET | D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
@@ -180,7 +184,9 @@ HeapState::~HeapState()
     else if (identity)
         device->error(device->transport.release(identity));
     if(!nativeAllocation)deallocate();
+#if defined(_WIN32)
     if(systemMemory&&systemMemoryReleased)VirtualFree(systemMemory,0,MEM_RELEASE);
+#endif
 }
 
 Resource::~Resource()
@@ -202,7 +208,7 @@ D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY resourceSizes(D3D12DDI_HDEVICE handle,
 namespace {
 // The existing GPU-PV transport defines scanout pool storage. This is an
 // allocation/ownership boundary only; the new host renders in Metal.
-bool standardSurface(const TextureDescription &d)
+bool standardSurface(const TextureDescription &d, bool sharedVideo)
 {
     const bool color = d.format == DXGI_FORMAT_R8G8B8A8_UNORM || d.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
         d.format == DXGI_FORMAT_B8G8R8X8_UNORM || d.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
@@ -210,9 +216,14 @@ bool standardSurface(const TextureDescription &d)
     const bool rg = (d.format == DXGI_FORMAT_R8_UNORM || d.format == DXGI_FORMAT_R8G8_UNORM ||
         d.format == DXGI_FORMAT_A8_UNORM) &&
         (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    const bool video = sharedVideo && asb_surface_video_format(d.format) &&
+        !((d.width | d.height) & 1) && d.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+        !d.castableCount && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+        !(d.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    const bool renderTarget = (color || rg) && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     return d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.width && d.width <= 16384 &&
-        d.height && d.height <= 16384 && (color || rg) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
-        d.sampleCount == 1 && !d.sampleQuality && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+        d.height && d.height <= 16384 && (renderTarget || video) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
+        d.sampleCount == 1 && !d.sampleQuality &&
         !(d.flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
@@ -225,7 +236,10 @@ bool validSurface(const AsbStandardSurface &s)
         return false;
     const auto pitch = (std::uint64_t(s.width) * texel + 255) & ~UINT64_C(255);
     const auto align = s.kind == 2 ? 4096u : 65536u;
-    const auto bytes = (pitch * s.height + align - 1) & ~(std::uint64_t(align) - 1);
+    if (asb_surface_video_format(s.format) &&
+        (s.kind != 1 || s.flags != ASB_SURFACE_SIMULTANEOUS_ACCESS || ((s.width | s.height) & 1)))
+        return false;
+    const auto bytes = (pitch * asb_surface_rows(s.format, s.height) + align - 1) & ~(std::uint64_t(align) - 1);
     return s.magic == ASB_STANDARD_SURFACE_MAGIC && s.version == ASB_STANDARD_SURFACE_VERSION &&
         s.row_pitch == pitch && s.bytes == bytes && s.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES &&
         s.resource_key && s.resource_key <= UINT32_MAX && s.epoch &&
@@ -235,7 +249,7 @@ bool validSurface(const AsbStandardSurface &s)
 HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D3D12DDI_HHEAP hh,
     D3D12DDI_HRTRESOURCE runtime, const TextureDescription &description, D3D12DDI_HRESOURCE rh)
 {
-    if (!standardSurface(description) ||
+    if (!standardSurface(description, device.transport.sharedVideoSupported()) ||
         (description.format == DXGI_FORMAT_A8_UNORM && !device.transport.sharedAlpha8Supported()) ||
         !runtime.handle || heap.CreationNodeMask > 1 || heap.VisibleNodeMask > 1 ||
         !device.callbacks.pfnAllocateCb ||
@@ -251,7 +265,7 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     surface.height = description.height;
     surface.format = description.format;
     surface.row_pitch = static_cast<UINT>((description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255));
-    surface.bytes = (std::uint64_t(surface.row_pitch) * surface.height + 65535) & ~UINT64_C(65535);
+    surface.bytes = (surface.row_pitch * asb_surface_rows(surface.format, surface.height) + 65535) & ~UINT64_C(65535);
     surface.flags = description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? ASB_SURFACE_SIMULTANEOUS_ACCESS : 0;
     if (surface.bytes > ASB_STANDARD_SURFACE_MAX_BYTES) return E_OUTOFMEMORY;
     auto status = device.transport.reserveSurface(surface);
@@ -383,6 +397,7 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     }
     surface={};
     if(!writeWatch)return device.transport.createMappedBuffer(state.bytes,state.mapped,true,externalHeap,writeCombine);
+#if defined(_WIN32)
     if(allocationBytes>SIZE_MAX)return E_OUTOFMEMORY;
     const DWORD protection=PAGE_READWRITE|(writeCombine?PAGE_WRITECOMBINE:0);
     state.systemMemory=VirtualAlloc2(GetCurrentProcess(),nullptr,static_cast<SIZE_T>(allocationBytes),
@@ -391,6 +406,9 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     status=allocate(state.systemMemory);
     if(FAILED(status))return status;
     return device.transport.importRuntimeMappedBuffer(surface,state.bytes,state.systemMemory,state.mapped);
+#else
+    return DXGI_ERROR_UNSUPPORTED;
+#endif
 }
 
 bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &surface)
@@ -399,6 +417,9 @@ bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &
         !args->pOpenAllocationInfo[0].hAllocation || !args->pOpenAllocationInfo[0].pPrivateDriverData ||
         args->pOpenAllocationInfo[0].PrivateDriverDataSize != sizeof(surface)) return false;
     std::memcpy(&surface, args->pOpenAllocationInfo[0].pPrivateDriverData, sizeof(surface));
+#if !defined(_WIN32)
+    surface.flags &= ~ASB_SURFACE_RESERVED;
+#endif
     return true;
 }
 bool nativeHeapDescription(const AsbStandardSurface &surface,AsbNativeHeapDescription &description)
@@ -458,7 +479,8 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
             ::new(hh.pDrvPrivate) Heap{std::move(state)};
             return S_OK;
         }
-        if(!rh.pDrvPrivate||!validSurface(surface))return E_INVALIDARG;
+        if(!rh.pDrvPrivate||!validSurface(surface)||
+            (asb_surface_video_format(surface.format)&&!device->transport.sharedVideoSupported()))return E_INVALIDARG;
         auto state = std::make_shared<HeapState>(device);
         state->kind = HeapKind::Presentation;
         state->surface = surface;
@@ -530,7 +552,7 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
         if (heapDescription && resourceDescription && runtimeResource.handle &&
             (heapDescription->Flags & D3D12DDI_HEAP_FLAG_PRIMARY ||
              (heapDescription->CPUPageProperty==D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
-              !tiledTexture && standardSurface(description) &&
+              !tiledTexture && standardSurface(description, device->transport.sharedVideoSupported()) &&
               (description.format!=DXGI_FORMAT_A8_UNORM || device->transport.sharedAlpha8Supported()) &&
               (description.format!=DXGI_FORMAT_R16G16B16A16_FLOAT ||
                (description.flags&D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)))))
@@ -827,7 +849,22 @@ void APIENTRY resourceAllocationInfo(D3D12DDI_HDEVICE handle,
     if(description.dimension!=D3D12DDI_RT_BUFFER&&description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
         traceDdi("CheckResourceAllocationInfo.rowMajor",input->pRowMajorLayout?input->pRowMajorLayout->RowPitch:0,
             input->pRowMajorLayout?input->pRowMajorLayout->SlicePitch:0);
-    const auto status=queryDdiAllocation(*device,description,alignmentRestriction,bytes,alignment,input->pRowMajorLayout);
+    HRESULT status;
+#ifndef _WIN32
+    if ((optimization & D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_DETERMINISTIC) &&
+        (description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+        standardSurface(description, device->transport.sharedVideoSupported()) &&
+        description.layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
+        description.width * asb_surface_format_bytes(description.format) <= UINT32_MAX) {
+        const auto pitch = (description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255);
+        bytes = (pitch * asb_surface_rows(description.format, description.height) + 65535) & ~UINT64_C(65535);
+        alignment = 65536;
+        status = bytes <= ASB_STANDARD_SURFACE_MAX_BYTES ? S_OK : E_OUTOFMEMORY;
+    } else
+#endif
+    {
+        status=queryDdiAllocation(*device,description,alignmentRestriction,bytes,alignment,input->pRowMajorLayout);
+    }
     if (SUCCEEDED(status)) {
         fillAllocation(*output, bytes, alignment, description.dimension);
         if(description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)output->Layout=D3D12DDI_TL_ROW_MAJOR;
@@ -1201,6 +1238,10 @@ HRESULT changeResidency(Device &device, bool resident, UINT count, const D3D12DD
                 if (!pool->state || pool->state->device != &device) return E_INVALIDARG;
                 break; // The new recording storage is CPU-side.
             }
+            case D3D12DDI_HT_0080_VIDEO_ENCODER:
+            case D3D12DDI_HT_0080_VIDEO_ENCODER_HEAP:
+                if (!ownsEncoderPageable(device, object)) return E_INVALIDARG;
+                break;
             case D3D12DDI_HT_0020_VIDEO_DECODER:
             case D3D12DDI_HT_0032_VIDEO_DECODER_HEAP:
             case D3D12DDI_HT_0020_VIDEO_PROCESSOR:

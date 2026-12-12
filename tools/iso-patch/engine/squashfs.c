@@ -1,11 +1,18 @@
 /* squashfs.c - squashfs reader: superblock + metadata block decompressor. */
 #include "squashfs.h"
 #include "log.h"
-#include "xz/xz.h"
+#include "xz/xz_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* Forward decls (definition order is reader-friendly, not call-graph order).
  * sqfs_stream_t is defined further below alongside struct sqfs_ctx. */
@@ -37,7 +44,12 @@ struct sqfs_stream {
 };
 
 struct sqfs_ctx {
+#ifdef _WIN32
     HANDLE              file;
+#else
+    int                 file;
+#endif
+    uint64_t            file_size;
     sqfs_superblock_t   sb;
     sqfs_stream_t       inode_stream;
     sqfs_stream_t       dir_stream;
@@ -60,16 +72,30 @@ const char *sqfs_compressor_name(uint16_t id)
     }
 }
 
-sqfs_ctx_t *sqfs_open(const wchar_t *path)
+static void init_xz_checksums(void)
 {
+    xz_crc32_init();
+    xz_crc64_init();
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK init_xz_once(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    init_xz_checksums();
+    return TRUE;
+}
+#endif
+
+sqfs_ctx_t *sqfs_open(const sqfs_path_char *path)
+{
+    uint64_t file_size;
+#ifdef _WIN32
+    static INIT_ONCE xz_once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&xz_once, init_xz_once, NULL, NULL)) return NULL;
     LOG_I("sqfs_open: %ls", path);
-
-    /* Build the xz CRC32 table (idempotent - first caller wins).
-     * Without this, xz_crc32 returns garbage and stream-flags CRC check
-     * inside dec_stream_header fails with XZ_DATA_ERROR at in_pos=12. */
-    static int crc_inited = 0;
-    if (!crc_inited) { xz_crc32_init(); crc_inited = 1; }
-
     HANDLE h = CreateFileW(path, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING,
@@ -80,23 +106,45 @@ sqfs_ctx_t *sqfs_open(const wchar_t *path)
     }
 
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz)) {
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
         LOG_WIN32("GetFileSizeEx", GetLastError());
         CloseHandle(h);
         return NULL;
     }
-    LOG_I("  file size: %lld bytes (%.2f MiB)",
-          sz.QuadPart, (double)sz.QuadPart / (1024.0 * 1024.0));
+    file_size = (uint64_t)sz.QuadPart;
+#else
+    static pthread_once_t xz_once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&xz_once, init_xz_checksums) != 0) return NULL;
+    LOG_I("sqfs_open: %s", path);
+    int h = open(path, O_RDONLY | O_CLOEXEC);
+    if (h < 0) {
+        LOG_E("open(squashfs): %s", strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(h, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        LOG_E("could not size SquashFS file");
+        close(h);
+        return NULL;
+    }
+    file_size = (uint64_t)st.st_size;
+#endif
+    LOG_I("  file size: %llu bytes (%.2f MiB)",
+          (unsigned long long)file_size, (double)file_size / (1024.0 * 1024.0));
 
     sqfs_ctx_t *ctx = (sqfs_ctx_t *)calloc(1, sizeof(*ctx));
-    if (!ctx) { CloseHandle(h); return NULL; }
+    if (!ctx) {
+#ifdef _WIN32
+        CloseHandle(h);
+#else
+        close(h);
+#endif
+        return NULL;
+    }
     ctx->file = h;
+    ctx->file_size = file_size;
 
-    /* Read + parse superblock. */
-    DWORD br = 0;
-    if (!ReadFile(h, &ctx->sb, sizeof(ctx->sb), &br, NULL) ||
-        br != sizeof(ctx->sb)) {
-        LOG_WIN32("ReadFile(superblock)", GetLastError());
+    if (sqfs_read_raw(ctx, 0, &ctx->sb, sizeof(ctx->sb)) != 0) {
         sqfs_close(ctx);
         return NULL;
     }
@@ -112,8 +160,7 @@ sqfs_ctx_t *sqfs_open(const wchar_t *path)
     LOG_I("    magic            0x%08x (OK)", ctx->sb.magic);
     LOG_I("    inode_count      %u", ctx->sb.inode_count);
     LOG_I("    block_size       %u (%u KiB)", ctx->sb.block_size, ctx->sb.block_size / 1024);
-    LOG_I("    block_log        %u  (1 << %u = %u)",
-          ctx->sb.block_log, ctx->sb.block_log, 1u << ctx->sb.block_log);
+    LOG_I("    block_log        %u", ctx->sb.block_log);
     LOG_I("    fragments        %u", ctx->sb.fragment_entry_count);
     LOG_I("    compressor       %u (%s)",
           ctx->sb.compression_id, sqfs_compressor_name(ctx->sb.compression_id));
@@ -195,7 +242,11 @@ static void stream_free(sqfs_stream_t *s)
 void sqfs_close(sqfs_ctx_t *ctx)
 {
     if (!ctx) return;
-    if (ctx->file != INVALID_HANDLE_VALUE) CloseHandle(ctx->file);
+#ifdef _WIN32
+    CloseHandle(ctx->file);
+#else
+    close(ctx->file);
+#endif
     stream_free(&ctx->inode_stream);
     stream_free(&ctx->dir_stream);
     free(ctx->id_table);
@@ -207,6 +258,12 @@ const sqfs_superblock_t *sqfs_sb(const sqfs_ctx_t *ctx) { return &ctx->sb; }
 
 int sqfs_read_raw(sqfs_ctx_t *ctx, uint64_t off, void *buf, size_t len)
 {
+    if (off > ctx->file_size || len > ctx->file_size - off) {
+        LOG_E("SquashFS read is outside the file");
+        return -1;
+    }
+#ifdef _WIN32
+    if (len > MAXDWORD) return -1;
     /* Use OVERLAPPED with Offset to skip SetFilePointerEx. This makes the
      * call THREAD-SAFE: the file pointer isn't shared/mutated; the offset
      * is per-call. Even on a non-FILE_FLAG_OVERLAPPED handle this works -
@@ -221,6 +278,20 @@ int sqfs_read_raw(sqfs_ctx_t *ctx, uint64_t off, void *buf, size_t len)
         LOG_WIN32("ReadFile(raw)", err);
         return -1;
     }
+#else
+    uint8_t *dest = buf;
+    while (len != 0) {
+        ssize_t n = pread(ctx->file, dest, len, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            LOG_E("pread(squashfs): %s", n < 0 ? strerror(errno) : "unexpected EOF");
+            return -1;
+        }
+        dest += n;
+        off += (size_t)n;
+        len -= (size_t)n;
+    }
+#endif
     return 0;
 }
 
@@ -931,7 +1002,11 @@ int sqfs_walk(sqfs_ctx_t *ctx, sqfs_walk_cb_t cb, void *user)
  * TLS: with the multi-threaded decompress pipeline each worker gets its
  * own instance (xz_dec is not thread-safe; one shared instance would
  * corrupt across concurrent decompresses). */
+#ifdef _WIN32
 static __declspec(thread) struct xz_dec *g_data_dec = NULL;
+#else
+static _Thread_local struct xz_dec *g_data_dec = NULL;
+#endif
 
 static int data_decompress(const uint8_t *cbuf, size_t in_size,
                            uint8_t *out, size_t out_cap, size_t *out_len)

@@ -11,6 +11,8 @@ static const uint8_t TYPE_MSR[16] = {   /* E3C9E316-0B5C-4DB8-817D-F92DF00215AE 
     0x16,0xE3,0xC9,0xE3, 0x5C,0x0B, 0xB8,0x4D, 0x81,0x7D, 0xF9,0x2D,0xF0,0x02,0x15,0xAE };
 static const uint8_t TYPE_WIN[16] = {   /* EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 */
     0xA2,0xA0,0xD0,0xEB, 0xE5,0xB9, 0x33,0x44, 0x87,0xC0, 0x68,0xB6,0xB7,0x26,0x99,0xC7 };
+static const uint8_t TYPE_LINUX[16] = {
+    0xAF,0x3D,0xC6,0x0F, 0x83,0x84, 0x72,0x47, 0x8E,0x79, 0x3D,0x69,0xD8,0x47,0x7D,0xE4 };
 
 static uint32_t crc32(const void *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
@@ -50,8 +52,8 @@ static void fill_entry(uint8_t *e, const uint8_t type[16],
     for (int i = 0; name && name[i] && i < 35; i++) put_le16(e + 56 + i*2, (uint16_t)name[i]);
 }
 
-int gpt_write_windows(blockio_t *io, uint32_t ss,
-                      uint64_t esp_mb, uint64_t msr_mb, gpt_layout_t *out) {
+static int gpt_write_layout(blockio_t *io, uint32_t ss, uint64_t esp_mb,
+                            uint64_t msr_mb, const uint8_t type[16], gpt_layout_t *out) {
     if (ss != 512) return -1;                   /* layout assumes 512-byte LBAs */
     uint64_t total = blockio_size(io) / ss;
     if (total < 2048 + 64) return -1;
@@ -72,16 +74,19 @@ int gpt_write_windows(blockio_t *io, uint32_t ss,
     uint64_t esp_count = esp_mb * 1024 * 1024 / ss;
     uint64_t msr_start = esp_start + esp_count;
     uint64_t msr_count = msr_mb * 1024 * 1024 / ss;
-    uint64_t win_start = msr_start + msr_count;
-    if (win_start > last_usable) return -1;
-    uint64_t win_count = (last_usable + 1) - win_start;   /* fill remainder */
+    uint64_t data_start = msr_start + msr_count;
+    if (!esp_count || data_start > last_usable) return -1;
+    uint64_t data_count = (last_usable + 1) - data_start;
 
     /* Build the 128-entry array (only first 3 used). */
     uint8_t *arr = calloc(NENT, ESZ);
     if (!arr) return -1;
     fill_entry(arr + 0*ESZ, TYPE_ESP, esp_start, esp_start + esp_count - 1, "EFI system partition");
-    fill_entry(arr + 1*ESZ, TYPE_MSR, msr_start, msr_start + msr_count - 1, "Microsoft reserved partition");
-    fill_entry(arr + 2*ESZ, TYPE_WIN, win_start, win_start + win_count - 1, "Basic data partition");
+    if (msr_count)
+        fill_entry(arr + ESZ, TYPE_MSR, msr_start, msr_start + msr_count - 1, "Microsoft reserved partition");
+    uint8_t *data_entry = arr + (msr_count ? 2 : 1) * ESZ;
+    fill_entry(data_entry, type, data_start, data_start + data_count - 1,
+               type == TYPE_LINUX ? "Linux filesystem" : "Basic data partition");
     uint32_t arr_crc = crc32(arr, NENT * ESZ);
 
     uint8_t disk_guid[16]; rand_guid(disk_guid);
@@ -129,14 +134,31 @@ int gpt_write_windows(blockio_t *io, uint32_t ss,
     out->sector_size = ss;
     out->esp_start_lba = esp_start; out->esp_count_lba = esp_count;
     out->msr_start_lba = msr_start; out->msr_count_lba = msr_count;
-    out->win_start_lba = win_start; out->win_count_lba = win_count;
+    out->win_start_lba = data_start; out->win_count_lba = data_count;
     memcpy(out->disk_guid,     disk_guid,        16);
     memcpy(out->esp_part_guid, arr + 0*ESZ + 16, 16);   /* ESP unique GUID */
-    memcpy(out->win_part_guid, arr + 2*ESZ + 16, 16);   /* Windows unique GUID */
+    memcpy(out->win_part_guid, data_entry + 16, 16);
     rc = 0;
 done:
     free(arr);
     return rc;
+}
+
+int gpt_write_windows(blockio_t *io, uint32_t ss,
+                      uint64_t esp_mb, uint64_t msr_mb, gpt_layout_t *out) {
+    return gpt_write_layout(io, ss, esp_mb, msr_mb, TYPE_WIN, out);
+}
+
+int gpt_write_linux(blockio_t *io, uint64_t esp_mb, gpt_linux_layout_t *out) {
+    gpt_layout_t layout;
+    int result = gpt_write_layout(io, 512, esp_mb, 0, TYPE_LINUX, &layout);
+    if (result == 0) {
+        out->esp_start_lba = layout.esp_start_lba;
+        out->esp_count_lba = layout.esp_count_lba;
+        out->root_start_lba = layout.win_start_lba;
+        out->root_count_lba = layout.win_count_lba;
+    }
+    return result;
 }
 
 static const uint8_t empty_partition_type[16];

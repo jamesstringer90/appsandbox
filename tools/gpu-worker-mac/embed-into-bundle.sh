@@ -19,3 +19,21 @@ install -m 755 "$build/asb-gpu-launch" "$helpers/asb-gpu-launch"
 codesign --force --sign - "$resources/metal-gpu/libasb-metal-core.dylib"
 codesign --force --sign - "$resources/metal-gpu/asb-metal-gpu-worker"
 codesign --force --sign - "$helpers/asb-gpu-launch"
+
+rm -rf "$resources/linux-gpu"
+linux_gpu="${ASB_LINUX_GPU_PAYLOAD_DIR:-$SRCROOT/tools/linux/dist/linux-gpu}"
+if [ -d "$linux_gpu" ]; then
+    python3 "$SRCROOT/tools/gpu-umd/linux-build.py" verify "$linux_gpu/driver"
+    mkdir -p "$resources/linux-gpu/driver"
+    for file in asb_umd12.so libdxcompiler.so libdxcore.so; do
+        test -f "$linux_gpu/driver/$file" && test ! -L "$linux_gpu/driver/$file" && test -s "$linux_gpu/driver/$file" || {
+            echo "Invalid Ubuntu GPU driver payload file: $file" >&2
+            exit 1
+        }
+        install -m 755 "$linux_gpu/driver/$file" "$resources/linux-gpu/driver/$file"
+    done
+    install -m 644 "$linux_gpu/driver/source-version.json" "$resources/linux-gpu/driver/source-version.json"
+elif [ "${CONFIGURATION:-}" = Release ]; then
+    echo "Missing Ubuntu ARM64 GPU driver payload; stage tools/linux/dist/linux-gpu using make install-gpu-umd on ARM64 Linux." >&2
+    exit 1
+fi

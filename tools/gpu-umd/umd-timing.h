@@ -1,4 +1,5 @@
 #pragma once
+#if defined(_WIN32)
 #include <TraceLoggingProvider.h>
 
 TRACELOGGING_DECLARE_PROVIDER(umdDiagnostics);
@@ -70,3 +71,14 @@ class AsbUmdTiming
     HRESULT status = S_OK;
     bool hasStatus = false;
 };
+#else
+class AsbUmdTiming
+{
+  public:
+    AsbUmdTiming(const char *, uint32_t = 0, uint32_t = 0) {}
+    HRESULT finish(HRESULT status) { return status; }
+    static uint64_t clock() { return 0; }
+    static constexpr bool enabled = false;
+    uint64_t locked = 0, published = 0, notified = 0;
+};
+#endif

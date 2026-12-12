@@ -42,6 +42,7 @@
  */
 
 #define _GNU_SOURCE
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -805,21 +806,7 @@ static xcb_atom_t guest_target_for_cf(uint32_t cf)
 
 static int vsock_listen(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { clip_log("vsock socket: %s", strerror(errno)); return -1; }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        clip_log("vsock bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        clip_log("vsock listen :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 static int recv_exact(int fd, void *buf, size_t len)

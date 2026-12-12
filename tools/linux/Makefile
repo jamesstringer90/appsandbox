@@ -32,9 +32,18 @@
 KVER  := $(shell uname -r)
 ARCH  := $(shell uname -m)
 DISTDIR := $(CURDIR)/dist
+.DEFAULT_GOAL := all
 
 .PHONY: all compile agents modules dxgkrnl asb_drm install-agents install-modules \
         clean distclean copy-help dxgkrnl-source
+
+.PHONY: gpu-umd install-gpu-umd
+
+gpu-umd:
+	$(MAKE) -C ../gpu-umd
+
+install-gpu-umd:
+	$(MAKE) -C ../gpu-umd DESTDIR="$(DISTDIR)" DRIVER_DIR=/linux-gpu/driver install
 
 all: compile install-agents install-modules copy-help
 
@@ -92,6 +101,7 @@ install-modules: modules
 # ---- cleanup ----------------------------------------------------------------
 
 clean:
+	-$(MAKE) -C ../gpu-umd clean
 	-$(MAKE) -C agent clean
 	-$(MAKE) -C dxgkrnl KDIR=/lib/modules/$(KVER)/build clean
 	-$(MAKE) -C /lib/modules/$(KVER)/build M=$(CURDIR)/asb_drm clean

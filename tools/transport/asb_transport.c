@@ -9,6 +9,7 @@
 #include "asb_transport.h"
 #include "asb_shm_layout.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN     /* keep windows.h from pulling in the old winsock.h */
 #endif
@@ -29,6 +30,51 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "setupapi.lib")
+#define ASB_SELECT_NFDS(s) 0
+#else
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <linux/vm_sockets.h>
+typedef int SOCKET;
+typedef uint32_t DWORD;
+typedef int32_t LONG;
+typedef uint64_t ULONGLONG;
+typedef void *LPVOID;
+typedef pthread_mutex_t CRITICAL_SECTION;
+#define INVALID_SOCKET (-1)
+#define ASB_SELECT_NFDS(s) ((s)+1)
+#define WINAPI
+#define closesocket close
+#define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define InterlockedIncrement(p) __atomic_add_fetch(p, 1, __ATOMIC_RELAXED)
+#define GetCurrentProcessId() getpid()
+#define InitializeCriticalSection(p) pthread_mutex_init(p, NULL)
+#define EnterCriticalSection(p) pthread_mutex_lock(p)
+#define LeaveCriticalSection(p) pthread_mutex_unlock(p)
+static ULONGLONG GetTickCount64(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void Sleep(DWORD ms) {
+    if (!ms) { sched_yield(); return; }
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+}
+#endif
 
 /* ================================================================================
  * Backend state.
@@ -60,6 +106,7 @@ static struct AsbConn  *g_hb_conns[ASB_HB_MAX_CONNS];
 static int              g_hb_count = 0;
 
 /* ---- AF_HYPERV definitions (PC backend), matching agent.c ---- */
+#ifdef _WIN32
 #define AF_HYPERV 34
 typedef struct _SOCKADDR_HV {
     ADDRESS_FAMILY Family;
@@ -76,6 +123,8 @@ static GUID hv_service_guid(int channel) {
     g.Data2 = (unsigned short)channel;
     return g;
 }
+
+#endif
 
 /* ================================================================================
  * Handles.
@@ -142,7 +191,11 @@ static uint64_t next_owner_id(void) {
 /* Beacon ticker: every ASB_HB_TICK_MS, bump guest_hb for every registered live conn. The increment is a
  * plain load/add/store (single writer per word) — never an ldxr/stxr/casal atomic, which faults on the
  * ivshmem BAR under QEMU+HVF. Runs for the life of the process. */
+#ifdef _WIN32
 static DWORD WINAPI hb_thread_proc(LPVOID arg) {
+#else
+static void *hb_thread_proc(void *arg) {
+#endif
     (void)arg;
     while (g_hb_cs_inited) {   /* always true post-init; a condition (not for(;;)) keeps the
                                  return reachable so the VDD's /WX build has no C4702. */
@@ -233,6 +286,7 @@ static int ring_read(AsbRing *r, uint8_t *data, uint32_t expected_cap, void *buf
 /* ================================================================================
  * init / backend selection.
  * ================================================================================ */
+#ifdef _WIN32
 static int open_ivshmem(void) {
     HDEVINFO di; SP_DEVICE_INTERFACE_DATA ifd; SP_DEVICE_INTERFACE_DETAIL_DATA *det;
     DWORD need = 0; HANDLE h; APPSANDBOX_SHM_MAP m; DWORD br = 0;
@@ -259,25 +313,107 @@ static int open_ivshmem(void) {
     return 0;
 }
 
-int asb_transport_init(void) {
-    static int inited = 0;
+#else
+static int open_ivshmem(void) {
+    DIR *devices = opendir("/sys/bus/pci/devices");
+    if (!devices) return -1;
+    struct dirent *entry;
+    while ((entry = readdir(devices))) {
+        if (entry->d_name[0] == '.') continue;
+        char path[512];
+        unsigned vendor=0, device=0;
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", entry->d_name);
+        FILE *file=fopen(path,"r");
+        if (!file) continue;
+        int ok=fscanf(file,"%x",&vendor); fclose(file);
+        if (ok != 1 || vendor != 0x1af4) continue;
+        snprintf(path,sizeof(path),"/sys/bus/pci/devices/%s/device",entry->d_name);
+        file=fopen(path,"r");
+        if (!file) continue;
+        ok=fscanf(file,"%x",&device); fclose(file);
+        if (ok != 1 || device != 0x1110) continue;
+        snprintf(path,sizeof(path),"/sys/bus/pci/devices/%s/resource2_wc",entry->d_name);
+        int fd=open(path,O_RDWR|O_CLOEXEC|O_SYNC);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd,&st) || st.st_size < 0 || (uint64_t)st.st_size < ASB_SHM_BAR_SIZE) { close(fd); continue; }
+        void *map=mmap(NULL,ASB_SHM_BAR_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        close(fd);
+        if (map == MAP_FAILED) continue;
+        AsbShmDirectory snapshot;
+        memcpy(&snapshot,map,sizeof(snapshot));
+        if (!asb_shm_validate_directory(&snapshot,ASB_SHM_BAR_SIZE)) {
+            munmap(map,ASB_SHM_BAR_SIZE);
+            continue;
+        }
+        g_bar=map; g_bar_size=ASB_SHM_BAR_SIZE; g_dir=(AsbShmDirectory *)map;
+        closedir(devices);
+        return 0;
+    }
+    closedir(devices);
+    return -1;
+}
+#endif
+
+static int initialize_transport(void) {
+#ifdef _WIN32
     WSADATA wsa;
-    if (inited) return 0;        /* idempotent: multiple callers in one process (agent + p9copy) */
-    inited = 1;
     WSAStartup(MAKEWORD(2, 2), &wsa);   /* needed by PC backend + the ssh/9p TCP relays either way */
+#endif
     if (open_ivshmem() == 0) {
         g_is_ivshmem = 1;
         g_guest_pid  = (uint32_t)GetCurrentProcessId();
         g_accept_seq = (LONG)(GetTickCount64() & 0x3FFFFFFF);   /* nonzero seed: owner_id unique across PID reuse */
         /* Start the liveness-beacon ticker (one per process). It idles harmlessly until a conn registers. */
+#ifdef _WIN32
         InitializeCriticalSection(&g_hb_cs);
         g_hb_cs_inited = 1;
         { HANDLE t = CreateThread(NULL, 0, hb_thread_proc, NULL, 0, NULL); if (t) CloseHandle(t); }
+#else
+        pthread_t t;
+        if (pthread_mutex_init(&g_hb_cs, NULL) != 0) goto failed;
+        g_hb_cs_inited = 1;
+        if (pthread_create(&t, NULL, hb_thread_proc, NULL) != 0) {
+            g_hb_cs_inited = 0;
+            pthread_mutex_destroy(&g_hb_cs);
+            goto failed;
+        }
+        pthread_detach(t);
+#endif
         return 0;
     }
     g_is_ivshmem = 0;                   /* default: AF_HYPERV */
     return 0;
+#ifndef _WIN32
+failed:
+    munmap(g_bar, g_bar_size);
+    g_bar = NULL;
+    g_dir = NULL;
+    g_bar_size = 0;
+    g_is_ivshmem = 0;
+    return -1;
+#endif
 }
+
+#ifdef _WIN32
+int asb_transport_init(void) {
+    static int inited = 0;
+    if (inited) return 0;
+    inited = 1;
+    return initialize_transport();
+}
+#else
+static pthread_once_t transport_once = PTHREAD_ONCE_INIT;
+static int transport_result = -1;
+
+static void initialize_transport_once(void) {
+    transport_result = initialize_transport();
+}
+
+int asb_transport_init(void) {
+    return pthread_once(&transport_once, initialize_transport_once) == 0 ? transport_result : -1;
+}
+#endif
 
 int asb_transport_is_ivshmem(void) { return g_is_ivshmem; }
 
@@ -302,6 +438,7 @@ AsbListener *asb_listen(int channel) {
     }
     {   /* PC: socket + bind(GUID) + listen. Retry bind 10x/500ms — matches the channel
            EXEs' original behaviour (the service GUID can be briefly held after a respawn). */
+#ifdef _WIN32
         SOCKADDR_HV addr; int tries; int bound = 0;
         l->sock = socket(AF_HYPERV, SOCK_STREAM, 1);
         if (l->sock == INVALID_SOCKET) { free(l); return NULL; }
@@ -314,6 +451,14 @@ AsbListener *asb_listen(int channel) {
         if (!bound || listen(l->sock, 4) != 0) {
             closesocket(l->sock); free(l); return NULL;
         }
+#else
+        struct sockaddr_vm addr = {.svm_family=AF_VSOCK,.svm_cid=VMADDR_CID_ANY,.svm_port=(unsigned)channel};
+        l->sock = socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0);
+        if (l->sock < 0 || bind(l->sock,(struct sockaddr *)&addr,sizeof(addr)) || listen(l->sock,4)) {
+            if (l->sock >= 0) close(l->sock);
+            free(l); return NULL;
+        }
+#endif
         return l;
     }
 }
@@ -375,7 +520,7 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
         fd_set fds; struct timeval tv; SOCKET cs;
         FD_ZERO(&fds); FD_SET(l->sock, &fds);
         tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (select(0, &fds, NULL, NULL, timeout_ms < 0 ? NULL : &tv) <= 0) return NULL;
+        if (select(ASB_SELECT_NFDS(l->sock), &fds, NULL, NULL, timeout_ms < 0 ? NULL : &tv) <= 0) return NULL;
         cs = accept(l->sock, NULL, NULL);
         if (cs == INVALID_SOCKET) return NULL;
         { AsbConn *c = (AsbConn *)calloc(1, sizeof(*c)); if (!c) { closesocket(cs); return NULL; } c->channel = l->channel; c->sock = cs; return c; }
@@ -486,7 +631,7 @@ int asb_poll(AsbConn *c, int timeout_ms) {
         fd_set f; struct timeval tv;
         FD_ZERO(&f); FD_SET(c->sock, &f);
         tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
-        return select(0, &f, NULL, NULL, timeout_ms < 0 ? NULL : &tv);
+        return select(ASB_SELECT_NFDS(c->sock), &f, NULL, NULL, timeout_ms < 0 ? NULL : &tv);
     }
 }
 
@@ -496,8 +641,15 @@ void asb_set_timeout(AsbConn *c, int recv_ms, int send_ms) {
     if (c->is_ivshmem) {
         return;
     }
+#ifdef _WIN32
     setsockopt(c->sock, SOL_SOCKET, SO_RCVTIMEO, (char *)&recv_ms, sizeof(recv_ms));
     setsockopt(c->sock, SOL_SOCKET, SO_SNDTIMEO, (char *)&send_ms, sizeof(send_ms));
+#else
+    struct timeval receive={recv_ms/1000,(recv_ms%1000)*1000};
+    struct timeval transmit={send_ms/1000,(send_ms%1000)*1000};
+    setsockopt(c->sock,SOL_SOCKET,SO_RCVTIMEO,&receive,sizeof(receive));
+    setsockopt(c->sock,SOL_SOCKET,SO_SNDTIMEO,&transmit,sizeof(transmit));
+#endif
 }
 
 void asb_close(AsbConn *c) {
@@ -650,3 +802,156 @@ int asb_ring_drain(void *region_base, void *buf, int len) {
     if (!region_base) return 0;
     return ring_read(r, (uint8_t *)region_base + sizeof(AsbRing), 0, buf, len);
 }
+
+#ifndef _WIN32
+#include <sys/un.h>
+#include <poll.h>
+
+struct AsbPosixBridge {
+    AsbConn *conn;
+    int fd;
+};
+
+struct AsbPosixListener {
+    int channel, fd;
+    AsbListener *listener;
+    struct sockaddr_un address;
+    struct AsbPosixListener *next;
+};
+
+static pthread_mutex_t posix_listeners_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct AsbPosixListener *posix_listeners;
+static char posix_directory[] = "/tmp/asb-ivshmem-XXXXXX";
+
+static void posix_transport_cleanup(void) {
+    for (struct AsbPosixListener *listener = posix_listeners; listener; listener = listener->next)
+        unlink(listener->address.sun_path);
+    if (posix_listeners) rmdir(posix_directory);
+}
+
+static void *posix_bridge_thread(void *opaque) {
+    struct AsbPosixBridge *bridge=opaque;
+    AsbConn *conn=bridge->conn;
+    int fd=bridge->fd;
+    free(bridge);
+    int flags=fcntl(fd,F_GETFL);
+    if (flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) goto done;
+    asb_set_timeout(conn,0,10);
+    uint8_t inbound[65536],outbound[65536];
+    int in_size=0,in_offset=0,out_size=0,out_offset=0;
+    for (;;) {
+        int progress=0;
+        if (in_offset==in_size) {
+            in_offset=in_size=0;
+            int ready=asb_poll(conn,0);
+            if (ready<0) break;
+            if (ready>0) {
+                in_size=asb_recv(conn,inbound,sizeof(inbound));
+                if (in_size<=0) break;
+                progress=1;
+            }
+        }
+        if (in_offset<in_size) {
+            ssize_t n=send(fd,inbound+in_offset,(size_t)(in_size-in_offset),MSG_NOSIGNAL);
+            if (n>0) { in_offset+=(int)n; progress=1; }
+            else if (!n || (errno!=EAGAIN && errno!=EINTR)) break;
+        }
+        if (out_offset==out_size) {
+            out_offset=out_size=0;
+            ssize_t n=recv(fd,outbound,sizeof(outbound),0);
+            if (n>0) { out_size=(int)n; progress=1; }
+            else if (!n || (errno!=EAGAIN && errno!=EINTR)) break;
+        }
+        if (out_offset<out_size) {
+            int n=asb_send(conn,outbound+out_offset,out_size-out_offset);
+            if (n>0) { out_offset+=n; progress=1; }
+            else if (asb_poll(conn,0)<0) break;
+        }
+        if (!progress) {
+            struct pollfd wait={.fd=fd,.events=(out_offset==out_size?POLLIN:0)|
+                (in_offset<in_size?POLLOUT:0)};
+            if (poll(&wait,1,1)<0 && errno!=EINTR) break;
+            if (wait.revents&(POLLERR|POLLHUP|POLLNVAL)) break;
+        }
+    }
+done:
+    shutdown(fd,SHUT_RDWR);
+    close(fd);
+    asb_close(conn);
+    return NULL;
+}
+
+static void *posix_listener_thread(void *opaque) {
+    struct AsbPosixListener *listener=opaque;
+    for (;;) {
+        AsbConn *conn=asb_accept(listener->listener,1000);
+        if (!conn) continue;
+        int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+        if (fd<0 || connect(fd,(struct sockaddr *)&listener->address,sizeof(listener->address))) {
+            if (fd>=0) close(fd);
+            asb_close(conn);
+            continue;
+        }
+        struct AsbPosixBridge *bridge=malloc(sizeof(*bridge));
+        pthread_t thread;
+        if (!bridge) { close(fd); asb_close(conn); continue; }
+        bridge->conn=conn; bridge->fd=fd;
+        if (pthread_create(&thread,NULL,posix_bridge_thread,bridge)) {
+            free(bridge); close(fd); asb_close(conn); continue;
+        }
+        pthread_detach(thread);
+    }
+    return NULL;
+}
+
+int asb_posix_listen(int channel) {
+    if (asb_transport_init() != 0) return -1;
+    if (!asb_transport_is_ivshmem()) {
+        AsbListener *listener=asb_listen(channel);
+        if (!listener) return -1;
+        int fd=listener->sock;
+        free(listener);
+        return fd;
+    }
+    pthread_mutex_lock(&posix_listeners_lock);
+    int result=-1;
+    for (struct AsbPosixListener *l=posix_listeners;l;l=l->next) {
+        if (l->channel==channel) { result=fcntl(l->fd,F_DUPFD_CLOEXEC,5); goto done; }
+    }
+    if (!posix_listeners && !mkdtemp(posix_directory)) goto done;
+    struct AsbPosixListener *l=calloc(1,sizeof(*l));
+    if (!l) goto done;
+    l->fd=-1;
+    l->channel=channel;
+    l->listener=asb_listen(channel);
+    l->address.sun_family=AF_UNIX;
+    int length=snprintf(l->address.sun_path,sizeof(l->address.sun_path),"%s/%u",posix_directory,(unsigned)channel);
+    if (!l->listener || length<0 || (size_t)length>=sizeof(l->address.sun_path)) goto fail;
+    l->fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if (l->fd<0 || bind(l->fd,(struct sockaddr *)&l->address,sizeof(l->address)) || listen(l->fd,4)) goto fail;
+    pthread_t thread;
+    result=fcntl(l->fd,F_DUPFD_CLOEXEC,5);
+    if (result<0 || pthread_create(&thread,NULL,posix_listener_thread,l)) {
+        if (result>=0) close(result);
+        result=-1;
+        goto fail;
+    }
+    pthread_detach(thread);
+    if (!posix_listeners) atexit(posix_transport_cleanup);
+    l->next=posix_listeners;
+    posix_listeners=l;
+    goto done;
+fail:
+    if (l->fd>=0) close(l->fd);
+    if (l->address.sun_path[0]) unlink(l->address.sun_path);
+    asb_close_listener(l->listener);
+    free(l);
+    if (!posix_listeners) {
+        rmdir(posix_directory);
+        memcpy(posix_directory,"/tmp/asb-ivshmem-XXXXXX",sizeof(posix_directory));
+    }
+done:
+    pthread_mutex_unlock(&posix_listeners_lock);
+    return result;
+}
+#endif

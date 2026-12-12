@@ -72,15 +72,9 @@ if (hostBridge.isMac) {
     for (var i = 0; i < hide.length; i++) hide[i].style.display = 'none';
 }
 
-/* OS Type dropdown: drop guest types that aren't available on this host.
- * Windows host: macOS unavailable (Apple Virtualization is Mac-only).
- * macOS host:   Linux unavailable (Windows IS supported — QEMU+ivshmem). */
-{
-    var unavailable = hostBridge.isMac ? ['ubuntu2604lts'] : ['macos27'];
-    unavailable.forEach(function(v) {
-        var opt = document.querySelector('#os-type option[value="' + v + '"]');
-        if (opt) opt.remove();
-    });
+if (!hostBridge.isMac) {
+    var macOsOption = document.querySelector('#os-type option[value="macos27"]');
+    if (macOsOption) macOsOption.remove();
 }
 
 function applyOsTypeUI() {
@@ -310,12 +304,13 @@ function setMetalMemoryVisibility(prefix, visible) {
 function updateMacCreateGpu() {
     if (!hostBridge.isMac) return;
     var isWindows = document.getElementById('os-type').value === 'windows11';
+    var isLinux = document.getElementById('os-type').value === 'ubuntu2604lts';
     var select = document.getElementById('gpu-mode');
     select.options[0].hidden = isWindows;
     select.options[0].disabled = isWindows;
-    select.options[1].textContent = isWindows ? 'Software (WARP)' : 'Default GPU';
+    select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
     var metal = select.querySelector('option[value="gpu:' + metalGpuId + '"]');
-    if (metal) metal.disabled = metal.hidden = !isWindows;
+    if (metal) metal.disabled = metal.hidden = !(isWindows || isLinux);
     if ((isWindows && select.value === '0') || (metal && metal.disabled && select.value === metal.value))
         select.value = '1';
     updateGpuTitle(select);
@@ -1370,13 +1365,13 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
-    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11';
+    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts';
     document.getElementById('edit-gpu-label').style.display = gpuEditable ? '' : 'none';
     document.getElementById('edit-gpu-row').style.display = gpuEditable ? '' : 'none';
     if (hostBridge.isMac) {
         var gpuSelect = document.getElementById('edit-gpu-mode');
         gpuSelect.options[0].hidden = gpuSelect.options[0].disabled = true;
-        gpuSelect.options[1].textContent = 'Software (WARP)';
+        gpuSelect.options[1].textContent = vm.osType === 'windows11' ? 'Software (WARP)' : 'Software';
     }
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-gpu-memory-size').value = vm.gpuMemoryMb || '';
@@ -1441,7 +1436,7 @@ function updateEditVmModal() {
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
-    setMetalMemoryVisibility('edit-', hostBridge.isMac && editVmState.initial.osType === 'windows11' && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
+    setMetalMemoryVisibility('edit-', hostBridge.isMac && (editVmState.initial.osType === 'windows11' || editVmState.initial.osType === 'ubuntu2604lts') && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
     var values = editVmValues();
     var conflict = false;
     var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };

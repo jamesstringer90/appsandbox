@@ -439,7 +439,7 @@ const char *asb_api_capabilities_json(int windows_host)
         "\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
         "\"templateGuestOs\":[\"windows11\"],\"networkModes\":[0,1,2,3]}":
         "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,\"diskResize\":true,\"fileTransfers\":true,"
-        "\"guestOs\":[\"windows11\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"macos27\":\"macOS 27\"},"
+        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\",\"macos27\":\"macOS 27\"},"
         "\"templateGuestOs\":[\"windows11\",\"macos27\"],\"networkModes\":[1]}";
 }
 
@@ -448,7 +448,7 @@ uint32_t asb_api_guest_support(int windows_host,const wchar_t *os_type,int is_te
     const AsbApiGuestOs *guest=asb_api_guest_os(os_type);
     if (!guest) return 87;
     if (!wcscmp(guest->backend,L"Windows")) return 0;
-    if (!wcscmp(guest->backend,L"Linux")) return windows_host && !is_template?0:120;
+    if (!wcscmp(guest->backend,L"Linux")) return is_template?120:0;
     if (!wcscmp(guest->backend,L"macOS")) return windows_host?120:0;
     return 87;
 }

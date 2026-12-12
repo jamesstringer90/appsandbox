@@ -670,9 +670,14 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010) {
         if (nativeVideoFeatureVersion(*device))
             *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT | D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
+    } else if (hevcSurfaceChroma(format) != 1 && nativeVideoFeatureVersion(*device) &&
+               (device->nativeVideoFeatures & VideoCodecYuv420Processing)) {
+        *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
     }
     if ((format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010 || hevcSurfaceChroma(format) != 1) &&
         nativeDecodeFormat(*device, format)) *support |= D3D12DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+    if ((format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010 || hevcSurfaceChroma(format) != 1) &&
+        nativeEncodeFormat(*device, format)) *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_ENCODER;
     traceDdi("CheckFormat",format,*support);
 }
 
@@ -779,11 +784,15 @@ HRESULT APIENTRY extendedFeatureVersions(D3D12DDI_HDEVICE handle,D3D12DDI_FEATUR
     else if (feature == D3D12DDI_FEATURE_0021_SHADERCACHING) version = D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0;
     else if (feature == D3D12DDI_FEATURE_0020_VIDEO) version = nativeVideoFeatureVersion(*device);
     if (!version) return E_INVALIDARG;
+    const bool olderVideo = feature == D3D12DDI_FEATURE_0020_VIDEO &&
+        version > D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
+    const UINT size = olderVideo ? 2u : 1u;
     if(versions){
-        if(!*count)return E_INVALIDARG;
+        if(*count < size)return E_INVALIDARG;
         versions[0]=version;
+        if (olderVideo) versions[1]=D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
     }
-    *count=1;return S_OK;
+    *count=size;return S_OK;
 }
 
 HRESULT APIENTRY enableExtendedFeature(D3D12DDI_HDEVICE handle,D3D12DDI_FEATURE_0020 feature,UINT32 version)
@@ -793,7 +802,13 @@ HRESULT APIENTRY enableExtendedFeature(D3D12DDI_HDEVICE handle,D3D12DDI_FEATURE_
     if (!device) return E_INVALIDARG;
     if (feature == D3D12DDI_FEATURE_0043_RENDER_PASS && version == D3D12DDI_FEATURE_VERSION_RENDER_PASS_0053_0)
         return S_OK;
-    if (feature == D3D12DDI_FEATURE_0020_VIDEO && version && version == nativeVideoFeatureVersion(*device)) return S_OK;
+    if (feature == D3D12DDI_FEATURE_0020_VIDEO) {
+        const UINT native = nativeVideoFeatureVersion(*device);
+        if (native && (version == native || version == D3D12DDI_FEATURE_VERSION_VIDEO_0094_0)) {
+            device->enabledVideoVersion = version;
+            return S_OK;
+        }
+    }
     if(feature==D3D12DDI_FEATURE_0021_SHADERCACHING&&version==D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0){
         std::lock_guard<std::mutex> lock(device->shaderCacheMutex);
         device->shaderCacheEnabled=true;
@@ -879,12 +894,7 @@ HRESULT fillTableImpl(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, void *
         setUnavailable(table.pfnCreateVideoExtensionCommand);
         setUnavailable(table.pfnDestroyVideoExtensionCommand);
         setUnavailable(table.pfnExecuteDeviceVideoExtensionCommand);
-        setUnavailable(table.pfnCalcPrivateVideoEncoderSize);
-        setUnavailable(table.pfnCreateVideoEncoder);
-        setUnavailable(table.pfnDestroyVideoEncoder);
-        setUnavailable(table.pfnCalcPrivateVideoEncoderHeapSize);
-        setUnavailable(table.pfnCreateVideoEncoderHeap);
-        setUnavailable(table.pfnDestroyVideoEncoderHeap);
+        installEncoder(table);
         return publish(out, bytes, table);
     }
     case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE:
@@ -916,9 +926,13 @@ HRESULT fillTableImpl(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, void *
         unavailableVideoExtensions(table);
         setUnavailable(table.pfnEstimateMotion);
         setUnavailable(table.pfnResolveVideoMotionVectorHeap);
-        setUnavailable(table.pfnResolveEncoderOutputMetadata);
-        setUnavailable(table.pfnEncodeFrame);
-        return publish(out, bytes, table);
+        installEncoder(table);
+        const auto status = publish(out, bytes, table);
+        if (SUCCEEDED(status)) {
+            std::lock_guard<std::mutex> guard(adapter->tables->mutex);
+            adapter->tables->videoEncodeList = runtime;
+        }
+        return status;
     }
     case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D: {
         if (index >= adapter->tables->commandLists.size())
@@ -972,14 +986,20 @@ const D3D12DDI_ADAPTERFUNCS adapterFunctions{
 } // namespace
 } // namespace asb::ddi
 
+#if defined(_WIN32)
 BOOL WINAPI DllMain(HINSTANCE,DWORD reason,LPVOID)
 {
     if(reason==DLL_PROCESS_ATTACH)TraceLoggingRegister(umdDiagnostics);
     else if(reason==DLL_PROCESS_DETACH)TraceLoggingUnregister(umdDiagnostics);
     return TRUE;
 }
+#endif
 
-extern "C" HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args)
+extern "C"
+#if defined(__linux__)
+__attribute__((visibility("default")))
+#endif
+HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args)
 {
     asb::traceDdi("OpenAdapter12.enter");
     if (!args || !args->pAdapterFuncs || !args->pAdapterCallbacks || !args->hRTAdapter.handle) {

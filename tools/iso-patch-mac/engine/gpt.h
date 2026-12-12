@@ -31,6 +31,12 @@ typedef struct {
  * Returns 0 on success, -1 on error. */
 int gpt_write_windows(blockio_t *io, uint32_t sector_size,
                       uint64_t esp_mb, uint64_t msr_mb, gpt_layout_t *out);
+typedef struct {
+    uint64_t esp_start_lba, esp_count_lba;
+    uint64_t root_start_lba, root_count_lba;
+} gpt_linux_layout_t;
+
+int gpt_write_linux(blockio_t *io, uint64_t esp_mb, gpt_linux_layout_t *out);
 int gpt_grow_disk(blockio_t *io, uint64_t bytes, int mac_guest);
 
 #endif /* ASB_GPT_H */

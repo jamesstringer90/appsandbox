@@ -1,0 +1,86 @@
+--- a/src/d3dkmt-wsl.cpp
++++ b/src/d3dkmt-wsl.cpp
+@@ -10,0 +11,4 @@
++#include <cstring>
++#include <dlfcn.h>
++#include <xf86drm.h>
++#include "asb_drm_uapi.h"
+@@ -30 +34,7 @@
+-int DxgFd = open("/dev/dxg", O_RDONLY | O_CLOEXEC);
++static int DxgFd = drmOpenWithType("asb_drm", nullptr, DRM_NODE_RENDER);
++
++static int Render(int fd, uint32_t operation, uint32_t size, const void *args)
++{
++    drm_asb_gpu_render request{operation, size, reinterpret_cast<uintptr_t>(args)};
++    return ioctl(fd, DRM_IOCTL_ASB_GPU_RENDER, &request);
++}
+@@ -54,2 +64,3 @@
+-#define DEFINE_KMT_WITH_RETRY(CamelCaseName, ARGSSTRUCT, IoctlId, Constness) \
+-    NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
++#define DEFINE_KMT_WITH_RETRY DEFINE_KMT
++#define DEFINE_KMT(CamelCaseName, ARGSSTRUCT, IoctlId, Constness) \
++    extern "C" NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
+@@ -59,6 +70 @@
+-        int ioctlret = ioctl(DxgFd, _IOWR('G', IoctlId, ARGSSTRUCT), pArgs); \
+-        if (ioctlret == -1 && (errno == ENOTTY || errno == EBADF)) { \
+-            close(DxgFd); \
+-            DxgFd = open("/dev/dxg", O_RDONLY | O_CLOEXEC); \
+-            ioctlret = ioctl(DxgFd, _IOWR('G', IoctlId, ARGSSTRUCT), pArgs); \
+-        } \
++        int ioctlret = Render(DxgFd, IoctlId, sizeof(ARGSSTRUCT), pArgs); \
+@@ -68,10 +73,0 @@
+-
+-#define DEFINE_KMT(CamelCaseName, ARGSSTRUCT, IoctlId, Constness) \
+-    NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
+-    { \
+-        if (DxgFd == -1) \
+-            return STATUS_UNSUCCESSFUL; \
+-        int ioctlret = ioctl(DxgFd, _IOWR('G', IoctlId, ARGSSTRUCT), pArgs); \
+-        if (ioctlret == -1) return LinuxErrToNTSTATUS(errno); \
+-        return ioctlret; \
+-    }
+@@ -81 +77 @@
+-    NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
++    extern "C" NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
+@@ -86 +82 @@
+-    NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
++    extern "C" NTSTATUS APIENTRY LINUX_PUBLIC D3DKMT##CamelCaseName(ARGSSTRUCT Constness * pArgs) \
+@@ -105 +101,16 @@
+-DEFINE_KMT(Escape, D3DKMT_ESCAPE, 0xd, CONST)
++NTSTATUS APIENTRY LINUX_PUBLIC D3DKMTEscape(const D3DKMT_ESCAPE *args)
++{
++    drm_asb_gpu_control control{};
++    if (!args || !args->pPrivateDriverData || !args->hDevice ||
++        args->Type != D3DKMT_ESCAPE_DRIVERPRIVATE || args->Flags.Value ||
++        args->hContext || args->PrivateDriverDataSize > sizeof(control.payload))
++        return STATUS_INVALID_PARAMETER;
++
++    control.device = args->hDevice;
++    control.size = args->PrivateDriverDataSize;
++    memcpy(control.payload, args->pPrivateDriverData, control.size);
++    if (ioctl(DxgFd, DRM_IOCTL_ASB_GPU_CONTROL, &control) < 0)
++        return LinuxErrToNTSTATUS(errno);
++    memcpy(args->pPrivateDriverData, control.payload, control.size);
++    return STATUS_SUCCESS;
++}
+@@ -252 +263 @@
+-    int ioctlret = ioctl(DxgFd, _IOWR('G', 0x28, D3DKMT_OPENRESOURCE), pArg);
++    int ioctlret = Render(DxgFd, 0x28, sizeof(*pArg), pArg);
+@@ -410,0 +422,14 @@
++    const wchar_t *name = std::wcsrchr(Output.UmdFileName, L'/');
++    if (!name || std::wcscmp(name + 1, L"asb_umd12.so"))
++        return;
++
++    Dl_info module{};
++    Output.UmdFileName[0] = 0;
++    if (!dladdr(&DxgFd, &module) || !module.dli_fname || module.dli_fname[0] != '/')
++        return;
++    const char *separator = std::strrchr(module.dli_fname, '/');
++    const auto length = separator - module.dli_fname;
++    if (length >= MAX_PATH ||
++        std::swprintf(Output.UmdFileName, MAX_PATH, L"%.*s/asb_umd12.so",
++                      static_cast<int>(length), module.dli_fname) < 0)
++        Output.UmdFileName[0] = 0;
+@@ -649 +674 @@
+-    int ioctlret = ioctl(DxgFd, _IOWR('G', 0x09, D3DKMT_QUERYADAPTERINFO), &LocalArgs);
++    int ioctlret = Render(DxgFd, 0x09, sizeof(LocalArgs), &LocalArgs);

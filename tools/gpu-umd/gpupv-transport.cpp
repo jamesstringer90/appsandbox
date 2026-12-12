@@ -9,6 +9,16 @@
 
 namespace asb {
 
+static uint64_t loadCompletionValue(const uint64_t *value)
+{
+#if defined(_WIN32)
+    return static_cast<uint64_t>(_InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONG64 *>(const_cast<uint64_t *>(value)),0,0));
+#else
+    return __atomic_load_n(value, __ATOMIC_SEQ_CST);
+#endif
+}
+
 HRESULT GpuPvTransport::call(DeviceOperation operation, const std::uint64_t (&args)[8],
                              const void *input, UINT bytes, DeviceReply &reply)
 {
@@ -32,6 +42,7 @@ HRESULT GpuPvTransport::open()
     if (FAILED(status))
         return status;
     std::uint64_t args[8] = {GetCurrentProcessId()};
+#if defined(_WIN32)
     std::wstring executable(32768,L'\0');
     const auto length=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
     if(length&&length<executable.size()){
@@ -43,6 +54,16 @@ HRESULT GpuPvTransport::open()
             encoded.data(),static_cast<int>(encoded.size()),nullptr,nullptr))
             std::memcpy(args+1,encoded.data(),encoded.size());
     }
+#else
+    std::array<char, 32768> executable{};
+    const auto length = readlink("/proc/self/exe", executable.data(), executable.size() - 1);
+    if (length > 0 && static_cast<size_t>(length) < executable.size() - 1) {
+        const char *name = strrchr(executable.data(), '/');
+        name = name ? name + 1 : executable.data();
+        if (strlen(name) < DeviceApplicationNameBytes)
+            std::memcpy(args + 1, name, strlen(name) + 1);
+    }
+#endif
     DeviceReply reply{};
     status = call(DeviceOperation::CreateDevice, args, nullptr, 0, reply);
     if (SUCCEEDED(status)) {
@@ -54,9 +75,10 @@ HRESULT GpuPvTransport::open()
         device_ = reply.values[0];
         transportFeatures_ = reply.values[1];
         extendedTransportFeatures_ = reply.values[5];
-        MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
-        if(GlobalMemoryStatusEx(&memory))
-            shaderObjectBudget_=static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
+#if !defined(_WIN32)
+        extendedTransportFeatures_ &= ~ExtendedTransportFeatureSystemMemory;
+#endif
+        shaderObjectBudget_=shaderMemoryBudget();
         if((transportFeatures_&TransportFeatureLargeSamplerHeaps)&&reply.values[2]>=4000&&
             reply.values[2]<=UINT32_MAX/(directSamplerMetadataRegister+1)&&reply.values[3]>=2048&&reply.values[3]<=reply.values[2]){
             samplerHeapCapacity_=static_cast<std::uint32_t>(reply.values[2]);
@@ -1145,7 +1167,8 @@ HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description
     if (properties) *properties = 0;
     if (!(transportFeatures_ & TransportFeatureVideoCodec)) return DXGI_ERROR_UNSUPPORTED;
     if (bytes > 65536 || (bytes && !configuration)) return E_INVALIDARG;
-    const std::uint64_t args[8] = {device_, 0, properties ? 1ull : 0ull};
+    const auto mode = (requiredFeatures & VideoCodecNativeEncode) ? VideoPacketMode::NativeEncode : VideoPacketMode::Sample;
+    const std::uint64_t args[8] = {device_, static_cast<std::uint64_t>(mode), properties ? 1ull : 0ull};
     DeviceReply reply{};
     try {
         HRESULT status;
@@ -1283,12 +1306,11 @@ HRESULT GpuPvTransport::queryCompletion(std::uint64_t queue,std::uint64_t &compl
     completion = 0;
     if(mapped.object&&mapped.allocation.cpu){
         auto *wire=static_cast<QueueCompletionWire *>(mapped.allocation.cpu);
-        if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+        if(loadCompletionValue(&wire->failed))
             return DXGI_ERROR_DEVICE_REMOVED;
-        completion=static_cast<std::uint64_t>(_InterlockedCompareExchange64(
-            reinterpret_cast<volatile LONG64 *>(&wire->completed),0,0));
+        completion=loadCompletionValue(&wire->completed);
         if(completion>=required){
-            if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+            if(loadCompletionValue(&wire->failed))
                 return DXGI_ERROR_DEVICE_REMOVED;
             return S_OK;
         }

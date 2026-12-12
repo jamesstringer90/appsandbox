@@ -50,6 +50,9 @@ bool resourceAllocation(id<MTLDevice> device, const TextureDescription &descript
 bool linearTextureLayout(id<MTLDevice> device,const TextureDescription &,LinearTextureLayout &,
     std::uint64_t rowPitch=0,std::uint64_t imagePitch=0);
 NativeTextureStorage newLinearTexture(id<MTLBuffer>,NSUInteger,const TextureDescription &,const LinearTextureLayout &);
+NativeTextureStorage newSharedSurfaceStorage(id<MTLDevice>, void *, NSUInteger,
+    std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
+    std::shared_ptr<void> lease);
 
 // The native texture retains a no-copy Metal buffer backed by an actual
 // GPU-PV surface lease. Ownership survives any in-flight native work.

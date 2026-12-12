@@ -83,10 +83,11 @@ enum class CommandOpcode : std::uint8_t {
     DispatchGraph = 206,
     DecodeAvc = 207,
     DecodeVp9 = 208,
-    ProcessVideoRgb = 209,
+    ProcessVideo = 209,
     DecodeHevc = 210,
     AtomicCopyBufferRegion = 211,
     DecodeAv1 = 212,
+    EncodeFrame = 213,
 };
 
 struct DecodeAvcCommand {
