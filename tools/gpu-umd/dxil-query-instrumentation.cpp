@@ -11494,7 +11494,37 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 std::map<unsigned,std::string> primary,normalValues,adjusted;
                 if(packedProjection){
                     replacement+="  br i1 "+active+", label "+borderBlock+", label "+normal+"\n"+normal.substr(1)+":\n";
-                    replacement+=rawRender(call,args,call.result,true);
+                    if(opcode==60&&args.size()==11&&begins(args[10],"float %")&&model[0]=="!\"ps\""&&
+                        (resource.kind==2||resource.kind==7)&&call.type=="%dx.types.ResRet.f32"&&
+                        sampleRange->stride==sizeof(DescriptorFeedbackSamplerMetadata)){
+                        const auto offset=emit("add i32 "+metadata.address+", 24");
+                        const auto address=emit("select i1 "+metadata.valid+", i32 "+offset+", i32 -1");
+                        const auto filter=extract(emit,read(emit,metadata,address,1),0);
+                        const auto linear=emit("icmp eq i32 "+emit("and i32 "+filter+", 85")+", 21");
+                        const auto positive=emit("fcmp ogt "+args[10]+", 0.000000e+00");
+                        const auto clamped=emit("and i1 "+linear+", "+positive);
+                        const auto lod=emit("call float @dx.op.calculateLOD.f32(i32 81, "+args[1]+", "+args[2]+", "+
+                            args[3]+", "+args[4]+", float undef, i1 true)");
+                        const auto level=emit("call float @dx.op.binary.f32(i32 35, float "+lod+", "+args[10]+")");
+                        const auto minimum=emit("select i1 "+clamped+", float "+level+", "+args[10]);
+                        RawCall grad=call;
+                        grad.name="@dx.op.sampleGrad.f32";
+                        Fields gradArgs(args.begin(),args.begin()+10);
+                        gradArgs[0]="i32 63";
+                        for(unsigned axis=83;axis<=84;++axis){
+                            for(unsigned q=3;q<=4;++q){
+                                const auto derivative=emit("call float @dx.op.unary.f32(i32 "+std::to_string(axis)+", "+args[q]+")");
+                                gradArgs.push_back("float "+emit("select i1 "+clamped+", float 0.000000e+00, float "+derivative));
+                            }
+                            gradArgs.push_back("float undef");
+                        }
+                        gradArgs.push_back("float "+minimum);
+                        replacement+=rawRender(grad,gradArgs,call.result,true);
+                        declarations.insert("declare float @dx.op.calculateLOD.f32(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, i1)");
+                        declarations.insert("declare float @dx.op.binary.f32(i32, float, float)");
+                        declarations.insert("declare float @dx.op.unary.f32(i32, float)");
+                        declarations.insert("declare %dx.types.ResRet.f32 @dx.op.sampleGrad.f32(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, float, i32, i32, i32, float, float, float, float, float, float, float)");
+                    }else replacement+=rawRender(call,args,call.result,true);
                     for(const auto &use:sampleUses.at(lineIndex))if(!normalValues.count(use.lane))
                         normalValues.emplace(use.lane,sampleComponent(call.result,use.lane));
                     replacement+="  br label "+join+"\n"+borderBlock.substr(1)+":\n";
