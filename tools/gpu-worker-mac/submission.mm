@@ -1375,6 +1375,7 @@ bool primitiveAssemblyRequired(const NativeGraphicsPipeline &pipeline,D3D_PRIMIT
     bool indexed,bool dynamicIndex,std::uint32_t logicalCut,std::uint32_t nativeCut) noexcept
 {
     if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ&&pipeline.trianglePassthrough)||
         (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry))return true;
     if(indexed&&logicalCut&&(listPrimitiveWidth(pipeline,topology)||
         (topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry)))return true;
@@ -2358,8 +2359,12 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
                     argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)){
                     policy.serial=true;accountStatisticsDraws(command.maxCount);
                 }
-                if(graphics&&(indexed||argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)&&
-                    primitiveAssemblyRequired(*graphics,topology,indexed,dynamicIndex,stripCut,nativeCut))policy.serial=true;
+                if(graphics&&(indexed||argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)){
+                    const bool triangleVariant=(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ||
+                        topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)&&
+                        (!graphics->description.geometry||(graphics->description.pipelineFlags&NativeVertexPassthroughGeometry));
+                    if(triangleVariant||primitiveAssemblyRequired(*graphics,topology,indexed,dynamicIndex,stripCut,nativeCut))policy.serial=true;
+                }
                 if(dynamicIndex)nativeCut=2;
                 if(argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)policy.serial=true;
                 if(argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)nativeWork=true;
@@ -5780,6 +5785,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     indexed,dynamicIndex,logicalCut,nativeCut);
                 const auto assembledListWidth=assemblePrimitives&&indexed&&logicalCut?
                     listPrimitiveWidth(*graphicsPipeline,render.topology):0u;
+                const bool projectAdjacency=assemblePrimitives&&graphicsPipeline->trianglePassthrough&&
+                    (render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ);
                 const bool indirectAssembly=assemblePrimitives&&indirectCommand;
                 if(assemblePrimitives){
                     if(modern)return fallbackModern();
@@ -6023,7 +6030,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool indexedStatistics=iaStatistics&&indexed;
                 const bool indirectMeshStatistics=!statistics.empty()&&meshCommand&&useIndirect&&
                     drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
-                const bool indirectStatistics=indirectMeshStatistics||(iaStatistics&&useIndirect&&(!assemblePrimitives||indexed));
+                const bool indirectStatistics=indirectMeshStatistics||(iaStatistics&&useIndirect&&(!assemblePrimitives||indexed||projectAdjacency));
                 const bool deferredStatistics=indexedStatistics||indirectStatistics;
                 auto reserveStatisticsScratch=[&](std::uint64_t bytes){
                     if(bytes>queue_.device.maxBufferLength)return false;
@@ -6267,16 +6274,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?2u:3u;
-                std::uint8_t nativePrimitive=MTLPrimitiveTypeTriangle;
-                if(!meshCommand){
-                    if(assemblePrimitives&&!assembledListWidth){
-                        if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP)nativePrimitive=MTLPrimitiveTypeLine;
-                        else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ)
-                            nativePrimitive=IRRuntimePrimitiveTypeLineWithAdj;
-                        else if(render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
-                            nativePrimitive=IRRuntimePrimitiveTypeTriangleWithAdj;
-                    }else encodePrimitiveTopology(nativePrimitive,inputTopology);
+                auto assembledTopology=inputTopology;
+                if(assemblePrimitives&&(!assembledListWidth||projectAdjacency)){
+                    assembledTopology=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&!projectAdjacency?
+                            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
                 }
+                std::uint8_t nativePrimitive=MTLPrimitiveTypeTriangle;
+                if(!meshCommand)encodePrimitiveTopology(nativePrimitive,assembledTopology);
                 const auto primitive=static_cast<MTLPrimitiveType>(nativePrimitive);
                 IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
                 for (unsigned i = 0; !meshCommand && i < VertexInputSlots; ++i) {
@@ -6437,15 +6443,17 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 auto encodeAssembly=[&](PreparedPrimitiveAssembly &out,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
                     std::uint32_t elementBytes,std::uint32_t drawCount,std::uint32_t drawInstances,std::int32_t baseVertex,
                     std::uint32_t baseInstance,std::uint32_t firstVertex,id<MTLBuffer> predicate){
-                    const auto mode=assembledListWidth?PrimitiveAssemblyMode::List:
+                    const bool projectList=projectAdjacency&&render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+                    const auto mode=assembledListWidth||projectList?PrimitiveAssemblyMode::List:
                         fan?PrimitiveAssemblyMode::Fan:PrimitiveAssemblyMode::Strip;
-                    const auto vertices=assembledListWidth?assembledListWidth:render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ?6u:
+                    const auto vertices=assembledListWidth?assembledListWidth:projectList||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ?6u:
                         render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?4u:
                         render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
+                    const auto cut=indexed&&(!projectList||assembledListWidth)?logicalCut:0u;
                     closeDirectRender();
-                    if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,indexed?logicalCut:0,
+                    if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,cut,
                         vertices,drawCount,drawInstances,baseVertex,baseInstance,assembledUniforms.objectThreadgroupVertexStride,
-                        mode,firstVertex,predicate,lifetime->orderingFence,priorGPU,out))return false;
+                        mode,projectAdjacency,firstVertex,predicate,lifetime->orderingFence,priorGPU,out))return false;
                     assembledUniforms.indexBuffer=out.indices.gpuAddress;
                     priorGPU=waitNext=true;return true;
                 };
@@ -6467,16 +6475,16 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     addShaderAccess(assembled.arguments,false,D3D12_SHADER_VISIBILITY_VERTEX);
                 }
                 if(indexResource)addShaderAccess(indexResource->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
+                if(iaStatistics&&!useIndirect&&capturedPredicate.buffer){
+                    PreparedIndirect predicateReadback;
+                    predicateReadback.buffer=[queue_.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+                    if(!predicateReadback.buffer||!encodeBufferCopy(submission,capturedPredicate.buffer,0,predicateReadback.buffer,0,4,lifetime->orderingFence,priorGPU)||
+                        !finishArgumentPhase())return {SubmissionStatus::MetalFailure,0};
+                    std::uint32_t predicate=0;
+                    std::memcpy(&predicate,predicateReadback.buffer.contents,sizeof(predicate));
+                    if(!predicate)break;
+                }
                 if(indexedStatistics&&!useIndirect){
-                    if(capturedPredicate.buffer){
-                        PreparedIndirect predicateReadback;
-                        predicateReadback.buffer=[queue_.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-                        if(!predicateReadback.buffer||!encodeBufferCopy(submission,capturedPredicate.buffer,0,predicateReadback.buffer,0,4,lifetime->orderingFence,priorGPU)||
-                            !finishArgumentPhase())return {SubmissionStatus::MetalFailure,0};
-                        std::uint32_t predicate=0;
-                        std::memcpy(&predicate,predicateReadback.buffer.contents,sizeof(predicate));
-                        if(!predicate)break;
-                    }
                     statisticsDraw={count,instances,static_cast<std::uint32_t>(di.draw.BaseVertexLocation),di.draw.StartInstanceLocation,
                         static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                     StatisticsIndexRange range;
@@ -6621,10 +6629,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         assembly.stripCut=logicalCut;
                         assembly.indexed=indexed||assemblePrimitives;assembly.indirect=useIndirect||assemblePrimitives;
                         if(assemblePrimitives){
-                            if(!assembledListWidth)assembly.topology=
-                                render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-                                render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
-                                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                            assembly.topology=static_cast<std::uint32_t>(assembledTopology);
                             assembly.stripCut=0;
                             assembly.indexElementBytes=4;assembly.indexLength=drawAssembly.indices.length;
                         }else if(indexed&&indexResource&&indexResource->native){
@@ -7145,7 +7150,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
                     for(const auto &active:statistics)
                         if(!accumulateStatistics(submission,*active.heap,active.index,statisticsScratch.buffer,
-                            lifetime->orderingFence,true,geometryStatistics||rasterGeometryStatistics,syntheticTessellationStatistics))return {SubmissionStatus::MetalFailure,0};
+                            lifetime->orderingFence,true,geometryStatistics||rasterGeometryStatistics,
+                            syntheticTessellationStatistics||(directCapture&&projectedStreamOutput)))return {SubmissionStatus::MetalFailure,0};
                 }
                 if(streamQueryDraw){
                     const auto &declaration=logicalStreamOutput;

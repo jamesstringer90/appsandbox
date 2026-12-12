@@ -162,6 +162,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureRasterizedStreamOutputCapture=1ull<<19,
     ExtendedTransportFeatureListPrimitiveRestart=1ull<<20,
     ExtendedTransportFeatureWideStreamOutput=1ull<<21,
+    ExtendedTransportFeatureTriangleAdjacencyProjection=1ull<<22,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|

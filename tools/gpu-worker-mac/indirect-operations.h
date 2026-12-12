@@ -69,7 +69,7 @@ public:
     bool assemblePrimitives(id<MTLCommandBuffer>,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
         std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
         std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
-        PrimitiveAssemblyMode mode,std::uint32_t firstVertex,
+        PrimitiveAssemblyMode mode,bool projectAdjacency,std::uint32_t firstVertex,
         id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &);
     id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
         std::uint32_t,std::uint32_t,id<MTLFence>,bool);

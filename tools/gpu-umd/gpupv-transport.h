@@ -168,6 +168,10 @@ public:
     bool maskedDepthFragmentSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMaskedDepthFragment)!=0;}
     bool vertexRasterDisabledSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexRasterDisabled)!=0;}
     bool listPrimitiveRestartSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureListPrimitiveRestart)!=0;}
+    bool passthroughUsesAdjacency(std::uint32_t topology) const noexcept {
+        return topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||
+            !(extendedTransportFeatures_&ExtendedTransportFeatureTriangleAdjacencyProjection);
+    }
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
                     UINT count, std::uint64_t &completion);

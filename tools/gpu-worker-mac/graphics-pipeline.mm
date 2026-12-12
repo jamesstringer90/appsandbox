@@ -365,6 +365,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     if(d.pipelineFlags&NativeConservativeCapture)NSLog(@"ASB capture GS compile=%u primitive=%u maximum=%u SO=%u",
         unsigned(!!gs),gs?gs->geometry.outputPrimitiveVertices:0u,gs?gs->geometry.maxPrimitives:0u,unsigned(gs&&gs->streamOutLibrary));
     if(geometry&&!gs)return nullptr;
+    result->trianglePassthrough=gs&&(d.pipelineFlags&NativeVertexPassthroughGeometry)&&
+        gs->geometry.primitive==IRInputPrimitiveTriangle;
     if(geometryPatches){
         const auto input=std::find(geometryPatchInputPrimitives.begin(),geometryPatchInputPrimitives.end(),gs->geometry.primitive);
         if(!gs->geometry.primitive||input==geometryPatchInputPrimitives.end())return nullptr;
@@ -881,6 +883,7 @@ static void createStreamOutputCapture(const MetalDevice &device,const GraphicsPi
     if(pipeline.requiresStreamOutputCapture&&!rasterized){
         pipeline.geometryInstances=capture->geometryInstances;
         pipeline.geometryPatchWidth=capture->geometryPatchWidth;
+        pipeline.trianglePassthrough=capture->trianglePassthrough;
     }
     pipeline.streamCaptureVertices=sources.maxVertices;
     pipeline.streamOutputCapture=std::move(capture);

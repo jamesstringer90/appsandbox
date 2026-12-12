@@ -160,7 +160,9 @@ kernel void encode_indexed_icb(device ICBContainer &container [[buffer(0)]],
 
 struct PrimitiveAssemblyArgs {
     uint count,instances,baseVertex,baseInstance;
-    uint elementBytes,stripCut,vertices,meshStride;
+    uint elementBytes,stripCut;
+    ushort vertices,outputVertices;
+    uint meshStride;
     uint blockCount,predicated,mode,firstVertex;
     ulong sourceOffset,sourceLength;
 };
@@ -275,8 +277,14 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
     const uint2 local=assembly_scan(scratch,candidate,lane,width);
     const uint2 prefix=assembly_combine(local,group?prefixes[group-1]:uint2(0));
     if(candidate.x){
-        const ulong dst=ulong(prefix.x-1)*a.vertices;
-        if(a.mode==AssemblyList||a.vertices==4){
+        const ulong dst=ulong(prefix.x-1)*a.outputVertices;
+        if(a.vertices!=a.outputVertices){
+            const uint start=pos-5;
+            const bool reverse=a.mode!=AssemblyList&&(((start-segment)/2)&1u);
+            indices[dst]=assembly_index(source,a,start);
+            indices[dst+1]=assembly_index(source,a,start+(reverse?4:2));
+            indices[dst+2]=assembly_index(source,a,start+(reverse?2:4));
+        }else if(a.mode==AssemblyList||a.vertices==4){
             const uint start=pos-(a.vertices-1);
             for(uint i=0;i<a.vertices;++i)indices[dst+i]=assembly_index(source,a,start+i);
         }else if(a.vertices==6){
@@ -306,7 +314,7 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
         }
     }
     if(pos==0){
-        const uint count=prefixes[a.blockCount-1].x*a.vertices;
+        const uint count=prefixes[a.blockCount-1].x*a.outputVertices;
         draw[0]=count;draw[1]=a.instances;draw[2]=0;draw[3]=a.baseVertex;draw[4]=a.baseInstance;
         draw[8]=a.meshStride?(count/a.meshStride+uint(count%a.meshStride!=0)):0;
         draw[9]=a.instances;draw[10]=1;

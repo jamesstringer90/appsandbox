@@ -420,8 +420,8 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         ((wire.pipelineFlags&NativeVertexPassthroughGeometry)||(geometryInput.streamOutputOnly&&wire.streamOutput.requiresCapture()))){
         const auto *vertex=stages[static_cast<unsigned>(ShaderStage::Vertex)].bytecode;
         auto &pixel=stages[static_cast<unsigned>(ShaderStage::Fragment)];
-        if(!vertex||!shaderPassthroughGeometryVariant(*vertex,pixel.bytecode,wire.topology,adjacency,
-            passthroughGeometry,passthroughFragment))return E_NOTIMPL;
+        if(!vertex||!shaderPassthroughGeometryVariant(*vertex,pixel.bytecode,wire.topology,
+            adjacency&&transport.passthroughUsesAdjacency(wire.topology),passthroughGeometry,passthroughFragment))return E_NOTIMPL;
         geometryInput={&passthroughGeometry,false};
         wire.pipelineFlags|=NativeVertexPassthroughGeometry;
         if(!passthroughFragment.empty()){
@@ -1027,7 +1027,8 @@ HRESULT publishAdjacencyVariant(const PipelineTopologyState &state)
     auto &geometry=cache.stages[static_cast<unsigned>(ShaderStage::Geometry)];
     std::vector<std::uint8_t> projectedFragment;
     if(!shaderPassthroughGeometryVariant(vertex.bytecode,fragment.present?&fragment.bytecode:nullptr,
-        cache.graphics.topology,true,geometry.bytecode,projectedFragment))return E_NOTIMPL;
+        cache.graphics.topology,state.device->transport.passthroughUsesAdjacency(cache.graphics.topology),
+        geometry.bytecode,projectedFragment))return E_NOTIMPL;
     geometry.present=true;
     geometry.streamOutputOnly=false;
     if(!projectedFragment.empty())fragment.bytecode=std::move(projectedFragment);
