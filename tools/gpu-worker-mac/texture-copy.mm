@@ -36,7 +36,7 @@ bool select(const TextureCopyLocation &loc, const BufferTable &buffers,
     out.format=texture?(texture->feedback.format?std::uint32_t(DXGI_FORMAT_R32_UINT):texture->format):loc.format;
     const auto packed = packedVideoStorageFormat(out.format);
     const auto &row = formatRecord(textureBitStorageFormat(static_cast<DXGI_FORMAT>(packed ? packed : out.format)));
-    out.blockWidth = row.isBlockCompressed() ? row.blockWidth : 1;
+    out.blockWidth = row.isBlockCompressed() || packedRgbTextureFormat(out.format) ? row.blockWidth : 1;
     out.blockHeight = row.isBlockCompressed() ? row.blockHeight : 1;
     out.blockBytes = row.isBlockCompressed() ? row.compressedBlockBytes() : row.ordinaryCastClass;
     out.videoPair = videoPixelsPerTexel(out.format) > 1;
@@ -98,7 +98,7 @@ bool select(const TextureCopyLocation &loc, const BufferTable &buffers,
     // runtime also supplies texel dimensions for a compressed readback
     // with a physical layout (Q29 BC3: 8x8, pitch 256, slice pitch 512).
     // Its explicit byte pitches disambiguate the two representations.
-    if(!fitsFootprint(columns,rows)&&out.physical&&row.isBlockCompressed()&&loc.slicePitch){
+    if(!fitsFootprint(columns,rows)&&out.physical&&(row.isBlockCompressed()||packedRgbTextureFormat(out.format))&&loc.slicePitch){
         const auto blockColumns=(columns+out.blockWidth-1)/out.blockWidth;
         const auto blockRows=(rows+out.blockHeight-1)/out.blockHeight;
         if(fitsFootprint(blockColumns,blockRows)){columns=blockColumns;rows=blockRows;}
@@ -182,6 +182,7 @@ bool emulatedRgb96(const Selection &s)
 }
 std::uint32_t nativeBlockBytes(const Selection &s)
 {
+    if(s.texture&&packedRgbTextureFormat(s.format))return 8u;
     return emulatedRgb96(s)?16u:s.blockBytes;
 }
 id<MTLComputePipelineState> textureConversionPipeline(id<MTLDevice> device,bool packedDepthStencil=false)
@@ -195,12 +196,29 @@ id<MTLComputePipelineState> textureConversionPipeline(id<MTLDevice> device,bool 
     constexpr auto source=R"metal(
 #include <metal_stdlib>
 using namespace metal;
-struct Layout {ulong sourceRow,sourceImage,destinationRow,destinationImage;uint sourceBytes,destinationBytes,mode,alphaBits,sourceBias,destinationBias;};
+struct Layout {ulong sourceRow,sourceImage,destinationRow,destinationImage;uint sourceBytes,destinationBytes,mode,alphaBits,sourceBias,destinationBias,width;};
 kernel void convert_texture(device const uchar* source [[buffer(0)]],device uchar* destination [[buffer(1)]],
     constant Layout& layout [[buffer(2)]],device const ulong* predicate [[buffer(3)]],uint3 tid [[thread_position_in_grid]]) {
     if(!predicate[0])return;
     const ulong s=layout.sourceBias+ulong(tid.z)*layout.sourceImage+ulong(tid.y)*layout.sourceRow+ulong(tid.x)*layout.sourceBytes;
     const ulong d=layout.destinationBias+ulong(tid.z)*layout.destinationImage+ulong(tid.y)*layout.destinationRow+ulong(tid.x)*layout.destinationBytes;
+    if(layout.mode==5||layout.mode==6){
+        const bool greenFirst=layout.mode==6;
+        const bool second=2*tid.x+1<layout.width;
+        const auto input=reinterpret_cast<device const uchar4*>(source+s);
+        const auto output=reinterpret_cast<device uchar4*>(destination+d);
+        const uchar4 a=input[0];
+        if(layout.sourceBytes==4){
+            const uchar4 pair=greenFirst?a.yxwz:a;
+            output[0]=pair;
+            if(second)output[1]=pair.xwzw;
+        }else{
+            const uchar green=second?input[1].y:a.w;
+            const uchar4 pair=uchar4(a.xyz,green);
+            output[0]=greenFirst?pair.yxwz:pair;
+        }
+        return;
+    }
     if(layout.mode==3||layout.mode==4){
         const uint value=*reinterpret_cast<device const ushort*>(source+s);
         const uint rotated=layout.mode==3?((value<<4)|(value>>12)):((value>>4)|(value<<12));
@@ -254,15 +272,19 @@ SubmissionStatus convertTextureRegion(id<MTLCommandBuffer> submission,const Sele
     MTLOrigin so,MTLOrigin dest,MTLSize size,id<MTLFence> fence,bool wait,id<MTLBuffer> predicate)
 {
     const bool rgb96=emulatedRgb96(src)||emulatedRgb96(dst),packed4444=src.packed4444||dst.packed4444;
+    const bool paired=packedRgbTextureFormat(src.format);
     const unsigned logicalBytes=rgb96?12u:packed4444?2u:4u,alignment=packed4444?2u:4u;
     const auto sourceBytes=nativeBlockBytes(src),destinationBytes=nativeBlockBytes(dst);
+    if(paired&&(src.format!=dst.format||bool(src.texture)==bool(dst.texture)||size.width>UINT32_MAX||
+        ((so.x|dest.x)&1)))return SubmissionStatus::UnsupportedCommand;
     if(src.blockBytes!=logicalBytes||dst.blockBytes!=logicalBytes||
-        src.blockWidth!=1||src.blockHeight!=1||dst.blockWidth!=1||dst.blockHeight!=1||
+        src.blockWidth!=(paired?2u:1u)||src.blockHeight!=1||dst.blockWidth!=src.blockWidth||dst.blockHeight!=1||
         (src.texture&&src.texture.sampleCount!=1)||(dst.texture&&dst.texture.sampleCount!=1))return SubmissionStatus::UnsupportedCommand;
     const auto device=submission.commandQueue.device;
+    const auto columns=(size.width+src.blockWidth-1)/src.blockWidth;
     auto stageLayout=[&](unsigned bytes,NSUInteger &pitch,NSUInteger &image){
-        if(size.width>(NSUIntegerMax-255)/bytes)return false;
-        pitch=(size.width*bytes+255)&~NSUInteger(255);
+        if(columns>(NSUIntegerMax-255)/bytes)return false;
+        pitch=(columns*bytes+255)&~NSUInteger(255);
         if(!pitch||size.height>device.maxBufferLength/pitch)return false;
         image=pitch*size.height;
         return image&&size.depth<=device.maxBufferLength/image;
@@ -292,20 +314,22 @@ SubmissionStatus convertTextureRegion(id<MTLCommandBuffer> submission,const Sele
         endBlit(blit,fence);wait=true;
     }
     auto encoder=[submission computeCommandEncoder];if(!encoder)return SubmissionStatus::MetalFailure;
-    encoder.label=rgb96?@"D3D12 packed RGB32 texture conversion":
+    encoder.label=paired?@"D3D12 packed RGB pair conversion":rgb96?@"D3D12 packed RGB32 texture conversion":
         packed4444?@"D3D12 packed 4444 texture conversion":@"D3D12 packed D24 depth conversion";
     if(wait)[encoder waitForFence:fence];
     struct Layout{std::uint64_t sourceRow,sourceImage,destinationRow,destinationImage;
-        std::uint32_t sourceBytes,destinationBytes,mode,alphaBits,sourceBias,destinationBias;} args{
+        std::uint32_t sourceBytes,destinationBytes,mode,alphaBits,sourceBias,destinationBias,width;} args{
         sourceRow,sourceImage,destinationRow,destinationImage,sourceBytes,destinationBytes,
+        paired?(src.format==DXGI_FORMAT_R8G8_B8G8_UNORM?5u:6u):
         rgb96?2u:packed4444?(dst.packed4444?3u:4u):std::uint32_t(emulatedDepth24(src)),
         dst.texture.pixelFormat==MTLPixelFormatRGBA32Float?0x3f800000u:1u,
-        std::uint32_t(sourceOffset&3u),std::uint32_t(destinationOffset&3u)};
+        std::uint32_t(sourceOffset&3u),std::uint32_t(destinationOffset&3u),std::uint32_t(size.width)};
     const std::uint64_t unpredicated=1;
     [encoder setComputePipelineState:converter];[encoder setBuffer:source offset:sourceOffset-args.sourceBias atIndex:0];
     [encoder setBuffer:destination offset:destinationOffset-args.destinationBias atIndex:1];[encoder setBytes:&args length:sizeof(args) atIndex:2];
     if(predicate)[encoder setBuffer:predicate offset:0 atIndex:3];else [encoder setBytes:&unpredicated length:sizeof(unpredicated) atIndex:3];
-    [encoder dispatchThreads:size threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,converter.maxTotalThreadsPerThreadgroup),1,1)];
+    [encoder dispatchThreads:MTLSizeMake(columns,size.height,size.depth)
+        threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,converter.maxTotalThreadsPerThreadgroup),1,1)];
     [encoder updateFence:fence];[encoder endEncoding];
     if(dst.texture){
         auto blit=beginBlit(submission,fence,true);if(!blit)return SubmissionStatus::MetalFailure;
@@ -524,7 +548,8 @@ bool encodeMappedTexture(id<MTLCommandBuffer> command,const MappedTexture &mappe
     if(!mapped.texture.primary||!mapped.buffer||!mapped.layout.bytes)return false;
     if(mapped.offset>mapped.buffer.length||mapped.layout.bytes>mapped.buffer.length-mapped.offset)return false;
     const bool packed4444=nativePacked4444(mapped.description)&&mapped.texture.primary.pixelFormat==MTLPixelFormatABGR4Unorm;
-    const bool convert=rgb96TextureFormat(mapped.description.format)||packed4444;
+    const bool paired=packedRgbTextureFormat(mapped.description.format);
+    const bool convert=rgb96TextureFormat(mapped.description.format)||packed4444||paired;
     BufferResource buffer{};
     buffer.native=mapped.buffer;buffer.baseOffset=mapped.offset;buffer.length=mapped.layout.bytes;
     id<MTLBlitCommandEncoder> encoder=nil;
@@ -548,11 +573,13 @@ bool encodeMappedTexture(id<MTLCommandBuffer> command,const MappedTexture &mappe
         if(convert){
             Selection raw{};raw.buffer=&buffer;raw.offset=sub.offset;
             raw.rowPitch=sub.rowPitch;raw.imagePitch=sub.imagePitch;raw.size=extent;
-            raw.format=mapped.description.format;raw.blockBytes=packed4444?2u:12u;
+            raw.format=mapped.description.format;raw.blockBytes=mapped.layout.planes[sub.plane].blockBytes;
+            raw.blockWidth=mapped.layout.planes[sub.plane].blockWidth;
             Selection native{};native.texture=texture;native.level=sub.mip;native.slice=sub.slice;
             native.format=raw.format;native.blockBytes=raw.blockBytes;native.size=extent;native.packed4444=packed4444;
             const auto origin=MTLOriginMake(0,0,0);
-            if((!packed4444&&!emulatedRgb96(native))||convertTextureRegion(command,upload?raw:native,upload?native:raw,
+            native.blockWidth=raw.blockWidth;
+            if((!paired&&!packed4444&&!emulatedRgb96(native))||convertTextureRegion(command,upload?raw:native,upload?native:raw,
                 origin,origin,extent,fence,wait,nil)!=SubmissionStatus::Submitted)return false;
             wait=true;continue;
         }
@@ -605,6 +632,8 @@ SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
     Selection src, dst;
     if (!select(command.source, buffers, textures, src) || !select(command.destination, buffers, textures, dst))
         return SubmissionStatus::InvalidResource;
+    if(src.format!=dst.format&&(packedRgbTextureFormat(src.format)||packedRgbTextureFormat(dst.format)))
+        return SubmissionStatus::UnsupportedCommand;
     if(native&&(predicate||!src.texture||!dst.texture||src.option!=MTLBlitOptionNone||dst.option!=MTLBlitOptionNone||
         src.texture.pixelFormat!=dst.texture.pixelFormat||emulatedDepth24(src)!=emulatedDepth24(dst)||
         emulatedRgb96(src)!=emulatedRgb96(dst)||src.packed4444!=dst.packed4444))
@@ -700,7 +729,8 @@ SubmissionStatus encodeTextureRegion(id<MTLCommandBuffer> submission,
         if(batch&&batch->finish())wait=true;
         return convertPackedDepthStencilRegion(submission,src,dst,so,dest,size,fence,wait,predicate);
     }
-    if(emulatedDepth24(src)!=emulatedDepth24(dst)||emulatedRgb96(src)!=emulatedRgb96(dst)||src.packed4444!=dst.packed4444){
+    if((packedRgbTextureFormat(src.format)&&(!src.texture||!dst.texture))||
+        emulatedDepth24(src)!=emulatedDepth24(dst)||emulatedRgb96(src)!=emulatedRgb96(dst)||src.packed4444!=dst.packed4444){
         if(batch&&batch->finish())wait=true;
         return convertTextureRegion(submission,src,dst,so,dest,size,fence,wait,predicate);
     }

@@ -192,6 +192,14 @@ void initializeTextureFormats(id<MTLDevice> device)
         if ([device respondsToSelector:query])
             support64BitAtomics = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(device, query);
         asbInitializeFormats(device);
+        for(const auto format:{DXGI_FORMAT_R8G8_B8G8_UNORM,DXGI_FORMAT_G8R8_G8B8_UNORM}){
+            auto &row=dxgi_info[format];
+            row.primaryPixelFormat=MTLPixelFormatRGBA8Unorm;
+            row.swizzleKey=formatRecord(DXGI_FORMAT_R32G32B32_FLOAT).swizzleKey;
+            row.blockWidth=2;row.blockHeight=1;
+            row.ordinaryCastClass=4;row.flaggedCastClass=2;
+            row.flags=0x820u;
+        }
         const auto &packed=formatRecord(DXGI_FORMAT_B4G4R4A4_UNORM);
         if(packed.primaryPixelFormat==MTLPixelFormatABGR4Unorm){
             auto &rgba=dxgi_info[DXGI_FORMAT_A4B4G4R4_UNORM];
@@ -267,7 +275,7 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
     result.properties = row.flags;
     if (result.pixelFormat || result.depthStencilFormat) {
         result.sampleCounts=(row.flags&0x8000u)?nativeRasterSampleCounts(device):(1u<<1);
-        if([device supportsFamily:MTLGPUFamilyMetal4]&&
+        if(!packedRgbTextureFormat(format)&&[device supportsFamily:MTLGPUFamilyMetal4]&&
             [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64]==65536&&
             ((row.flags>>9)&3)<=1){
             const auto pixel=static_cast<MTLPixelFormat>(result.pixelFormat?result.pixelFormat:result.depthStencilFormat);
@@ -323,6 +331,9 @@ static bool projectTexture(const TextureDescription &source,bool linearBacking,N
 static MTLTextureDescriptor *newTextureDescriptorImpl(id<MTLDevice> device,
     const TextureDescription &source, MTLResourceOptions options,bool sparse,bool linearBacking,bool disableCompression)
 {
+    if(packedRgbTextureFormat(source.format)&&(sparse||linearBacking||source.sampleCount!=1||
+        (source.flags&(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL|
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))))return nil;
     if(const auto packed=packedVideoStorageFormat(source.format)){
         const auto pixels=videoPixelsPerTexel(source.format);
         const auto allowedFlags=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|
@@ -651,7 +662,7 @@ bool linearTextureLayout(id<MTLDevice> device,const TextureDescription &source,L
         if(!native||native>UINT32_MAX)return false;
         auto &p=layout.planes[plane];
         p.alignment=rowMajor?256u:static_cast<std::uint32_t>(compressed?native:std::max<NSUInteger>(256,native));
-        p.blockWidth=pixels>1?pixels:compressed?row.blockWidth:1;
+        p.blockWidth=pixels>1?pixels:(compressed||packedRgbTextureFormat(physical.format))?row.blockWidth:1;
         p.blockHeight=compressed?row.blockHeight:1;
         p.blockBytes=compressed?row.compressedBlockBytes():row.ordinaryCastClass;
         if(rowMajor){
@@ -674,7 +685,7 @@ NativeTextureStorage newLinearTexture(id<MTLBuffer> buffer,NSUInteger offset,con
 {
     NativeTextureStorage storage;
     if(!buffer||buffer.storageMode!=MTLStorageModeShared||rgb96TextureFormat(source.format)||nativePacked4444(source)||
-        source.dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D||
+        packedRgbTextureFormat(source.format)||source.dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D||
         source.depthOrArraySize!=1||textureMipLevels(source)!=1||offset>buffer.length||layout.bytes>buffer.length-offset)
         return storage;
     for(unsigned plane=0;plane<planarVideoPlanes(source.format);++plane){
