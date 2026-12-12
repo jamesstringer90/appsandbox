@@ -7825,6 +7825,57 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
     return true;
 }
 
+static bool materializeLegacyHullControlPoints(ModuleText &doc,Fields entry,const Fields &state)
+{
+    Fields entries,signature,inputs,outputs;
+    std::uint32_t inCount=0,outCount=0;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entry[2],signature)||signature.size()!=3||
+        !value32(state[1],inCount)||!value32(state[2],outCount)||inCount>32||(outCount&&inCount!=outCount)||
+        (signature[1]!="null"&&!doc.get(signature[1],outputs))||(!outCount&&!outputs.empty())||
+        (!outputs.empty()&&!doc.get(signature[0],inputs)))return false;
+    std::string body="define void @asb.hull.main() {\n";
+    const auto declare=[&](const std::string &name,const std::string &args){
+        const auto prefix="declare "+name+"(";
+        if(std::none_of(doc.lines.begin(),doc.lines.end(),[&](const auto &line){return begins(line,prefix);}))
+            doc.lines.push_back(prefix+args);
+    };
+    if(!outputs.empty()){
+        declare("i32 @dx.op.outputControlPointID.i32","i32) nounwind readnone");
+        body+="  %cp = call i32 @dx.op.outputControlPointID.i32(i32 107)\n";
+    }
+    unsigned serial=0;
+    for(const auto &ref:outputs){
+        Fields output,input;
+        std::uint32_t component=0,rows=0,cols=0;
+        if(!doc.get(ref,output)||output.size()!=11||!value8(output[2],component)||
+            !value32(output[6],rows)||!rows||rows>32||!value8(output[7],cols)||!cols||cols>4)return false;
+        if(std::none_of(inputs.begin(),inputs.end(),[&](const auto &source){
+            return doc.get(source,input)&&input.size()==11&&input[2]==output[2]&&
+                std::equal(input.begin()+6,input.begin()+10,output.begin()+6);
+        }))return false;
+        std::string type,suffix;
+        switch(component){
+        case 2:case 3:type=suffix="i16";break;
+        case 4:case 5:type=suffix="i32";break;
+        case 8:type="half";suffix="f16";break;
+        case 9:type="float";suffix="f32";break;
+        default:return false;
+        }
+        declare(type+" @dx.op.loadInput."+suffix,"i32, i32, i32, i8, i32) nounwind readonly");
+        declare("void @dx.op.storeOutput."+suffix,"i32, i32, i32, i8, "+type+") nounwind");
+        for(unsigned r=0;r<rows;++r)for(unsigned c=0;c<cols;++c){
+            const auto value="%cp."+std::to_string(serial++);
+            const auto index=", i32 "+std::to_string(r)+", i8 "+std::to_string(c)+", ";
+            body+="  "+value+" = call "+type+" @dx.op.loadInput."+suffix+"(i32 4, "+input[0]+index+"i32 %cp)\n";
+            body+="  call void @dx.op.storeOutput."+suffix+"(i32 5, "+output[0]+index+type+" "+value+")\n";
+        }
+    }
+    doc.lines.push_back(body+"  ret void\n}");
+    entry[0]="void ()* @asb.hull.main";entry[1]="!\"asb.hull.main\"";
+    doc.set(entries[0],entry);
+    return true;
+}
+
 static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage)
 {
     Fields props,state;std::uint32_t domain=0;
@@ -7835,6 +7886,7 @@ static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry
         if(tag!=(ds?2u:3u))continue;
         if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
         if(!ds){
+            if(entry[0]=="null"&&!materializeLegacyHullControlPoints(doc,entry,state))return false;
             if(state[4]=="i32 2")state[4]="i32 1";
             if(state[6]=="float 0.000000e+00")state[6]="float 6.400000e+01";
             doc.set(props[i+1],state);
