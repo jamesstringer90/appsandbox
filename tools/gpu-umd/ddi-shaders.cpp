@@ -319,7 +319,7 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
             broadcastAlphaLine?LineCoverageMode::NativeBroadcastColor:!projectedAlphaLine?LineCoverageMode::Native:
             alphaColor?LineCoverageMode::LogicalColor:LineCoverageMode::LogicalOutputless;
         if(shaderLineGeometryVariant(*lineSource,source,wire.raster.depthClip!=0,width,coverage,
-            (wire.pipelineFlags&NativeRasterSamplePattern)!=0,geometry,projected)){
+            (wire.pipelineFlags&NativeRasterSamplePattern)!=0,rasterSampleCount(wire),geometry,projected)){
             ObjectId lineGeometry=0,lineFragment=0;
             auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),lineGeometry);
             if(SUCCEEDED(status)&&!projected.empty())status=transport.createShader(ShaderStage::Fragment,projected.data(),
@@ -673,7 +673,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         const auto project=[&](RasterSidecarPlan *sidecar){
             return shaderForcedRasterCoverageStages(*producer,applicationPixel,stage,primitive,1.0f,
                 wire.raster.depthClip!=0,!wire.raster.forcedSamples,logicalProjection||conservativeBroadcast,
-                geometry,coverage,projectedProducer,sampleFrequency,true,wire.raster.frontCCW!=0,rasterSampleCount(wire),
+                geometry,coverage,projectedProducer,sampleFrequency,rasterSampleCount(wire),true,wire.raster.frontCCW!=0,
                 requestVisibility?&visibilityQuery:nullptr,conservativeBroadcast&&wire.blend.alphaToCoverage,
                 drawableProjection,conservativeSO?&wire.streamOutput:nullptr,sidecar!=nullptr,sidecar);
         };
@@ -753,7 +753,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         }
     }
     const bool outputless=projectedOutputlessRaster(wire);
-    const bool forced=wire.raster.forcedSamples==projectedRasterSamples&&wire.sampleCount==1;
+    const bool forced=projectedForcedRaster(wire,transport.rasterSamplePatternSupported());
     const bool canProject=(forced||outputless)&&transport.forcedRasterCoverageSupported()&&
         vertex&&fragment&&wire.vertex&&wire.fragment&&!wire.mesh&&!wire.streamOutput.count&&
         !wire.depthFormat&&!wire.depth.depthEnable&&!wire.depth.stencilEnable&&
@@ -770,7 +770,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         if(line||wireframe){
             const bool dynamicPattern=transport.rasterSamplePatternSupported();
             std::vector<std::uint8_t> coverage;
-            if(!shaderAliasedLineCoverageVariant(*fragment,dynamicPattern,wireframe,coverage))return E_NOTIMPL;
+            if(!shaderAliasedLineCoverageVariant(*fragment,dynamicPattern,rasterSampleCount(wire),wireframe,coverage))return E_NOTIMPL;
             ObjectId fragmentId=0;
             auto status=coverage.empty()?S_OK:transport.createShader(ShaderStage::Fragment,coverage.data(),
                 static_cast<UINT>(coverage.size()),fragmentId);
@@ -801,7 +801,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             const bool dynamicPattern=transport.rasterSamplePatternSupported();
             const float width=quadrilateral&&wire.raster.multisample==1?D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH:1.0f;
             if(!shaderForcedRasterCoverageStages(*applicationGeometry,*fragment,ShaderStage::Geometry,primitive,width,
-                wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,unusedProducer,sampleFrequency))
+                wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,unusedProducer,sampleFrequency,rasterSampleCount(wire)))
                 return E_NOTIMPL;
             ObjectId geometryId=0,fragmentId=0;
             auto status=transport.createShader(ShaderStage::Geometry,geometry.data(),static_cast<UINT>(geometry.size()),geometryId);
@@ -845,9 +845,9 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
             bool sampleFrequency=false;
             const float width=quadrilateral&&wire.raster.multisample==1?D3D12_MULTISAMPLE_ANTIALIAS_LINE_WIDTH:1.0f;
             if(aliasedLine||aliasedWireframe){
-                if(!shaderAliasedLineCoverageVariant(*fragment,dynamicPattern,aliasedWireframe,coverageFragment))return E_NOTIMPL;
+                if(!shaderAliasedLineCoverageVariant(*fragment,dynamicPattern,rasterSampleCount(wire),aliasedWireframe,coverageFragment))return E_NOTIMPL;
             }else if(!shaderForcedRasterCoverageStages(tessellated?*domain:*vertex,*fragment,stage,primitive,width,
-                wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,coverageProducer,sampleFrequency))
+                wire.raster.depthClip!=0,outputless,dynamicPattern,geometry,coverageFragment,coverageProducer,sampleFrequency,rasterSampleCount(wire)))
                 return E_NOTIMPL;
             ObjectId geometryId=0,fragmentId=0,producerId=0;
             auto status=coverageProducer.empty()?S_OK:transport.createShader(stage,coverageProducer.data(),

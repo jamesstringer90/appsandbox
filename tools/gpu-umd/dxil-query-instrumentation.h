@@ -115,7 +115,7 @@ struct RasterSidecarPlan {
 };
 bool projectForcedTriangleCoverageModule(std::string_view original,std::string_view triangleSemantic,bool allowSampleFrequency,
     unsigned applicationClipPlanes,bool fourSided,bool dynamicPattern,bool polygonFacing,std::string &variant,bool &sampleFrequency,
-    bool singleSampleBroadcast=false,bool suppressFragments=false,bool conservative=false,unsigned conservativeSamples=1,
+    unsigned rasterSamples,bool singleSampleBroadcast=false,bool suppressFragments=false,bool conservative=false,
     bool logicalVisibility=false,bool logicalVisibilityAvailable=false,bool earlyLogicalVisibility=false,const RasterSidecarPlan *sidecar=nullptr);
 bool projectEarlyTypedUavStoresModule(std::string_view original,std::uint64_t slots,std::string &variant);
 bool specializeRasterSampleCountModule(std::string_view original,std::uint32_t samples,std::string &variant);

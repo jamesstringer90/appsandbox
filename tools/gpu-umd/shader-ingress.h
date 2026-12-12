@@ -89,7 +89,7 @@ bool shaderGeometryPrimitiveIdLinkage(const std::vector<std::uint8_t> &geometry,
 bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &,const std::vector<std::uint8_t> *,
     std::uint32_t,bool adjacency,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
-    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
+    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,unsigned rasterSamples,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment);
 bool shaderEmptyFragment(std::vector<std::uint8_t> &fragment);
 bool shaderConservativeCaptureWire(const std::vector<std::uint8_t> &geometry,StreamOutputWire &wire,bool tokenOnly=false);
 bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &wire,
@@ -98,9 +98,9 @@ bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,
     ShaderStage producerStage,std::uint32_t primitive,float lineWidth,bool depthClip,bool allowSampleFrequency,bool dynamicPattern,
     std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projected,
     std::vector<std::uint8_t> &projectedProducer,
-    bool &sampleFrequency,bool conservative=false,bool frontCCW=false,unsigned conservativeSamples=1,
+    bool &sampleFrequency,unsigned rasterSamples,bool conservative=false,bool frontCCW=false,
     std::vector<std::uint8_t> *visibilityQuery=nullptr,bool earlyLogicalVisibility=false,bool drawableProjection=false,StreamOutputWire *projectedStreamOutput=nullptr,bool fixedCapture=false,RasterSidecarPlan *sidecar=nullptr);
-bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,
+bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,unsigned rasterSamples,bool polygonFacing,
     std::vector<std::uint8_t> &variant);
 bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool polygonFacing,bool suppressFragments,
     std::vector<std::uint8_t> &variant);

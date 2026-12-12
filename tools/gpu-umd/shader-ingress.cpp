@@ -775,7 +775,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(logical){
             bool sampleFrequency=false;
             if(!projectForcedTriangleCoverageModule(disassembly,{},false,0,false,(samples&8u)!=0,false,
-                samplePattern,sampleFrequency))return false;
+                samplePattern,sampleFrequency,(samples>>10)&63u))return false;
         }
         changed=projectLineCoverageModule(samplePattern.empty()?disassembly:std::string_view(samplePattern),semantic,
             logical||coverage==LineCoverageMode::NativeOutputless||coverage==LineCoverageMode::NativeBroadcastColor,
@@ -785,8 +785,8 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     case ModuleVariant::ForcedTriangleCoverage:{
         bool sampleFrequency=false;
         changed=projectForcedTriangleCoverageModule(disassembly,semantic,(samples&1u)!=0,(samples>>6)&15u,(samples&2u)!=0,
-            (samples&4u)!=0,(samples&8u)!=0,instrumented,sampleFrequency,(samples&16u)!=0,(samples&32u)!=0,
-            (samples&0x80000000u)!=0,(samples>>10)&63u,(samples&0x40000000u)!=0,(samples&0x20000000u)!=0,(samples&0x10000000u)!=0,sidecar);
+            (samples&4u)!=0,(samples&8u)!=0,instrumented,sampleFrequency,(samples>>10)&63u,(samples&16u)!=0,(samples&32u)!=0,
+            (samples&0x80000000u)!=0,(samples&0x40000000u)!=0,(samples&0x20000000u)!=0,(samples&0x10000000u)!=0,sidecar);
         if(changed&&instrumented.empty())return true;
         variantFlags=sampleFrequency?1u:0u;break;
     }
@@ -905,7 +905,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             geometryEmissionLimit?optimizer->RunOptimizer(module.get(),interfacePasses,static_cast<UINT>(std::size(interfacePasses)),&optimizedRaw,nullptr):
             discardedUav?optimizer->RunOptimizer(module.get(),discardPasses+(rovLoop?0u:2u),static_cast<UINT>(std::size(discardPasses))-(rovLoop?0u:2u),&optimizedRaw,nullptr):
             rovLoop?optimizer->RunOptimizer(module.get(),rovPasses,static_cast<UINT>(std::size(rovPasses)),&optimizedRaw,nullptr):
-            (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||aliasedLine||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||(mode==ModuleVariant::ForcedTriangleCoverage&&(samples&0x80000000u)))?
+            (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||aliasedLine||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ForcedTriangleCoverage)?
             optimizer->RunOptimizer(module.get(),metadataPasses,static_cast<UINT>(std::size(metadataPasses)),&optimizedRaw,nullptr):
             atomicLibrary?optimizer->RunOptimizer(module.get(),atomicLibraryPasses,static_cast<UINT>(std::size(atomicLibraryPasses)),&optimizedRaw,nullptr):
             (mode==ModuleVariant::Atomic64||mode==ModuleVariant::GeometryProjection)?optimizer->RunOptimizer(module.get(),atomicPasses,static_cast<UINT>(std::size(atomicPasses)),&optimizedRaw,nullptr):
@@ -1609,12 +1609,12 @@ bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTrans
 }
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::AttachmentOutputs);}
-bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,
+bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,unsigned rasterSamples,bool polygonFacing,
     std::vector<std::uint8_t> &variant)
 {
     UINT flags=0;
     return shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,variant,flags,
-        ModuleVariant::ForcedTriangleCoverage,(dynamicPattern?4u:0u)|(polygonFacing?8u:0u));
+        ModuleVariant::ForcedTriangleCoverage,(rasterSamples<<10)|(dynamicPattern?4u:0u)|(polygonFacing?8u:0u));
 }
 bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool polygonFacing,bool suppressFragments,
     std::vector<std::uint8_t> &variant)
@@ -3289,7 +3289,7 @@ bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
 }
 
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
-    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
+    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,unsigned rasterSamples,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
 {
     std::vector<RasterInputProjection> inputs;
     std::vector<RasterInputInterpolation> interpolation;
@@ -3303,7 +3303,7 @@ bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const s
         semantic="ASB_LINE_ENDPOINTS";
         while(signatureSemanticName(producer,0x3147534fu,semantic)||signatureSemanticName(*fragment,0x31475349u,semantic))semantic+='X';
         if(!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
-            ModuleVariant::LineCoverage,static_cast<UINT>(coverage)|(dynamicPattern?8u:0u),nullptr,semantic))return false;
+            ModuleVariant::LineCoverage,static_cast<UINT>(coverage)|(dynamicPattern?8u:0u)|(rasterSamples<<10),nullptr,semantic))return false;
     }else projectedFragment.clear();
     if(!geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,nullptr,&interpolation,true,depthClip,width,semantic))return false;
     if(fragment&&signatureSystemValue(*fragment,0x31475349u,7)){
@@ -3385,7 +3385,7 @@ static void nameRasterInputProjections(const std::vector<std::uint8_t> &producer
 bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> &fragment,
     ShaderStage producerStage,std::uint32_t primitive,float lineWidth,bool depthClip,bool allowSampleFrequency,bool dynamicPattern,
     std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projected,
-    std::vector<std::uint8_t> &projectedProducer,bool &sampleFrequency,bool conservative,bool frontCCW,unsigned conservativeSamples,
+    std::vector<std::uint8_t> &projectedProducer,bool &sampleFrequency,unsigned rasterSamples,bool conservative,bool frontCCW,
     std::vector<std::uint8_t> *visibilityQuery,bool earlyLogicalVisibility,bool drawableProjection,StreamOutputWire *projectedStreamOutput,bool fixedCapture,RasterSidecarPlan *sidecar)
 {
     std::string cull,clip;
@@ -3418,7 +3418,7 @@ bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,
         semantic+='X';
     const bool fourSided=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT||primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     const auto settings=(clipPlanes<<6)|(dynamicPattern?4u:0u)|(fourSided?2u:0u)|(allowSampleFrequency?1u:0u)|
-        (conservative?(0x80000000u|(conservativeSamples<<10)):0u)|(visibilityQuery?0x20000000u:0u);
+        (rasterSamples<<10)|(conservative?0x80000000u:0u)|(visibilityQuery?0x20000000u:0u);
     if(sidecar){
         if(!conservative||dynamicPattern||visibilityQuery||producerStage==ShaderStage::Geometry)return false;
         if(!geometryStreamVariant(preRaster,primitive,cull,&applicationPixel,geometry,clip,order.empty()?nullptr:&order,nullptr,

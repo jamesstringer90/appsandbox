@@ -2528,7 +2528,7 @@ bool pruneVertexInputModule(std::string_view original,std::string &variant)
 
 bool projectForcedTriangleCoverageModule(std::string_view original,std::string_view triangleSemantic,bool allowSampleFrequency,
     unsigned applicationClipPlanes,bool fourSided,bool dynamicPattern,bool polygonFacing,std::string &variant,bool &sampleFrequency,
-    bool singleSampleBroadcast,bool suppressFragments,bool conservative,unsigned conservativeSamples,bool logicalVisibility,bool logicalVisibilityAvailable,
+    unsigned rasterSamples,bool singleSampleBroadcast,bool suppressFragments,bool conservative,bool logicalVisibility,bool logicalVisibilityAvailable,
     bool earlyLogicalVisibility,const RasterSidecarPlan *sidecar)
 {
     variant.clear();sampleFrequency=original.find("@dx.op.sampleIndex.i32(")!=std::string_view::npos;
@@ -2537,18 +2537,20 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     if(suppressFragments&&!singleSampleBroadcast)return false;
     const bool conservativeProjected=conservative&&dynamicPattern;
     if(sidecar&&(!conservative||conservativeProjected||sidecar->keySemantic.empty()||!sidecar->replay.recordStride))return false;
-    const bool conservativeOutputless=conservativeProjected&&allowSampleFrequency&&conservativeSamples==projectedRasterSamples;
-    const bool conservativeBroadcast=conservativeProjected&&!allowSampleFrequency&&conservativeSamples==1u;
+    const bool conservativeOutputless=conservativeProjected&&allowSampleFrequency&&rasterSamples==projectedRasterSamples;
+    const bool conservativeBroadcast=conservativeProjected&&!allowSampleFrequency&&rasterSamples==1u;
     if(conservativeBroadcast&&!logicalVisibilityAvailable)return false;
     if(earlyLogicalVisibility&&(!logicalVisibility||!conservativeBroadcast))return false;
     if(conservative&&(nativeAliasedLine||fourSided||singleSampleBroadcast||suppressFragments||
-        (conservativeProjected&&(conservativeSamples>projectedRasterSamples||
+        (conservativeProjected&&(rasterSamples>projectedRasterSamples||
             (!conservativeOutputless&&allowSampleFrequency)))))return false;
     if(logicalVisibility&&(!conservativeProjected||!logicalVisibilityAvailable))return false;
-    const auto logicalSamples=singleSampleBroadcast?1u:conservative?conservativeSamples:projectedRasterSamples;
+    const auto logicalSamples=singleSampleBroadcast?1u:rasterSamples;
+    if(!conservative&&!singleSampleBroadcast&&logicalSamples!=projectedRasterSamples&&
+        (!dynamicPattern||(logicalSamples!=4u&&logicalSamples!=8u)))return false;
     if(!conservative&&original.find("@dx.op.innerCoverage.")!=std::string_view::npos)return false;
     if(applicationClipPlanes>ForcedRasterMaxApplicationPlanes||
-        (conservative&&(!conservativeSamples||conservativeSamples>32||(conservativeSamples&(conservativeSamples-1)))))return false;
+        (conservative&&(!rasterSamples||rasterSamples>32||(rasterSamples&(rasterSamples-1)))))return false;
     const bool clipCoverage=conservative&&applicationClipPlanes!=0;
     const unsigned clipRows=clipCoverage?(3*applicationClipPlanes+3)/4:0;
     const ForcedRasterClipLayout layout(conservative?0u:applicationClipPlanes,fourSided);
@@ -2956,7 +2958,7 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
                     const auto margin=op("fmul float",op("fadd float",dx,dy),"5.0390625e-01");
                     inner=op("and i1",inner,op("fcmp ogt float",planeAt(plane,centerOffset),margin));
                 }
-                for(unsigned sample=0;sample<conservativeSamples;++sample){
+                for(unsigned sample=0;sample<rasterSamples;++sample){
                     const auto offset=sampleAt(std::to_string(sample));
                     auto covered=op("fcmp ogt float",planeAt(reciprocalPlane,offset),"0.000000e+00");
                     for(const auto &plane:clipPlanes)
@@ -2993,7 +2995,7 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             }
             prolog+="  call void @dx.op.discard(i32 82, i1 "+kill+")\n";
         }else{
-        for(unsigned i=0;i<projectedRasterSamples;++i){
+        for(unsigned i=0;i<logicalSamples;++i){
             const auto shift=std::to_string((i%8)*4);
             const auto fixedOffset=[&](unsigned axis){
                 if(!dynamicPattern)return std::to_string(projectedRasterSampleOffsets[i][axis]*16);
@@ -3017,10 +3019,10 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             const auto bank=load("i32","i32",first+element/4,element%4);
             const auto native=emit("call i32 @dx.op.sampleIndex.i32(i32 90)");
             logicalSample=op("add i32",bank,native);
-            const auto index=op("and i32",logicalSample,std::to_string(projectedRasterSamples-1));
+            const auto index=op("and i32",logicalSample,std::to_string(logicalSamples-1));
             const auto bit=op("and i32",mask,op("shl i32","1",index));
             const auto kill=op("or i1",op("icmp eq i32",bit,"0"),
-                op("icmp uge i32",logicalSample,std::to_string(projectedRasterSamples)));
+                op("icmp uge i32",logicalSample,std::to_string(logicalSamples)));
             prolog+="  call void @dx.op.discard(i32 82, i1 "+kill+")\n";
         }else prolog+="  call void @dx.op.discard(i32 82, i1 "+empty+")\n";
         }
@@ -3030,8 +3032,8 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     if(centroid&&!nativeAliasedLine&&!conservative){
         const auto firstSample=emit("call i32 @dx.op.unaryBits.i32(i32 32, i32 "+mask+")");
         const auto partial=op("and i1",op("xor i1",empty,"true"),
-            op("icmp ne i32",mask,std::to_string((1u<<projectedRasterSamples)-1)));
-        const auto index=emit("select i1 "+partial+", i32 "+firstSample+", i32 "+std::to_string(projectedRasterSamples));
+            op("icmp ne i32",mask,std::to_string((1u<<logicalSamples)-1)));
+        const auto index=emit("select i1 "+partial+", i32 "+firstSample+", i32 "+std::to_string(logicalSamples));
         centroidOffset=sampleAt(index);
     }
     bool needsSnapped=false,needsHalfSnapped=false,needsHalfLoad=false,needsFloatLoad=!nativeAliasedLine;

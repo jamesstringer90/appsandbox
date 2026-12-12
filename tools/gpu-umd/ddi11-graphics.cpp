@@ -1426,7 +1426,7 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
     description.depth = depth;
     if (!depthTarget) description.depth.depthEnable = description.depth.stencilEnable = 0;
     description.raster = raster;
-    description.sampleMask = sampleMask;
+    description.sampleMask = sampleSet ? sampleMask : UINT_MAX;
     description.elementCount = layout.count;
     std::copy_n(layout.elements, layout.count, description.elements);
     const auto &fragment = stages[stageIndex(ShaderStage::Fragment)].shader;

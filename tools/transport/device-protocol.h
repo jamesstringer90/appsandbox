@@ -593,6 +593,9 @@ inline bool usesSyntheticRasterGeometry(const GraphicsPipelineDescription &d) no
 {return d.geometry&&((d.pipelineFlags&(NativeRasterInputProjection|NativeVertexPassthroughGeometry))||
     ((d.pipelineFlags&(NativeLineExpansion|NativeForcedRasterCoverage|NativeConservativeRaster))&&
     !(d.pipelineFlags&(NativeAliasedGeometryRaster|NativeComposedGeometryRaster))));}
+inline bool projectedForcedRaster(const GraphicsPipelineDescription &d,bool dynamicPattern) noexcept
+{return d.sampleCount==1u&&(d.raster.forcedSamples==projectedRasterSamples||
+    (dynamicPattern&&d.colorCount&&(d.raster.forcedSamples==4u||d.raster.forcedSamples==8u)));}
 inline bool projectedConservativeTIR(const GraphicsPipelineDescription &d) noexcept
 {return d.raster.conservative&&d.sampleCount==1u&&
     (d.raster.forcedSamples==4u||d.raster.forcedSamples==8u||d.raster.forcedSamples==projectedRasterSamples)&&
@@ -619,7 +622,7 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
     const bool composedGeometry=(d.pipelineFlags&NativeComposedGeometryRaster)!=0;
     const bool perSample=(d.pipelineFlags&NativeRasterSampleFrequency)!=0;
     const bool outputless=projectedOutputlessRaster(d);
-    const bool forced=(d.raster.forcedSamples==projectedRasterSamples&&d.sampleCount==1u)||(conservative&&projectedConservativeTIR(d));
+    const bool forced=projectedForcedRaster(d,(d.pipelineFlags&NativeRasterSamplePattern)!=0)||(conservative&&projectedConservativeTIR(d));
     const bool expanded=(d.pipelineFlags&NativeLineExpansion)!=0;
     const bool projectedAlpha=expanded&&d.raster.antialiasedLine&&!d.raster.multisample&&!perSample&&d.geometry;
     return !(d.pipelineFlags&~(DynamicDepthBias|DynamicIndexStripCut|NativeLineExpansion|NativeForcedRasterCoverage|
