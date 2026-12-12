@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "https://github.com/jamesstringer90/asb-d3d12-ubuntu-umd.git",
-  "revision": "491f70e051abfb1dce9d9168c14cf5cac71ff269",
-  "appSandboxRevision": "66cbc8881528fc9ce2d790b6215fa9c3313bbe19",
+  "revision": "e6ce84f9cfee9633aeabe6b5192a1d21b55242bb",
+  "appSandboxRevision": "082379533d9a56dc3026115333853664edfde87c",
   "target": "ubuntu-26.04-arm64",
   "wdkPackages": [
     "63c939fb5a79295bf40e941db592681272219b04edff095fe2f3d123e5579a90",
@@ -10,7 +10,7 @@
   ],
   "dxcRevision": "01b62ad47db7dee3dd33f90e7339cf9e860b3f93",
   "sources": {
-    "tools/gpu-umd/asb_umd12.vcxproj": "e76cdf0b5d63b188a35e34e1940f9782cb5746135870c44479676f03239b1dda",
+    "tools/gpu-umd/asb_umd12.vcxproj": "086ead2086b3f85a3fc62bd35be5dee1720fbe9a8598bbb9ed4d748347c83e9f",
     "tools/gpu-umd/backend.cpp": "d70d245102ce085da5f7ab94bb71a08f24c224dd5c7856aa85177e5f39a2d062",
     "tools/gpu-umd/backend.h": "733459e37670f8a303fae41144e9d211db1b6dd44747e3d7314a22d0102367dd",
     "tools/gpu-umd/ddi-adapter.cpp": "e39d1d3e8dd632427e514d932ed1aa1e36c8633fc2de8a7e8992b699fa008fca",
@@ -91,8 +91,8 @@
     "vendor/microsoft-gdeflate/tilestream.hlsl": "acc24fd1140eea8d14a17e15101ce0d0fe6e2e362e701c5d77df7a0d78cd713b"
   },
   "binaries": {
-    "asb_umd12.so": "158f17720757649dbd640fea4f2a5a9b280b10de9b2e51fcbb66c119cab60f37",
-    "libdxcompiler.so": "342276889246f10d95ca36f9dde1fc97aa65dc0d8403d5ceb085485ef3946321",
+    "asb_umd12.so": "36f6824d9abfc64402840e80b9f126b863c02f365922fa36a6b3489ef42baac0",
+    "libdxcompiler.so": "7c543b1de1241c6b5a8310a6d1b7a0a29867e13cc2327b755e28f6ae6cdb074d",
     "libdxcore.so": "07162c7a3c365521e686738ce47bb37e64002c3441e9c1050efa2f8789b9a739"
   }
 }
