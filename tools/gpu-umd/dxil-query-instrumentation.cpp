@@ -10885,7 +10885,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 (component!="float"&&component!="half")||values.empty())return true;
             const auto offset=[&](unsigned q){return args[7+q]=="i32 undef"?std::string("0"):args[7+q].substr(4);};
             const std::array<std::string,2> offsets{offset(0),oneD?"0":offset(1)};
-            if(offsets[0]=="0"&&offsets[1]=="0")return true;
+            const bool hasOffset=offsets[0]!="0"||offsets[1]!="0";
             const bool comparison=comparisonZero||comparisonImplicit;
             const auto farg=[&](unsigned i){return args[i].substr(6);};
             auto unary=[&](unsigned code,const std::string &value){
@@ -10907,6 +10907,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
             active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
             active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
+            if(!hasOffset)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
             std::array<std::string,2> uv{farg(3),oneD?sparseHalf:farg(4)},dx{sparseZero,sparseZero},dy=dx;
             if(!explicitLod&&!comparisonZero){
                 for(unsigned q=0;q<(oneD?1u:2u);++q){
