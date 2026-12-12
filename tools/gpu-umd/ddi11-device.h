@@ -26,11 +26,7 @@ public:
     HRESULT initialize();
     HRESULT flush();
     HRESULT wait(bool noWait);
-    template<class F> HRESULT submitMappings(F submit)
-    {
-        const auto status = flush();
-        return FAILED(status) ? status : submit(queue_, &submitted_);
-    }
+    template<class F> HRESULT submitMappings(ResourceStorage &, const std::shared_ptr<TilePool> &, F submit);
     HRESULT completedValue(UINT64 &value);
     UINT64 lastSubmitted() const noexcept { return submitted_; }
     void error(HRESULT status, const char *where = __builtin_FUNCTION(), UINT line = __builtin_LINE()) const;

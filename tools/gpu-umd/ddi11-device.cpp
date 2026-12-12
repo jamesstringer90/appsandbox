@@ -635,6 +635,25 @@ try {
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
+template<class F> HRESULT Device::submitMappings(ResourceStorage &dst, const std::shared_ptr<TilePool> &pool, F submit)
+{
+    auto status = flush();
+    if (FAILED(status)) return status;
+    if (dst.tilePool && dst.tilePool != pool) {
+        const auto region = [&](UINT) { return TileUpdateRegion{{}, {dst.totalTiles, 0, 0, 0, 0}}; };
+        const auto unmap = [&](UINT, UINT64, TileMappingRange &range) {
+            range = {D3DWDDM_1_3DDI_TILE_RANGE_NULL, 0, dst.totalTiles, 0};
+            return true;
+        };
+        status = transport.updateSparseMappings(queue_, dst.identity, 0, 1, region, 1, unmap, 0, &submitted_);
+        if (FAILED(status)) return status;
+        dst.tilePool->trim();
+    }
+    dst.tilePool = pool;
+    status = submit(queue_, &submitted_);
+    if (dst.tilePool) dst.tilePool->trim();
+    return status;
+}
 
 namespace {
 
@@ -899,7 +918,7 @@ try {
     }
     if (remaining || ranges.size() > UINT_MAX) return device.error(E_INVALIDARG);
     if (heaps.empty()) heaps.push_back(0);
-    const auto status = device.submitMappings([&](ObjectId queue, UINT64 *completion) {
+    const auto status = device.submitMappings(*dst, pool ? pool : dst->tilePool, [&](ObjectId queue, UINT64 *completion) {
         for (const auto id : heaps) {
             const auto rangeAt = [&](UINT i, UINT64, TileMappingRange &range) {
                 const auto &item = ranges[i];
@@ -914,8 +933,6 @@ try {
         return S_OK;
     });
     if (FAILED(status)) return device.error(status);
-    if (dst->tilePool) dst->tilePool->trim();
-    if (heaps.front()) dst->tilePool = pool;
 } catch (const std::bad_alloc &) { deviceFrom(handle).error(E_OUTOFMEMORY); }
 
 void APIENTRY copyTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destination,
@@ -929,12 +946,10 @@ void APIENTRY copyTileMappings(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE desti
         (flags & ~D3DWDDM1_3DDI_TILE_MAPPING_NO_OVERWRITE)) return device.error(E_INVALIDARG);
     if (!size->NumTiles) return;
     const TileMappingCopy copy{tileCoordinate(*dstCoord), tileCoordinate(*srcCoord), tileRegion(*size), flags};
-    const auto status = device.submitMappings([&](ObjectId queue, UINT64 *completion) {
+    const auto status = device.submitMappings(*dst, src->tilePool, [&](ObjectId queue, UINT64 *completion) {
         return device.transport.copySparseMappings(queue, dst->identity, src->identity, copy, completion);
     });
     if (FAILED(status)) return device.error(status);
-    if (dst->tilePool) dst->tilePool->trim();
-    if (src->tilePool) dst->tilePool = src->tilePool;
 }
 
 void APIENTRY resizeTilePool(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, UINT64 bytes)
