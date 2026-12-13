@@ -2908,7 +2908,9 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--prefetch-repo requires --tag, --mesa-tag, --dxgkrnl-tag, and --out-dir");
             return 1;
         }
-        return do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir);
+        int rc = do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir);
+        if (rc == 0) log_done(out_dir);
+        return rc;
     }
 
     if (_wcsicmp(argv[1], L"--prefetch-wsl-deps") == 0) {
@@ -2921,7 +2923,9 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--prefetch-wsl-deps requires --out-dir");
             return 1;
         }
-        return do_prefetch_wsl_deps(out_dir);
+        int rc = do_prefetch_wsl_deps(out_dir);
+        if (rc == 0) log_done(out_dir);
+        return rc;
     }
 
     if (_wcsicmp(argv[1], L"--prefetch-build-deps") == 0) {
