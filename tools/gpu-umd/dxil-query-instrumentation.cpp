@@ -8257,7 +8257,8 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
     const bool fractional=partition>=3,odd=partition==3;
     if(hull){
         flags=partition;
-        if(!fractional){variant.assign(original);return true;}
+        if(!fractional)return true;
+        if(entry[0]=="null"&&!materializeLegacyHullControlPoints(doc,entry,state))return false;
         state[4]="i32 1";
         doc.set(stateId,state);
     }

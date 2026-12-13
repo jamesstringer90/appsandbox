@@ -634,7 +634,14 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             instrumented.assign(disassembly);changed=true;
         }
         break;
-    case ModuleVariant::Isoline:changed=projectIsolineModule(disassembly,stage,samples,instrumented,variantFlags);break;
+    case ModuleVariant::Isoline:
+        changed=projectIsolineModule(disassembly,stage,samples,instrumented,variantFlags);
+        if(changed&&stage==ShaderStage::Hull&&instrumented.empty()){
+            flags=variantFlags;
+            if(cacheable)*cacheable=true;
+            return false;
+        }
+        break;
     case ModuleVariant::TessellationPoints:changed=projectTessellationPointsModule(disassembly,stage,samples&255u,samples>>8,instrumented);break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
     case ModuleVariant::VertexInputs:
@@ -3575,9 +3582,10 @@ bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vect
     std::uint32_t kind=0;
     if(shaderTessellationOutputPrimitive(hull,&kind)!=2||kind!=1)return false;
     UINT partition=0,flags=0;
-    return shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,projectedHull,partition,
-        ModuleVariant::Isoline)&&shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,
-            projectedDomain,flags,ModuleVariant::Isoline,partition);
+    if(!shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,projectedHull,partition,
+        ModuleVariant::Isoline)&&partition!=1&&partition!=2)return false;
+    return shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,
+        projectedDomain,flags,ModuleVariant::Isoline,partition);
 }
 bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
     const StreamOutputWire &streamOutput,std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain)

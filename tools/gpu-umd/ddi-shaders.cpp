@@ -481,8 +481,8 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     }
     std::vector<std::uint8_t> isolineHull,isolineDomain;
     if(hullInput.bytecode&&domainInput.bytecode&&shaderIsolineVariants(*hullInput.bytecode,*domainInput.bytecode,isolineHull,isolineDomain)){
-        hullInput.bytecode=&isolineHull;domainInput.bytecode=&isolineDomain;
-        wire.hull=wire.domain=0;
+        if(!isolineHull.empty()){hullInput.bytecode=&isolineHull;wire.hull=0;}
+        domainInput.bytecode=&isolineDomain;wire.domain=0;
     }
     struct StageVariants {
         GpuPvTransport &transport;
