@@ -124,6 +124,12 @@ try {
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
+UINT queryCount(D3D10DDI_QUERY type)
+{
+    return type == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE ?
+        D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM3 - D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0 + 1 : 1;
+}
+
 bool streamPredicate(D3D10DDI_QUERY type)
 {
     return type == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE ||
@@ -259,14 +265,16 @@ NativeQuerySegment::~NativeQuerySegment()
 HRESULT Device::beginQuerySegment(NativeQuery &query, bool begin)
 try {
     auto segment = std::make_shared<NativeQuerySegment>(*this);
-    auto status = transport.createQueryHeap(query.heapType, 1, segment->heap);
-    if (SUCCEEDED(status)) status = makeQueryBuffer(*this, query.fields * sizeof(UINT64), segment->result);
+    const auto count = queryCount(query.type);
+    auto status = transport.createQueryHeap(query.heapType, count, segment->heap);
+    if (SUCCEEDED(status)) status = makeQueryBuffer(*this, count * query.fields * sizeof(UINT64), segment->result);
     if (FAILED(status)) return status;
     query.segments.push_back(segment);
-    if (begin) {
+    for (UINT i = 0; begin && i < count; ++i) {
         auto &packet = commands.reserveCommand<QueryCommand>(CommandOpcode::BeginQuery);
         packet.heap = segment->heap;
-        packet.type = query.queryType;
+        packet.type = query.queryType + i;
+        packet.index = i;
     }
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
@@ -278,13 +286,17 @@ try {
     auto status = keep(segment->result);
     if (FAILED(status)) return status;
     pendingQueries_.push_back(segment);
-    auto &end = commands.reserveCommand<QueryCommand>(CommandOpcode::EndQuery);
-    end.heap = segment->heap;
-    end.type = query.queryType;
+    const auto count = queryCount(query.type);
+    for (UINT i = 0; i < count; ++i) {
+        auto &end = commands.reserveCommand<QueryCommand>(CommandOpcode::EndQuery);
+        end.heap = segment->heap;
+        end.type = query.queryType + i;
+        end.index = i;
+    }
     auto &resolve = commands.reserveCommand<ResolveQueryCommand>(CommandOpcode::ResolveQueryData);
     resolve.heap = segment->heap;
     resolve.type = query.queryType;
-    resolve.count = 1;
+    resolve.count = count;
     resolve.destination = segment->result->identity;
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
@@ -378,13 +390,24 @@ HRESULT Device::queryData(const Query &query, void *data, UINT bytes, UINT flags
         result.Disjoint = query->clockDisjoint;
         return S_OK;
     }
+    if (streamPredicate(query->type)) {
+        const auto count = queryCount(query->type);
+        auto &overflow = *static_cast<BOOL *>(data);
+        overflow = FALSE;
+        for (const auto &segment : query->segments) {
+            const auto *values = static_cast<const UINT64 *>(segment->result->mapped.allocation.cpu);
+            for (UINT i = 0; i < count; ++i)
+                if (values[2 * i + 1] > values[2 * i]) overflow = TRUE;
+        }
+        return S_OK;
+    }
     std::array<UINT64, LegacyPipelineStatisticsFields> sums{};
     for (const auto &segment : query->segments) {
         const auto *values = static_cast<const UINT64 *>(segment->result->mapped.allocation.cpu);
         for (UINT i = 0; i != query->fields; ++i) sums[i] += values[i];
     }
     if (query->predicate)
-        *static_cast<BOOL *>(data) = streamPredicate(query->type) ? sums[1] > sums[0] : sums[0] != 0;
+        *static_cast<BOOL *>(data) = sums[0] != 0;
     else std::memcpy(data, sums.data(), bytes);
     return S_OK;
 }
