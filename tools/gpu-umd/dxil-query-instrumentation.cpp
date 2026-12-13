@@ -8461,11 +8461,12 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
         const auto text=rawCode(line);
         if(begins(text,"!dx.viewIdState ="))continue;
         if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
-            if(original.find("@dx.op.unary.f32(")==std::string_view::npos)
+            const bool coordinates=hull||serial!=0;
+            if(coordinates&&original.find("@dx.op.unary.f32(")==std::string_view::npos)
                 variant+="declare float @dx.op.unary.f32(i32, float) nounwind readnone\n";
             if(integerUnary&&original.find("@dx.op.unaryBits.i32(")==std::string_view::npos)
                 variant+="declare i32 @dx.op.unaryBits.i32(i32, i32) nounwind readnone\n";
-            if(original.find("@dx.op.binary.f32(")==std::string_view::npos)
+            if(coordinates&&original.find("@dx.op.binary.f32(")==std::string_view::npos)
                 variant+="declare float @dx.op.binary.f32(i32, float, float) nounwind readnone\n";
             if(!hull&&original.find("@dx.op.loadPatchConstant.f32(")==std::string_view::npos)
                 variant+="declare float @dx.op.loadPatchConstant.f32(i32, i32, i32, i8) nounwind readnone\n";

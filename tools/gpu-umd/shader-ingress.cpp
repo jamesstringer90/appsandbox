@@ -1336,7 +1336,8 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     std::string key;
     const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
     append(static_cast<std::uint32_t>(stage));append(static_cast<std::uint32_t>(mode));append(samples);append(bytes);
-    if(mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute)append(std::uint8_t(1));
+    if((mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute)||
+        (mode==ModuleVariant::Isoline&&stage==ShaderStage::Domain&&samples>=3))append(std::uint8_t(1));
     key.append(static_cast<const char *>(dxil),bytes);
     append(std::uint64_t(semantic.size()));if(!semantic.empty())key.append(semantic);
     append(std::uint8_t(samplers!=nullptr));
