@@ -273,6 +273,12 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
 {
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
+    } else if (vm->network_mode == NET_EXTERNAL && !strncmp(buf, "external_ipv4:", 14)) {
+        const char *ip = buf + 14;
+        if (!strcmp(ip, "pending"))
+            ui_log(L"No external IPv4 address yet for \"%s\". Check DHCP and guest networking.", vm->name);
+        else if (strlen(ip) <= 15 && strspn(ip, "0123456789.") == strlen(ip))
+            ui_log(L"External IPv4 address reported by \"%s\": %S", vm->name, ip);
     } else if (strcmp(buf, "os_shutdown") == 0) {
         ui_log(L"Guest OS shutting down for \"%s\".", vm->name);
         vm->agent_online = FALSE;
@@ -469,6 +475,14 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             n = send_tagged_cmd(s, conn, vm, ip_cmd, buf, sizeof(buf));
             if (n <= 0) goto disconnected;
             ui_log(L"NAT IP config for \"%s\": %S", vm->name, buf);
+        } else if (vm->network_mode == NET_EXTERNAL && !_wcsicmp(vm->os_type, L"Linux")) {
+            n = send_tagged_cmd(s, conn, vm, "restore_dhcp", buf, sizeof(buf));
+            if (n <= 0) goto disconnected;
+            if (!strcmp(buf, "error:unknown"))
+                ui_log(L"Older Linux agent. If previously using NAT, update appsandbox-agent "
+                       L"or restore DHCP in /etc/netplan/99-appsandbox.yaml.");
+            else
+                ui_log(L"External DHCP configuration for \"%s\": %S", vm->name, buf);
         }
 
         if (!send_gpu_shares(conn, s, vm)) goto disconnected;

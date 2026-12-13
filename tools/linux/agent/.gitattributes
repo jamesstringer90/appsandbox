@@ -1,0 +1,2 @@
+restore-dhcp.sh text eol=lf
+test-restore-dhcp.sh text eol=lf

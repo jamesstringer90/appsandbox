@@ -224,6 +224,11 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         if ((found || i == 0 || (policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES)) &&
             found != groups[i].count) return -1;
     }
+    /* Older source archives predate the agent's embedded DHCP migration. */
+    if (stage) {
+        if (ubuntu_archive_join(path, directory, "tools/linux/agent/restore-dhcp.sh") != 0) return -1;
+        if (archive_file(path) && stage(context, path, "agent-src/restore-dhcp.sh", 0) != 0) return -1;
+    }
     return 0;
 }
 

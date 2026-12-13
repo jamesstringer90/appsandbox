@@ -22,6 +22,7 @@
 #include "vm_agent.h"
 #include "webview2_bridge.h"
 #include "prereq.h"
+#include "wifi_recovery.h"
 #include <dwmapi.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -56,6 +57,7 @@ static unsigned g_core_subscription;
 static LONG g_refresh_pending;
 static int g_command_depth;
 #define WM_CORE_CHANGED (WM_APP + 32)
+#define WM_WIFI_FAILURE (WM_APP + 33)
 
 /* Custom window messages */
 #define WM_VM_STATE_CHANGED    (WM_APP + 1)
@@ -1124,6 +1126,7 @@ static void handle_webview2_message(const wchar_t *json)
         if (!asb_api_start(g_hInstance, g_hwnd_main))
             ui_show_alert(L"The local API could not start. See headless.log for details.");
         send_full_state();
+        wifi_offer_resume(g_hwnd_main, WM_WIFI_FAILURE);
     } else if (wcscmp(action, L"getAdapters") == 0) {
         send_adapters();
     } else if (wcscmp(action, L"createVm") == 0) {
@@ -1552,6 +1555,17 @@ static void CALLBACK ui_log_callback(const wchar_t *message, void *user_data)
 static void ui_core_event(const CoreVmEvent *event, void *context)
 {
     (void)context;
+    if (event->type == CORE_VM_EVENT_WIFI_BIND_FAILED && event->str_value) {
+        WifiFailure *failure = calloc(1, sizeof(*failure));
+        if (!failure) return;
+        failure->vm_id = event->vm_id;
+        failure->automatic = event->int_value;
+        if (!MultiByteToWideChar(CP_UTF8, 0, event->str_value, -1,
+                                 failure->adapter, ARRAYSIZE(failure->adapter)) ||
+            !PostMessageW(g_hwnd_main, WM_WIFI_FAILURE, 0, (LPARAM)failure))
+            free(failure);
+        return;
+    }
     if (event->type == CORE_VM_EVENT_LOG || event->type == CORE_VM_EVENT_ALERT) {
         wchar_t message[16384] = {0};
         if (event->str_value)
@@ -1674,6 +1688,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_ASB_API_SHUTDOWN:
         DestroyWindow(hwnd);
+        return 0;
+
+    case WM_WIFI_FAILURE:
+        if (!g_command_depth) {
+            ++g_command_depth;
+            wifi_recover(hwnd, (WifiFailure *)lp, g_is_home_edition);
+            --g_command_depth;
+            send_adapters();
+            ui_refresh_from_core();
+        }
+        free((void *)lp);
         return 0;
 
     case WM_CORE_CHANGED:

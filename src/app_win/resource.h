@@ -63,5 +63,6 @@
 
 /* Application icon */
 #define IDI_APPSANDBOX          1
+#define IDR_WIFI_RECOVERY       2
 
 #endif /* RESOURCE_H */

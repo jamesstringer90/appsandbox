@@ -500,7 +500,8 @@ HRESULT hcn_create_internal_network(GUID *network_id)
     return hr;
 }
 
-HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_name)
+HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_name,
+                                     wchar_t failed_wifi[256])
 {
     wchar_t settings[2048];
     wchar_t adapter[256];
@@ -509,6 +510,7 @@ HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_na
     PWSTR error_record = NULL;
     HRESULT hr;
 
+    failed_wifi[0] = L'\0';
     if (hcn_is_switch_target(adapter_name))
         return parse_external_switch_target(adapter_name, network_id) ? S_OK : E_INVALIDARG;
 
@@ -547,6 +549,7 @@ HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_na
         L"\"SchemaVersion\":{\"Major\":2,\"Minor\":0},"
         L"\"Name\":\"AppSandboxExternal\","
         L"\"Type\":\"Transparent\","
+        L"\"Ipams\":[{\"Type\":\"Dhcp\"}],"
         L"\"Policies\":[{\"Type\":\"NetAdapterName\",\"Settings\":{\"NetworkAdapterName\":\"%s\"}}]"
         L"}", escaped_adapter);
 
@@ -554,7 +557,16 @@ HRESULT hcn_prepare_external_network(GUID *network_id, const wchar_t *adapter_na
 
     if (error_record) {
         if (FAILED(hr)) ui_log(L"HCN External error: %s", error_record);
-        LocalFree(error_record);
+        CoTaskMemFree(error_record);
+    }
+    if (hr == E_INVALIDARG) {
+        NET_LUID luid;
+        if (ConvertInterfaceAliasToLuid(adapter, &luid) == NO_ERROR &&
+            luid.Info.IfType == IF_TYPE_IEEE80211) {
+            wcscpy_s(failed_wifi, 256, adapter);
+            ui_log(L"Windows could not create the external Wi-Fi network. "
+                   L"Select an existing external switch, use the optional setup in the desktop app, or choose NAT.");
+        }
     }
     if (network && pfnCloseNet) pfnCloseNet(network);
 
