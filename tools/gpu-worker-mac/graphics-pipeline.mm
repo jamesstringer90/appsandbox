@@ -269,6 +269,8 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
     const bool mesh = stages.mesh != nullptr;
     const bool geometryPatches=geometry&&!tessellated&&d.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     const bool streamOutput = d.streamOutput.count != 0;
+    const bool patchOutput=streamOutput&&!geometry&&!tessellated&&d.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH&&
+        d.streamOutput.rasterizedStream==UINT32_MAX;
     const bool singleSampleOverride=singleSampleOutputlessOverride(d);
     const bool broadcast=(d.pipelineFlags&NativeSampleBroadcast)!=0;
     const bool alphaToCoverage=d.blend.alphaToCoverage&&!singleSampleOverride;
@@ -283,7 +285,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
             (d.streamOutput.rasterizedStream>3 && d.streamOutput.rasterizedStream!=UINT32_MAX))) ||
         (!mesh && stages.amplification) || d.elementCount > VertexInputElements || d.colorCount > 8 ||
         !d.sampleCount || !nativeSampleQuality(device.native(),d.sampleCount,d.sampleQuality) || d.topology > 4 ||
-        (!mesh && (!d.topology || ((tessellated||geometryPatches) != (d.topology == 4)))) ||
+        (!mesh && (!d.topology || ((tessellated||geometryPatches||patchOutput) != (d.topology == 4)))) ||
         (d.fragmentOutputMask&~0x800000ffu) || !validDualSourceTargets(d) || !validStencilMask(d.depth.readMask)||
         !validStencilMask(d.depth.writeMask)||d.stripCut>2 || (d.depth.depthBounds&&!nativeFamily10Features(device.native())) || (d.raster.conservative&&!(d.pipelineFlags&(NativeConservativeRaster|NativeConservativeNoRaster))) ||
         ![device.native() supportsTextureSampleCount:outputSamples]||
@@ -358,12 +360,38 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         compatibility, &result->description, integerTargets, dual, geometry || tessellated || streamOutput || forcePassthrough};
     settings.forcePassthrough=forcePassthrough;
     settings.rootKey=&result->root->cacheKey;
-    const StreamOutputWire noNativeStreamOutput{};
+    StreamOutputWire nativeOutput{};
+    const auto *output=&d.streamOutput;
+    if(captureStreamOutput||result->requiresStreamOutputCapture)output=&nativeOutput;
+    else if(patchOutput&&d.streamOutput.strideCount>1){
+        const auto &so=d.streamOutput;
+        StreamOutputCaptureLayout layout{};
+        if(!streamOutputCaptureLayout(so,layout))return nullptr;
+        unsigned buffers=0;
+        for(auto bytes:layout.payloadBytes)buffers+=bytes!=0;
+        if(buffers>1&&so.count>buffers){
+            nativeOutput=so;
+            nativeOutput.strideCount=1;
+            std::fill_n(nativeOutput.strides,4,0u);
+            nativeOutput.strides[0]=layout.stride-4;
+            nativeOutput.count=0;
+            for(unsigned slot=0;slot<4;++slot){
+                for(unsigned i=0;i<so.count;++i){
+                    auto entry=so.entries[i];
+                    if(entry.slot!=slot)continue;
+                    entry.slot=0;
+                    nativeOutput.entries[nativeOutput.count++]=entry;
+                }
+            }
+            result->packedPatchOutput=true;
+            output=&nativeOutput;
+        }
+    }
     auto compile = [&](const std::shared_ptr<const ShaderSource> &source, IRShaderStage stage) -> std::shared_ptr<const NativeShader> {
         if (!source) return nullptr;
         settings.stage = stage;
         settings.streamOutput = streamOutput && stage==(geometry?IRShaderStageGeometry:IRShaderStageVertex) ?
-            (captureStreamOutput||result->requiresStreamOutputCapture?&noNativeStreamOutput:&d.streamOutput) : nullptr;
+            output : nullptr;
         return compileShader(device, source->bytecode.data(),
             static_cast<std::uint32_t>(source->bytecode.size()),settings,error);
     };
@@ -510,7 +538,7 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
                     unsigned(source!=nullptr),unsigned(source&&source->streamOutLibrary),unsigned(!!vs),unsigned(vs&&vs->stageInLibrary),vs?vs->vertexOutputBytes:0u);
                 [descriptor release];return nullptr;
             }
-            const char *passthrough=d.topology==1?"irconverter_vertex_shader_ms_passthrough_point":
+            const char *passthrough=d.topology==1||patchOutput?"irconverter_vertex_shader_ms_passthrough_point":
                 d.topology==2?"irconverter_vertex_shader_ms_passthrough_line":"irconverter_vertex_shader_ms_passthrough_triangle";
             auto constants=[MTLFunctionConstantValues new];
             const bool noTess=false,enableStreamOutput=streamOutput;
@@ -1008,16 +1036,44 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
             }
         }
     }
-    auto pipeline=createGraphicsPipelineVariant(device,d,stages,nativeRoot,error,false,captureStreamOutput);
+    const bool domainCapture=usesDomainStreamCapture(d);
+    GraphicsPipelineDescription tokens;
+    if(domainCapture){
+        if(!root->queryRoot||nativeRoot!=root||captureStreamOutput||captureSources.maxVertices)return nullptr;
+        tokens=d;
+        tokens.streamOutput={};
+        auto &so=tokens.streamOutput;
+        so.rasterizedStream=UINT32_MAX;
+        so.count=so.strideCount=so.signatureCount=1;
+        so.strides[0]=4;
+        so.entries[0]={0,0,0,1};
+        so.signature[0]={0,0,1,0};
+    }
+    const auto &physical=domainCapture?tokens:d;
+    auto pipeline=createGraphicsPipelineVariant(device,physical,stages,domainCapture?root->queryRoot:nativeRoot,error,false,captureStreamOutput);
     if(!pipeline)return nullptr;
     pipeline->queryTessellationProjection=stages.statisticsGeometry&&root->queryRoot&&
         (stages.statisticsGeometry->queryFlags&QueryVariantGeometryPositionMask)&&pipeline->mode==GraphicsMode::Tessellation;
     if(nativeRoot!=root)pipeline->applicationRoot=root;
     if(captureSources.maxVertices)createStreamOutputCapture(device,d,stages,*root,captureSources,*pipeline);
     if(pipeline->requiresStreamOutputCapture&&!pipeline->streamOutputCapture)return nullptr;
+    auto logical=pipeline;
+    if(domainCapture){
+        if(pipeline->mode!=GraphicsMode::Tessellation||!pipeline->streamOutputPrimitiveVertices)return nullptr;
+        logical=std::make_shared<NativeGraphicsPipeline>();
+        logical->mode=pipeline->mode;
+        logical->description=d;
+        logical->root=root;
+        logical->tessellation=pipeline->tessellation;
+        logical->vertexAlignmentMask=pipeline->vertexAlignmentMask;
+        logical->streamOutputPrimitiveVertices=pipeline->streamOutputPrimitiveVertices;
+        logical->compactMarkerSlot=0;
+        logical->compactStreamOutput=pipeline;
+        logical->requiresStreamOutputCapture=true;
+    }
     if(d.hull&&pipeline->mode==GraphicsMode::Tessellation){
         const auto *owner=&device;
-        pipeline->patchVariantFactory=[owner,d,stages,root](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){
+        logical->patchVariantFactory=[owner,d,stages,root](std::uint64_t id,const std::shared_ptr<const ShaderSource> &hull){
             auto projected=d;auto sources=stages;projected.hull=id;sources.hull=hull;std::uint32_t error=0;
             return createGraphicsPipeline(*owner,projected,sources,root,error);
         };
@@ -1028,7 +1084,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
     if(!strip&&!listNoCut&&!dynamicCut&&!root->queryRoot&&!stages.fixedDepthBiasFragment)return pipeline;
     const auto *owner=&device;
     const auto streamVertices=pipeline->streamOutputPrimitiveVertices;
-    pipeline->companionFactory=[owner,d,stages,root,nativeRoot,strip,listNoCut,dynamicCut,streamVertices,captureSources,captureStreamOutput](GraphicsCompanion kind)
+    pipeline->companionFactory=[owner,d=physical,stages,root,nativeRoot,strip,listNoCut,dynamicCut,streamVertices,captureSources,captureStreamOutput,domainCapture](GraphicsCompanion kind)
         ->std::shared_ptr<NativeGraphicsPipeline>{
         std::uint32_t error=0;
         if(kind==GraphicsCompanion::FixedDepthBias){
@@ -1122,7 +1178,8 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
         std::array<std::shared_ptr<const ShaderSource>,7> selected{};
         for(unsigned i=0;i<selected.size();++i){
             if(!originals[i])continue;
-            if((originals[i]->stage==ShaderStage::Geometry&&usesSyntheticRasterGeometry(d))||
+            if((domainCapture&&originals[i]->stage==ShaderStage::Domain)||
+                (originals[i]->stage==ShaderStage::Geometry&&usesSyntheticRasterGeometry(d))||
                 ((d.pipelineFlags&NativeGeometryPatchProjection)&&(originals[i]->stage==ShaderStage::Hull||originals[i]->stage==ShaderStage::Domain))||
                 (originals[i]->stage==ShaderStage::Fragment&&(d.pipelineFlags&NativeSyntheticPixel))){
                 selected[i]=originals[i];continue;
@@ -1160,7 +1217,7 @@ std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipeline(const MetalDevice
         return result;
     };
     if(requireLogicalQuery&&!pipeline->companion(GraphicsCompanion::LogicalVisibility))return nullptr;
-    return pipeline;
+    return logical;
 }
 
 } // namespace asb

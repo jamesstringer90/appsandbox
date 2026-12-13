@@ -590,6 +590,14 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     std::uint32_t variantFlags=0;
     bool changed=false,inlineRecordHelpers=false;
     bool comparisonMipVariant=false;
+    const bool legacyStreams=streamOutput&&stage==ShaderStage::Geometry&&
+        (mode==ModuleVariant::LegacyRegisterLinkage||(mode==ModuleVariant::Query&&(samples&256u)));
+    std::string linkedStreams;
+    if(legacyStreams&&mode==ModuleVariant::Query){
+        UINT layout=0;
+        if(!projectLegacyRegisterLinkageModule(disassembly,stage,linkedStreams,layout)||layout)return false;
+        disassembly=linkedStreams;
+    }
     switch(mode){
     case ModuleVariant::IngressProgram:case ModuleVariant::GeneratedSource:return false;
     case ModuleVariant::LegacyRegisterLinkage:
@@ -802,7 +810,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     case ModuleVariant::RasterSamples:changed=specializeRasterSampleCountModule(disassembly,samples,instrumented);break;
     case ModuleVariant::EarlyTypedUavStores:changed=projectEarlyTypedUavStoresModule(disassembly,scalarUavSlots,instrumented);break;
     case ModuleVariant::AttachmentOutputs:changed=stage!=ShaderStage::Fragment?
-        pruneControlPointOutputModule(disassembly,stage,instrumented,samples):
+        pruneStageOutputModule(disassembly,stage,instrumented,samples):
         pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
     case ModuleVariant::IntegerAttachment:changed=projectOutputComponentModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
@@ -853,9 +861,16 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     }
     }
     if(!changed){if(cacheable)*cacheable=true;return false;}
+    if(legacyStreams){
+        std::string projected;
+        const auto stream=streamOutput->rasterizedStream==UINT32_MAX?streamOutput->entry(0).stream:streamOutput->rasterizedStream;
+        const auto rows=mode==ModuleVariant::Query&&streamOutput->rasterizedStream==UINT32_MAX?1u:0u;
+        if(!pruneStageOutputModule(instrumented,stage,projected,rows,stream))return false;
+        instrumented=std::move(projected);
+    }
     const bool legacyModule=disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos||
         (mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute&&disassembly.find("target triple =")==std::string_view::npos);
-    if(mode==ModuleVariant::LegacyRegisterLinkage||legacyModule){
+    if(mode==ModuleVariant::LegacyRegisterLinkage||legacyStreams||legacyModule){
         if(disassembly.find("target triple =")==std::string_view::npos)
             instrumented.insert(0,"target triple = \"dxil-ms-dx\"\n");
         if(disassembly.find("target datalayout =")==std::string_view::npos)
@@ -882,7 +897,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         (mode==ModuleVariant::AttachmentOutputs&&stage!=ShaderStage::Fragment&&samples)||
         (mode==ModuleVariant::MipMetadata&&legacyModule);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
-        (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
+        (stage==ShaderStage::Domain&&streamOutput)||(stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
     const bool rovLoop=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeRovLoop);
     const bool discardedUav=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeDiscardedUav);
     const bool meshOutputRows=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeMeshOutputRows);
@@ -1542,13 +1557,13 @@ HRESULT projectWorkGraphLibrary(std::vector<std::uint8_t> &dxil)
     return (flags&libraryRecordScanValid)?S_OK:E_FAIL;
 }
 
-HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout)
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout,const StreamOutputWire *streams)
 {
     interfaceLayout=0;
     std::vector<std::uint8_t> variant;
     UINT flags=0;
     const UINT revision=stage==ShaderStage::Hull?12u:11u;
-    if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,revision))
+    if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,revision,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},streams))
         return stage==ShaderStage::Compute&&flags==UINT_MAX?S_OK:E_NOTIMPL;
     interfaceLayout=flags;
     dxil=std::move(variant);
@@ -3554,12 +3569,13 @@ bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::v
     return shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,variant,flags,ModuleVariant::DomainInputRows);
 }
 
-bool shaderPruneControlPointVariants(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
+bool shaderPruneStageLinkage(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
     const std::vector<std::uint8_t> &consumer,std::vector<std::uint8_t> &projectedProducer,
-    std::vector<std::uint8_t> &projectedConsumer)
+    std::vector<std::uint8_t> &projectedConsumer,std::vector<std::uint8_t> *capture)
 {
-    if(producerStage!=ShaderStage::Vertex&&producerStage!=ShaderStage::Hull)return false;
-    const auto consumerStage=producerStage==ShaderStage::Vertex?ShaderStage::Hull:ShaderStage::Domain;
+    if(producerStage!=ShaderStage::Vertex&&producerStage!=ShaderStage::Hull&&producerStage!=ShaderStage::Geometry)return false;
+    const auto consumerStage=producerStage==ShaderStage::Vertex?ShaderStage::Hull:
+        producerStage==ShaderStage::Geometry?ShaderStage::Fragment:ShaderStage::Domain;
     std::vector<SignatureField> inputs,outputs;
     if(!signature(producer,0x3147534fu,outputs)||outputs.size()<VertexInputElements||
         !signature(consumer,0x31475349u,inputs))return false;
@@ -3570,11 +3586,20 @@ bool shaderPruneControlPointVariants(ShaderStage producerStage,const std::vector
         inputs.clear();
         if(!signature(projectedConsumer,0x31475349u,inputs))return false;
     }
-    if(inputs.back().reg>=outputs.back().reg)return false;
-    outputs.clear();
-    return shaderModuleVariant(producer.data(),static_cast<UINT>(producer.size()),producerStage,projectedProducer,
-        flags,ModuleVariant::AttachmentOutputs,inputs.back().reg+1)&&
-        signature(projectedProducer,0x3147534fu,outputs)&&sameSignature(outputs,inputs);
+    if(inputs.empty()||inputs.back().reg>=outputs.back().reg)return false;
+    const auto project=[&](const auto &source,auto &target){
+        outputs.clear();
+        return shaderModuleVariant(source.data(),static_cast<UINT>(source.size()),producerStage,target,
+            flags,ModuleVariant::AttachmentOutputs,inputs.back().reg+1)&&
+            signature(target,0x3147534fu,outputs)&&sameSignature(outputs,inputs);
+    };
+    if(!project(producer,projectedProducer))return false;
+    if(capture){
+        std::vector<std::uint8_t> projected;
+        if(!project(*capture,projected))return false;
+        *capture=std::move(projected);
+    }
+    return true;
 }
 bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
     std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain)
@@ -3593,7 +3618,7 @@ bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const
     std::uint32_t kind=0;
     if(shaderTessellationOutputPrimitive(hull,&kind)!=1)return false;
     std::uint32_t rows=0;
-    if(streamOutput.rasterizedStream==UINT32_MAX){
+    if(streamOutput.rasterizedStream==UINT32_MAX&&!streamOutput.wide()){
         for(unsigned i=0;i<streamOutput.count;++i){
             const auto output=streamOutput.entry(i);
             if(output.reg>=32)return false;
@@ -3706,11 +3731,11 @@ bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,s
         ModuleVariant::StreamOutputInstance,forward?1u:0u);
 }
 
-bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
-    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance)
+bool shaderStreamOutputCaptureVariant(ShaderStage stage,const std::vector<std::uint8_t> &shader,const StreamOutputWire &streamOutput,
+    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance,bool legacyStreams)
 {
-    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,maxVertices,
-        ModuleVariant::Query,captureDrawInstance?64u:0u,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
+    return shaderModuleVariant(shader.data(),static_cast<UINT>(shader.size()),stage,variant,maxVertices,
+        ModuleVariant::Query,(captureDrawInstance?64u:0u)|(legacyStreams?256u:0u),nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
 }
 
 bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant)

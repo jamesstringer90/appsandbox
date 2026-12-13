@@ -131,7 +131,16 @@ HRESULT compileShader(NativeShader &shader, const UINT *code,
     std::vector<std::uint8_t> dxil;
     status = ddi::shaderDxil(description, shader.stage, dxil);
     if (FAILED(status)) return status;
-    status = ddi::shaderLegacyRegisterLinkage(dxil, shader.stage, shader.interfaceLayout);
+    const auto &so = shader.streamOutput;
+    if (shader.stage == ShaderStage::Geometry && so.requiresCapture()) {
+        for (UINT i = 1; i < so.count; ++i) {
+            if (so.entry(i).stream == so.entry(0).stream) continue;
+            shader.streamSource = dxil;
+            break;
+        }
+    }
+    status = ddi::shaderLegacyRegisterLinkage(dxil, shader.stage, shader.interfaceLayout,
+        shader.streamSource.empty() ? nullptr : &so);
     if (FAILED(status)) return status;
     shader.writesViewportIndex = ddi::shaderWritesViewportIndex(dxil);
     if (shader.stage == ShaderStage::Fragment) {
@@ -1459,7 +1468,8 @@ HRESULT GraphicsState::pipeline(bool compute, const RootBinding &rootBinding, Ob
     std::array<ddi::PipelineShaderInput,8> inputs{};
     for (const auto stage : graphicsStages) {
         const auto &shader = stages[stageIndex(stage)].shader;
-        if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity};
+        if (shader) inputs[stageIndex(stage)] = {&shader->bytecode, !shader->identity,
+            shader->streamSource.empty() ? nullptr : &shader->streamSource};
     }
     std::vector<std::uint8_t> typedUavFragment;
     auto &pixel=inputs[stageIndex(ShaderStage::Fragment)];

@@ -229,11 +229,13 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
     const std::vector<std::uint8_t> *hull,const std::vector<std::uint8_t> *domain,
     const std::vector<std::uint8_t> *fragment,ObjectId &pipeline,ObjectId guardVertex=0,
     const std::vector<std::uint8_t> *geometryCode=nullptr,const std::vector<std::uint8_t> *vertexCode=nullptr,
-    std::uint32_t rootMetadata=0,const RasterReplayWire *replay=nullptr,bool nativeLegacy=false)
+    std::uint32_t rootMetadata=0,const RasterReplayWire *replay=nullptr,bool nativeLegacy=false,
+    const std::vector<std::uint8_t> *streamSource=nullptr)
 {
     const bool singleSampleOverride=singleSampleOutputlessOverride(wire);
     if(!(wire.pipelineFlags&NativeConservativeRaster)&&wire.blend.alphaToCoverage&&fragment&&shaderWritesCoverage(*fragment))wire.blend.alphaToCoverage=0;
-    ObjectId helper=0,compactGeometry=0;
+    ObjectId helper=0,compactGeometry=0,fragmentHelper=0;
+    std::vector<std::uint8_t> fragmentVariant;
     UINT streamCaptureVertices=0;
     std::vector<std::uint8_t> instanceVertex;
     const bool capturePatch=requiresPatchStreamCapture(wire);
@@ -262,10 +264,26 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
         const bool rasterized=wire.streamOutput.rasterizedStream!=UINT32_MAX;
         const bool forward=vertexCode&&(rasterized||(!capturePatch&&wire.streamOutput.requiresCapture()&&
             transport.instancedStreamOutputCaptureSupported()))&&shaderStreamOutputInstanceVariant(*vertexCode,instanceVertex,true);
-        bool ready=forward&&shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices,true);
+        const auto &source=streamSource?*streamSource:*geometryCode;
+        bool ready=forward&&shaderStreamOutputCaptureVariant(ShaderStage::Geometry,source,wire.streamOutput,captured,streamCaptureVertices,true,streamSource!=nullptr);
         if(!ready&&!rasterized){
             instanceVertex.clear();
-            ready=shaderStreamOutputCaptureVariant(*geometryCode,wire.streamOutput,captured,streamCaptureVertices,false);
+            ready=shaderStreamOutputCaptureVariant(ShaderStage::Geometry,source,wire.streamOutput,captured,streamCaptureVertices,false,streamSource!=nullptr);
+        }
+        if(ready&&rasterized&&wire.streamOutput.requiresCapture()&&fragment&&wire.fragment&&
+            !dualSourceBlendTarget(wire.blend.targets[0])&&!usesSyntheticRasterGeometry(wire)){
+            std::vector<std::uint8_t> projected,pixel;
+            if(shaderPruneStageLinkage(ShaderStage::Geometry,*geometryCode,*fragment,projected,pixel,&captured)){
+                auto status=transport.createShader(ShaderStage::Geometry,projected.data(),static_cast<UINT>(projected.size()),helper);
+                if(FAILED(status))return status;
+                wire.geometry=helper;
+                if(!pixel.empty()){
+                    status=transport.createShader(ShaderStage::Fragment,pixel.data(),static_cast<UINT>(pixel.size()),fragmentHelper);
+                    if(FAILED(status)){transport.release(helper);return status;}
+                    wire.fragment=fragmentHelper;
+                    fragmentVariant=std::move(pixel);
+                }
+            }
         }
         if(ready){
             const auto captureStatus=transport.createShader(ShaderStage::Geometry,captured.data(),
@@ -274,10 +292,8 @@ HRESULT publishGraphicsPipelineCore(GpuPvTransport &transport,GraphicsPipelineDe
         }
         if(!compactGeometry)streamCaptureVertices=0;
     }
-    ObjectId fragmentHelper=0;
     bool fragmentAfterCoverage=(usesSyntheticRasterGeometry(wire)||(wire.pipelineFlags&NativeComposedGeometryRaster))&&
         (wire.pipelineFlags&(NativeForcedRasterCoverage|NativeConservativeRaster));
-    std::vector<std::uint8_t> fragmentVariant;
     if(dualSourceBlendTarget(wire.blend.targets[0])&&(wire.fragmentOutputMask&0xfcu)){
         // Native converter's strict dual-source mode rejects unbound extra
         // declared colors. This variant removes only those unreachable
@@ -458,8 +474,18 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     }
     auto &hullInput=stages[static_cast<unsigned>(ShaderStage::Hull)];
     auto &domainInput=stages[static_cast<unsigned>(ShaderStage::Domain)];
-    std::vector<std::uint8_t> pointHull,pointDomain;
-    if(wire.streamOutput.count&&wire.streamOutput.count<StreamOutputWire::nativeEntries&&!wire.streamOutput.requiresCapture()&&
+    const bool captureDomain=wire.streamOutput.wide()&&hullInput.bytecode&&domainInput.bytecode;
+    std::vector<std::uint8_t> streamDomain,pointHull,pointDomain;
+    if(captureDomain){
+        if(!transport.domainStreamCaptureSupported()||(geometryInput.bytecode&&!geometryInput.streamOutputOnly)||
+            wire.streamOutput.rasterizedStream!=UINT32_MAX)return DXGI_ERROR_UNSUPPORTED;
+        UINT vertices=0;
+        if(!shaderStreamOutputCaptureVariant(ShaderStage::Domain,*domainInput.bytecode,wire.streamOutput,streamDomain,vertices,false))
+            return E_NOTIMPL;
+        domainInput.bytecode=&streamDomain;
+        wire.domain=0;
+    }
+    if((captureDomain||(wire.streamOutput.count&&wire.streamOutput.count<StreamOutputWire::nativeEntries&&!wire.streamOutput.requiresCapture()))&&
         (!geometryInput.bytecode||geometryInput.streamOutputOnly)&&hullInput.bytecode&&domainInput.bytecode&&
         transport.tessellationPointOutputSupported()&&shaderTessellationOutputPrimitive(*hullInput.bytecode)==1){
         if(!shaderTessellationPointVariants(*hullInput.bytecode,*domainInput.bytecode,wire.streamOutput,pointHull,pointDomain))return E_NOTIMPL;
@@ -469,12 +495,12 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
     }
     std::vector<std::uint8_t> controlVertex,controlHull,patchHull,patchDomain;
     if((wire.pipelineFlags&NativeTessellationPointOutput)&&hullInput.bytecode&&domainInput.bytecode&&
-        shaderPruneControlPointVariants(ShaderStage::Hull,*hullInput.bytecode,*domainInput.bytecode,patchHull,patchDomain)){
+        shaderPruneStageLinkage(ShaderStage::Hull,*hullInput.bytecode,*domainInput.bytecode,patchHull,patchDomain)){
         hullInput.bytecode=&patchHull;
         if(!patchDomain.empty())domainInput.bytecode=&patchDomain;
         wire.hull=wire.domain=0;
     }
-    if(vertexInput.bytecode&&hullInput.bytecode&&shaderPruneControlPointVariants(ShaderStage::Vertex,
+    if(vertexInput.bytecode&&hullInput.bytecode&&shaderPruneStageLinkage(ShaderStage::Vertex,
         *vertexInput.bytecode,*hullInput.bytecode,controlVertex,controlHull)){
         vertexInput.bytecode=&controlVertex;wire.vertex=0;
         if(!controlHull.empty()){hullInput.bytecode=&controlHull;wire.hull=0;}
@@ -961,7 +987,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         traceDdi("ShaderGuardBandVariant",guardVariant.size(),guardVertex,status);
         if(FAILED(status))guardVertex=0;
     }
-    auto status=publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,rootMetadata,nullptr,legacyRegisterOutput);
+    auto status=publishGraphicsPipelineCore(transport,wire,hull,domain,fragment,pipeline,guardVertex,code(ShaderStage::Geometry),vertex,rootMetadata,nullptr,legacyRegisterOutput,geometryInput.streamSource);
     if(guardVertex)transport.release(guardVertex);
     if(status==E_NOTIMPL&&vertex&&wire.vertex&&wire.geometry&&!wire.hull&&!wire.domain&&!wire.mesh&&!wire.streamOutput.count){
         const auto *geometry=code(ShaderStage::Geometry);

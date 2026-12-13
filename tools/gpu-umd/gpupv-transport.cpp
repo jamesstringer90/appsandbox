@@ -905,7 +905,7 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     pipeline = 0;
     const bool rasterized=description.streamOutput.rasterizedStream!=UINT32_MAX;
     if(description.streamOutput.wide()&&(!(extendedTransportFeatures_&ExtendedTransportFeatureWideStreamOutput)||
-        !streamCaptureVertices))return DXGI_ERROR_UNSUPPORTED;
+        (!streamCaptureVertices&&!(usesDomainStreamCapture(description)&&domainStreamCaptureSupported()))))return DXGI_ERROR_UNSUPPORTED;
     if(streamCaptureVertices?(!compactGeometry||marker||!streamOutputCaptureSupported(rasterized)||
         (rasterized?!compactVertex:compactVertex&&!instancedStreamOutputCaptureSupported())):
         (compactGeometry&&!marker))return E_INVALIDARG;

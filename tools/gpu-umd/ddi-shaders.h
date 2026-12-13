@@ -28,6 +28,7 @@ struct ProgramShader {
 struct PipelineShaderInput {
     const std::vector<std::uint8_t> *bytecode = nullptr;
     bool streamOutputOnly = false;
+    const std::vector<std::uint8_t> *streamSource = nullptr;
 };
 inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, bool pixelShader, bool legacy) noexcept
 {

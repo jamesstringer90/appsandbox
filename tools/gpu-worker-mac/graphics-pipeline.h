@@ -35,7 +35,7 @@ struct NativeGraphicsPipeline {
     ViewInstancingWire viewInstancing{};
     std::array<std::shared_ptr<NativeGraphicsPipeline>,MaxViewInstances> viewPipelines;
     GraphicsMode mode = GraphicsMode::Vertex;
-    bool vertexPassthrough = false;
+    bool vertexPassthrough = false, packedPatchOutput = false;
     bool trianglePassthrough=false;
     bool queryCapturesPosition=false,queryCapturesIndexedPosition=false,queryCapturesGeometryPrimitives=false,queryCapturesMeshOutput=false,queryCapturesMeshCull=false;
     std::uint32_t queryGeometryPositionMask=0,queryGeometryMaxVertices=0,queryGeometryPrimitiveVertices=0,queryGeometryClipCount=0;

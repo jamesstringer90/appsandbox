@@ -104,6 +104,8 @@ struct SOCompaction {
     uint declaredMask,boundMask,groupCount,directCapture;
     uint sourceOffsets[4],markerValue;
     uint skippedWords[4][4];
+    ulong domainPayload;
+    uint domainStride,domainRecords,packed;
 };
 kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
     device uint* ranks [[buffer(1)]],device uint* counts [[buffer(2)]],
@@ -122,7 +124,8 @@ kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
     }else if(valid){
         for(uint v=0;v<a.primitiveVertices;++v){
             const ulong offset=(ulong(id)*a.primitiveVertices+v)*a.sourceStride[slot]+a.markerOffset;
-            if(*(device const uint*)(a.source.buffers[slot]+offset)!=(a.markerValue?a.markerValue:1u)){valid=false;break;}
+            const uint marker=*(device const uint*)(a.source.buffers[slot]+offset);
+            if(a.domainStride?(marker==0||marker>a.domainRecords):marker!=(a.markerValue?a.markerValue:1u)){valid=false;break;}
         }
     }
     prefix[lid]=valid?1u:0u;
@@ -144,7 +147,10 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
     threadgroup uint prefix,capacity;
     if(lid==0){
         uint base=0,limit=0xffffffffu;
-        for(uint g=0;g<group;++g)base+=counts[g];
+        if(a.packed){
+            const uint raw=min(*(device const uint*)a.source.counters[0],a.source.lengths[0]);
+            limit=raw/(a.sourceStride[0]*a.primitiveVertices);
+        }else for(uint g=0;g<group;++g)base+=counts[g];
         for(uint s=0;s<4;++s)if(a.declaredMask&(1u<<s)){
             const uint bytes=a.destinationStride[s]*a.primitiveVertices,before=snapshot[s];
             if(!(a.boundMask&(1u<<s))||before>a.destination.lengths[s]||!bytes){limit=0;break;}
@@ -152,14 +158,14 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
         }
         prefix=base;capacity=limit;
         if(group+1==a.groupCount){
-            const uint written=min(base+counts[group],limit);
+            const uint written=a.packed?limit:min(base+counts[group],limit);
             for(uint s=0;s<4;++s)if((a.declaredMask&a.boundMask)&(1u<<s))
                 *(device uint*)a.destination.counters[s]=snapshot[s]+written*a.primitiveVertices*a.destinationStride[s];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(id>=a.rawPrimitives)return;
-    const uint rank=ranks[id];
+    const uint rank=a.packed?id:ranks[id];
     if(rank==0xffffffffu||prefix+rank>=capacity)return;
     const uint target=prefix+rank;
     const bool strip=a.directCapture&&a.primitiveVertices>1;
@@ -174,12 +180,19 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
     for(uint s=0;s<4;++s)if((a.declaredMask&a.boundMask)&(1u<<s)){
         for(uint v=0;v<a.primitiveVertices;++v){
             const uint sourceVertex=swapWinding&&v?3-v:v;
-            const ulong from=(ulong(firstVertex)+sourceVertex)*a.sourceStride[s]+a.sourceOffsets[s];
+            const ulong sourceIndex=ulong(firstVertex)+sourceVertex;
+            const uint slot=a.packed?0:s;
+            ulong from=a.source.buffers[slot]+sourceIndex*a.sourceStride[slot]+a.sourceOffsets[s];
+            if(a.domainStride){
+                const uint marker=((device const uint*)a.source.buffers[a.markerSlot])[sourceIndex];
+                if(!marker||marker>a.domainRecords)continue;
+                from=a.domainPayload+ulong(marker-1)*a.domainStride+a.sourceOffsets[s];
+            }
             const ulong to=ulong(snapshot[s])+(ulong(target)*a.primitiveVertices+v)*a.destinationStride[s];
-            device const uint* source=(device const uint*)(a.source.buffers[s]+from);
+            device const uint* source=(device const uint*)from;
             device uint* dest=(device uint*)(a.destination.buffers[s]+to);
             for(uint k=0;k<a.payloadBytes[s]/4;++k){
-                if(a.directCapture&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
+                if((a.directCapture||a.domainStride)&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
                 dest[k]=source[k];
             }
         }
@@ -208,7 +221,7 @@ kernel void count_stream_output_assembly(device atomic_uint* counters [[buffer(0
     uint width [[threads_per_grid]]) {
     const uint count=draw[0],instances=draw[1];
     const uint v=a.topology==1?1u:a.topology<=3?2u:a.topology<=5?3u:
-        a.topology<=11?4u:6u;
+        a.topology<=11?4u:a.topology<=13?6u:a.topology-32u;
     const bool strip=a.topology==3||a.topology==5||a.topology==11||a.topology==13;
     const uint step=a.topology==13?2u:1u;
     if(!count||!instances)return;
@@ -615,19 +628,20 @@ id<MTLComputePipelineState> newStreamOutputCompactionPipeline(id<MTLDevice> devi
 bool compactStreamOutput(id<MTLCommandBuffer> submission,id<MTLComputePipelineState> scan,id<MTLComputePipelineState> scatter,
     StreamOutputCompaction args,id<MTLBuffer> snapshot,const std::vector<id<MTLResource>> &resources,id<MTLFence> fence)
 {
-    static_assert(sizeof(StreamOutputCompaction)==328);
+    static_assert(sizeof(StreamOutputCompaction)==352);
     if(!scan||!scatter||!snapshot||snapshot.length<16||!args.rawPrimitives||!args.primitiveVertices||args.markerSlot>=4)return false;
     auto device=submission.commandQueue.device;
     const auto available=std::min<NSUInteger>({256,scan.maxTotalThreadsPerThreadgroup,scatter.maxTotalThreadsPerThreadgroup});
     NSUInteger width=1;
     while(width*2<=available)width*=2;
     args.groupCount=static_cast<std::uint32_t>((std::uint64_t(args.rawPrimitives)+width-1)/width);
-    if(std::uint64_t(args.rawPrimitives)*4>device.maxBufferLength)return false;
-    auto ranks=[device newBufferWithLength:std::uint64_t(args.rawPrimitives)*4 options:MTLResourceStorageModePrivate];
-    auto counts=[device newBufferWithLength:std::uint64_t(args.groupCount)*4 options:MTLResourceStorageModePrivate];
+    if(!args.packed&&std::uint64_t(args.rawPrimitives)*4>device.maxBufferLength)return false;
+    auto ranks=args.packed?[snapshot retain]:[device newBufferWithLength:std::uint64_t(args.rawPrimitives)*4 options:MTLResourceStorageModePrivate];
+    auto counts=args.packed?[snapshot retain]:[device newBufferWithLength:std::uint64_t(args.groupCount)*4 options:MTLResourceStorageModePrivate];
     if(!ranks||!counts){[ranks release];[counts release];return false;}
     bool ok=true;
     for(bool copy:{false,true}){
+        if(args.packed&&!copy)continue;
         auto encoder=[submission computeCommandEncoder];
         if(!encoder){ok=false;break;}
         [encoder waitForFence:fence];
@@ -668,7 +682,7 @@ bool countStreamOutputAssembly(id<MTLCommandBuffer> submission,const NativeQuery
 {
     static_assert(sizeof(StreamOutputAssembly)==40);
     if(!heap.streamOutputAssembler||!scratch||scratch.length<QueryCaptureHeaderOffset||
-        !((args.topology>=1&&args.topology<=5)||(args.topology>=10&&args.topology<=13))||
+        !((args.topology>=1&&args.topology<=5)||(args.topology>=10&&args.topology<=13)||(args.topology>=33&&args.topology<=64))||
         args.stripCut>2||args.indexed>1||args.indirect>1||
         (args.indexElementBytes&&args.indexElementBytes!=2&&args.indexElementBytes!=4)||
         (args.indexLength&&(!indices||args.indexOffset>indices.length||args.indexLength>indices.length-args.indexOffset))||

@@ -641,7 +641,7 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
 bool IndirectOperations::prepareMeshCommands(id<MTLCommandBuffer> submission,PreparedIndirect &prepared,
     std::uint32_t count,const IRRuntimeDrawInfo &uniforms,std::uint32_t minimumVertices,
     std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,id<MTLFence> fence,
-    IndirectCaptureLayout capture)
+    IndirectCaptureLayout capture,std::uint32_t patchWidth)
 {
     static_assert(sizeof(IRRuntimeDrawInfo)==24);
     static_assert(offsetof(IRRuntimeDrawInfo,gsInstanceCount)==10);
@@ -663,7 +663,7 @@ bool IndirectOperations::prepareMeshCommands(id<MTLCommandBuffer> submission,Pre
     if(!prepared.meshArguments||!uniformBuffer.buffer||!rangeBuffer.buffer)return false;
     const std::uint32_t layout[]={static_cast<std::uint32_t>(prepared.stride/4),
         prepared.dynamicIndex?1u:0u,static_cast<std::uint32_t>(prepared.indexOffset/4),
-        static_cast<std::uint32_t>(ranges.size()),minimumVertices,overlap,capture.vertices,capture.records,capture.stride};
+        static_cast<std::uint32_t>(ranges.size()),minimumVertices,overlap,capture.vertices,capture.records,capture.stride,patchWidth};
     auto encoder=[submission computeCommandEncoder];
     if(!encoder)return false;
     encoder.label=@"D3D12 indirect mesh dispatch argument conversion";

@@ -170,6 +170,7 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureCullDistanceStatistics=1ull<<26,
     ExtendedTransportFeatureGeometryClipStatistics=1ull<<27,
     ExtendedTransportFeatureTessellationPointOutput=1ull<<28,
+    ExtendedTransportFeatureDomainStreamCapture=1ull<<29,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -553,6 +554,11 @@ inline bool requiresPatchStreamCapture(const GraphicsPipelineDescription &d) noe
 {
     return (d.pipelineFlags&NativeGeometryPatchProjection)&&d.streamOutput.count&&d.streamOutput.rasterizedStream==UINT32_MAX;
 }
+inline bool usesDomainStreamCapture(const GraphicsPipelineDescription &d) noexcept
+{
+    return d.hull&&d.domain&&d.geometry&&d.topology==4&&d.streamOutput.wide()&&
+        d.streamOutput.rasterizedStream==UINT32_MAX&&!(d.pipelineFlags&NativeGeometryPatchProjection);
+}
 constexpr std::uint32_t framebufferFetchSpace=UINT32_MAX-15;
 constexpr std::uint32_t NativeViewMapping=1u<<31,NativeViewShaderRouting=1u<<30;
 constexpr std::size_t compactGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
@@ -635,7 +641,7 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
         NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeVertexPassthroughGeometry|NativeFramebufferLogic|NativeVertexRasterDisabled|NativeListPrimitiveRestart|NativeGeometryPatchProjection|NativeVertexFetch|NativeVertexFetchPair|NativeCullDistanceGeometry|NativeTessellationPointOutput))&&d.floatDepthBias<=1u&&
         validVertexFetch(d)&&
         (!(d.pipelineFlags&NativeTessellationPointOutput)||(d.vertex&&d.geometry&&d.domain&&d.hull&&d.topology==4&&
-            d.streamOutput.count&&d.streamOutput.count<=StreamOutputWire::nativeEntries&&!d.mesh&&!d.amplification))&&
+            d.streamOutput.count&&(d.streamOutput.count<=StreamOutputWire::nativeEntries||usesDomainStreamCapture(d))&&!d.mesh&&!d.amplification))&&
         (!(d.pipelineFlags&NativeCullDistanceGeometry)||(d.vertex&&d.geometry&&!d.mesh&&!d.amplification&&
             !d.streamOutput.count&&!usesSyntheticRasterGeometry(d)&&!(d.pipelineFlags&NativeGeometryPatchProjection)))&&
         (!(d.pipelineFlags&NativeGeometryPatchProjection)||(d.vertex&&d.geometry&&d.hull&&d.domain&&!d.mesh&&!d.amplification&&d.topology==4))&&

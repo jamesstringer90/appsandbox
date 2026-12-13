@@ -16,7 +16,7 @@ struct NativeShader {
     ObjectId identity = 0;
     UINT outputMask = 0, interfaceLayout = 0;
     bool writesViewportIndex = false;
-    std::vector<std::uint8_t> bytecode;
+    std::vector<std::uint8_t> bytecode, streamSource;
     StreamOutputWire streamOutput{};
 };
 using Shader = std::shared_ptr<NativeShader>;

@@ -95,7 +95,7 @@ bool pruneDualSourceModule(std::string_view original,std::string &variant);
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed);
 bool pruneVertexInputModule(std::string_view original,std::string &variant,bool trailingOnly);
 bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant);
-bool pruneControlPointOutputModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t retainedRows);
+bool pruneStageOutputModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t retainedRows,std::uint32_t stream=UINT32_MAX);
 bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required);
 bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant);
 bool projectFramebufferLogicModule(std::string_view,std::uint32_t,std::string_view,std::string &);

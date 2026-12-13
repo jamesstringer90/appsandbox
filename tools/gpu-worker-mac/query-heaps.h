@@ -66,6 +66,8 @@ struct StreamOutputCompaction {
     std::uint32_t declaredMask,boundMask,groupCount,directCapture;
     std::uint32_t sourceOffsets[4],markerValue;
     std::uint32_t skippedWords[4][4];
+    std::uint64_t domainPayload;
+    std::uint32_t domainStride,domainRecords,packed;
 };
 bool initializeStreamOutputCapture(id<MTLCommandBuffer>,id<MTLBuffer>,std::uint32_t records,std::uint32_t stride,
     std::uint32_t instances,id<MTLFence>,bool wait,id<MTLBuffer> indirect,NSUInteger offset);

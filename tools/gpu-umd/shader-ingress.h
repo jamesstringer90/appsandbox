@@ -44,7 +44,7 @@ private:
 // Microsoft's system converter; no independent shader translator is used.
 HRESULT shaderDxil(const D3D12DDIARG_CREATE_SHADER_0026 &description,
     ShaderStage stage, std::vector<std::uint8_t> &dxil);
-HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout);
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout,const StreamOutputWire *streams);
 HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring &output);
 HRESULT shaderProgramDxil(const UINT *,ShaderStage &,std::vector<std::uint8_t> &,
     std::vector<ShaderOutputWire> &,std::string *entryName);
@@ -122,9 +122,9 @@ bool cullDistancePipelineVariants(const std::vector<std::uint8_t> &producer,Shad
     std::vector<std::uint8_t> &projectedVertex,std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain);
 std::uint32_t shaderHullInputCount(const std::vector<std::uint8_t> &hull);
 std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull,std::uint32_t *domain=nullptr);
-bool shaderPruneControlPointVariants(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
+bool shaderPruneStageLinkage(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
     const std::vector<std::uint8_t> &consumer,std::vector<std::uint8_t> &projectedProducer,
-    std::vector<std::uint8_t> &projectedConsumer);
+    std::vector<std::uint8_t> &projectedConsumer,std::vector<std::uint8_t> *capture=nullptr);
 bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
     std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain);
 bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
@@ -138,8 +138,8 @@ bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,c
 bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::vector<std::uint8_t> &variant);
 bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant,bool forward=false);
-bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
-    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance);
+bool shaderStreamOutputCaptureVariant(ShaderStage stage,const std::vector<std::uint8_t> &shader,const StreamOutputWire &streamOutput,
+    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance,bool legacyStreams=false);
 bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant);
 bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,ShaderOutputWire &marker);
 bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,

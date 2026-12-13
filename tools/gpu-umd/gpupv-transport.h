@@ -199,6 +199,7 @@ public:
     bool colorBlitSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureColorBlit)!=0;}
     bool framebufferLogicSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureFramebufferLogic)!=0;}
     bool maskedDepthFragmentSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMaskedDepthFragment)!=0;}
+    bool domainStreamCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureDomainStreamCapture)!=0;}
     bool tessellationPointOutputSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationPointOutput)!=0;}
     bool geometryClipStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryClipStatistics)!=0;}
     bool cullDistanceStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureCullDistanceStatistics)!=0;}

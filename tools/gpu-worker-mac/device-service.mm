@@ -1586,7 +1586,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
             reply.values[5]|=(RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping)|ExtendedTransportFeatureVertexFetch;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureCullDistanceStatistics|ExtendedTransportFeatureGeometryClipStatistics|ExtendedTransportFeatureTessellationPointOutput|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureCullDistanceStatistics|ExtendedTransportFeatureGeometryClipStatistics|ExtendedTransportFeatureTessellationPointOutput|ExtendedTransportFeatureDomainStreamCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -2296,8 +2296,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             std::memcpy(&d, input, std::min(inputBytes,sizeof(d)));
             if(d.streamOutput.wide()){
                 StreamOutputCaptureLayout layout{};
-                if(!args[1]||args[2]||!args[5]||args[5]>1024||!d.geometry||((d.hull||d.domain)&&!requiresPatchStreamCapture(d))||
-                    !streamOutputCaptureLayout(d.streamOutput,layout))return failure(invalidArgument);
+                if(!streamOutputCaptureLayout(d.streamOutput,layout))return failure(invalidArgument);
+                if(usesDomainStreamCapture(d)){
+                    if(args[1]||args[2]||args[3]||args[5])return failure(invalidArgument);
+                    for(auto stream:layout.slotStreams)if(stream&&stream!=UINT32_MAX)return failure(invalidArgument);
+                }else if(!args[1]||args[2]||!args[5]||args[5]>1024||!d.geometry||((d.hull||d.domain)&&!requiresPatchStreamCapture(d)))
+                    return failure(invalidArgument);
             }
             if(!validGraphicsPipelineFlags(d)||!validDualSourceTargets(d)||invalidIntegerBlendTargets(d)||
                 ((d.pipelineFlags&NativeViewMapping)&&!(d.pipelineFlags&NativeViewShaderRouting)&&![device_->native() supportsVertexAmplificationCount:2]))return failure(invalidArgument);

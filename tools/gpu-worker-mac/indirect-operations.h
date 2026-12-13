@@ -67,7 +67,7 @@ public:
     bool prepareMeshCommands(id<MTLCommandBuffer>, PreparedIndirect &, std::uint32_t count,
         const IRRuntimeDrawInfo &, std::uint32_t minimumVertices,
         std::uint32_t overlap,const std::vector<std::pair<std::uint64_t,std::uint64_t>> &,id<MTLFence>,
-        IndirectCaptureLayout capture);
+        IndirectCaptureLayout capture,std::uint32_t patchWidth);
     bool encodeIndexedCommands(id<MTLCommandBuffer>, PreparedIndirect &, std::uint32_t count,
         MTLPrimitiveType, const BufferResource * const heaps[2],
         const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,

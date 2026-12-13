@@ -1947,7 +1947,7 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
     const RenderState &render,BufferAddressIndex &addresses,id<MTLFence> fence,bool priorGPU,PreparedStreamOutput &out,
     const StreamOutputCompaction *compact=nullptr,std::uint64_t captureVertices=0,bool directCapture=false)
 {
-    if((!compact&&!capacityPipeline)||!primitiveVertices||primitiveVertices>3)return false;
+    if((!compact&&!capacityPipeline)||!primitiveVertices||primitiveVertices>((compact&&!compact->packed)||directCapture?3u:32u))return false;
     StreamOutputCapacity capacity{};
     for(auto &stream:capacity.stream)stream=UINT32_MAX;
     for(unsigned n=0;n<declaration.count;++n){
@@ -2009,7 +2009,7 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
         for(unsigned i=0;i<4;++i){
             out.compaction.source.buffers[i]=out.sink.gpuAddress;
             out.compaction.source.counters[i]=out.scratchCounters.gpuAddress+i*4;
-            if(!(compact->declaredMask&(1u<<i)))continue;
+            if(compact->domainStride||compact->packed?i!=compact->markerSlot:!(compact->declaredMask&(1u<<i)))continue;
             const auto bytes=std::uint64_t(compact->rawPrimitives)*primitiveVertices*compact->sourceStride[i];
             if(!bytes||bytes>UINT32_MAX||bytes>device.maxBufferLength)return false;
             auto buffer=[device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -2098,6 +2098,24 @@ bool tessellationCompactionPlan(const NativeGraphicsPipeline &base,const NativeG
     if(!primitive||primitive>3)return false;
     plan.rawPrimitives=static_cast<std::uint32_t>(raw);plan.primitiveVertices=primitive;
     plan.markerSlot=base.compactMarkerSlot;plan.markerOffset=base.compactMarkerOffset;
+    if(usesDomainStreamCapture(base.description)){
+        StreamOutputCaptureLayout layout{};
+        const auto &so=base.description.streamOutput;
+        if(!streamOutputCaptureLayout(so,layout)||plan.markerSlot||plan.markerOffset||
+            native.description.streamOutput.strides[0]!=4||raw*primitive>(UINT32_MAX-QueryCaptureDataOffset)/layout.stride)return false;
+        plan.domainRecords=static_cast<std::uint32_t>(raw*primitive);
+        plan.domainStride=layout.stride;
+        plan.sourceStride[0]=4;
+        std::memcpy(plan.skippedWords,layout.skippedWords,sizeof(plan.skippedWords));
+        for(unsigned i=0;i<4;++i)if(layout.payloadBytes[i]){
+            if((so.strides[i]&3)||so.strides[i]>UINT32_MAX/primitive||layout.slotStreams[i])return false;
+            plan.declaredMask|=1u<<i;
+            plan.destinationStride[i]=so.strides[i];
+            plan.payloadBytes[i]=layout.payloadBytes[i];
+            plan.sourceOffsets[i]=layout.payloadOffsets[i];
+        }
+        return plan.declaredMask&&QueryCaptureDataOffset+plan.domainRecords*layout.stride<=device.maxBufferLength;
+    }
     for(unsigned i=0;i<4;++i){
         const auto payload=base.compactPayloadBytes[i];
         if(!payload)continue;
@@ -5752,10 +5770,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!flushViewBackings())return {SubmissionStatus::MetalFailure,0};
                     break;
                 }
-                const auto count = indexed ? di.draw.IndexCountPerInstance : dn.draw.VertexCountPerInstance;
                 const auto instances = indexed ? di.draw.InstanceCount : dn.draw.InstanceCount;
                 if(!graphicsPipeline)return {SubmissionStatus::InvalidResource,0};
                 const auto &rasterDescription=graphicsPipeline->description;
+                const bool patchOutput=graphicsPipeline->vertexPassthrough&&rasterDescription.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+                if(patchOutput&&(render.topology<D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST||
+                    render.topology>D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST))return {SubmissionStatus::InvalidRecording,0};
+                const auto patchWidth=patchOutput?static_cast<std::uint32_t>(render.topology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1):0u;
+                auto count=indexed?di.draw.IndexCountPerInstance:dn.draw.VertexCountPerInstance;
+                if(patchWidth&&!indirectCommand){
+                    count-=count%patchWidth;
+                    if(!count)break;
+                }
                 const bool projectedRaster=(rasterDescription.pipelineFlags&NativeForcedRasterCoverage)!=0;
                 const bool singleSampleOverride=singleSampleOutputlessOverride(rasterDescription);
                 if(projectedRaster||singleSampleOverride){
@@ -5846,7 +5872,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool vertexUavStrip=!indexed&&!meshCommand&&!assemblePrimitives&&strip&&
                     !guardBand&&!fixedDepthBias&&drawPipeline->mode==GraphicsMode::Vertex&&drawPipeline->vertexUsesUav;
                 auto uncompactedPipeline=drawPipeline;
-                const auto inputTopology=geometryInputTopology(*drawPipeline,render.topology);
+                const auto inputTopology=patchOutput?D3D_PRIMITIVE_TOPOLOGY_POINTLIST:geometryInputTopology(*drawPipeline,render.topology);
                 StreamOutputCompaction compactionPlan{};
                 bool compacted=false;
                 if(!indirectCommand&&!useIndirect&&!meshCommand&&
@@ -5900,8 +5926,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             uncompactedPipeline->streamOutputCaptureStatistics;
                     }
                 }
-                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture)
+                const bool domainCapture=compacted&&compactionPlan.domainStride;
+                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture&&!domainCapture)
                     return {SubmissionStatus::UnsupportedCommand,0};
+                if(domainCapture){
+                    directRecords=compactionPlan.domainRecords;
+                    directLayout.stride=compactionPlan.domainStride;
+                    directBytes=QueryCaptureDataOffset+std::uint64_t(directRecords)*directLayout.stride;
+                }
+                const bool capturePayload=directCapture||domainCapture;
                 const IndirectCaptureLayout indirectLayout{indirectCapture?uncompactedPipeline->streamCaptureVertices:0u,
                     directRecords,directLayout.stride};
                 const bool rasterizedCapture=directCapture&&rasterizedStream;
@@ -6208,7 +6241,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     boundGraphicsValues=&queryGraphicsArguments;priorGPU=true;waitNext=true;
                 }
                 const bool combinedStreamStatistics=streamQueryDraw&&(geometryStatistics||rasterGeometryStatistics);
-                bool streamQueryShader=concurrentStreamVisibility||combinedStreamStatistics||directCapture;
+                bool streamQueryShader=concurrentStreamVisibility||combinedStreamStatistics||capturePayload;
                 id<MTLBuffer> streamQueryBuffer=streamQueryShader?statisticsScratch.buffer:nil;
                 const auto bindStreamQueryArguments=[&](){
                     if(!drawPipeline||!streamQueryBuffer)return false;
@@ -6220,7 +6253,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(rasterAddress)tools[toolCount++]=companionTools[0];
                     return drawRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
                 };
-                if(directCapture&&statistics.empty()){
+                if(capturePayload&&statistics.empty()){
+                    if(domainCapture&&streamQueryDraw){
+                        drawPipeline=drawPipeline->companion(GraphicsCompanion::StreamStatistics);
+                        if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
+                    }
                     const auto scratchBytes=rasterizedCapture?QueryCaptureDataOffset:directBytes;
                     if(!streamScratch.buffer||streamScratch.buffer.length<scratchBytes){
                         [streamScratch.buffer release];
@@ -6232,7 +6269,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         !bindStreamQueryArguments())return {SubmissionStatus::MetalFailure,0};
                     boundGraphicsValues=&queryGraphicsArguments;priorGPU=waitNext=true;
                 }
-                if(streamQueryDraw&&!directCapture&&!concurrentStreamVisibility&&!combinedStreamStatistics){
+                if(streamQueryDraw&&!capturePayload&&!concurrentStreamVisibility&&!combinedStreamStatistics){
                     if(!streamScratch.buffer)streamScratch.buffer=[queue_.device newBufferWithLength:QueryCaptureDataOffset
                         options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
                     streamQueryBuffer=streamScratch.buffer;
@@ -6255,6 +6292,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(compacted){
                     compactionPlan={};
                     if(!tessellationCompactionPlan(*uncompactedPipeline,*drawPipeline,render.topology,count,instances,queue_.device,compactionPlan)){
+                        if(domainCapture)return {SubmissionStatus::UnsupportedCommand,0};
                         compacted=false;drawPipeline=uncompactedPipeline;
                         if(streamQueryShader){
                             drawPipeline=drawPipeline->companion(concurrentStreamVisibility?
@@ -6315,7 +6353,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const bool patch = render.topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
                         render.topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
                     if ((mode == GraphicsMode::Vertex && !ordinary) ||
-                        (mode == GraphicsMode::Geometry &&
+                        (mode == GraphicsMode::Geometry && !patchOutput &&
                             (drawPipeline->geometryPatchWidth ? inputTopology==render.topology : !ordinary&&!adjacency)) ||
                         (mode == GraphicsMode::Tessellation && !patch))
                         return {SubmissionStatus::UnsupportedCommand, 0};
@@ -6325,7 +6363,30 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::UnsupportedCommand,0};
                 const auto &logicalStreamOutput=compacted?uncompactedPipeline->description.streamOutput:drawPipeline->description.streamOutput;
                 const bool streamOutput=logicalStreamOutput.count!=0;
-                const auto streamPrimitiveVertices=drawPipeline->streamOutputPrimitiveVertices?
+                if(drawPipeline->packedPatchOutput){
+                    StreamOutputCaptureLayout layout{};
+                    if(!patchWidth||!streamOutputCaptureLayout(logicalStreamOutput,layout))
+                        return {SubmissionStatus::InvalidRecording,0};
+                    auto &plan=compactionPlan;
+                    plan.packed=1;
+                    plan.primitiveVertices=patchWidth;
+                    plan.sourceStride[0]=layout.stride-4;
+                    std::uint64_t patches=useIndirect?UINT32_MAX:std::uint64_t(count/patchWidth)*instances;
+                    for(unsigned i=0;i<4;++i){
+                        if(!layout.payloadBytes[i])continue;
+                        const auto stride=logicalStreamOutput.strides[i];
+                        if(stride>UINT32_MAX/patchWidth)return {SubmissionStatus::InvalidRecording,0};
+                        plan.declaredMask|=1u<<i;
+                        plan.destinationStride[i]=stride;
+                        plan.sourceOffsets[i]=layout.payloadOffsets[i]-4;
+                        plan.payloadBytes[i]=layout.payloadBytes[i];
+                        patches=std::min<std::uint64_t>(patches,render.streamOutput[i].length/(stride*patchWidth));
+                    }
+                    if(patches>UINT32_MAX)return {SubmissionStatus::InvalidRecording,0};
+                    plan.rawPrimitives=std::max(1u,static_cast<std::uint32_t>(patches));
+                }
+                const bool scatterOutput=compacted||drawPipeline->packedPatchOutput;
+                const auto streamPrimitiveVertices=patchWidth?patchWidth:drawPipeline->streamOutputPrimitiveVertices?
                     drawPipeline->streamOutputPrimitiveVertices:
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST?1u:
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST||
@@ -6465,7 +6526,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         !reserveStatisticsScratch(std::max(bytes,sharedCaptureBytes))||
                         !((indirectMeshStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU)))return false;
-                    if(combinedStreamStatistics||directCapture)streamQueryBuffer=statisticsScratch.buffer;
+                    if(combinedStreamStatistics||capturePayload)streamQueryBuffer=statisticsScratch.buffer;
                     if(countedLogicalVisibility&&!resetVisibilityCounter(submission,visibilityScratch.buffer,0,lifetime->orderingFence,true))return false;
                     priorGPU=waitNext=true;
                     return true;
@@ -6571,7 +6632,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             if (indexed && !dynamicIndex)
                                 uniforms.indexBuffer=indexResource->native.gpuAddress+indexOffset;
                             if (!indirect_->prepareMeshCommands(submission,prepared,execute.maxCount,uniforms,
-                                minimumVertices,overlap,ranges,lifetime->orderingFence,indirectLayout))
+                                minimumVertices,overlap,ranges,lifetime->orderingFence,indirectLayout,patchWidth))
                                 return {SubmissionStatus::UnsupportedCommand,0};
                         } else if (!indirect_->encodeIndexedCommands(submission,prepared,execute.maxCount,
                             primitive,heaps,ranges,lifetime->orderingFence))
@@ -6666,11 +6727,17 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::MetalFailure,0};
                 PreparedStreamOutput streamState;
                 auto captureBuffer=rasterizedCapture?streamCaptureScratch.buffer:streamQueryBuffer;
-                if(directCapture&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
+                if(domainCapture){
+                    if(!captureBuffer||compactionPlan.domainRecords!=directRecords||compactionPlan.domainStride!=directLayout.stride)
+                        return {SubmissionStatus::InvalidRecording,0};
+                    compactionPlan.domainPayload=captureBuffer.gpuAddress+QueryCaptureDataOffset;
+                    streamState.compactionResources.push_back(captureBuffer);
+                }
+                if(capturePayload&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
                     uncompactedPipeline->streamCaptureInstances&&!indirectCapture?instances:0u,lifetime->orderingFence,priorGPU||indirectCapture,
                     indirectCapture?(indirectAssembly?drawAssembly.arguments:prepared.meshArguments):nil,
                     (indirectAssembly?0:std::uint64_t(streamDraw)*PreparedIndirect::meshRecordBytes)+PreparedIndirect::captureHeaderOffset))return {SubmissionStatus::MetalFailure,0};
-                if(directCapture)priorGPU=waitNext=true;
+                if(capturePayload)priorGPU=waitNext=true;
                 if(streamOutput){
                     if(streamQueryDraw&&!streamQueryShader){
                         StreamOutputAssembly assembly{};
@@ -6702,7 +6769,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!streamOutputCapacity_)streamOutputCapacity_=newStreamOutputCapacityPipeline(queue_.device);
                     if(!prepareStreamOutput(submission,streamOutputCapacity_,
                         logicalStreamOutput,streamPrimitiveVertices,render,addresses,lifetime->orderingFence,
-                        priorGPU||useIndirect,streamState,compacted?&compactionPlan:nullptr,captureVertices,directCapture))return {SubmissionStatus::MetalFailure,0};
+                        priorGPU||useIndirect,streamState,scatterOutput?&compactionPlan:nullptr,captureVertices,directCapture))return {SubmissionStatus::MetalFailure,0};
                     for(unsigned i=0;!internalCapture&&i<4;++i){
                         if(!(streamState.boundMask&(1u<<i)))continue;
                         NSUInteger offset=0;
@@ -6935,10 +7002,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         stages:firstStages|MTLRenderStageVertex|MTLRenderStageFragment];
                     [encoder setMeshBuffer:streamState.nativeArguments offset:0 atIndex:8];
                     [encoder setObjectBuffer:streamState.nativeArguments offset:0 atIndex:8];
-                    if(compacted&&!streamState.scratchResources.empty())
+                    if(scatterOutput&&!streamState.scratchResources.empty())
                         [encoder useResources:streamState.scratchResources.data() count:streamState.scratchResources.size()
                             usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
-                    [encoder setMeshBuffer:compacted?streamState.nativeSnapshot:streamState.snapshot offset:0 atIndex:9];
+                    [encoder setMeshBuffer:scatterOutput?streamState.nativeSnapshot:streamState.snapshot offset:0 atIndex:9];
                 }
                 if(mode==GraphicsMode::Tessellation){
                     if(!drawPipeline->tessellatorTables)return {SubmissionStatus::MetalFailure,0};
@@ -7176,7 +7243,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             return {SubmissionStatus::MetalFailure,0};
                     }
                 }
-                if(compacted){
+                if(scatterOutput){
                     if(!context.streamOutputScan)context.streamOutputScan=newStreamOutputCompactionPipeline(queue_.device,false);
                     if(!context.streamOutputScatter)context.streamOutputScatter=newStreamOutputCompactionPipeline(queue_.device,true);
                     if(!compactStreamOutput(submission,context.streamOutputScan,context.streamOutputScatter,streamState.compaction,
@@ -7198,7 +7265,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
                     const auto geometryMode=(logicalStatistics.pipelineFlags&NativeCullDistanceGeometry)?GeometryStatisticsMode::CullDistance:
-                        syntheticTessellationStatistics||(logicalStatistics.pipelineFlags&NativeTessellationPointOutput)||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
+                        syntheticTessellationStatistics||domainCapture||(logicalStatistics.pipelineFlags&NativeTessellationPointOutput)||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
                         geometryStatistics||rasterGeometryStatistics?GeometryStatisticsMode::Emissions:GeometryStatisticsMode::None;
                     for(const auto &active:statistics)
                         if(!accumulateStatistics(submission,*active.heap,active.index,statisticsScratch.buffer,
@@ -7207,7 +7274,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(streamQueryDraw){
                     const auto &declaration=logicalStreamOutput;
                     const auto primitiveVertices=streamPrimitiveVertices;
-                    if(!primitiveVertices||primitiveVertices>3)return {SubmissionStatus::InvalidRecording,0};
+                    if(!primitiveVertices||primitiveVertices>32)return {SubmissionStatus::InvalidRecording,0};
                     for(const auto &active:streamQueries){
                         StreamOutputAccounting accounting{};
                         accounting.stream=active.type-4;
