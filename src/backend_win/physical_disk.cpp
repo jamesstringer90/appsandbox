@@ -6,12 +6,13 @@
 #include <wbemidl.h>
 #include <wrl/client.h>
 #include <bcrypt.h>
+#include <wtsapi32.h>
 #include <string>
 #include <vector>
 #include <memory>
-#include <algorithm>
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "wtsapi32.lib")
 using Microsoft::WRL::ComPtr;
 
 namespace
@@ -24,6 +25,17 @@ struct Close {
 };
 using Handle = std::unique_ptr<void, Close>;
 HRESULT last() { return HRESULT_FROM_WIN32(GetLastError()); }
+
+// A modal prompt on this thread would prevent the guard from noticing VM
+// shutdown or retrying restoration until someone dismissed the prompt.
+void warn(const wchar_t *message)
+{
+    wchar_t title[] = L"AppSandbox USB disk";
+    DWORD response;
+    WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, title, sizeof(title) - sizeof(wchar_t),
+                    const_cast<wchar_t *>(message), (DWORD)(wcslen(message) * sizeof(wchar_t)),
+                    MB_OK | MB_ICONWARNING, 60, &response, FALSE);
+}
 struct Com {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ~Com()
@@ -171,6 +183,44 @@ HRESULT resolve(const wchar_t *id, PhysicalDisk &disk)
     return S_OK;
 }
 
+// A volume can span multiple disks. In that case the storage device number
+// alone cannot identify all affected disks. Never split such a volume.
+HRESULT volumeOnDisk(HANDLE volume, DWORD number)
+{
+    VOLUME_DISK_EXTENTS single = {};
+    auto extents = &single;
+    std::vector<BYTE> buffer;
+    if (!ioctl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, extents, sizeof(single))) {
+        DWORD error = GetLastError();
+        if (error != ERROR_MORE_DATA) {
+            STORAGE_DEVICE_NUMBER n = {};
+            if (ioctl(volume, IOCTL_STORAGE_GET_DEVICE_NUMBER, &n, sizeof(n)))
+                return n.DeviceType == FILE_DEVICE_DISK && n.DeviceNumber == number ? S_OK : S_FALSE;
+            // Optical drives and empty card readers may have no disk extents.
+            if (error == ERROR_NOT_READY || error == ERROR_NO_MEDIA_IN_DRIVE ||
+                error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)
+                return S_FALSE;
+            return HRESULT_FROM_WIN32(error);
+        }
+        if (!single.NumberOfDiskExtents || single.NumberOfDiskExtents > 65536) return E_UNEXPECTED;
+        buffer.resize(offsetof(VOLUME_DISK_EXTENTS, Extents) +
+                      single.NumberOfDiskExtents * sizeof(DISK_EXTENT));
+        extents = reinterpret_cast<VOLUME_DISK_EXTENTS *>(buffer.data());
+        if (!ioctl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, extents, (DWORD)buffer.size()))
+            return last();
+        if (extents->NumberOfDiskExtents > single.NumberOfDiskExtents) return E_UNEXPECTED;
+    }
+    BOOL matches = FALSE, other = FALSE;
+    for (DWORD i = 0; i < extents->NumberOfDiskExtents; ++i) {
+        if (extents->Extents[i].DiskNumber == number)
+            matches = TRUE;
+        else
+            other = TRUE;
+    }
+    if (!matches) return S_FALSE;
+    return other ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : S_OK;
+}
+
 /* Lock every mounted volume on the device, including volumes without drive
    letters. Never force a dismount or close another application's files. */
 HRESULT lockVolumes(DWORD number, std::vector<Handle> &locks)
@@ -186,13 +236,14 @@ HRESULT lockVolumes(DWORD number, std::vector<Handle> &locks)
         volume[wcslen(volume) - 1] = 0;
         Handle h(
             CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
-        STORAGE_DEVICE_NUMBER n = {};
-        if (!ioctl(h.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER, &n, sizeof(n)) ||
-            n.DeviceType != FILE_DEVICE_DISK || n.DeviceNumber != number)
-            continue;
+        if (h.get() == INVALID_HANDLE_VALUE) return last();
+        HRESULT hr = volumeOnDisk(h.get(), number);
+        if (FAILED(hr)) return hr;
+        if (hr == S_FALSE) continue;
         h.reset(CreateFileW(volume, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_EXISTING, 0, nullptr));
         if (h.get() == INVALID_HANDLE_VALUE) return last();
+        if (volumeOnDisk(h.get(), number) != S_OK) return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
         if (!ioctl(h.get(), FSCTL_LOCK_VOLUME)) return HRESULT_FROM_WIN32(ERROR_BUSY);
         locks.push_back(std::move(h));
     } while (FindNextVolumeW(find, volume, MAX_PATH));
@@ -210,7 +261,29 @@ HRESULT attributes(HANDLE h, ULONGLONG mask, ULONGLONG bits)
     if (!DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, &a, sizeof(a), nullptr, 0, &bytes, nullptr))
         return last();
     ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES);
-    return S_OK;
+    GET_DISK_ATTRIBUTES actual = {};
+    if (!ioctl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &actual, sizeof(actual))) return last();
+    return (actual.Attributes & mask) == (bits & mask) ? S_OK : E_ACCESSDENIED;
+}
+
+// Some removable devices reject SET_DISK_ATTRIBUTES even when the requested
+// state is already in effect. An unsuccessful handoff must not leave the
+// helper retrying "online" forever on an already-online disk.
+HRESULT restoreOnline(HANDLE h)
+{
+    GET_DISK_ATTRIBUTES current = {};
+    if (!ioctl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &current, sizeof(current))) return last();
+    if (!(current.Attributes & DISK_ATTRIBUTE_OFFLINE)) return S_OK;
+    return attributes(h, DISK_ATTRIBUTE_OFFLINE, 0);
+}
+
+HRESULT checkDisk(HANDLE handle, DWORD expected)
+{
+    STORAGE_DEVICE_NUMBER n = {};
+    if (!ioctl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, &n, sizeof(n))) return last();
+    return n.DeviceType == FILE_DEVICE_DISK && n.DeviceNumber == expected
+               ? S_OK
+               : HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
 }
 } // namespace
 
@@ -292,16 +365,19 @@ try {
     Handle ready(
         OpenEventW(EVENT_MODIFY_STATE, FALSE, (std::wstring(L"Local\\ASB.Ready.") + argv[6]).c_str()));
     if (!ready) return last();
-    Handle owner(CreateMutexW(nullptr, FALSE, mutexName(argv[4]).c_str()));
+    const auto ownerKey = mutexName(argv[4]);
+    Handle owner(CreateMutexW(nullptr, FALSE, ownerKey.c_str()));
     if (!owner) return last();
     if (GetLastError() == ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(ERROR_BUSY);
     Handle slot;
     unsigned lun;
     for (lun = 4; lun < 4 + ASB_USB_SLOTS; ++lun) {
         auto key = std::wstring(L"Global\\ASB.SCSI.") + argv[3] + L"." + std::to_wstring(lun);
-        slot.reset(CreateMutexW(nullptr, FALSE, key.c_str()));
-        if (!slot) return last();
-        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        Handle candidate(CreateMutexW(nullptr, FALSE, key.c_str()));
+        if (!candidate) return last();
+        if (GetLastError() == ERROR_ALREADY_EXISTS) continue;
+        slot = std::move(candidate);
+        break;
     }
     if (lun == 4 + ASB_USB_SLOTS) return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
     if (!physical_hcs_init()) return E_FAIL;
@@ -330,12 +406,8 @@ try {
     Handle pin(
         CreateFileW(d.path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
     if (pin.get() == INVALID_HANDLE_VALUE) return last();
-    STORAGE_DEVICE_NUMBER pinned = {};
-    if (!ioctl(pin.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER, &pinned, sizeof(pinned)) ||
-        pinned.DeviceNumber != d.number)
+    if (FAILED(checkDisk(pin.get(), d.number)) || FAILED(checkDisk(disk.get(), d.number)))
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
-    wchar_t drive[64];
-    swprintf_s(drive, L"\\\\.\\PhysicalDrive%lu", d.number);
     GET_DISK_ATTRIBUTES original = {};
     if (!ioctl(disk.get(), IOCTL_DISK_GET_DISK_ATTRIBUTES, &original, sizeof(original))) return last();
     if (original.Attributes & DISK_ATTRIBUTE_OFFLINE) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
@@ -355,13 +427,17 @@ try {
     }
     hr = attributes(disk.get(), mask, mask);
     locks.clear();
-    GET_DISK_ATTRIBUTES actual = {};
-    if (!ioctl(disk.get(), IOCTL_DISK_GET_DISK_ATTRIBUTES, &actual, sizeof(actual)) ||
-        (actual.Attributes & mask) != mask)
-        hr = E_ACCESSDENIED;
-    else if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr)) {
         disk.reset();
-        hr = physical_hcs_change(system, drive, lun);
+        // Use the same interface as the access grant. A PhysicalDrive number
+        // can be reassigned to another USB disk during surprise removal.
+        for (unsigned attempt = 0; attempt < 10; ++attempt) {
+            hr = checkDisk(pin.get(), d.number);
+            if (FAILED(hr)) break;
+            hr = physical_hcs_change(system, d.path, lun);
+            if (hr != HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) break;
+            Sleep(100);
+        }
     }
     physical_hcs_close(system);
     if (SUCCEEDED(hr)) {
@@ -379,47 +455,43 @@ try {
             }
             if (SUCCEEDED(removed)) break;
             if (requested)
-                MessageBoxW(nullptr,
-                            L"Windows could not disconnect the disk. It stays offline on the host. "
-                            L"Shut down the VM to return it.",
-                            L"AppSandbox USB disk", MB_OK | MB_ICONWARNING);
+                warn(L"Windows could not disconnect the disk. It stays offline on the host. "
+                     L"Shut down the VM to return it.");
             // On a transient HCS failure, leave the disk offline and retry.
         }
     }
     InterlockedExchange(&view->attached, FALSE);
     HRESULT revoke = physical_access(name, d.path, FALSE);
     for (unsigned attempt = 0;; ++attempt) {
-        if (!disk || disk.get() == INVALID_HANDLE_VALUE)
-            disk.reset(CreateFileW(d.path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   nullptr, OPEN_EXISTING, 0, nullptr));
-        STORAGE_DEVICE_NUMBER current = {};
-        if (!ioctl(pin.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER, &current, sizeof(current)) ||
-            current.DeviceNumber != d.number)
-            return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
-        HRESULT restore = E_PENDING;
-        if (disk.get() != INVALID_HANDLE_VALUE) {
-            STORAGE_DEVICE_NUMBER reopened = {};
-            if (!ioctl(disk.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER, &reopened, sizeof(reopened)) ||
-                reopened.DeviceNumber != current.DeviceNumber)
-                return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
-            restore = attributes(disk.get(), mask, original.Attributes);
+        HRESULT restore = checkDisk(pin.get(), d.number);
+        if (SUCCEEDED(restore)) {
+            if (!disk) {
+                HANDLE reopened =
+                    CreateFileW(d.path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+                if (reopened == INVALID_HANDLE_VALUE)
+                    restore = last();
+                else
+                    disk.reset(reopened);
+            }
+            if (SUCCEEDED(restore)) restore = checkDisk(disk.get(), d.number);
+            if (SUCCEEDED(restore)) restore = checkDisk(pin.get(), d.number);
+            if (SUCCEEDED(restore)) restore = restoreOnline(disk.get());
         }
         if (SUCCEEDED(restore)) {
             if (FAILED(revoke))
-                MessageBoxW(nullptr,
-                            L"Windows could not revoke VM access to the USB disk. Check the log and "
-                            L"reconnect the device.",
-                            L"AppSandbox physical disk", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                warn(L"Windows could not revoke VM access to the USB disk. Check the log and reconnect the "
+                     L"device.");
             return hr;
         }
+        disk.reset();
         if (restore == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ||
+            restore == HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE) ||
             restore == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE))
             return restore;
         if (attempt == 20)
-            MessageBoxW(nullptr,
-                        L"Windows could not restore the USB disk. AppSandbox will retry. "
-                        L"After the VM stops, reconnect the disk or restart Windows if necessary.",
-                        L"AppSandbox physical disk", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+            warn(L"Windows could not restore the USB disk. AppSandbox will retry. "
+                 L"After the VM stops, reconnect the disk or restart Windows if necessary.");
         Sleep(1000);
     }
 } catch (...) {

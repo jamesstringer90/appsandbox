@@ -10,7 +10,6 @@ extern "C" {
 typedef struct {
     wchar_t id[65]; /* SHA-256 of storage identity, never a disk number */
     wchar_t label[160];
-
     BOOL automatic;
 } PhysicalSelection;
 
@@ -32,7 +31,8 @@ DISK_API BOOL physical_active(const GUID *runtime, unsigned slot, PhysicalSelect
 DISK_API HRESULT physical_detach(const GUID *runtime, const wchar_t *id);
 DISK_API HRESULT physical_guard(int argc, wchar_t **argv);
 DISK_API BOOL physical_valid_id(const wchar_t *id);
-DISK_API HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL automatic, BOOL running);
+DISK_API HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL automatic, BOOL running,
+                                 const PhysicalDisk *choices, int count);
 HRESULT physical_launch(const wchar_t *name, const GUID *runtime, const PhysicalSelection *disk);
 
 /* Implemented beside the other dynamically loaded HCS calls. */

@@ -1521,7 +1521,8 @@ static void attach_selected_disks(VmInstance *vm)
     }
 }
 
-HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL automatic, BOOL running)
+HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL automatic, BOOL running,
+                        const PhysicalDisk *choices, int count)
 {
     VmInstance *vm = asb_find_vm_by_id(vm_id);
     if (!vm || !vm->install_complete || !physical_valid_id(id) || vm->is_template || vm->starting ||
@@ -1538,15 +1539,15 @@ HRESULT physical_select(UINT64 vm_id, const wchar_t *id, BOOL remove, BOOL autom
     }
     if (!slot) return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
     if (!remove) {
-        PhysicalDisk disks[ASB_USB_LIMIT];
-        int count, matches = 0;
-        HRESULT hr = physical_list(disks, ASB_USB_LIMIT, &count);
-        if (FAILED(hr)) return hr;
+        /* Select only from the displayed inventory. The guard independently
+           resolves the identity again before taking any disk offline. */
+        if (!choices || count < 0 || count > ASB_USB_LIMIT) return E_INVALIDARG;
+        int matches = 0;
         for (int i = 0; i < count; ++i) {
-            if (wcscmp(disks[i].selection.id, id)) continue;
-            if (disks[i].offline || disks[i].busy || disks[i].protected_media)
+            if (wcscmp(choices[i].selection.id, id)) continue;
+            if (choices[i].offline || choices[i].busy || choices[i].protected_media)
                 return HRESULT_FROM_WIN32(ERROR_BUSY);
-            next = disks[i].selection;
+            next = choices[i].selection;
             ++matches;
         }
         if (matches != 1) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);

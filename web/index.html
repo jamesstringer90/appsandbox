@@ -57,11 +57,11 @@
             <p>The guest gets the entire disk as a SCSI drive, including hidden partitions.
                Close files on the host first. Windows takes the disk offline until you disconnect it or stop the VM.</p>
             <p>VM snapshots do not protect these disks. Wait for the disk to return to the host before unplugging.</p>
-            <div id="usb-list"></div>
             <p id="usb-status" role="status"></p>
+            <div id="usb-list"></div>
         </div>
         <div class="modal-buttons">
-            <button onclick="refreshUsb()">Refresh</button>
+            <button id="usb-refresh" onclick="refreshUsb()">Refresh</button>
             <button class="primary" onclick="closeUsb()">Done</button>
         </div>
     </div>

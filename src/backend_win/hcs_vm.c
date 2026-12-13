@@ -1546,17 +1546,21 @@ HRESULT physical_hcs_open(const wchar_t *name, const GUID *runtime, void **syste
 {
     HcsBasicQuery query;
     *system = NULL;
-    if (!pfnOpen || !pfnModify) return E_NOTIMPL;
+    if (!pfnOpen || !pfnModify || !pfnGetProps) return E_NOTIMPL;
     HRESULT hr = pfnOpen(name, GENERIC_ALL, system);
     if (hr == HCS_E_SYSTEM_NOT_FOUND || hr == HCS_E_SYSTEM_ALREADY_STOPPED) return S_FALSE;
     if (FAILED(hr)) return hr;
     query_basic_properties(*system, 5000, &query);
-    if (query.record.has_state && query.record.state == HCS_BASIC_STOPPED)
+    if (!query.record.has_id || _wcsicmp(query.record.id, name))
+        hr = E_PENDING;
+    else if (query.record.has_state && query.record.state == HCS_BASIC_STOPPED)
         hr = S_FALSE;
     else if (!query.record.has_runtime_id)
         hr = E_PENDING;
     else if (!IsEqualGUID(&query.record.runtime_id, runtime))
         hr = S_FALSE;
+    else if (query.record.state == HCS_BASIC_UNKNOWN)
+        hr = E_PENDING;
     else
         return S_OK;
     pfnClose(*system);
