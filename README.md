@@ -1,3 +1,8 @@
+[![Animated demo of Codex testing playback and saving a track in Windows 11, Ubuntu and macOS VMs on one Mac](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
+
+<p align="center"><em>One Mac, three VMs. Codex tests the same build on Windows 11, Ubuntu and macOS.</em><br>
+<a href="docs/app-sandbox-demo.mp4?raw=true">Download the demo with audio (MP4, 8.5 MB)</a></p>
+
 <h1 align="center">
   <img src="docs/app-sandbox.svg" width="100%" alt="App Sandbox — A little space to try anything.">
 </h1>
@@ -13,11 +18,6 @@
   <a href="tools/headless-api/README.md">API &amp; MCP</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
 </p>
-
-[![Animated demo of Codex testing playback and saving a track in Windows 11, Ubuntu and macOS VMs on one Mac](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
-
-<p align="center"><em>One Mac, three VMs. Codex tests the same build on Windows 11, Ubuntu and macOS.</em><br>
-<a href="docs/app-sandbox-demo.mp4?raw=true">Download the demo with audio (MP4, 8.5 MB)</a></p>
 
 > [!TIP]
 > **[December 2026 · v0.1.16](https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.16)**<br>
