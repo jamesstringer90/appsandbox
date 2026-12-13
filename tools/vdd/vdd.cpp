@@ -121,6 +121,10 @@ static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, B
     } else {
         dtd[3] = 0x10;
         edid[24] &= ~2;
+        if (count == 1) {
+            VddWrite16(edid + 12, width);
+            VddWrite16(edid + 14, height);
+        }
     }
     if (hdr) {
         static const BYTE chromaticity[] = { 0x78, 0xb1, 181, 74, 43, 204, 33, 11, 80, 84 };
@@ -676,7 +680,7 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
         packet.slot = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->matchWindow
             ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
         if (asb_transport_is_ivshmem()) {
-            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM;
+            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM | DISPLAY_GPU_CAP_PRESENTED | proc->outputRange;
         } else {
             IDXGIDevice* device = NULL;
             IDXGIAdapter* adapter = NULL;
@@ -793,6 +797,10 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
                 if (changed && ctx->hDisplayWork && !InterlockedCompareExchange(&ctx->stopping, 0, 0))
                     WdfWorkItemEnqueue(ctx->hDisplayWork);
             }
+        } else if (memory && packet.type == DISPLAY_GPU_PRESENTED && proc->bGpuCapsSent &&
+                   proc->gpuSession && packet.session == proc->gpuSession &&
+                   proc->bGpuSourceCompatible && proc->format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            proc->bGpuPresented = TRUE;
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
             if (!VddHandleResize(proc, proc->hClientConn, packet)) {
                 VddCloseConn(&proc->hClientConn);
@@ -1130,6 +1138,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             if (proc->bGpuHasFrame || proc->bGpuPendingFrame) bHasFrame = VddReleaseGpuTexture(proc, TRUE);
             else VddReleaseGpuTexture(proc, FALSE);
             proc->gpuSession = 0;
+            proc->bGpuPresented = FALSE;
             bSentFullFrame = FALSE;
         }
 
@@ -1159,6 +1168,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 proc->gpuResizeSupported = FALSE;
                 proc->gpuScreenshotSupported = FALSE;
                 proc->bGpuCapsSent = FALSE;
+                proc->bGpuPresented = FALSE;
                 proc->bGpuPoolFailed = FALSE;
                 ZeroMemory(proc->gpuSlots, sizeof(proc->gpuSlots));
                 proc->gpuControlBytes = 0;
@@ -1237,7 +1247,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 
             /* On timeout with a connected client and a cached frame, resend
                the staging texture contents to keep the connection alive. */
-            if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && bHasFrame &&
+            if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && !proc->bGpuPresented && bHasFrame &&
                 proc->hClientConn != NULL && proc->pStagingTex)
             {
                 D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -1296,7 +1306,8 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 {
                     D3D11_TEXTURE2D_DESC desc = {};
                     pTexture->GetDesc(&desc);
-                    BOOL scrgb = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->hdr &&
+                    MonitorContextWrapper* monitor = WdfObjectGet_MonitorContextWrapper(proc->hMonitor);
+                    BOOL scrgb = monitor->hdr &&
                         desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                         colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
                     if (!desc.Width || !desc.Height || desc.Width > DISPLAY_MAX_WIDTH ||
@@ -1306,7 +1317,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         pSurface->Release();
                         break;
                     }
-                    if (proc->format != desc.Format) {
+                    UINT outputRange = scrgb && asb_transport_is_ivshmem()
+                        ? (UINT)InterlockedCompareExchange(&monitor->outputRange, 0, 0) : 0;
+                    if (proc->format != desc.Format || proc->outputRange != outputRange) {
                         if (proc->bGpuSourceKnown) {
                             VddStopGpuIo(proc, FALSE);
                             VddCloseConn(&proc->hClientConn);
@@ -1320,8 +1333,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         proc->height = desc.Height;
                         proc->stride = desc.Width * 4;
                         proc->format = desc.Format;
-                        VddLog("Frame: source %ux%u format=%u colorSpace=%u", desc.Width, desc.Height,
-                            (UINT)desc.Format, (UINT)colorSpace);
+                        proc->outputRange = outputRange;
+                        VddLog("Frame: source %ux%u format=%u colorSpace=%u outputRange=%u", desc.Width, desc.Height,
+                            (UINT)desc.Format, (UINT)colorSpace, outputRange);
                         if (!scrgb || asb_transport_is_ivshmem()) {
                             hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
                             if (FAILED(hr)) {
@@ -1345,14 +1359,15 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         VddReleaseGpuTexture(proc, FALSE);
                         bSentFullFrame = FALSE;
                     }
-                    if (pTexture && scrgb) {
+                    if (pTexture && (scrgb || (proc->bGpuPresented && proc->hClientConn && proc->bGpuSourceCompatible))) {
                         if (asb_transport_is_ivshmem() && proc->pStagingTex) {
                             proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
                             proc->pDeviceContext->Flush();
                         }
                         asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                             proc->desktopFrameSeq, FALSE, 0);
-                        bHasFrame = FALSE;
+                        bHasFrame = !scrgb;
+                        bSentFullFrame = FALSE;
                         pTexture->Release();
                         pTexture = nullptr;
                     }
@@ -2330,6 +2345,16 @@ NTSTATUS VddAdapterCommitModes2(
         UINT flags = (UINT)pInArgs->pPaths[i].Flags;
         BOOL active = (flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
         BOOL changed = (flags & IDDCX_PATH_FLAGS_CHANGED) != 0;
+        if (active && asb_transport_is_ivshmem()) {
+            const IDDCX_PATH2& path = pInArgs->pPaths[i];
+            LONG range = 0;
+            if (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G2084_P2020)
+                range = DISPLAY_GPU_OUTPUT_HDR;
+            else if (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G22_P709_WCG ||
+                     path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G22_P709)
+                range = DISPLAY_GPU_OUTPUT_SDR;
+            InterlockedExchange(&WdfObjectGet_MonitorContextWrapper(path.MonitorObject)->outputRange, range);
+        }
         if (ctx->gpuModes && changed) {
             InterlockedExchange(&ctx->reconfiguring, 1);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(5));

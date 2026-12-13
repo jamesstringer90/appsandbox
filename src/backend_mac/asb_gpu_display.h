@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../core/protocol.h"
 #include "../../tools/transport/asb_gpu_display.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -16,7 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface AsbGpuDisplay : NSObject
 - (nullable instancetype)initWithSocketPath:(NSString *)path
                                      device:(id<MTLDevice>)device
-                                  processId:(uint32_t)processId
+                                     source:(DisplayGpuPacket)source
                                    ownerUID:(uid_t)ownerUID
                              frameAvailable:(dispatch_block_t)frameAvailable
                                disconnected:(dispatch_block_t)disconnected;

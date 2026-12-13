@@ -2203,6 +2203,21 @@ int asb_mac_vm_set_display_monitor_enabled(AsbVmId vm_id, BOOL enabled) {
                         timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
 }
 
+int asb_mac_vm_display_hdr_state(AsbVmId vm_id) {
+    int idx = vm_index_of(vm_id);
+    if (idx < 0 || !vm_is_windows_idx(idx) || !g_vms[idx].agent_online) return -1;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return agent ? (int)agent.displayHdrState : -1;
+}
+
+int asb_mac_vm_set_display_hdr_enabled(AsbVmId vm_id, BOOL enabled) {
+    int idx = vm_index_of(vm_id);
+    if (idx < 0 || asb_mac_vm_display_hdr_state(vm_id) < 0) return ASB_NOT_SUPPORTED;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return [[agent sendCommand:enabled ? @"display_hdr:1" : @"display_hdr:0"
+                        timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
+}
+
 BOOL asb_mac_vm_sas_supported(AsbVmId vm_id) {
     int idx = vm_index_of(vm_id);
     if (idx < 0 || !vm_is_windows_idx(idx) || !g_vms[idx].agent_online) return NO;

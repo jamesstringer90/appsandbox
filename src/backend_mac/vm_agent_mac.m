@@ -29,6 +29,7 @@
 @property (nonatomic, copy)   NSString *vmName;
 @property (nonatomic, assign) BOOL online;
 @property (atomic, assign) NSInteger displayMonitorState;
+@property (atomic, assign) NSInteger displayHdrState;
 @property (atomic, assign) BOOL sasSupported;
 @property (nonatomic, assign) uint64_t lastHeartbeatMs;
 @property (nonatomic, assign) BOOL stopRequested;
@@ -48,6 +49,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -62,6 +64,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -477,6 +480,11 @@
         self.sasSupported = !strcmp(line + 4, "supported");
         return;
     }
+    if (strncmp(line, "display_hdr:", 12) == 0) {
+        self.displayHdrState = !strcmp(line + 12, "enabled") ? 1 :
+            !strcmp(line + 12, "disabled") ? 0 : -1;
+        return;
+    }
     if (strncmp(line, "display_monitor:", 16) == 0) {
         self.displayMonitorState = !strcmp(line + 16, "enabled") ? 1 :
             !strcmp(line + 16, "disabled") ? 0 : -1;
@@ -605,6 +613,7 @@
 
 - (void)setOnlineOnMain:(BOOL)online {
     if (!online) self.displayMonitorState = -1;
+    if (!online) self.displayHdrState = -1;
     if (!online) self.sasSupported = NO;
     if (self.online == online) return;
     self.online = online;

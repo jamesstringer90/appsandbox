@@ -131,7 +131,7 @@
 @implementation AsbGpuDisplay {
     NSString *_path;
     id<MTLDevice> _device;
-    uint32_t _processId;
+    DisplayGpuPacket _source;
     uid_t _ownerUID;
     NSLock *_lock;
     BOOL _stopped, _started;
@@ -141,13 +141,13 @@
 }
 - (nullable instancetype)initWithSocketPath:(NSString *)path
                                      device:(id<MTLDevice>)device
-                                  processId:(uint32_t)processId
+                                     source:(DisplayGpuPacket)source
                                    ownerUID:(uid_t)ownerUID
                              frameAvailable:(dispatch_block_t)frameAvailable
                                disconnected:(dispatch_block_t)disconnected
 {
     struct stat st;
-    if (!processId || path.length == 0 ||
+    if (!source.process_id || path.length == 0 ||
         strlen(path.fileSystemRepresentation) >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
         lstat(path.fileSystemRepresentation, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != ownerUID)
         return nil;
@@ -155,7 +155,7 @@
         return nil;
     _path = [path copy];
     _device = device;
-    _processId = processId;
+    _source = source;
     _ownerUID = ownerUID;
     _lock = [NSLock new];
     _frameAvailable = [frameAvailable copy];
@@ -238,7 +238,10 @@
             AsbDirectFrame hello = {0};
             hello.magic = ASB_DIRECT_DISPLAY_MAGIC;
             hello.type = ASB_DIRECT_HELLO;
-            hello.sourcePid = _processId;
+            hello.sourcePid = _source.process_id;
+            hello.width = _source.width;
+            hello.height = _source.height;
+            hello.format = _source.format;
             hello.sequence = ASB_DIRECT_SOURCE_EVENTS;
             if ([connection sendPacket:hello])
                 [self receiveFromConnection:connection];
@@ -263,11 +266,11 @@
             if (![self readPacket:&packet connection:connection])
                 return;
             if (packet.magic == ASB_DIRECT_DISPLAY_MAGIC && packet.type == ASB_DIRECT_SOURCE_LOST &&
-                !packet.reserved && packet.sourcePid == _processId)
+                !packet.reserved && packet.sourcePid == _source.process_id)
                 return;
             uint64_t extent = (uint64_t)packet.rowPitch * packet.height;
             if (packet.magic != ASB_DIRECT_DISPLAY_MAGIC || packet.type != ASB_DIRECT_FRAME ||
-                packet.reserved || packet.sourcePid != _processId ||
+                packet.reserved || packet.sourcePid != _source.process_id ||
                 packet.slot >= ASB_DIRECT_SLOTS || !packet.sequence ||
                 packet.sequence <= sequence || !packet.generation ||
                 packet.generation < generation || !packet.width || !packet.height ||
@@ -278,6 +281,11 @@
                 extent > packet.bytes - packet.offset ||
                 packet.bytes > ASB_DIRECT_MAX_STORAGE_BYTES)
                 return;
+            sequence = packet.sequence;
+            if (packet.width != _source.width || packet.height != _source.height || packet.format != _source.format) {
+                [connection acknowledge:packet];
+                continue;
+            }
             NSString *path = [NSString stringWithUTF8String:packet.path];
             if (!path.isAbsolutePath ||
                 ![path.stringByDeletingLastPathComponent
@@ -308,7 +316,6 @@
                 storagePath = path;
             } else if (storage.length != packet.bytes || ![storagePath isEqualToString:path])
                 return;
-            sequence = packet.sequence;
             generation = packet.generation;
             AsbGpuDisplayFrame *frame = [[AsbGpuDisplayFrame alloc] initWithPacket:packet
                                                                             buffer:storage

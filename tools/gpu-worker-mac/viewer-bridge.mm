@@ -57,6 +57,7 @@ struct ViewerBridge::Impl {
     std::string directory,socketPath;
     ProcessIdentity identity;
     std::uint32_t pid=0;
+    std::uint32_t sourceWidth=0,sourceHeight=0,sourceFormat=0;
     std::uint64_t key=0,generation=0,sequence=0,lastPublished=0;
     bool greeted=false;
     AsbDirectFrame input{};
@@ -64,23 +65,12 @@ struct ViewerBridge::Impl {
     std::deque<AsbDirectFrame> outgoing;
     std::shared_ptr<Generation> active;
     std::deque<std::shared_ptr<Generation>> retired;
-    AsbDirectFrame lastFrame{},bootstrap{};
-    std::uint64_t lastKey=0;
-    std::shared_ptr<Generation> lastGeneration,bootstrapGeneration;
-    bool lastFrameIntact()const{
-        if(!lastGeneration||lastFrame.slot>=ASB_DIRECT_SLOTS)return false;
-        const auto &slot=lastGeneration->slots[lastFrame.slot];
-        const auto state=slot.state.load(std::memory_order_acquire);
-        return slot.sequence==lastFrame.sequence&&(state==Free||state==Owned);
-    }
-    void clearLast(){lastGeneration.reset();lastFrame={};lastKey=0;}
     ~Impl(){disconnect();if(listener>=0){close(listener);unlink(socketPath.c_str());}}
     void disconnect(){
         if(connection>=0)close(connection);
         connection=-1;pid=0;key=0;greeted=false;
         inputBytes=outputBytes=0;outgoing.clear();
-        if(!lastFrameIntact())clearLast();
-        active.reset();retired.clear();bootstrapGeneration.reset();bootstrap={};lastPublished=0;
+        active.reset();retired.clear();lastPublished=0;
     }
     bool checkSource(){
         if(!pid)return false;
@@ -89,7 +79,7 @@ struct ViewerBridge::Impl {
         lost.type=ASB_DIRECT_SOURCE_LOST;lost.sourcePid=pid;lost.generation=generation;
         if(outputBytes){disconnect();return false;}
         outgoing.clear();outgoing.push_back(lost);
-        pid=0;key=0;clearLast();return false;
+        pid=0;key=0;return false;
     }
     void reclaim(){
         for(auto &g:retired)for(auto &s:g->slots){
@@ -135,9 +125,6 @@ struct ViewerBridge::Impl {
             if(s.state.load(std::memory_order_acquire)==Owned&&asb_direct_ack_matches(&ack,g->id,s.sequence,2))
                 s.state.store(Free,std::memory_order_release);
         };
-        if(bootstrapGeneration&&ack.slot==bootstrap.slot&&asb_direct_ack_matches(&ack,bootstrap.generation,bootstrap.sequence,2)){
-            bootstrapGeneration.reset();bootstrap={};
-        }
         match(active);for(auto &g:retired)match(g);reclaim();
     }
     void service(){
@@ -159,13 +146,14 @@ struct ViewerBridge::Impl {
             inputBytes=0;
             if(input.magic!=ASB_DIRECT_DISPLAY_MAGIC||input.reserved){disconnect();return;}
             if(input.type==ASB_DIRECT_HELLO&&!greeted&&input.sourcePid&&input.sequence==ASB_DIRECT_SOURCE_EVENTS){
+                if((input.width||input.height||input.format)&&
+                   (!input.width||!input.height||input.width>8192||input.height>8192||!asb_direct_format_bytes(input.format))){
+                    disconnect();return;
+                }
                 greeted=true;pid=input.sourcePid;
+                sourceWidth=input.width;sourceHeight=input.height;sourceFormat=input.format;
                 key=identity?identity(pid):0;
                 checkSource();if(connection<0)return;
-                if(pid&&lastFrameIntact()&&lastFrame.sourcePid==pid&&lastKey==key){
-                    bootstrap=lastFrame;bootstrapGeneration=lastGeneration;
-                    outgoing.push_back(bootstrap);lastPublished=bootstrap.sequence;
-                }
             }else if(input.type==ASB_DIRECT_ACK&&greeted&&input.slot<ASB_DIRECT_SLOTS){acknowledge(input);}
             else{disconnect();return;}
         }
@@ -229,7 +217,6 @@ void ViewerBridge::publish(){
         if(g.path.size()<sizeof(frame.path)){
             std::memcpy(frame.path,g.path.c_str(),g.path.size()+1);s.outgoing.push_back(frame);
             slot.state.store(Owned,std::memory_order_release);s.lastPublished=slot.sequence;
-            s.lastFrame=frame;s.lastGeneration=s.active;s.lastKey=s.key;
         }else slot.state.store(Free,std::memory_order_release);
     }
     s.service();
@@ -245,7 +232,7 @@ bool ViewerBridge::capture(std::uint32_t pid,std::uint64_t processKey,id<MTLComm
         source.pixelFormat==MTLPixelFormatRGBA8Unorm?28:
         source.pixelFormat==MTLPixelFormatRGB10A2Unorm?24:
         source.pixelFormat==MTLPixelFormatRGBA16Float?10:0;
-    if(!format)return false;
+    if(!format||(s.sourceFormat&&(source.width!=s.sourceWidth||source.height!=s.sourceHeight||format!=s.sourceFormat)))return false;
     try {
         if(!s.configure(source.device,static_cast<std::uint32_t>(source.width),static_cast<std::uint32_t>(source.height),format))return false;
         auto g=s.active;unsigned index=0;
