@@ -108,7 +108,8 @@ Configure an MCP client for Streamable HTTP using the discovery file's
 | Discovery | `api_version`, `host_status`, `vm_list` |
 | VMs | `vm_status`, `vm_create`, `vm_edit`, `vm_start`, `vm_shutdown`, `vm_stop`, `vm_delete` |
 | Templates | `template_list`, `template_status`, `template_create`, `template_delete` |
-| Viewer | `display_status`, `display_open`, `display_close` |
+| Viewer | `display_status`, `display_configure`, `display_open`, `display_close`, `send_sas` |
+| Files | `file_list`, `file_transfer_start`, `file_transfer_batch`, `file_transfer_list`, `file_transfer_status`, `file_transfer_cancel` |
 | Screenshots | `screenshot` |
 | Desktop input | `input_status`, `input_request_control`, `input_wait_for_control`, `input`, `input_finish` |
 | SSH | `ssh_info`, `ssh_open`, `ssh_read`, `ssh_write`, `ssh_close` |
@@ -141,19 +142,20 @@ and MCP URLs are printed in the application log and written to `host.json`.
 ### Platform support
 
 `version()["capabilities"]` advertises `snapshots`, `templates`, `screenshots`,
-`input`, `sshSessions`, `gpuSelection`, `guestOs`, `templateGuestOs`, and
-`networkModes`. `guestOsNames` maps the guest identifiers to display labels.
+`input`, `sshSessions`, `gpuSelection`, `diskResize`, `fileTransfers`, `guestOs`,
+`templateGuestOs`, and `networkModes`. `guestOsNames` maps the guest identifiers to display labels.
 Choose operations and guest types using these capabilities.
 
 | Feature | Windows host | macOS host |
 |---|---|---|
-| Guest operating systems | Windows 11, Ubuntu 26.04 LTS | Windows 11, macOS 27 |
+| Guest operating systems | Windows 11, Ubuntu 26.04 LTS | Windows 11, Ubuntu 26.04 LTS, macOS 27 |
 | Templates | Windows guests | Windows and macOS guests |
 | Snapshots and branches | Supported | Unsupported |
 | Screenshots and desktop input | Supported | Supported |
 | Streaming SSH and SSH-key deployment | Supported | Supported |
 | Open/close VM viewer | Supported | Supported |
-| GPU selection by `gpuId` | Supported | Unsupported |
+| GPU selection by `gpuId` | Host GPU | App Sandbox Metal GPU for Windows and Ubuntu when available |
+| File and folder transfers | Supported | Supported |
 | Network modes | `0` None, `1` NAT, `2` External, `3` Internal | `1` NAT |
 
 The OS identifiers are `windows11`, `ubuntu2604lts`, and `macos27`, selecting
@@ -220,7 +222,7 @@ response accepts the request; use status polling or events to follow its
 progress. Installation time depends on the guest OS and host resources.
 
 This example creates a Windows guest on a Windows host. Use an installer image
-matching the guest architecture; Windows guests on macOS require an ARM image.
+matching the guest architecture. Windows and Ubuntu guests on macOS require ARM64 images.
 
 ```python
 code, created = c.create(
@@ -261,9 +263,10 @@ Paths refer to files and directories on the host running AppSandbox.
 | `hddGb` | Ubuntu 26.04 LTS: at least 40 GB, default 40 GB. Windows/macOS: at least 64 GB, default 64 GB. Omitted or zero selects the default. Template clones default to the larger of the guest minimum and the template's disk capacity, and cannot be smaller than their template. |
 | `cpuCores` | At least 1. Omitted or zero uses 4. |
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
-| `gpuId` | Select a GPU from `host()["gpus"]` on Windows hosts. |
+| `gpuId` | Select an ID from `host()["gpus"]`. On Mac, use `appsandbox-metal` when listed for a Windows or Ubuntu VM. Omit it for template builds and macOS guests. |
+| `gpuMemoryMb` | App Sandbox Metal GPU memory budget in MiB. The minimum and default are 2048. Zero selects the default. Available memory also depends on VM RAM and other running VMs. |
 | `networkMode` | Defaults to `1` NAT. Supported values are listed in `capabilities.networkModes`. |
-| `netAdapter` | Host network adapter name for External mode on Windows hosts. |
+| `netAdapter` | For External mode on Windows hosts, use a host adapter name or the `netAdapter` value of an existing switch from `host()`. |
 | `adminUser` | Required guest account name. Ubuntu: at most 32 characters, starts with `[a-z_]`, then `[a-z0-9_-]`. Windows: at most 20 characters, subject to Windows account-name rules; for a VM, the account name must differ from its VM name. Native macOS: at most 63 UTF-8 bytes, no spaces or reserved names. |
 | `adminPass` | Required, nonempty guest account password. Ubuntu: at least 6 characters and at most 255 UTF-8 bytes. Windows: at most 127 UTF-16 code units. Native macOS: at least 4 characters and at most 127 UTF-8 bytes. |
 | `testMode` | Windows 11 guests only. Disable Secure Boot and enable Windows test-signing. |
@@ -298,10 +301,15 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 | `shutdown_daemon(force=False)` | `(status, body)`; stop AppSandbox; active VMs prevent shutdown unless forced |
 
 `host()` returns `hostCores`, `hostRamMb`, `freeGb`, `vmCores`, `vmRamMb`,
-`vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id`,
-`name`, and `location`; macOS returns an empty GPU-selection list.
+`vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id` and
+`name`. Windows also reports `location`. On Mac, the Metal entry includes
+`minMemoryMb`, `maxMemoryMb` and `defaultMemoryMb`. Check `gpuWorkerReady`
+and `gpuAcceptedMemoryMb` in the running VM's status to verify activation.
 
-`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, and `networkMode`.
+`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `networkMode`,
+and platform-specific `gpuMemoryMb` or `netAdapter`. Use `hddGb` to
+permanently grow the disk on a VM with a compatible guest agent and no
+snapshots or branches. The system volume expands on the next boot.
 The VM must be stopped and its configuration unlocked. Names are fixed at
 creation. Query failures raise exceptions; action failures are returned in
 the `(status, body)` result.
@@ -588,7 +596,12 @@ place of `/template-ids/{template_id}`.
 | POST | `/vm-ids/{vm_id}/delete` | Delete VM |
 | GET, POST | `/templates` | List completed templates or create one |
 | GET, DELETE | `/template-ids/{template_id}` | Read/delete a template, or cancel a build where supported |
-| GET, POST, DELETE | `/vm-ids/{vm_id}/display` | Read viewer status, open/focus, or close |
+| GET, POST, PUT, DELETE | `/vm-ids/{vm_id}/display` | Read viewer status, open/focus, configure, or close |
+| POST | `/vm-ids/{vm_id}/sas` | Request Ctrl+Alt+Del in a supported Windows guest |
+| POST | `/vm-ids/{vm_id}/files/list` | Browse the host or guest |
+| GET, POST | `/vm-ids/{vm_id}/files/transfers` | List transfers or queue a file or directory copy |
+| POST | `/vm-ids/{vm_id}/files/transfers/batch` | Queue multiple files and directories |
+| GET, DELETE | `/vm-ids/{vm_id}/files/transfers/{transfer_id}` | Check progress or request cancellation |
 | POST | `/vm-ids/{vm_id}/screenshot` | PNG screenshot; optional `timeoutMs` |
 | GET, POST | `/vm-ids/{vm_id}/input` | Input status or an `actions` batch |
 | POST, DELETE | `/vm-ids/{vm_id}/input/control` | Request control or finish work |
