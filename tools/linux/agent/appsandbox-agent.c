@@ -47,7 +47,7 @@
 
 /* ---- Constants ---- */
 
-#define ASB_AGENT_VERSION       "0.1.15"
+#define ASB_AGENT_VERSION       "0.1.16"
 #define AGENT_PORT              1
 #define HEARTBEAT_INTERVAL_SEC  5
 #define LINE_BUF_MAX            4096
