@@ -251,6 +251,7 @@ bool completeStreamOutputSignature(const UINT *code, std::vector<D3D11_1DDIARG_S
                     UINT part = 1u << first;
                     for (UINT i = first + 1; i < 4 && (mask & (1u << i)); ++i) part |= 1u << i;
                     output.push_back({name, reg, static_cast<BYTE>(part), static_cast<BYTE>(stream),
+                        name == D3D10_SB_NAME_POSITION ? D3D10_SB_REGISTER_COMPONENT_FLOAT32 :
                         systemValue ? D3D10_SB_REGISTER_COMPONENT_UNKNOWN : D3D10_SB_REGISTER_COMPONENT_UINT32,
                         D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT});
                     mask &= ~part;
