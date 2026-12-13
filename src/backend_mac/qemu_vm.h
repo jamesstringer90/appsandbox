@@ -48,6 +48,7 @@ typedef NS_ENUM(int, QemuStorageController) {
                   macAddress:(NSString *)macAddress
            storageController:(QemuStorageController)storageController
               metalMemoryMb:(int)metalMemoryMb
+                  linuxGuest:(BOOL)linuxGuest
                     testMode:(BOOL)testMode;
 
 @property (nonatomic, copy, readonly)   NSString *name;

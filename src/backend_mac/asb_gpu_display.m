@@ -96,7 +96,8 @@
     _connection = connection;
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:packet.format == 10 ? MTLPixelFormatRGBA16Float :
-                                         packet.format == 87 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm
+                                         packet.format == 87 ? MTLPixelFormatBGRA8Unorm :
+                                         packet.format == 24 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm
                                      width:packet.width
                                     height:packet.height
                                  mipmapped:NO];

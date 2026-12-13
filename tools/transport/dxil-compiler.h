@@ -1,8 +1,20 @@
 #pragma once
 
 #include "gpu-rpc.h"
+#if defined(_WIN32)
 #include <windows.h>
 #include <dxcapi.h>
+#else
+struct IStream;
+using BSTR = WCHAR *;
+#undef __uuidof
+#define LLVM_SUPPORT_WIN_ADAPTER_H
+#define CROSS_PLATFORM_UUIDOF(interface, spec) struct __declspec(uuid(spec)) interface;
+#include <dxc/dxcapi.h>
+#undef CROSS_PLATFORM_UUIDOF
+#undef LLVM_SUPPORT_WIN_ADAPTER_H
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -12,21 +24,15 @@
 
 namespace asb::dxil {
 
-inline std::size_t shaderCacheBudget()
-{
-    MEMORYSTATUSEX memory{};
-    memory.dwLength=sizeof(memory);
-    if(!GlobalMemoryStatusEx(&memory))return 0;
-    return static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
-}
-
 using CreateInstance = HRESULT (WINAPI *)(REFCLSID, REFIID, LPVOID *);
 
 template<bool Worker = false> CreateInstance assemblerFactory()
 {
     static int moduleAnchor;
     static const auto factory=[] {
-        CreateInstance result=nullptr;HMODULE owner=nullptr;
+        CreateInstance result=nullptr;
+#if defined(_WIN32)
+        HMODULE owner=nullptr;
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&moduleAnchor),&owner))return result;
         std::wstring path(32768,L'\0');
@@ -42,8 +48,20 @@ template<bool Worker = false> CreateInstance assemblerFactory()
         path+=L"asb-dxcompiler-arm64.dll";
 #endif
         HMODULE module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if(module){const auto address=GetProcAddress(module,"DxcCreateInstance");
-            static_assert(sizeof(result)==sizeof(address));std::memcpy(&result,&address,sizeof(result));}
+        const auto address=module?GetProcAddress(module,"DxcCreateInstance"):nullptr;
+#else
+        Dl_info info{};
+        if(!dladdr(&moduleAnchor,&info)||!info.dli_fname)return result;
+        std::string path(info.dli_fname);
+        const auto separator=path.find_last_of('/');
+        if(separator==std::string::npos)return result;
+        path.resize(separator+1);
+        path+="libdxcompiler.so";
+        auto module=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
+        const auto address=module?dlsym(module,"DxcCreateInstance"):nullptr;
+#endif
+        static_assert(sizeof(result)==sizeof(address));
+        std::memcpy(&result,&address,sizeof(result));
         return result;
     }();
     return factory;

@@ -1,7 +1,14 @@
 #pragma once
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <cstdio>
+#include <memory>
+#include <openssl/evp.h>
+#include <sys/sysinfo.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,9 +21,42 @@
 
 namespace asb {
 
+namespace dxil {
+
+inline std::size_t shaderCacheBudget()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+    if(GlobalMemoryStatusEx(&memory))
+        return static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
+#else
+    struct sysinfo memory{};
+    if(!sysinfo(&memory)) {
+        std::uint64_t available = std::uint64_t(memory.freeram) * memory.mem_unit;
+        FILE *info = fopen("/proc/meminfo", "r");
+        if (info) {
+            char line[256];
+            while (fgets(line, sizeof(line), info)) {
+                unsigned long long kib = 0;
+                if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+                    available = kib * 1024;
+                    break;
+                }
+            }
+            fclose(info);
+        }
+        return static_cast<std::size_t>(std::min<std::uint64_t>(std::uint64_t(memory.totalram) * memory.mem_unit/32,available/8));
+    }
+#endif
+    return 0;
+}
+
+}
+
 using RuntimeShaderKey=std::array<std::uint8_t,32>;
 inline bool runtimeShaderDigest(std::initializer_list<std::pair<const void *,std::size_t>> parts,RuntimeShaderKey &key)
 {
+#if defined(_WIN32)
     struct Algorithm {
         BCRYPT_ALG_HANDLE handle=nullptr;
         Algorithm(){if(BCryptOpenAlgorithmProvider(&handle,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)handle=nullptr;}
@@ -34,8 +74,20 @@ inline bool runtimeShaderDigest(std::initializer_list<std::pair<const void *,std
     if(status>=0)status=BCryptFinishHash(hash,key.data(),static_cast<ULONG>(key.size()),0);
     if(hash)BCryptDestroyHash(hash);
     return status>=0;
+#else
+    using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    Digest digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+        return false;
+    for (const auto &part : parts)
+        if (part.second && EVP_DigestUpdate(digest.get(), part.first, part.second) != 1)
+            return false;
+    unsigned length = 0;
+    return EVP_DigestFinal_ex(digest.get(), key.data(), &length) == 1 && length == key.size();
+#endif
 }
 
+#if defined(_WIN32)
 template<bool Worker> struct ShaderDiskCache {
     static std::wstring shaderCacheDirectory()
     {
@@ -142,5 +194,6 @@ template<bool Worker> struct ShaderDiskCache {
         return S_OK;
     }
 };
+#endif
 
 }

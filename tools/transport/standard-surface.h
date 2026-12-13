@@ -57,11 +57,22 @@ typedef UINT64 uint64_t;
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
 #define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO 1048576u
 #define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
     ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
     ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT | ASB_SURFACE_POOL_FEATURE_FP16 | \
     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE)
+static inline int asb_surface_video_format(uint32_t format)
+{
+    return format == 103 || format == 104;
+}
+
+static inline uint64_t asb_surface_rows(uint32_t format, uint32_t height)
+{
+    return (uint64_t)height + (asb_surface_video_format(format) ? height / 2 : 0);
+}
+
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -69,8 +80,10 @@ static inline uint32_t asb_surface_format_bytes(uint32_t format)
         return 8;
     case 61:
     case 65:
+    case 103:
         return 1;
     case 49:
+    case 104:
         return 2;
     case 24:
     case 28:
@@ -104,6 +117,11 @@ typedef struct AsbStandardSurface {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbStandardSurface;
+static inline int asb_surface_valid_video_layout(const AsbStandardSurface *s)
+{
+    return !asb_surface_video_format(s->format) ||
+        (s->kind == 1 && s->flags == ASB_SURFACE_SIMULTANEOUS_ACCESS && !((s->width | s->height) & 1));
+}
 static inline int asb_valid_surface_layout(const AsbStandardSurface *s)
 {
     const uint32_t texel = asb_surface_format_bytes(s->format);
@@ -112,7 +130,9 @@ static inline int asb_valid_surface_layout(const AsbStandardSurface *s)
         return 0;
     const uint64_t pitch = ((uint64_t)s->width * texel + 255) & ~UINT64_C(255);
     const uint64_t align = s->kind == 2 ? 4096 : 65536;
-    const uint64_t bytes = (pitch * s->height + align - 1) & ~(align - 1);
+    if (!asb_surface_valid_video_layout(s))
+        return 0;
+    const uint64_t bytes = (pitch * asb_surface_rows(s->format, s->height) + align - 1) & ~(align - 1);
     return s->magic == ASB_STANDARD_SURFACE_MAGIC && s->version == ASB_STANDARD_SURFACE_VERSION &&
         s->row_pitch == pitch && s->bytes == bytes && bytes <= ASB_STANDARD_SURFACE_MAX_BYTES;
 }

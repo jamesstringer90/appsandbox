@@ -387,9 +387,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)clipReaderLoop;
 /* ch4 audio: published fd (so teardown can shutdown() the blocking recv) + PCM jitter buffer. */
 - (void)pcmPush:(const uint8_t *)p len:(uint32_t)n;
-- (uint32_t)pcmPull:(uint8_t *)out len:(uint32_t)n;
-- (void)pcmReset;
-- (void)audioQueueStart:(const AudioHeader *)h;
+- (void)pcmPull:(uint8_t *)out len:(uint32_t)n;
+- (BOOL)audioQueueStart:(const AudioHeader *)h;
 /* ch5/ch6 clipboard: published fds for teardown + protocol helpers. */
 - (void)setClipWriterFd:(int)fd;
 - (void)setClipReaderFd:(int)fd;
@@ -461,6 +460,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     id<MTLCommandQueue>        _mtlQ;
     id<MTLRenderPipelineState> _mtlPS;
     id<MTLRenderPipelineState> _mtlHdrPS;
+    id<MTLRenderPipelineState> _mtlPqPS;
+    BOOL _gpuColorPQ;
     id<MTLSamplerState>        _mtlSamp;
     CAMetalLayer              *_metalLayer;   /* == the view's backing layer */
     AsbViewerMetrics           _viewerMetrics;
@@ -540,6 +541,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AudioQueueRef     _aq;
     uint8_t          *_pcm;          /* PCM_RING_SZ jitter buffer */
     volatile uint32_t _pcmHead, _pcmTail;
+    uint32_t          _pcmCapacity, _pcmFrameBytes;
+    uint8_t           _pcmSilence;
     pthread_mutex_t   _pcmLock;
     BOOL              _audioMuted;
 
@@ -1192,6 +1195,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
         @"fragment float4 idd_fmain(VOut in [[stage_in]],\n"
         @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
         @"    return tex.sample(smp, in.uv);\n"
+        @"}\n"
+        @"fragment float4 idd_pq(VOut in [[stage_in]],\n"
+        @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
+        @"    float4 c = tex.sample(smp, in.uv);\n"
+        @"    float3 code = pow(clamp(c.rgb, 0.0, 1.0), 1.0/78.84375);\n"
+        @"    float3 linear = 125.0 * pow(max(code - 0.8359375, 0.0)/(18.8515625 - 18.6875*code), 1.0/0.1593017578125);\n"
+        @"    return float4(dot(linear,float3(1.660491,-0.587641,-0.072850)),\n"
+        @"                  dot(linear,float3(-0.124550,1.132900,-0.008349)),\n"
+        @"                  dot(linear,float3(-0.018151,-0.100579,1.118730)), c.a);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [_mtlDev newLibraryWithSource:src options:nil error:&err];
@@ -1206,6 +1218,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     _mtlHdrPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_mtlHdrPS) NSLog(@"IDD Metal: HDR pipeline unavailable: %@", err);
+    pd.fragmentFunction = [lib newFunctionWithName:@"idd_pq"];
+    _mtlPqPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter    = MTLSamplerMinMagFilterLinear;   /* bilinear, like the D3D11 sampler */
@@ -1326,6 +1340,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _gpuDisplay = nil;
     _gpuFrame = nil;
     _gpuDisplaySession = 0;
+    _gpuColorPQ = NO;
     _needsRedraw = YES;
 }
 
@@ -1339,6 +1354,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     __weak IddDisplayWindow *weakSelf = self;
     uint64_t session = packet.session;
     _gpuDisplaySession = session;
+    _gpuColorPQ = (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
         processId:packet.process_id ownerUID:[VmDir ownerUID]
         frameAvailable:^{ [weakSelf scheduleRender]; }
@@ -1439,9 +1455,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
         texture = _surfTex[surface];
     }
     if (!texture) return;
-    BOOL hdr = texture.pixelFormat == MTLPixelFormatRGBA16Float;
+    BOOL pq = _gpuColorPQ && texture.pixelFormat == MTLPixelFormatRGB10A2Unorm;
+    BOOL hdr = pq || texture.pixelFormat == MTLPixelFormatRGBA16Float;
     MTLPixelFormat outputFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    id<MTLRenderPipelineState> pipeline = hdr ? _mtlHdrPS : _mtlPS;
+    id<MTLRenderPipelineState> pipeline = pq ? _mtlPqPS : hdr ? _mtlHdrPS : _mtlPS;
     if (!pipeline) return;
     if (_metalLayer.pixelFormat != outputFormat) {
         _needsRedraw = YES;
@@ -1740,6 +1757,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 query.reserved |= DISPLAY_GPU_CAP_REFRESH;
                 if (_mtlHdrPS && (header.features & ASB_SURFACE_POOL_FEATURE_FP16))
                     query.reserved |= DISPLAY_GPU_CAP_SCRGB;
+                if (_mtlPqPS && (header.features & ASB_SURFACE_POOL_FEATURE_RGB10A2))
+                    query.reserved |= DISPLAY_GPU_COLOR_PQ;
             }
         }
         if (!idd_wr_full(fd, &query, sizeof(query))) shutdown(fd, SHUT_RDWR);
@@ -2080,24 +2099,33 @@ static __weak IddDisplayWindow *g_mouseOwner;
    Full => drop oldest so latency stays bounded. */
 - (void)pcmPush:(const uint8_t *)p len:(uint32_t)n {
     pthread_mutex_lock(&_pcmLock);
-    if (_audioMuted) { pthread_mutex_unlock(&_pcmLock); return; }
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t next = (_pcmTail + 1) % PCM_RING_SZ;
-        if (next == _pcmHead) _pcmHead = (_pcmHead + 1) % PCM_RING_SZ;   /* full -> drop oldest */
-        _pcm[_pcmTail] = p[i];
-        _pcmTail = next;
+    if (_audioMuted || !_pcmCapacity || n % _pcmFrameBytes) {
+        pthread_mutex_unlock(&_pcmLock); return;
     }
+    uint32_t limit = _pcmCapacity - _pcmFrameBytes;
+    if (n > limit) { p += n - limit; n = limit; }
+    uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
+    if (n > limit - used) _pcmHead = (_pcmHead + n - (limit - used)) % _pcmCapacity;
+    uint32_t first = MIN(n, _pcmCapacity - _pcmTail);
+    memcpy(_pcm + _pcmTail, p, first);
+    memcpy(_pcm, p + first, n - first);
+    _pcmTail = (_pcmTail + n) % _pcmCapacity;
     pthread_mutex_unlock(&_pcmLock);
 }
-- (uint32_t)pcmPull:(uint8_t *)out len:(uint32_t)n {
+- (void)pcmPull:(uint8_t *)out len:(uint32_t)n {
     pthread_mutex_lock(&_pcmLock);
-    if (_audioMuted) { pthread_mutex_unlock(&_pcmLock); return 0; }
     uint32_t got = 0;
-    while (got < n && _pcmHead != _pcmTail) { out[got++] = _pcm[_pcmHead]; _pcmHead = (_pcmHead + 1) % PCM_RING_SZ; }
+    if (!_audioMuted && _pcmCapacity) {
+        uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
+        got = MIN(n - n % _pcmFrameBytes, used);
+        uint32_t first = MIN(got, _pcmCapacity - _pcmHead);
+        memcpy(out, _pcm + _pcmHead, first);
+        memcpy(out + first, _pcm, got - first);
+        _pcmHead = (_pcmHead + got) % _pcmCapacity;
+    }
+    if (got < n) memset(out + got, _pcmSilence, n - got);
     pthread_mutex_unlock(&_pcmLock);
-    return got;
 }
-- (void)pcmReset { pthread_mutex_lock(&_pcmLock); _pcmHead = _pcmTail = 0; pthread_mutex_unlock(&_pcmLock); }
 
 /* Drain the guest's PCM stream off the ch4 fd into the jitter buffer and play it via an AudioQueue.
    Connect in a loop (like displayLoop): a fresh accept re-sends the AudioHeader. On EOF/error we
@@ -2111,17 +2139,18 @@ static __weak IddDisplayWindow *g_mouseOwner;
         pthread_mutex_unlock(&_inputLock);
 
         AudioHeader h;
-        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC) {
-            [self pcmReset];
-            [self audioQueueStart:&h];
+        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
+            [self audioQueueStart:&h]) {
             for (;;) {
                 if (_stop) break;
                 AudioFrameHeader fh;
                 if (!idd_rd_full(fd, &fh, sizeof(fh))) break;
                 uint32_t remaining = fh.bytes;
+                if (!remaining || remaining > 4 * 1024 * 1024 || remaining % _pcmFrameBytes) break;
                 uint8_t tmp[16384];
                 while (remaining > 0) {
-                    uint32_t chunk = remaining > sizeof(tmp) ? (uint32_t)sizeof(tmp) : remaining;
+                    uint32_t chunk = MIN(remaining, (uint32_t)sizeof(tmp));
+                    chunk -= chunk % _pcmFrameBytes;
                     if (!idd_rd_full(fd, tmp, (int)chunk)) { remaining = 0; goto closed; }
                     [self pcmPush:tmp len:chunk];
                     remaining -= chunk;
@@ -2139,28 +2168,43 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 /* Build + start the AudioQueue for the guest's PCM format. */
-- (void)audioQueueStart:(const AudioHeader *)h {
+- (BOOL)audioQueueStart:(const AudioHeader *)h {
+    if (!_pcm || !h->sample_rate || h->sample_rate > 384000 || !h->channels || h->channels > 32 ||
+        (h->format_tag == 1 ? (h->bits_per_sample != 8 && h->bits_per_sample != 16 &&
+            h->bits_per_sample != 24 && h->bits_per_sample != 32) :
+            (h->format_tag != 3 || (h->bits_per_sample != 32 && h->bits_per_sample != 64))))
+        return NO;
+    uint32_t frameBytes = h->channels * h->bits_per_sample / 8;
+    if (h->block_align && h->block_align != frameBytes) return NO;
     AudioStreamBasicDescription asbd = {0};
     asbd.mSampleRate       = h->sample_rate;
     asbd.mFormatID         = kAudioFormatLinearPCM;
     asbd.mFormatFlags      = (h->format_tag == 3) ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
-                                                  : (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked);
+                                                  : (kAudioFormatFlagIsPacked |
+                                                     (h->bits_per_sample == 8 ? 0 : kAudioFormatFlagIsSignedInteger));
     asbd.mChannelsPerFrame = h->channels;
     asbd.mBitsPerChannel   = h->bits_per_sample;
-    asbd.mBytesPerFrame    = h->block_align ? h->block_align : (h->channels * h->bits_per_sample / 8);
+    asbd.mBytesPerFrame    = frameBytes;
     asbd.mFramesPerPacket  = 1;
     asbd.mBytesPerPacket   = asbd.mBytesPerFrame;
-    if (AudioQueueNewOutput(&asbd, idd_aq_cb, (__bridge void *)self, NULL, NULL, 0, &_aq) != noErr) { _aq = NULL; return; }
-    UInt32 bufBytes = (UInt32)(asbd.mSampleRate * 0.02) * asbd.mBytesPerFrame;   /* ~20 ms */
-    if (bufBytes < 1024) bufBytes = 4096;
-    for (int i = 0; i < 4; i++) {
+    if (AudioQueueNewOutput(&asbd, idd_aq_cb, (__bridge void *)self, NULL, NULL, 0, &_aq) != noErr) { _aq = NULL; return NO; }
+    pthread_mutex_lock(&_pcmLock);
+    _pcmHead = _pcmTail = 0;
+    _pcmFrameBytes = frameBytes;
+    _pcmSilence = h->format_tag == 1 && h->bits_per_sample == 8 ? 0x80 : 0;
+    uint32_t frames = (uint32_t)MIN((uint64_t)PCM_RING_SZ / frameBytes,
+                                   MAX(2ull, (uint64_t)h->sample_rate * 40 / 1000));
+    _pcmCapacity = frames * frameBytes;
+    pthread_mutex_unlock(&_pcmLock);
+    UInt32 bufBytes = MAX(1u, h->sample_rate / 100) * frameBytes;
+    for (int i = 0; i < 3; i++) {
         AudioQueueBufferRef b;
-        if (AudioQueueAllocateBuffer(_aq, bufBytes, &b) != noErr) continue;
-        memset(b->mAudioData, 0, bufBytes);
+        if (AudioQueueAllocateBuffer(_aq, bufBytes, &b) != noErr) return NO;
+        memset(b->mAudioData, _pcmSilence, bufBytes);
         b->mAudioDataByteSize = bufBytes;
-        AudioQueueEnqueueBuffer(_aq, b, 0, NULL);
+        if (AudioQueueEnqueueBuffer(_aq, b, 0, NULL) != noErr) return NO;
     }
-    AudioQueueStart(_aq, NULL);
+    return AudioQueueStart(_aq, NULL) == noErr;
 }
 
 #pragma mark - Clipboard fd publication (guarded by _inputLock)
@@ -2777,9 +2821,8 @@ void *idd_clip_reader_thread(void *arg)
 static void idd_aq_cb(void *u, AudioQueueRef aq, AudioQueueBufferRef buf)
 {
     IddDisplayWindow *o = (__bridge IddDisplayWindow *)u;
-    uint32_t cap = buf->mAudioDataBytesCapacity;
-    uint32_t got = [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
-    if (got < cap) memset((uint8_t *)buf->mAudioData + got, 0, cap - got);
+    uint32_t cap = buf->mAudioDataByteSize;
+    [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
     buf->mAudioDataByteSize = cap;
     AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
 }

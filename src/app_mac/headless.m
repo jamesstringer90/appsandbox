@@ -323,18 +323,20 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
                                      NSString *disk_directory,BOOL is_template) {
     BOOL is_mac = [os.lowercaseString isEqualToString:@"macos"];
     BOOL is_win = [os.lowercaseString isEqualToString:@"windows"];
-    if (!is_mac && !is_win)
-        return @"Only macOS and Windows guests are supported on a macOS host.";
+    BOOL is_linux = [os.lowercaseString isEqualToString:@"linux"];
+    if (!is_mac && !is_win && !is_linux) return @"Unsupported guest operating system.";
 
     if (!name.length) return @"VM name is required.";
     if (is_win) {
         if (name.length > 15) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
     } else if (name.length > 63) {
-        return @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
+        return is_linux ? @"VM name cannot exceed 63 characters (Ubuntu hostname limit)."
+                        : @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
     }
     BOOL all_digits = YES;
     for (NSUInteger i = 0; i < name.length; i++) {
         unichar ch = [name characterAtIndex:i];
+        if (is_linux && ch >= 'A' && ch <= 'Z') return @"Ubuntu hostname must be lowercase.";
         BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                   (ch >= '0' && ch <= '9') || ch == '-';
         if (!ok) return @"VM name can only contain letters, digits, and hyphens.";
@@ -353,7 +355,7 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
     if (passwordError) return passwordError;
 
     const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
-    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,0);
+    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
     if (resource_error) return @(resource_error);
     if (cpu_cores != 0 && cpu_cores < 1) return @"CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return @"gpuMode must be 0 (None) or 1 (Default).";
@@ -783,13 +785,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
         else error=asb_api_parse_input(&json,actions,&count);
     }
     for (int i=0;i<count && !error;++i) {
-        if (!strcasecmp(target->os_type,"macOS")) {
-            if (actions[i].type==INPUT_UNICODE) { error=120;break; }
-            if (actions[i].type==INPUT_KEY_PHYSICAL) {
-                InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
-                    actions[i].extended?INPUT_KEY_EXTENDED:0};
-                if (asb_mac_key_code(&packet)<0) { error=120;break; }
-            }
+        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=120;break; }
+        if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
+            InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
+                actions[i].extended?INPUT_KEY_EXTENDED:0};
+            if (asb_mac_key_code(&packet)<0) { error=120;break; }
         }
         if (actions[i].type==ASB_API_TEXT) for (const wchar_t *p=actions[i].text;*p && !error;++p) {
             InputPacket packets[8];unsigned n;error=asb_mac_text_packets((uint32_t)*p,packets,&n);

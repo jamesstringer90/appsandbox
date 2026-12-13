@@ -1047,8 +1047,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         error=parse_actions(&json,actions,&count);
         if (error) goto done;
         for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE &&
-                _wcsicmp(target->os_type,L"Windows") && _wcsicmp(target->os_type,L"macOS")) {
+            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
                 error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
             }
     }

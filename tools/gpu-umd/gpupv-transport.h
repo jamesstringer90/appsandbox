@@ -169,6 +169,7 @@ public:
     bool hdvExistingHeap() const noexcept { return transport_.hdvExistingHeap(); }
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
+    bool sharedVideoSupported() const noexcept {return !usesHdv()&&(extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     struct InlineRecording { ObjectId remote; const CommandStream *stream; };
     static HRESULT encodeInline(const InlineRecording *,UINT count,std::vector<std::byte> &payload);

@@ -5,6 +5,8 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -pthread -D_GNU_SOURCE
 LDFLAGS ?=
+TRANSPORT_SRC = $(CAPTURE_DIR)/asb_transport.c
+TRANSPORT_HEADERS = $(CAPTURE_DIR)/asb_transport.h $(CAPTURE_DIR)/asb_shm_layout.h $(CAPTURE_DIR)/asb_atomics.h
 CAPTURE_DIR := $(if $(wildcard ../../transport/asb_capture_socket.c),../../transport,transport)
 
 PREFIX        ?= /usr/local
@@ -30,31 +32,31 @@ USER_UNITS   :=
 
 all: $(BINS)
 
-appsandbox-agent: appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
-	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(LDFLAGS)
+appsandbox-agent: appsandbox-agent.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
+	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(TRANSPORT_SRC) $(LDFLAGS)
 
 # Display daemon needs libdrm for drmModeGetFB2 + drmPrimeHandleToFD.
-appsandbox-display: appsandbox-display.c display-gpu.c display-gpu.h $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_socket.h $(CAPTURE_DIR)/asb_capture_service.c $(CAPTURE_DIR)/asb_capture_service.h $(CAPTURE_DIR)/asb_automation.h $(wildcard protocol.h ../../../src/core/protocol.h) \
+appsandbox-display: appsandbox-display.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) display-gpu.c display-gpu.h $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_socket.h $(CAPTURE_DIR)/asb_capture_service.c $(CAPTURE_DIR)/asb_capture_service.h $(CAPTURE_DIR)/asb_automation.h $(wildcard protocol.h ../../../src/core/protocol.h) \
                     $(wildcard ../asb_drm/asb_drm_uapi.h ../asb_drm-src/asb_drm_uapi.h) \
                     $(wildcard ../dxgkrnl/.source/src/include/uapi/misc/d3dkmthk.h ../dxgkrnl-src/include/uapi/misc/d3dkmthk.h)
 	$(CC) $(CFLAGS) $(shell pkg-config --cflags libdrm DirectX-Headers) \
 	       -I$(CAPTURE_DIR) -I../../../src/core -I../asb_drm -I../dxgkrnl/.source/src/include/uapi/misc \
 	       -I../asb_drm-src -I../dxgkrnl-src/include/uapi/misc \
 	       -o $@ appsandbox-display.c display-gpu.c $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_service.c \
-	       $(LDFLAGS) $(shell pkg-config --libs libdrm) -ldl -lsystemd -lm
+	       $(TRANSPORT_SRC) $(LDFLAGS) $(shell pkg-config --libs libdrm) -ldl -lsystemd -lm
 
-appsandbox-input: appsandbox-input.c $(wildcard protocol.h ../../../src/core/protocol.h)
-	$(CC) $(CFLAGS) -I../../../src/core -o $@ $< $(LDFLAGS) -lsystemd
+appsandbox-input: appsandbox-input.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
+	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Audio daemon uses libasound to talk to the kernel snd-aloop driver.
-appsandbox-audio: appsandbox-audio.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) -lasound
+appsandbox-audio: appsandbox-audio.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC)
+	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lasound
 
 # Clipboard daemon: XCB (with XFIXES) for X11 selection ownership,
 # libc iconv for text format conversion. libpng would be added when
 # we wire the DIB ↔ PNG path; today CF_DIB → image/bmp is header-munge.
-appsandbox-clipboard: appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(CAPTURE_DIR)/asb_clipboard_temp.h
-	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(LDFLAGS) -lxcb -lxcb-xfixes
+appsandbox-clipboard: appsandbox-clipboard.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_clipboard_temp.c $(CAPTURE_DIR)/asb_clipboard_temp.h
+	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ appsandbox-clipboard.c $(CAPTURE_DIR)/asb_clipboard_temp.c $(TRANSPORT_SRC) $(LDFLAGS) -lxcb -lxcb-xfixes
 
 install-pointer:
 	install -d $(DESTDIR)$(EXTENSIONDIR)

@@ -10,25 +10,9 @@ $CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
 New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$headerPackages = @(
-    @{
-        Id = 'microsoft.windows.wdk.x64'; Version = '10.0.28000.2526'
-        Hash = '63C939FB5A79295BF40E941DB592681272219B04EDFF095FE2F3D123E5579A90'
-        Prefix = 'c/Include/10.0.28000.0/'; Pattern = '^(um|shared)/.+$'
-    },
-    @{
-        Id = 'microsoft.windows.sdk.cpp'; Version = '10.0.28000.2526'
-        Hash = 'BE1B419491607EAE6F7C57844EBAB39FACE9643C51E2AF1D9176A3BA0D0B23FC'
-        Prefix = 'c/Include/10.0.28000.0/'; Pattern = '^(um|shared)/.+$'
-    }
-)
-$dxcPackages = @(
-    @{
-        Id = 'microsoft.direct3d.dxc'; Version = '1.10.2605.37-preview'
-        Hash = '8CF5EC1A8ABB832DE43251BAE1FFCEC89B22240677C599C38D30A18DEE2F4DE6'
-        Prefix = 'build/native/bin/'; Pattern = '^(arm64|x64)/dxcompiler\.dll$'
-    }
-)
+$inputs = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'build-inputs.json') -Raw | ConvertFrom-Json
+$headerPackages = @($inputs.headerPackages)
+$dxcPackages = @($inputs.dxcPackages)
 
 $vulkanPackages = @(
     @{

@@ -63,6 +63,9 @@ static const struct drm_ioctl_desc asb_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ASB_GPU_PRESENT, asb_gpu_present_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(ASB_GPU_ACQUIRE, asb_gpu_acquire_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(ASB_DISPLAY_CONFIG, asb_display_config_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(ASB_GPU_SYNC_FILE, asb_gpu_sync_file_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ASB_GPU_RENDER, asb_gpu_render_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ASB_GPU_CONTROL, asb_gpu_control_ioctl, DRM_RENDER_ALLOW),
 };
 
 static const struct drm_driver asb_drm_driver = {
@@ -90,11 +93,12 @@ static const struct drm_driver asb_drm_driver = {
 	.name               = "asb_drm",
 	.desc               = "AppSandbox virtual display",
 	.major              = 1,
-	.minor              = 1,
+	.minor              = 2,
 
 	.fops               = &asb_fops,
 	.ioctls             = asb_ioctls,
 	.num_ioctls         = ARRAY_SIZE(asb_ioctls),
+	.open               = asb_gpu_open,
 	.postclose          = asb_gpu_postclose,
 
 	DRM_GEM_SHMEM_DRIVER_OPS,
@@ -269,5 +273,5 @@ MODULE_DESCRIPTION("AppSandbox virtual DRM/KMS driver");
  * for the kernel loader to resolve EXPORT_SYMBOL_GPL DRM helpers. */
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
-MODULE_VERSION("1.1.0");
+MODULE_VERSION("1.2.6");
 MODULE_ALIAS("platform:asb_drm");

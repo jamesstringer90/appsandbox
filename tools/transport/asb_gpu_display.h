@@ -21,7 +21,7 @@ typedef struct AsbDirectFrame {
 
 static inline uint32_t asb_direct_format_bytes(uint32_t format)
 {
-    return format == 10 ? 8 : (format == 28 || format == 87) ? 4 : 0;
+    return format == 10 ? 8 : (format == 24 || format == 28 || format == 87) ? 4 : 0;
 }
 
 static inline int asb_direct_ack_matches(const AsbDirectFrame *ack, uint64_t generation,

@@ -16,7 +16,6 @@
 #ifndef _ASB_DRM_H_
 #define _ASB_DRM_H_
 
-#include <linux/hrtimer.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 
@@ -75,13 +74,6 @@ struct asb_device {
 	unsigned int            width;
 	unsigned int            height;
 	unsigned int            refresh;
-
-	/* vblank pacing. A single hrtimer fires at `refresh` Hz and signals
-	 * vblank to the CRTC. We're a virtual device so we have no real
-	 * scanout to sync to; hrtimer cadence is the only timing we expose. */
-	struct hrtimer          vblank_timer;
-	ktime_t                 vblank_period;
-	bool                    vblank_enabled;
 };
 
 static inline struct asb_device *to_asb(struct drm_device *drm)
@@ -110,10 +102,14 @@ int  asb_planes_init(struct asb_device *asb);
 
 int  asb_writeback_init(struct asb_device *asb);
 
+int asb_gpu_open(struct drm_device *drm, struct drm_file *file);
+int asb_gpu_render_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int asb_gpu_control_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_query_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_import_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_export_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_native_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int asb_gpu_sync_file_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_present_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int asb_gpu_acquire_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 void asb_gpu_postclose(struct drm_device *drm, struct drm_file *file);

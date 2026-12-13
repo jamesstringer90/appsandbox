@@ -1,7 +1,5 @@
 #pragma once
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <dxgi.h>
+#include "platform.h"
 #include <atomic>
 #include <vector>
 #include "backend-wire.h"

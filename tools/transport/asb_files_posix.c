@@ -1,6 +1,9 @@
 #include "asb_files_posix.h"
 #include "asb_files.h"
 #include "asb_socket_io.h"
+#ifdef __linux__
+#include "asb_transport.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -27,6 +30,8 @@ static AsbFilesProcess spawn_files(const char *executable)
     AsbFilesProcess process={-1,0};int pipefd[2];
 #ifdef __linux__
     if (pipe2(pipefd,O_CLOEXEC)) return process;
+    int listener=asb_posix_listen(ASB_CH_FILES);
+    if (listener<0) { close(pipefd[0]);close(pipefd[1]);return process; }
 #else
     if (pipe(pipefd)) return process;
     fcntl(pipefd[0],F_SETFD,FD_CLOEXEC);fcntl(pipefd[1],F_SETFD,FD_CLOEXEC);
@@ -45,7 +50,8 @@ static AsbFilesProcess spawn_files(const char *executable)
             if (!error && pipefd[0]!=STDIN_FILENO) error=posix_spawn_file_actions_addclose(&actions,pipefd[0]);
             if (!error) error=posix_spawn_file_actions_addclose(&actions,pipefd[1]);
 #ifdef __linux__
-            if (!error) error=posix_spawn_file_actions_addclosefrom_np(&actions,STDERR_FILENO+1);
+            if (!error) error=posix_spawn_file_actions_adddup2(&actions,listener,STDERR_FILENO+1);
+            if (!error) error=posix_spawn_file_actions_addclosefrom_np(&actions,STDERR_FILENO+2);
 #endif
             char *args[]={(char *)executable,"--file-transfer-service",NULL};
             if (!error) error=posix_spawn(&process.pid,executable,&actions,&attr,args,environ);
@@ -53,6 +59,9 @@ static AsbFilesProcess spawn_files(const char *executable)
         }
         posix_spawn_file_actions_destroy(&actions);
     }
+#ifdef __linux__
+    close(listener);
+#endif
     close(pipefd[0]);
     if (error) { close(pipefd[1]);process.pid=0; }
     else process.control=pipefd[1];

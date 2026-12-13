@@ -38,6 +38,7 @@
  * Build:  gcc -O2 -Wall -o appsandbox-audio appsandbox-audio.c -lasound
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +52,6 @@
 
 #include <alsa/asoundlib.h>
 
-#define VSOCK_PORT          4
 #define AUDIO_HEADER_MAGIC  0x31415341u   /* 'ASA1' */
 
 /* Negotiated format. snd-aloop requires the capture and playback halves
@@ -99,43 +99,6 @@ static void aud_log(const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
     va_end(ap);
-}
-
-/* ---- vsock listener ---- */
-
-static int vsock_listen(unsigned port)
-{
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { aud_log("socket: %s", strerror(errno)); return -1; }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        aud_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        aud_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
-}
-
-static ssize_t send_all(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t left = len;
-    while (left > 0) {
-        ssize_t n = send(fd, p, left, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        p += n; left -= (size_t)n;
-    }
-    return (ssize_t)len;
 }
 
 /* ---- ALSA capture from snd-aloop ---- */
@@ -211,8 +174,9 @@ static snd_pcm_t *open_loopback_capture(void)
 
 /* ---- session: handshake + stream loop ---- */
 
-static void serve(int client_fd)
+static void serve(AsbConn *client)
 {
+    asb_set_timeout(client, 0, 2000);
     snd_pcm_t *pcm = open_loopback_capture();
     if (!pcm) return;
 
@@ -224,7 +188,7 @@ static void serve(int client_fd)
         .format_tag      = 1,                   /* WAVE_FORMAT_PCM */
         .block_align     = BLOCK_ALIGN,
     };
-    if (send_all(client_fd, &h, sizeof(h)) < 0) {
+    if (asb_send(client, &h, sizeof(h)) != (int)sizeof(h)) {
         aud_log("send header: %s", strerror(errno));
         snd_pcm_close(pcm);
         return;
@@ -265,8 +229,8 @@ static void serve(int client_fd)
             }
             snd_pcm_prepare(pcm);
             struct audio_frame_header fh = { .bytes = BYTES_PER_PACKET };
-            if (send_all(client_fd, &fh, sizeof(fh)) < 0) break;
-            if (send_all(client_fd, silence, BYTES_PER_PACKET) < 0) break;
+            if (asb_send(client, &fh, sizeof(fh)) != (int)sizeof(fh)) break;
+            if (asb_send(client, silence, BYTES_PER_PACKET) != (int)BYTES_PER_PACKET) break;
             /* Pace at one packet per period. */
             next.tv_nsec += packet_ns;
             while (next.tv_nsec >= 1000000000L) {
@@ -287,8 +251,8 @@ static void serve(int client_fd)
         }
         size_t bytes = (size_t)n * BLOCK_ALIGN;
         struct audio_frame_header fh = { .bytes = (uint32_t)bytes };
-        if (send_all(client_fd, &fh, sizeof(fh)) < 0) break;
-        if (send_all(client_fd, interleaved, bytes) < 0) break;
+        if (asb_send(client, &fh, sizeof(fh)) != (int)sizeof(fh)) break;
+        if (asb_send(client, interleaved, bytes) != (int)bytes) break;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* resync timer */
     }
 
@@ -313,24 +277,19 @@ int main(void)
         sigaction(SIGTERM, &sa, NULL);
     }
 
-    int srv = vsock_listen(VSOCK_PORT);
-    if (srv < 0) return 1;
-    aud_log("listening on vsock :%u", VSOCK_PORT);
+    if (asb_transport_init() != 0) return 1;
+    AsbListener *srv = asb_listen(ASB_CH_AUDIO);
+    if (!srv) return 1;
+    aud_log("listening on audio channel");
 
     while (!g_stop) {
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
-        if (c < 0) {
-            if (errno == EINTR) continue;
-            aud_log("accept: %s", strerror(errno));
-            break;
-        }
-        aud_log("client connected (cid=%u)", peer.svm_cid);
-        serve(c);
-        close(c);
+        AsbConn *client = asb_accept(srv, 1000);
+        if (!client) continue;
+        aud_log("client connected");
+        serve(client);
+        asb_close(client);
     }
 
-    close(srv);
+    asb_close_listener(srv);
     return 0;
 }

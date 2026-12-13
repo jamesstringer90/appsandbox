@@ -1,6 +1,8 @@
 #pragma once
 #import <Metal/Metal.h>
+#define BOOL ASBWindowsBOOL
 #include "../transport/sparse-tiles.h"
+#undef BOOL
 #include <vector>
 #include <map>
 #include <memory>

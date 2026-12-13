@@ -13,6 +13,14 @@ if [ ! -r "$converter_library" ] || [ ! -d "$converter/include" ]; then
 fi
 /usr/bin/codesign --verify --strict -R '=anchor apple and identifier "com.apple.libmetalirconverter"' "$converter_library"
 xcrun lipo -verify_arch arm64 "$converter_library"
+if ! xcrun -sdk macosx metal --version >/dev/null 2>&1 ||
+   ! xcrun -sdk macosx metallib --version >/dev/null 2>&1; then
+    echo "Installing Apple's Metal Toolchain for the selected Xcode..."
+    unset TOOLCHAINS
+    xcodebuild -downloadComponent MetalToolchain
+    xcrun -sdk macosx metal --version
+    xcrun -sdk macosx metallib --version
+fi
 set -- -arch arm64 -std=c++17 -O2 -isysroot "$sdk" -fno-objc-arc \
     -Wall -Wextra -Werror \
     -isystem "$headers/microsoft-DirectX-Headers/include/wsl/stubs" \
@@ -145,6 +153,8 @@ clang++ "$@"
 cp "$converter_library" "$out/"
 clang++ -arch arm64 -std=c++17 -O2 -isysroot "$sdk" -fno-objc-arc \
     -Wall -Wextra -Werror -I"$root/../transport" \
+    -isystem "$headers/microsoft-DirectX-Headers/include/wsl/stubs" \
+    -isystem "$headers/microsoft-DirectX-Headers/include/directx" \
     -isystem "$converter/include" \
     -framework Foundation -framework Metal \
     -L"$out" -lasb-metal-core -Wl,-rpath,@executable_path \

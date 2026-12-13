@@ -10,7 +10,17 @@
 #ifndef PREFETCH_BUILD_DEPS_H
 #define PREFETCH_BUILD_DEPS_H
 
-#include <windows.h>
+#include "ubuntu_media.h"
+
+typedef int (*ubuntu_prefetch_download_t)(const sqfs_path_char *url, const sqfs_path_char *path);
+typedef int (*ubuntu_prefetch_hash_t)(const sqfs_path_char *path, char *hex_out);
+
+int ubuntu_prefetch_build_deps(const char *codename, const char *kernel_ver,
+                                const sqfs_path_char *out_dir, const sqfs_path_char *mirror,
+                                const sqfs_path_char *iso_root, const ubuntu_media_t *media,
+                                int virtio, ubuntu_prefetch_download_t download, ubuntu_prefetch_hash_t hash);
+
+#ifdef _WIN32
 
 /* Prefetch the .deb dependency closure needed to build the agent
  * sources on the guest. Writes to <out_dir>:
@@ -35,8 +45,11 @@ int do_prefetch_build_deps(const wchar_t *codename,
                            const wchar_t *kernel_ver,
                            const wchar_t *out_dir,
                            const wchar_t *mirror,
-                           const wchar_t *iso_root);
+                           const wchar_t *iso_root,
+                           const ubuntu_media_t *media);
 
+int prefetch_http_download(const wchar_t *url, const wchar_t *out_path);
 int prefetch_sha256_file(const wchar_t *path, char *hex_out);
+#endif
 
 #endif /* PREFETCH_BUILD_DEPS_H */

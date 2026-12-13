@@ -34,7 +34,11 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <windows.h>
+#ifdef _WIN32
+typedef wchar_t sqfs_path_char;
+#else
+typedef char sqfs_path_char;
+#endif
 
 #define SQFS_MAGIC          0x73717368u
 #define SQFS_METADATA_SIZE  8192u
@@ -76,7 +80,7 @@ typedef struct {
  * and fills *out_sb. The file handle stays inside the opaque context. */
 typedef struct sqfs_ctx sqfs_ctx_t;
 
-sqfs_ctx_t *sqfs_open(const wchar_t *path);
+sqfs_ctx_t *sqfs_open(const sqfs_path_char *path);
 void        sqfs_close(sqfs_ctx_t *ctx);
 
 /* Accessors. */

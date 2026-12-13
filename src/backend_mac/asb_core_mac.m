@@ -32,6 +32,7 @@
 #include "asb_events.h"
 #include "api_contract.h"
 #include "headless_vm.h"
+#include "linux_provision.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,8 +117,12 @@ NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_i
     if (!gpu_id.length) return memory_mb ? @"Dedicated GPU memory requires App Sandbox Metal GPU." : nil;
     if (![gpu_id isEqualToString:ASB_MAC_METAL_GPU_ID] || mode != 1)
         return @"Invalid GPU selection on macOS.";
-    if ([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame || is_template)
-        return @"App Sandbox Metal GPU requires a Windows VM, not a template build.";
+    if (([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame &&
+         [os caseInsensitiveCompare:@"Linux"] != NSOrderedSame) || is_template)
+        return @"App Sandbox Metal GPU requires a Windows or Ubuntu VM, not a template build.";
+    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]])
+        return @"The Ubuntu GPU driver payload is not installed.";
     if (!metal_memory_ceiling_mb()) return @"App Sandbox Metal GPU is unavailable on this host.";
     if (!ram_mb) ram_mb = (int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
     return validate_metal_memory(memory_mb, ram_mb, 0);
@@ -129,10 +134,18 @@ NSString *asb_mac_validate_gpu_memory_edit(const AsbVmMac *vm, int memory_mb) {
     return validate_metal_memory(memory_mb, vm->ram_mb, vm->unique_id);
 }
 
-/* A Windows guest is launched via QEMU+ivshmem; macOS (and future Linux) use VZ. */
 static BOOL vm_is_windows_idx(int idx) {
     return idx >= 0 && idx < g_vm_count &&
            strcasecmp(g_vms[idx].os_type, "Windows") == 0;
+}
+
+static BOOL vm_is_linux_idx(int idx) {
+    return idx >= 0 && idx < g_vm_count &&
+           strcasecmp(g_vms[idx].os_type, "Linux") == 0;
+}
+
+static BOOL vm_uses_qemu(int idx) {
+    return vm_is_windows_idx(idx) || vm_is_linux_idx(idx);
 }
 
 /* ---- Helpers ---- */
@@ -720,7 +733,7 @@ int asb_mac_target(uint64_t identity,AsbMacHeadlessTarget *target)
     AsbVmMac *vm=asb_mac_vm_find_by_id(identity);
     if (!vm || vm->is_template || !vm->running || vm->shutting_down) return 0;
     int index=vm_index_of(identity);void *memory=NULL,*device=NULL,*display=NULL;
-    if (!strcasecmp(vm->os_type,"Windows")) memory=(__bridge void *)g_transport_refs[index];
+    if (vm_uses_qemu(index)) memory=(__bridge void *)g_transport_refs[index];
     else {
         VzVm *machine=g_vz_refs[index];
         for (id entry in machine.machine.socketDevices) if ([entry isKindOfClass:[VZVirtioSocketDevice class]]) { device=(__bridge void *)entry;break; }
@@ -730,7 +743,7 @@ int asb_mac_target(uint64_t identity,AsbMacHeadlessTarget *target)
     if (!memory && !device && !display) return 0;
     memset(target,0,sizeof(*target));target->id=identity;target->run_id=vm->run_id;
     target->channel=asb_mac_channel_create(memory,device,display);target->ssh_port=(unsigned)vm->ssh_port;
-    target->gpu_pv=[(QemuVm *)g_qemu_refs[index] gpuPayloadDirectory] != nil;
+    target->gpu_pv=[(QemuVm *)g_qemu_refs[index] metalMemoryMb] > 0;
     strlcpy(target->name,vm->name,sizeof(target->name));strlcpy(target->os_type,vm->os_type,sizeof(target->os_type));
     strlcpy(target->user,vm->admin_user[0]?vm->admin_user:"user",sizeof(target->user));
     NSString *key=asb_mac_ssh_key_path();
@@ -790,7 +803,7 @@ static void start_clipboard_for(int idx) {
        and serves the host pasteboard -- a daemon must not touch it. */
     if (g_headless) return;
     if (g_clipboard_refs[idx]) return;
-    if (vm_is_windows_idx(idx)) return;   /* Windows clipboard over ivshmem: wired in P3 */
+    if (vm_uses_qemu(idx)) return;
     VzVm *vzvm = g_vz_refs[idx];
     if (!vzvm || !vzvm.machine) return;
     VZVirtioSocketDevice *vsock = nil;
@@ -834,7 +847,7 @@ static void start_ssh_proxy_for(int idx) {
     NSString *nsName = [NSString stringWithUTF8String:g_vms[idx].name];
     uint64_t runId = g_vms[idx].run_id;
     VmSshProxyMac *proxy;
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         AsbIvshmemTransport *t = g_transport_refs[idx];
         if (!t) return;
         proxy = [[VmSshProxyMac alloc] initWithName:nsName
@@ -877,7 +890,7 @@ static void start_ssh_proxy_for(int idx) {
 static void open_idd_display_for(int idx) {
     if (idx < 0 || idx >= g_vm_count) return;
     if (g_headless) return;
-    if (!vm_is_windows_idx(idx)) return;
+    if (!vm_uses_qemu(idx)) return;
     if (g_vms[idx].display_suppressed || !g_vms[idx].running ||
         !g_vms[idx].agent_online || !g_vms[idx].idd_ready) return;
     if (g_display_refs[idx]) return;
@@ -900,12 +913,17 @@ static void start_agent_for(int idx) {
     uint64_t runId = g_vms[idx].run_id;
     NSString *nsName = [NSString stringWithUTF8String:g_vms[idx].name];
     VmAgentMac *agent;
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         /* Windows guest: reach the agent over ivshmem ch1 (no vsock). */
         AsbIvshmemTransport *t = g_transport_refs[idx];
         if (!t) { post_log("[%s] No ivshmem transport; agent not started", g_vms[idx].name); return; }
         agent = [[VmAgentMac alloc] initWithName:nsName ivshmemTransport:t];
-        agent.gpuPayloadDirectory = [(QemuVm *)g_qemu_refs[idx] gpuPayloadDirectory];
+        QemuVm *qemu = g_qemu_refs[idx];
+        agent.linuxGuest = vm_is_linux_idx(idx);
+        if (agent.linuxGuest && qemu.metalMemoryMb > 0)
+            agent.gpuPayloadDirectory = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu"];
+        else if (vm_is_windows_idx(idx))
+            agent.gpuPayloadDirectory = qemu.gpuPayloadDirectory;
         agent.onIddStatusChange = ^(BOOL ready) {
             int i = vm_index_of(vm_id);
             if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
@@ -989,7 +1007,7 @@ static void start_agent_for(int idx) {
         /* Windows guest: open the IDD display window now (and only now) that the agent reports online —
          * its VDD/IDD driver is up, so ch2 has frames to show. Not opened at QEMU-Running (would be a
          * dark window). Main-queue only; no-op if headless / already open. */
-        if (online && vm_is_windows_idx(i)) {
+        if (online && vm_uses_qemu(i)) {
             run_on_main(^{
                 int j = vm_index_of(vm_id);
                 if (j >= 0 && g_vms[j].run_id == runId) open_idd_display_for(j);
@@ -1453,6 +1471,40 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
     });
 }
 
+static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) {
+    AsbVmId vm_id = g_vms[idx].unique_id;
+    NSString *name = @(g_vms[idx].name);
+    NSString *user = @(g_vms[idx].admin_user);
+    NSURL *disk = [VmDir diskImageURLFor:name];
+    int diskGb = g_vms[idx].hdd_gb;
+    BOOL ssh = g_vms[idx].ssh_enabled;
+
+    update_install_progress(idx, -1, @"Preparing Ubuntu disk");
+    [IsoPatchMac buildUbuntuDiskWithISO:isoURL outDisk:disk
+        vmName:name adminUser:user adminPass:password diskGb:diskGb sshEnabled:ssh
+        progress:^(double fraction, NSString *step) {
+            int j = vm_index_of(vm_id);
+            if (j < 0) return;
+            if (fraction == ISO_PATCH_PROGRESS_LOG) post_log("[%s] %s", name.UTF8String, step.UTF8String);
+            else update_install_progress(j, fraction, step);
+        }
+        completion:^(NSError *error) {
+            int j = vm_index_of(vm_id);
+            if (j < 0) return;
+            if (error) {
+                finish_install(j, error);
+                return;
+            }
+            g_vms[j].disk_built = YES;
+            g_vms[j].install_progress = -1;
+            strlcpy(g_vms[j].install_status, "Configuring Ubuntu", sizeof(g_vms[j].install_status));
+            if (!save_vm_list()) return;
+            post_event(CORE_VM_EVENT_INSTALL_STATUS, vm_id, 100, "Configuring Ubuntu");
+            post_list_changed();
+            autostart_after_install(vm_id, disk);
+        }];
+}
+
 static void start_template_instance(int idx, const AsbVmMac *source) {
     AsbVmId vmId = g_vms[idx].unique_id;
     NSString *name = @(g_vms[idx].name);
@@ -1598,6 +1650,14 @@ NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm
         }
     }
 
+    if (os_type && [os_type caseInsensitiveCompare:@"Linux"] == NSOrderedSame) {
+        if (value.length > 32) return @"Username cannot exceed 32 characters (Linux limit).";
+        wchar_t user[32];
+        for (NSUInteger i = 0; i < value.length; ++i) user[i] = [value characterAtIndex:i];
+        const wchar_t *message = asb_linux_validate_username(user, value.length);
+        return message ? [[NSString alloc] initWithBytes:message length:wcslen(message) * sizeof(*message)
+                                                encoding:NSUTF32LittleEndianStringEncoding] : nil;
+    }
     BOOL isWindows = os_type && [os_type caseInsensitiveCompare:@"Windows"] == NSOrderedSame;
     if (isWindows) {
         if (value.length > 20) return @"Username cannot exceed 20 characters.";
@@ -1665,7 +1725,11 @@ NSString *asb_mac_validate_password(NSString *os_type, id password) {
         codePoints++;
     }
 
-    if (os_type && [os_type caseInsensitiveCompare:@"Windows"] == NSOrderedSame) {
+    if (os_type && [os_type caseInsensitiveCompare:@"Linux"] == NSOrderedSame) {
+        if (codePoints < 6) return @"Password must be at least 6 characters (Ubuntu minimum).";
+        if ([value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255)
+            return @"Password is too long (max 255 bytes).";
+    } else if (os_type && [os_type caseInsensitiveCompare:@"Windows"] == NSOrderedSame) {
         if (value.length > 127)
             return @"Password is too long (max 127 characters for Windows).";
     } else {
@@ -1692,8 +1756,10 @@ int asb_mac_vm_create(const char *name, const char *os_type,
                        const char *template_name) {
     const AsbApiGuestOs *guest=asb_api_guest_os_utf8(os_type);
     if (!guest) return BACKEND_ERR_INVALID_ARG;
-    if (!strcmp(guest->backend_utf8,"Linux")) return BACKEND_ERR_NOT_IMPLEMENTED;
     os_type=guest->backend_utf8;
+    BOOL isLinux = !strcmp(os_type, "Linux");
+    if (isLinux && (is_template || template_id || (template_name && template_name[0])))
+        return BACKEND_ERR_NOT_IMPLEMENTED;
     if (!name || !os_type || (template_id && template_name && template_name[0]) ||
         gpu_mode < 0 || gpu_mode > 1 || network_mode != 1)
         return BACKEND_ERR_INVALID_ARG;
@@ -1706,9 +1772,10 @@ int asb_mac_vm_create(const char *name, const char *os_type,
         return BACKEND_ERR_INVALID_ARG;
     }
     if (!ram_mb) ram_mb=(int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
-    if (!hdd_gb) hdd_gb=source?MAX(source->hdd_gb,ASB_API_MIN_HDD_GB):ASB_API_DEFAULT_HDD_GB;
+    if (!hdd_gb) hdd_gb = source ? MAX(source->hdd_gb, ASB_API_MIN_HDD_GB)
+                                  : isLinux ? ASB_API_MIN_LINUX_HDD_GB : ASB_API_DEFAULT_HDD_GB;
     const char *resource_error=asb_api_validate_ram_mb(ram_mb);
-    if (!resource_error) resource_error=asb_api_validate_hdd_gb(hdd_gb,0);
+    if (!resource_error) resource_error=asb_api_validate_hdd_gb(hdd_gb,isLinux);
     if (resource_error) {
         post_alert(0,"%s",resource_error);
         return BACKEND_ERR_INVALID_ARG;
@@ -1763,7 +1830,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
         post_alert(0, "%s", gpuError.UTF8String);
         return BACKEND_ERR_INVALID_ARG;
     }
-    if (!isWindows) {
+    if (!isWindows && !isLinux) {
         NSError *error = nil;
         if (!mac_start_options(username, password, &error)) {
             post_alert(0, "Invalid macOS account settings: %s", error.localizedDescription.UTF8String);
@@ -1772,6 +1839,10 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     }
     if (isWindows && !source && imagePath.length == 0) {
         post_alert(0, "A Windows ISO must be selected to create a Windows VM");
+        return BACKEND_ERR_INVALID_ARG;
+    }
+    if (isLinux && !imagePath.length) {
+        post_alert(0, "An Ubuntu ISO must be selected to create an Ubuntu VM");
         return BACKEND_ERR_INVALID_ARG;
     }
     int idx = g_vm_count;
@@ -1796,8 +1867,8 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     vm->is_template = is_template;
     vm->template_source = source ? source->unique_id : 0;
     strlcpy(vm->admin_user, username.UTF8String, sizeof(vm->admin_user));
-    strlcpy(vm->admin_pass, admin_pass, sizeof(vm->admin_pass));
-    vm->mac_provisioning_pending = !isWindows && !is_template;
+    if (!isLinux) strlcpy(vm->admin_pass, admin_pass, sizeof(vm->admin_pass));
+    vm->mac_provisioning_pending = !isWindows && !isLinux && !is_template;
     vm->ssh_enabled = ssh_enabled && !is_template;
     /* Key deploy needs SSH; prepare the AppSandbox keypair now so the instance
        carries the public key (the guest agent deploys it at runtime once the
@@ -1838,6 +1909,14 @@ int asb_mac_vm_create(const char *name, const char *os_type,
 
     if (source) {
         start_template_instance(idx, source);
+        return BACKEND_OK;
+    }
+
+    if (isLinux) {
+        run_on_main(^{
+            int i = vm_index_of(vm_id);
+            if (i >= 0) start_ubuntu_build_flow(i, [NSURL fileURLWithPath:imagePath], password);
+        });
         return BACKEND_OK;
     }
 
@@ -1924,7 +2003,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
     /* ---- Windows guest: launch via QEMU+HVF + ivshmem (not VZ). testMode (Secure Boot off + test
        signing on) is the create-time choice in g_vms[].test_mode — NOT forced. Our guest drivers are
        test-signed, so a VM created with testMode off won't load them, but the user owns that call. ---- */
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         if (g_vms[idx].running || g_qemu_refs[idx]) return BACKEND_ERR_ALREADY_RUNNING;
         int metalMemoryMb = 0;
         if (g_vms[idx].windows_gpu_pv && g_vms[idx].gpu_mode == 1) {
@@ -1946,6 +2025,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
                                         macAddress:macAddress.string
                                  storageController:g_vms[idx].windows_storage_controller
                                      metalMemoryMb:metalMemoryMb
+                                         linuxGuest:vm_is_linux_idx(idx)
                                           testMode:g_vms[idx].test_mode];
         g_qemu_refs[idx] = qvm;
         g_vms[idx].starting = YES;
@@ -1954,7 +2034,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
         qvm.onStateChange = ^(QemuVmState st) {
             run_on_main(^{ int i = vm_index_of(vm_id); if (i >= 0 && g_vms[i].run_id == runId) handle_qemu_state_change(i, st); });
         };
-        post_log("[%s] Launching Windows VM via QEMU...", name);
+        post_log("[%s] Launching %s VM via QEMU...", name, g_vms[idx].os_type);
         [qvm startWithCompletion:^(NSError * _Nullable startErr) {
             run_on_main(^{
                 int i = vm_index_of(vm_id);
@@ -2090,7 +2170,7 @@ BOOL asb_mac_vm_set_clipboard_sharing_enabled(AsbVmId vm_id, BOOL enabled) {
 void asb_mac_vm_set_audio_muted(AsbVmId vm_id, BOOL muted) {
     if (!vm_id) return;
     int idx = vm_index_of(vm_id);
-    if (idx < 0) return;
+    if (idx < 0 || vm_is_linux_idx(idx)) return;
     VmAgentMac *agent = g_agent_refs[idx];
     if (!agent || !g_vms[idx].agent_online) return;
     NSString *cmd = muted ? @"mute" : @"unmute";
@@ -2170,7 +2250,7 @@ int asb_mac_open_display(AsbVmId vm_id) {
        the VDD only emits ch2 frames once its IDD driver is up (idd_ready, set by the agent's
        onIddStatusChange). The IddDisplayWindow exposes the same window/userClosed/showDisplay
        surface as VzDisplayWindow, so the reap/focus/store sites below it stay uniform. */
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         if (!g_vms[idx].running)         return BACKEND_ERR_NOT_RUNNING;
         if (!g_vms[idx].agent_online || !g_vms[idx].idd_ready) return BACKEND_ERR_NOT_READY;
         AsbIvshmemTransport *t = g_transport_refs[idx];
@@ -2251,7 +2331,7 @@ int asb_mac_vm_stop(AsbVmId vm_id, int force) {
 
     /* Windows guest: stop via QemuVm. Graceful = agent `shutdown` (guest InitiateSystemShutdownExW)
        with an ACPI power-down fallback; force = QMP quit. */
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         QemuVm *qvm = g_qemu_refs[idx];
         if (!qvm) return BACKEND_ERR_NOT_RUNNING;
         if (force || g_vms[idx].starting) { [qvm stop]; asb_file_forget(vm_id); return BACKEND_OK; }
@@ -2363,9 +2443,9 @@ static int delete_instance(AsbVmId vm_id,BOOL template_resource) {
        about to delete and the ivshmem transport stays mmap'd to a backing file we are about to
        remove, whose async exit callback would crash the daemon. Tear the Windows backend down here,
        synchronously and before VmDir deleteVm, mirroring handle_qemu_state_change's Stopped path. */
-    if (vm_is_windows_idx(idx)) {
+    if (vm_uses_qemu(idx)) {
         if (g_qemu_refs[idx] || g_transport_refs[idx]) {
-            post_log("[%s] Stopping Windows VM before delete...", name);
+            post_log("[%s] Stopping VM before delete...", name);
             QemuVm *qvm = g_qemu_refs[idx];
             if (qvm) [qvm stop];                 /* force quit (QMP quit / terminate) */
             stop_agent_for(idx);                 /* stop agent + ssh proxy + clipboard helpers */
@@ -2544,7 +2624,7 @@ void asb_mac_vm_set_disk_size(AsbVmId vm_id, const char *value, void (^completio
     NSURL *disk = [VmDir diskImageURLFor:@(vm->name)];
 
     vm->resizing_disk = YES;
-    [IsoPatchMac growDiskAtURL:disk diskGb:(int)gb macGuest:!vm_is_windows_idx(idx)
+    [IsoPatchMac growDiskAtURL:disk diskGb:(int)gb guestType:@(vm->os_type)
                    completion:^(NSError *error) {
         AsbVmMac *current = asb_mac_vm_find_by_id(vm_id);
         if (!current) { completion(BACKEND_ERR_NOT_FOUND, nil); return; }
@@ -2593,16 +2673,17 @@ const char *asb_mac_vm_state(const AsbVmMac *vm) {
 
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
     BOOL isWindows = strcasecmp(vm->os_type, "Windows") == 0;
-    BOOL metalSelected = isWindows && vm->windows_gpu_pv && vm->gpu_mode == 1;
+    BOOL isLinux = strcasecmp(vm->os_type, "Linux") == 0;
+    BOOL metalSelected = (isWindows || isLinux) && vm->windows_gpu_pv && vm->gpu_mode == 1;
     int index = vm_index_of(vm->unique_id);
     QemuVm *qemu = index >= 0 ? g_qemu_refs[index] : nil;
-    BOOL metalStarted = isWindows && vm->running && qemu.metalMemoryMb > 0;
+    BOOL metalStarted = (isWindows || isLinux) && vm->running && qemu.metalMemoryMb > 0;
     BOOL metalWorkerReady = metalStarted && qemu.metalWorkerReady;
     NSString *gpuName;
-    if (isWindows) {
+    if (isWindows || isLinux) {
         if (metalStarted && !metalWorkerReady) gpuName = @"App Sandbox Metal GPU (disconnected)";
         else if (metalWorkerReady || (!vm->running && metalSelected)) gpuName = ASB_MAC_METAL_GPU_NAME;
-        else gpuName = @"Software (WARP)";
+        else gpuName = isLinux ? @"Software" : @"Software (WARP)";
     } else {
         gpuName = [HostInfo hostGpuName];
     }

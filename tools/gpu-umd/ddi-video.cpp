@@ -11,21 +11,17 @@
 #pragma warning(pop)
 #include <cstring>
 #include <iterator>
+#include <type_traits>
 
 namespace asb::ddi {
 struct VideoDecoderState { Device *device; GUID profile; };
 using VideoDecoder = std::shared_ptr<VideoDecoderState>;
 
-struct VideoDecodeHeapState {
+struct VideoDecodeHeapState : VideoHeapState {
     VideoDecodeHeapState(Device *device, VideoCodecDescription description, UINT maxPictures)
-        : device(device), description(description), maxPictures(maxPictures) {}
-    ~VideoDecodeHeapState() { if (session) device->transport.release(session); }
-    Device *device;
-    const VideoCodecDescription description;
+        : VideoHeapState(device, description), maxPictures(maxPictures) {}
     const UINT maxPictures;
     VideoDecoder decoder;
-    ObjectId session = 0;
-    std::mutex mutex;
 };
 using VideoDecodeHeap = std::shared_ptr<VideoDecodeHeapState>;
 
@@ -35,7 +31,7 @@ struct VideoProcessor {
     Device *device;
     DXGI_FORMAT source, destination;
     D3D12DDI_VIDEO_SIZE_RANGE_0032 sourceRange, destinationRange;
-    VideoRgbConversion rgb;
+    VideoConversion conversion;
     bool preserveAlpha;
     float background[4];
 };
@@ -103,7 +99,8 @@ VideoCodecDescription codecDescription(const DecodeProfile &profile, DXGI_FORMAT
 }
 
 bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UINT width, UINT height,
-    DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required = 0, DXGI_FORMAT output = DXGI_FORMAT_UNKNOWN)
+    DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required = 0, DXGI_FORMAT output = DXGI_FORMAT_UNKNOWN,
+    std::uint64_t *available = nullptr)
 {
     const auto format = output == DXGI_FORMAT_UNKNOWN ? profile.format : output;
     if (!profileFormat(profile, format)) return false;
@@ -113,7 +110,7 @@ bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UINT widt
         (profile.mode == VideoPacketMode::DxvaVp9 ? VideoCodecNativeVp9 :
          profile.mode == VideoPacketMode::DxvaHevc ? VideoCodecNativeHevc :
          profile.mode == VideoPacketMode::DxvaAv1 ? VideoCodecNativeAv1 : 0);
-    return SUCCEEDED(transport.queryVideoCodec(codecDescription(profile, format, width, height, rate, bitRate), supported, features)) &&
+    return SUCCEEDED(transport.queryVideoCodec(codecDescription(profile, format, width, height, rate, bitRate), supported, features, available)) &&
         supported;
 }
 
@@ -135,10 +132,17 @@ bool processDimensions(UINT width, UINT height)
     return width && height && width <= 8192 && height <= 8192 && !((width | height) & 1u);
 }
 
-bool processFormats(D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 destination)
+bool processFormats(const Device &device, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 destination)
 {
-    if (source.Format != destination.Format || source.ColorSpace != destination.ColorSpace ||
-        (source.Format != DXGI_FORMAT_NV12 && source.Format != DXGI_FORMAT_P010)) return false;
+    if (source.ColorSpace != destination.ColorSpace ||
+        (destination.Format != DXGI_FORMAT_NV12 && destination.Format != DXGI_FORMAT_P010)) return false;
+    if (source.Format != destination.Format) {
+        if (!(device.nativeVideoFeatures & VideoCodecYuv420Processing)) return false;
+        if (destination.Format == DXGI_FORMAT_P010) {
+            if (source.Format != DXGI_FORMAT_Y210 && source.Format != DXGI_FORMAT_Y410) return false;
+        } else if (source.Format != DXGI_FORMAT_P010 && source.Format != DXGI_FORMAT_AYUV &&
+                   source.Format != DXGI_FORMAT_YUY2) return false;
+    }
     switch (source.ColorSpace) {
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
     case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
@@ -151,33 +155,33 @@ bool processFormats(D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source, D3D12DDI_VIDE
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
     case DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
-        return source.Format == DXGI_FORMAT_P010;
+        return destination.Format == DXGI_FORMAT_P010;
     default: return false;
     }
 }
 
-VideoRgbConversion processRgb(const Device &device, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source,
+VideoConversion processRgb(const Device &device, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source,
     D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 destination)
 {
-    if (!device.nativeVideoRgbProcessing) return VideoRgbConversion::None;
+    if (!(device.nativeVideoFeatures & VideoCodecRgbProcessing)) return VideoConversion::None;
     const bool planar = source.Format == DXGI_FORMAT_NV12 || source.Format == DXGI_FORMAT_P010;
     if (planar && destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
         (destination.Format == DXGI_FORMAT_B8G8R8A8_UNORM || destination.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
             destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) {
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) return VideoRgbConversion::Bt709Limited;
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709) return VideoRgbConversion::Bt709Full;
+        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) return VideoConversion::Bt709Limited;
+        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709) return VideoConversion::Bt709Full;
     }
-    if (source.Format != DXGI_FORMAT_P010) return VideoRgbConversion::None;
+    if (source.Format != DXGI_FORMAT_P010) return VideoConversion::None;
     const bool left = source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
     if (!left && source.ColorSpace != DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020)
-        return VideoRgbConversion::None;
+        return VideoConversion::None;
     if (destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
         destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-        return left ? VideoRgbConversion::Pq2020Left : VideoRgbConversion::Pq2020TopLeft;
+        return left ? VideoConversion::Pq2020Left : VideoConversion::Pq2020TopLeft;
     if (destination.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-        return left ? VideoRgbConversion::PqScRgbLeft : VideoRgbConversion::PqScRgbTopLeft;
-    return VideoRgbConversion::None;
+        return left ? VideoConversion::PqScRgbLeft : VideoConversion::PqScRgbTopLeft;
+    return VideoConversion::None;
 }
 
 bool processRanges(const D3D12DDI_VIDEO_SIZE_RANGE_0032 &source, const D3D12DDI_VIDEO_SIZE_RANGE_0032 &destination)
@@ -195,14 +199,14 @@ bool supportedProcessor(Device &device, UINT node, const D3D12DDI_VIDEO_PROCESS_
 {
     if (node > 1 || !input || count != 1 || protectedSession || !nativeVideoFeatureVersion(device)) return false;
     const D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source{input->Format, input->ColorSpace}, destination{output.Format, output.ColorSpace};
-    const bool rgb = processRgb(device, source, destination) != VideoRgbConversion::None;
+    const bool rgb = processRgb(device, source, destination) != VideoConversion::None;
     const auto &src = input->SourceSizeRange, &dst = input->DestinationSizeRange;
     const bool dimensions = rgb ? src.MinWidth && src.MinHeight && dst.MinWidth && dst.MinHeight &&
         src.MinWidth <= src.MaxWidth && src.MinHeight <= src.MaxHeight &&
         dst.MinWidth <= dst.MaxWidth && dst.MinHeight <= dst.MaxHeight &&
         src.MaxWidth <= 8192 && src.MaxHeight <= 8192 && dst.MaxWidth <= 8192 && dst.MaxHeight <= 8192 :
         processRanges(src, dst);
-    return (rgb || processFormats(source, destination)) && dimensions && sameRate(input->FrameRate, output.FrameRate) &&
+    return (rgb || processFormats(device, source, destination)) && dimensions && sameRate(input->FrameRate, output.FrameRate) &&
         input->StereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO && !output.EnableStereo &&
         input->DeinterlaceMode == D3D12DDI_VIDEO_PROCESS_DEINTERLACE_FLAG_0020_NONE && !input->EnableOrientation &&
         !input->EnableAutoProcessing && !input->FilterFlags && !input->EnableAlphaBlending && !input->LumaKey.Enable &&
@@ -212,6 +216,306 @@ bool supportedProcessor(Device &device, UINT node, const D3D12DDI_VIDEO_PROCESS_
              output.AlphaFillMode == D3D12DDI_VIDEO_PROCESS_ALPHA_FILL_MODE_0020_DESTINATION ||
              (output.AlphaFillMode == D3D12DDI_VIDEO_PROCESS_ALPHA_FILL_MODE_0020_SOURCE_STREAM &&
                 !output.AlphaFillModeSourceStreamIndex))));
+}
+
+constexpr auto avcEncoder = D3D12DDI_VIDEO_ENCODER_CODEC_0080_H264;
+constexpr auto avcMain = D3D12DDI_VIDEO_ENCODER_PROFILE_H264_0080_MAIN;
+constexpr auto avcHigh = D3D12DDI_VIDEO_ENCODER_PROFILE_H264_0080_HIGH;
+constexpr auto avcMaxLevel = D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080_52;
+static_assert(avcLevels[D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080_1b].idc == 9 && avcLevels[avcMaxLevel].idc == 52);
+constexpr D3D12DDI_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC_0080 encodeMin{64, 64}, encodeMax{4096, 2160};
+
+bool supportsEncoder(Device &device, const VideoCodecDescription &description, const VideoEncoderConfiguration &options)
+{
+    std::lock_guard<std::mutex> lock(device.encodeCapsMutex);
+    if (!std::memcmp(&device.supportedEncodeDescription, &description, sizeof(description)) &&
+        !std::memcmp(&device.supportedEncodeOptions, &options, sizeof(options))) return true;
+    bool supported = false;
+    if (FAILED(device.transport.queryVideoCodec(description, supported, VideoCodecNativeEncode,
+        nullptr, &options, static_cast<UINT>(options.wireBytes()))) || !supported) return false;
+    device.supportedEncodeDescription = description;
+    device.supportedEncodeOptions = options;
+    return true;
+}
+
+UINT encodeProfileMask(Device &device)
+{
+    std::call_once(device.nativeEncodeCapsOnce, [&] {
+        if (!nativeVideoFeatureVersion(device)) return;
+        for (auto profile : {avcMain, avcHigh}) {
+            VideoCodecDescription description{};
+            VideoEncoderConfiguration options{};
+            if (!encoderDescription(avcEncoder, {sizeof(profile), {&profile}}, DXGI_FORMAT_NV12, description, options) ||
+                !supportsEncoder(device, description, options)) continue;
+            device.nativeEncodeProfiles |= 1u << profile;
+            options.options |= VideoEncoderSpeed;
+            if (!supportsEncoder(device, description, options)) continue;
+            options.qualityVsSpeed = 100;
+            if (supportsEncoder(device, description, options)) device.encodeSpeedProfiles |= 1u << profile;
+        }
+    });
+    return device.nativeEncodeProfiles;
+}
+
+bool supportsProfile(Device &device, D3D12DDI_VIDEO_ENCODER_CODEC_0080 codec,
+    const D3D12DDI_VIDEO_ENCODER_PROFILE_DESC_0080_2 &profile)
+{
+    VideoCodecDescription description{};
+    VideoEncoderConfiguration options{};
+    return encoderDescription(codec, profile, DXGI_FORMAT_UNKNOWN, description, options) &&
+        (encodeProfileMask(device) & (1u << *profile.pH264Profile));
+}
+
+bool encoderLevel(D3D12DDI_VIDEO_ENCODER_LEVEL_SETTING_0080_2 level, D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080 value)
+{
+    if (level.DataSize != sizeof(*level.pH264LevelSetting) || !level.pH264LevelSetting) return false;
+    *level.pH264LevelSetting = value;
+    return true;
+}
+
+bool suggestEncoderLevel(const VideoCodecDescription &description, const VideoEncoderConfiguration &options,
+    UINT references, D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080 &level)
+{
+    const auto width = (description.width + 15) / 16, height = (description.height + 15) / 16;
+    const auto maxReferences = avcLevels[avcMaxLevel].dpb / (width * height);
+    const auto scale = options.avcProfile == VideoAvcProfile::High ? 1250u : 1000u;
+    const auto bitRate = options.maxBitRate ? options.maxBitRate : description.bitRate;
+    const auto cpb = std::uint64_t(options.bufferBytes) * 8;
+    for (UINT i = 0; i <= avcMaxLevel; ++i) {
+        const auto &limit = avcLevels[i];
+        if (bitRate <= limit.maxBitRate * scale && cpb <= limit.maxCpb * scale &&
+            limit.supports(description, width, height, references < maxReferences ? references : maxReferences)) {
+            level = static_cast<D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool encoderResolution(const D3D12DDI_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC_0080 &size)
+{
+    return size.Width >= encodeMin.Width && size.Height >= encodeMin.Height &&
+        size.Width <= encodeMax.Width && size.Height <= encodeMax.Height && !((size.Width | size.Height) & 1u);
+}
+
+template<class T> HRESULT encoderSupport(Device &device, T *data)
+{
+    if (!data || data->NodeIndex || !data->ResolutionsListCount || !data->pResolutionList ||
+        !data->pResolutionDependentSupport) return E_INVALIDARG;
+    data->SupportFlags = D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0083_0_NONE;
+    auto &errors = data->ValidationFlags;
+    errors = D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_NONE;
+    if (data->Codec != avcEncoder || !encodeProfileMask(device)) {
+        errors = D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_CODEC_NOT_SUPPORTED;
+        return S_OK;
+    }
+    auto &suggested = data->SuggestedProfile;
+    const auto &gop = data->CodecGopSequence;
+    if (suggested.DataSize != sizeof(*suggested.pH264Profile) || !suggested.pH264Profile ||
+        gop.DataSize != sizeof(*gop.pH264GroupOfPictures) || !gop.pH264GroupOfPictures ||
+        data->SuggestedLevel.DataSize != sizeof(*data->SuggestedLevel.pH264LevelSetting) ||
+        !data->SuggestedLevel.pH264LevelSetting) return E_INVALIDARG;
+    const auto &group = *gop.pH264GroupOfPictures;
+    if (group.PPicturePeriod > 1 || data->MaxReferenceFramesInDPB > 16 ||
+        (group.pic_order_cnt_type != 0 && group.pic_order_cnt_type != 2) ||
+        group.log2_max_frame_num_minus4 > 12 || group.log2_max_pic_order_cnt_lsb_minus4 > 12)
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_GOP_STRUCTURE_NOT_SUPPORTED;
+    if (data->IntraRefresh != D3D12DDI_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE_0080)
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_INTRA_REFRESH_MODE_NOT_SUPPORTED;
+    if (data->SubregionFrameEncoding != D3D12DDI_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_0080_FULL_FRAME)
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_SUBREGION_LAYOUT_MODE_NOT_SUPPORTED;
+    if (data->ResolutionsListCount != 1 || !encoderResolution(data->pResolutionList[0]))
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_RESOLUTION_NOT_SUPPORTED_IN_LIST;
+    const auto &config = data->CodecConfiguration;
+    const bool high = config.DataSize == sizeof(*config.pH264Config) && config.pH264Config &&
+        (config.pH264Config->ConfigurationFlags & D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_USE_ADAPTIVE_8x8_TRANSFORM_0080);
+    *suggested.pH264Profile = high || !(device.nativeEncodeProfiles & (1u << avcMain)) ? avcHigh : avcMain;
+    VideoCodecDescription description{};
+    VideoEncoderConfiguration options{};
+    if (data->InputFormat != DXGI_FORMAT_NV12 ||
+        !encoderDescription(data->Codec, suggested, data->InputFormat, description, options))
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_INPUT_FORMAT_NOT_SUPPORTED;
+    description.width = data->pResolutionList[0].Width;
+    description.height = data->pResolutionList[0].Height;
+    if (!(device.nativeEncodeProfiles & (1u << *suggested.pH264Profile)) || !encoderConfiguration(data->Codec, config, options))
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_CODEC_CONFIGURATION_NOT_SUPPORTED;
+    if (data->RateControl.Mode != D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CBR &&
+        data->RateControl.Mode != D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_VBR &&
+        data->RateControl.Mode != D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CQP)
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_RATE_CONTROL_MODE_NOT_SUPPORTED;
+    else if (!encoderRateControl(data->RateControl, description, options) ||
+        (!errors && (!suggestEncoderLevel(description, options, data->MaxReferenceFramesInDPB, *data->SuggestedLevel.pH264LevelSetting) ||
+            !supportsEncoder(device, description, options))))
+        errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_RATE_CONTROL_CONFIGURATION_NOT_SUPPORTED;
+    if (!errors) {
+        data->SupportFlags = D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0083_0_GENERAL_SUPPORT_OK |
+            D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0083_0_SEQUENCE_GOP_RECONFIGURATION_AVAILABLE;
+        if constexpr (std::is_same_v<T, D3D12DDICAPS_VIDEO_ENCODER_SUPPORT1_DATA_0096>) {
+            data->SupportFlags |= D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0096_RATE_CONTROL_EXTENSION1_SUPPORT;
+            if (device.encodeSpeedProfiles & (1u << *suggested.pH264Profile)) {
+                data->MaxQualityVsSpeed = 1;
+                data->SupportFlags |= D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0096_RATE_CONTROL_QUALITY_VS_SPEED_AVAILABLE;
+            }
+        }
+        if (options.options & VideoEncoderBufferSize)
+            data->SupportFlags |= D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0083_0_RATE_CONTROL_VBV_SIZE_CONFIG_AVAILABLE;
+        if (options.options & (VideoEncoderMinQp | VideoEncoderMaxQp))
+            data->SupportFlags |= D3D12DDI_VIDEO_ENCODER_SUPPORT_FLAG_0083_0_RATE_CONTROL_ADJUSTABLE_QP_RANGE_AVAILABLE;
+        data->pResolutionDependentSupport[0] = {1, 0, 16, 16};
+    }
+    return S_OK;
+}
+
+HRESULT encoderCaps(Device &device, const D3D12DDIARG_VIDEO_GETCAPS_0020 &args)
+{
+    switch (args.Type) {
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_CODEC: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_CODEC_DATA_0080>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = data->Codec == avcEncoder && encodeProfileMask(device);
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_PROFILE_LEVEL: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_PROFILE_LEVEL_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = supportsProfile(device, data->Codec, data->Profile);
+        if (data->IsSupported && (!encoderLevel(data->MinSupportedLevel, D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080_1) ||
+            !encoderLevel(data->MaxSupportedLevel, avcMaxLevel))) return E_INVALIDARG;
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_OUTPUT_RESOLUTION_RATIOS_COUNT: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_OUTPUT_RESOLUTION_RATIOS_COUNT_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->ResolutionRatiosCount = 0;
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_OUTPUT_RESOLUTION: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_OUTPUT_RESOLUTION_DATA_0080_2>(args);
+        if (!data || data->NodeIndex || data->ResolutionRatiosCount) return E_INVALIDARG;
+        data->IsSupported = data->Codec == avcEncoder && encodeProfileMask(device);
+        data->MinResolutionSupported = encodeMin;
+        data->MaxResolutionSupported = encodeMax;
+        data->ResolutionWidthMultipleRequirement = data->ResolutionHeightMultipleRequirement = 2;
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_INPUT_FORMAT: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_INPUT_FORMAT_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = data->Format == DXGI_FORMAT_NV12 &&
+            supportsProfile(device, data->Codec, data->Profile);
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_RATE_CONTROL_MODE: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_RATE_CONTROL_MODE_DATA_0080>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = FALSE;
+        if (data->Codec != avcEncoder || !encodeProfileMask(device)) return S_OK;
+        auto profile = (device.nativeEncodeProfiles & (1u << avcMain)) ? avcMain : avcHigh;
+        VideoCodecDescription description{};
+        VideoEncoderConfiguration options{};
+        if (!encoderDescription(data->Codec, {sizeof(profile), {&profile}}, DXGI_FORMAT_NV12, description, options)) return S_OK;
+        switch (data->RateControlMode) {
+        case D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CBR:
+            options.rateControl = VideoRateControl::ConstantBitRate;
+            break;
+        case D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_VBR:
+            options.rateControl = VideoRateControl::PeakConstrainedVbr;
+            options.options |= VideoEncoderMaxBitRate;
+            options.maxBitRate = description.bitRate * 2;
+            break;
+        case D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CQP:
+            description.bitRate = 0;
+            options.rateControl = VideoRateControl::Quality;
+            options.options |= VideoEncoderFixedQp;
+            options.fixedQp = 25;
+            break;
+        default: return S_OK;
+        }
+        data->IsSupported = supportsEncoder(device, description, options);
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_INTRA_REFRESH_MODE: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_INTRA_REFRESH_MODE_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = data->IntraRefreshMode == D3D12DDI_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE_0080 &&
+            supportsProfile(device, data->Codec, data->Profile);
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_FRAME_SUBREGION_LAYOUT_MODE: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = data->SubregionMode == D3D12DDI_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_0080_FULL_FRAME &&
+            supportsProfile(device, data->Codec, data->Profile);
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_HEAP_SIZE: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_HEAP_SIZE_DATA_0080_2>(args);
+        if (!data || data->HeapDesc.NodeMask > 1) return E_INVALIDARG;
+        const auto &heap = data->HeapDesc;
+        data->IsSupported = !heap.Flags && heap.ResolutionsListCount == 1 && heap.pResolutionList &&
+            encoderResolution(heap.pResolutionList[0]) && supportsProfile(device, heap.EncodeCodec, heap.EncodeProfile);
+        data->MemoryPoolL0Size = data->MemoryPoolL1Size = 0;
+        if (!data->IsSupported) return S_OK;
+        VideoCodecDescription description{};
+        VideoEncoderConfiguration options{};
+        if (!encoderDescription(heap.EncodeCodec, heap.EncodeProfile, DXGI_FORMAT_NV12, description, options))
+            return E_INVALIDARG;
+        description.width = heap.pResolutionList->Width;
+        description.height = heap.pResolutionList->Height;
+        std::uint64_t bytes = 0;
+        bool supported = false;
+        const auto status = device.transport.queryVideoCodec(description, supported, VideoCodecNativeEncode,
+            nullptr, &options, static_cast<UINT>(options.wireBytes()), &bytes);
+        data->IsSupported = supported && bytes;
+        data->MemoryPoolL0Size = bytes;
+        return status;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_CODEC_CONFIGURATION_SUPPORT: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_DATA_0083_0>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = supportsProfile(device, data->Codec, data->Profile);
+        if (!data->IsSupported) return S_OK;
+        auto &limits = data->CodecSupportLimits;
+        if (limits.DataSize != sizeof(*limits.pH264Support) || !limits.pH264Support) return E_INVALIDARG;
+        *limits.pH264Support = {D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_H264_FLAG_0080_CABAC_ENCODING_SUPPORT,
+            D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_SLICES_DEBLOCKING_MODE_0082_0_FLAG_0_ALL_LUMA_CHROMA_SLICE_BLOCK_EDGES_ALWAYS_FILTERED};
+        if (*data->Profile.pH264Profile == avcHigh)
+            limits.pH264Support->SupportFlags |= D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_H264_FLAG_0080_ADAPTIVE_8x8_TRANSFORM_ENCODING_SUPPORT;
+        if (device.enabledVideoVersion >= D3D12DDI_FEATURE_VERSION_VIDEO_0099_0)
+            limits.pH264Support->SupportFlags |= D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_H264_FLAG_0099_0_NUM_REF_IDX_ACTIVE_OVERRIDE_FLAG_SLICE_SUPPORT;
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_CODEC_PICTURE_CONTROL_SUPPORT: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_CODEC_PICTURE_CONTROL_SUPPORT_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = supportsProfile(device, data->Codec, data->Profile);
+        if (!data->IsSupported) return S_OK;
+        auto &limits = data->PictureSupport;
+        if (limits.DataSize != sizeof(*limits.pH264Support) || !limits.pH264Support) return E_INVALIDARG;
+        *limits.pH264Support = {1, 0, 0, 0, 1};
+        return S_OK;
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_SUPPORT:
+        return encoderSupport(device, capsData<D3D12DDICAPS_VIDEO_ENCODER_SUPPORT_DATA_0083_0>(args));
+    case D3D12DDICAPS_TYPE_VIDEO_0096_ENCODER_SUPPORT1: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_SUPPORT1_DATA_0096>(args);
+        if (!data) return E_INVALIDARG;
+        data->MaxQualityVsSpeed = 0;
+        return encoderSupport(device, data);
+    }
+    case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_RESOURCE_REQUIREMENTS: {
+        auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_RESOURCE_REQUIREMENTS_DATA_0080_2>(args);
+        if (!data || data->NodeIndex) return E_INVALIDARG;
+        data->IsSupported = encoderResolution(data->PictureTargetResolution) && data->InputFormat == DXGI_FORMAT_NV12 &&
+            supportsProfile(device, data->Codec, data->Profile);
+        data->CompressedBitstreamBufferAccessAlignment = 1;
+        data->EncoderMetadataBufferAccessAlignment = 8;
+        data->MaxEncoderOutputMetadataBufferSize = sizeof(D3D12DDI_VIDEO_ENCODER_OUTPUT_METADATA_0083_0) +
+            sizeof(D3D12DDI_VIDEO_ENCODER_FRAME_SUBREGION_METADATA_0083_0);
+        return S_OK;
+    }
+    default: return E_NOTIMPL;
+    }
 }
 
 HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_GETCAPS_0020 *args)
@@ -225,13 +529,13 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         if (!data || data->NodeIndex) return E_INVALIDARG;
         data->VideoDecodeSupport = nativeVideoFeatureVersion(*device) != 0;
         data->VideoProcessSupport = data->VideoDecodeSupport;
-        data->VideoEncodeSupport = FALSE;
+        data->VideoEncodeSupport = encodeProfileMask(*device) != 0;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0098_ARCHITECTURE: {
         auto *data = capsData<D3D12DDICAPS_TYPE_VIDEO_ARCHITECTURE_DATA_0098>(*args);
         if (!data) return E_INVALIDARG;
-        data->IOCoherent = FALSE;
+        data->IOCoherent = TRUE;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_PROFILE_COUNT: {
@@ -344,13 +648,13 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         if (!data || data->NodeIndex) return E_INVALIDARG;
         const auto width = data->InputSample.Width, height = data->InputSample.Height;
         const bool native = nativeVideoFeatureVersion(*device) != 0;
-        const bool rgb = native && processRgb(*device, data->InputSample.Format, data->OutputFormat) != VideoRgbConversion::None;
+        const bool rgb = native && processRgb(*device, data->InputSample.Format, data->OutputFormat) != VideoConversion::None;
         const bool available = native && processDimensions(width, height) &&
             data->InputFieldType == D3D12DDI_VIDEO_FIELD_TYPE_0020_NONE &&
             data->InputStereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO &&
             data->OutputStereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO &&
             sameRate(data->InputFrameRate, data->OutputFrameRate) &&
-            (rgb || processFormats(data->InputSample.Format, data->OutputFormat));
+            (rgb || processFormats(*device, data->InputSample.Format, data->OutputFormat));
         data->SupportFlags = available ? D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_SUPPORTED :
             D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_NONE;
         data->ScaleSupport = {};
@@ -410,7 +714,7 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         return S_OK;
     }
     default:
-        return E_NOTIMPL;
+        return encoderCaps(*device, *args);
     }
 }
 
@@ -478,7 +782,9 @@ HRESULT APIENTRY createProcessor(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREA
         args->hDrvProtectedResourceSession.pDrvPrivate != nullptr)) return DXGI_ERROR_UNSUPPORTED;
     const auto &in = *args->pInputStreams;
     const auto &out = args->OutputStream;
-    const auto conversion = processRgb(*device, {in.Format, in.ColorSpace}, {out.Format, out.ColorSpace});
+    auto conversion = processRgb(*device, {in.Format, in.ColorSpace}, {out.Format, out.ColorSpace});
+    if (conversion == VideoConversion::None && in.Format != out.Format)
+        conversion = VideoConversion::Yuv420;
     ::new (output.pDrvPrivate) VideoProcessor{device, in.Format, out.Format, in.SourceSizeRange, in.DestinationSizeRange,
         conversion, out.AlphaFillMode == D3D12DDI_VIDEO_PROCESS_ALPHA_FILL_MODE_0020_DESTINATION,
         {out.BackgroundColor[0], out.BackgroundColor[1], out.BackgroundColor[2],
@@ -532,14 +838,19 @@ void APIENTRY processFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEOPROCESSO
     };
     if (!inRange(src, processor->sourceRange) || !inRange(dst, processor->destinationRange))
         return list->error(DXGI_ERROR_UNSUPPORTED);
-    if (processor->rgb != VideoRgbConversion::None) {
+    if ((processor->conversion == VideoConversion::None || processor->conversion == VideoConversion::Yuv420) &&
+        (((src.left | src.top | src.right | src.bottom | dst.left | dst.top | dst.right | dst.bottom) & 1) ||
+        dst.left != target.left || dst.top != target.top || dst.right != target.right || dst.bottom != target.bottom ||
+        src.right - src.left != dst.right - dst.left || src.bottom - src.top != dst.bottom - dst.top))
+        return list->error(DXGI_ERROR_UNSUPPORTED);
+    if (processor->conversion != VideoConversion::None) {
         list->record([&](CommandStream &stream) {
-            auto &packet = stream.reserveCommand<ProcessVideoRgbCommand>(CommandOpcode::ProcessVideoRgb);
+            auto &packet = stream.reserveCommand<ProcessVideoCommand>(CommandOpcode::ProcessVideo);
             packet.source = source->identity;
             packet.destination = destination->identity;
             packet.sourceSlice = in.Subresource;
             packet.destinationSlice = out.Subresource;
-            packet.conversion = processor->rgb;
+            packet.conversion = processor->conversion;
             packet.preserveAlpha = processor->preserveAlpha;
             const auto writeRect = [](const RECT &r, std::int32_t (&values)[4]) {
                 values[0] = r.left; values[1] = r.top; values[2] = r.right; values[3] = r.bottom;
@@ -551,10 +862,6 @@ void APIENTRY processFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEOPROCESSO
         });
         return;
     }
-    if (((src.left | src.top | src.right | src.bottom | dst.left | dst.top | dst.right | dst.bottom) & 1) ||
-        dst.left != target.left || dst.top != target.top || dst.right != target.right || dst.bottom != target.bottom ||
-        src.right - src.left != dst.right - dst.left || src.bottom - src.top != dst.bottom - dst.top)
-        return list->error(DXGI_ERROR_UNSUPPORTED);
     for (UINT plane = 0; plane < 2; ++plane) {
         const D3D12_BOX box{UINT(src.left) >> plane, UINT(src.top) >> plane, 0, UINT(src.right) >> plane,
             UINT(src.bottom) >> plane, 1};
@@ -615,6 +922,8 @@ try {
         !picture.width || !picture.height || picture.width > picture.max_width || picture.height > picture.max_height ||
         picture.max_width > heap->description.width || picture.max_height > heap->description.height)
         return list.error(E_INVALIDARG);
+    std::uint16_t grainFlags = 0;
+    std::memcpy(&grainFlags, &picture.film_grain, sizeof(grainFlags));
     const Resource *referenceOutput = &destination;
     UINT referenceSlice = output.OutputSubresource;
     ObjectId grainOutput = 0;
@@ -623,7 +932,7 @@ try {
         const auto &conversion = output.ConversionArguments;
         referenceOutput = static_cast<const Resource *>(conversion.hDrvReferenceTexture2D.pDrvPrivate);
         referenceSlice = conversion.ReferenceSubresource;
-        if (!validSurface(referenceOutput, *heap, referenceSlice) || !picture.film_grain.apply_grain ||
+        if (!validSurface(referenceOutput, *heap, referenceSlice) || !(grainFlags & 1u) ||
             (referenceOutput == &destination && referenceSlice == output.OutputSubresource) ||
             conversion.OutputWidth != picture.width || conversion.OutputHeight != picture.height ||
             conversion.OutputColorSpace != conversion.DecodeColorSpace) return list.error(DXGI_ERROR_UNSUPPORTED);
@@ -654,7 +963,9 @@ try {
     p.loop.flags &= 15u; p.loop.reserved = 0;
     std::memcpy(&p.quantization, &picture.quantization, sizeof(p.quantization));
     p.quantization.flags &= 7u; p.quantization.reserved = 0;
-    p.cdef = picture.cdef.ControlFlags & 15u;
+    std::uint8_t cdefFlags = 0;
+    std::memcpy(&cdefFlags, &picture.cdef, sizeof(cdefFlags));
+    p.cdef = cdefFlags & 15u;
     std::memcpy(p.cdefY, picture.cdef.y_strengths, sizeof(p.cdefY));
     std::memcpy(p.cdefUV, picture.cdef.uv_strengths, sizeof(p.cdefUV));
     std::memcpy(&p.segmentation, &picture.segmentation, sizeof(p.segmentation));
@@ -1141,23 +1452,133 @@ UINT nativeVideoFeatureVersion(Device &device)
 {
     std::call_once(device.nativeVideoCapsOnce, [&] {
         if (device.interfaceVersion < D3D12DDI_SUPPORTED_0094) return;
+        std::uint64_t features = 0;
         for (UINT i = 0; i != std::size(profiles); ++i)
-            if (supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0) &&
+            if (supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, 0, DXGI_FORMAT_UNKNOWN, &features) &&
                 (profiles[i].alternate == DXGI_FORMAT_UNKNOWN ||
                     supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, 0, profiles[i].alternate))) {
                 device.nativeVideoProfiles |= 1u << i;
-                if (!device.nativeVideoRgbProcessing)
-                    device.nativeVideoRgbProcessing =
-                        supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, VideoCodecRgbProcessing);
-                if (profiles[i].mode == VideoPacketMode::DxvaHevc && !device.nativeHevcExtendedReferences)
-                    device.nativeHevcExtendedReferences =
-                        supports(device.transport, profiles[i], 1920, 1080, {30, 1}, 0, VideoCodecNativeHevcExtendedReferences);
+                device.nativeVideoFeatures |= features;
+                if (profiles[i].mode == VideoPacketMode::DxvaHevc && (features & VideoCodecNativeHevcExtendedReferences))
+                    device.nativeHevcExtendedReferences = true;
             }
         if (device.nativeVideoProfiles)
             device.nativeVideoVersion = device.interfaceVersion >= D3D12DDI_SUPPORTED_0095 ?
                 D3D12DDI_FEATURE_VERSION_VIDEO_0099_0 : D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
     });
     return device.nativeVideoVersion;
+}
+
+bool nativeEncodeFormat(Device &device, DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_NV12 && encodeProfileMask(device);
+}
+
+bool encoderDescription(D3D12DDI_VIDEO_ENCODER_CODEC_0080 codec, const D3D12DDI_VIDEO_ENCODER_PROFILE_DESC_0080_2 &profile,
+    DXGI_FORMAT format, VideoCodecDescription &description, VideoEncoderConfiguration &options)
+{
+    if (codec != avcEncoder || (format != DXGI_FORMAT_NV12 && format != DXGI_FORMAT_UNKNOWN) ||
+        profile.DataSize != sizeof(*profile.pH264Profile) || !profile.pH264Profile ||
+        (*profile.pH264Profile != avcMain && *profile.pH264Profile != avcHigh)) return false;
+    description = {VideoDirection::Encode, videoFourcc('a','v','c','1'), DXGI_FORMAT_NV12, 1920, 1080, 30, 1, 4000000};
+    options = {};
+    options.avcProfile = *profile.pH264Profile == avcMain ? VideoAvcProfile::Main : VideoAvcProfile::High;
+    options.options = VideoEncoderLowLatency;
+    options.lowLatency = 1;
+    return true;
+}
+
+bool encoderConfiguration(D3D12DDI_VIDEO_ENCODER_CODEC_0080 codec,
+    const D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_0082_0 &config, VideoEncoderConfiguration &options)
+{
+    const auto *avc = config.pH264Config;
+    if (codec != avcEncoder || !avc || config.DataSize != sizeof(*avc) || avc->DirectModeConfig ||
+        avc->DisableDeblockingFilterConfig) return false;
+    UINT supported = D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_ENABLE_CABAC_ENCODING_0080;
+    if (options.avcProfile == VideoAvcProfile::High)
+        supported |= D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_USE_ADAPTIVE_8x8_TRANSFORM_0080;
+    if (UINT(avc->ConfigurationFlags) & ~supported) return false;
+    options.options |= VideoEncoderCabac;
+    options.cabac = (avc->ConfigurationFlags & D3D12DDI_VIDEO_ENCODER_CODEC_CONFIGURATION_H264_FLAG_ENABLE_CABAC_ENCODING_0080) != 0;
+    return true;
+}
+
+bool encoderRateControl(const D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_0080_2 &rate, VideoCodecDescription &description,
+    VideoEncoderConfiguration &options)
+{
+    if (!rate.TargetFrameRate.Numerator || !rate.TargetFrameRate.Denominator) return false;
+    description.frameRateNumerator = rate.TargetFrameRate.Numerator;
+    description.frameRateDenominator = rate.TargetFrameRate.Denominator;
+    const auto &params = rate.ConfigParams;
+    const bool extended = (rate.Flags & D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0096_ENABLE_EXTENSION1_SUPPORT) != 0;
+    const bool speed = (rate.Flags & D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0096_ENABLE_QUALITY_VS_SPEED) != 0;
+    const auto flags = UINT(rate.Flags) & ~(D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0096_ENABLE_EXTENSION1_SUPPORT |
+        D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0096_ENABLE_QUALITY_VS_SPEED);
+    const auto read = [&](const auto *base, const auto *extension, auto &control) {
+        if (!extended) {
+            if (speed || !base || params.DataSize != sizeof(*base)) return false;
+            control = *base;
+        } else {
+            if (!extension || params.DataSize != sizeof(*extension)) return false;
+            std::memcpy(&control, extension, sizeof(control));
+            if (speed) {
+                if (extension->QualityVsSpeed > 1) return false;
+                options.options |= VideoEncoderSpeed;
+                options.qualityVsSpeed = extension->QualityVsSpeed * 100;
+            }
+        }
+        return true;
+    };
+    if (rate.Mode == D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CQP) {
+        D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_CQP_0080 qp{};
+        if (flags || !read(params.pConfiguration_CQP, params.pConfiguration_CQP1, qp) ||
+            qp.ConstantQP_FullIntracodedFrame > 51 || qp.ConstantQP_InterPredictedFrame_PrevRefOnly > 51) return false;
+        description.bitRate = 0;
+        options.rateControl = VideoRateControl::Quality;
+        options.options |= VideoEncoderFixedQp;
+        options.fixedQp = qp.ConstantQP_FullIntracodedFrame;
+        if (qp.ConstantQP_InterPredictedFrame_PrevRefOnly != options.fixedQp)
+            options.predictedQp = qp.ConstantQP_InterPredictedFrame_PrevRefOnly;
+        return true;
+    }
+    const UINT allowed = D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0080_1_ENABLE_VBV_SIZES |
+        D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0080_ENABLE_QP_RANGE;
+    if (flags & ~allowed) return false;
+    const auto configure = [&](const auto &control, UINT64 target, UINT64 peak) {
+        if (!target || target > UINT32_MAX || (peak && peak < target) || peak > UINT32_MAX) return false;
+        description.bitRate = static_cast<UINT>(target);
+        options.rateControl = rate.Mode == D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CBR ?
+            VideoRateControl::ConstantBitRate : peak ? VideoRateControl::PeakConstrainedVbr : VideoRateControl::AverageBitRate;
+        if (peak) {
+            options.options |= VideoEncoderMaxBitRate;
+            options.maxBitRate = static_cast<UINT>(peak);
+        }
+        if (rate.Flags & D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0080_1_ENABLE_VBV_SIZES) {
+            if (!control.VBVCapacity || control.VBVCapacity > UINT64(UINT32_MAX) * 8 ||
+                control.InitialVBVFullness > control.VBVCapacity) return false;
+            options.options |= VideoEncoderBufferSize;
+            options.bufferBytes = static_cast<UINT>((control.VBVCapacity + 7) / 8);
+            options.initialDelayPercent = static_cast<float>(100.0 * static_cast<double>(control.InitialVBVFullness) /
+                static_cast<double>(control.VBVCapacity));
+        }
+        if (rate.Flags & D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_FLAG_0080_ENABLE_QP_RANGE) {
+            if (control.MinQP > control.MaxQP || control.MaxQP > 51) return false;
+            options.options |= VideoEncoderMinQp | VideoEncoderMaxQp;
+            options.minQp = control.MinQP;
+            options.maxQp = control.MaxQP;
+        }
+        return true;
+    };
+    if (rate.Mode == D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_CBR) {
+        D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_CBR_0080 control{};
+        return read(params.pConfiguration_CBR, params.pConfiguration_CBR1, control) && configure(control, control.TargetBitRate, 0);
+    }
+    if (rate.Mode == D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_MODE_0080_VBR) {
+        D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_VBR_0080 control{};
+        return read(params.pConfiguration_VBR, params.pConfiguration_VBR1, control) &&
+            configure(control, control.TargetAvgBitRate, control.PeakBitRate);
+    }
+    return false;
 }
 
 bool nativeDecodeFormat(Device &device, DXGI_FORMAT format)

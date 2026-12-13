@@ -2,8 +2,10 @@
 
 #include "gpu-rpc.h"
 #include "dxil-compiler.h"
+#if defined(_WIN32)
 #include "../../vendor/dxilconv/DxbcConverter.h"
 #include <objbase.h>
+#endif
 #include <mutex>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +37,7 @@ inline bool inspectContainer(const std::uint32_t *code, std::uint32_t bytes, boo
     return true;
 }
 
+#if defined(_WIN32)
 inline CreateInstance converterFactory()
 {
     static const auto factory = [] {
@@ -53,6 +56,7 @@ inline CreateInstance converterFactory()
 struct FreeTaskMemory {
     void operator()(void *memory) const { CoTaskMemFree(memory); }
 };
+#endif
 
 inline bool deterministicShaderRejection(HRESULT status)
 {
@@ -161,6 +165,7 @@ template<bool Worker = false> HRESULT wrapProgram(const void *program, std::uint
     return S_OK;
 }
 
+#if defined(_WIN32)
 template<bool Worker> HRESULT wrapBitcode(const void *bitcode, std::uint32_t bytes, std::uint32_t shaderKind,
                     std::vector<std::uint8_t> &dxil,bool &reusable)
 {
@@ -214,5 +219,6 @@ template<bool Worker> HRESULT convertLegacy(const UINT *code, std::uint32_t byte
     return wrapBitcode<Worker>(converted->GetBufferPointer(), static_cast<UINT>(converted->GetBufferSize()),
         code[0] >> 16, dxil,reusable);
 }
+#endif
 
 }

@@ -5,6 +5,7 @@
 #include "shader-cache-identity.h"
 #include "../transport/shader-cache.h"
 #include <climits>
+#include <cstring>
 #include <string>
 #include <algorithm>
 #include <iterator>
@@ -25,7 +26,6 @@ using dxil::wrapProgram;
 thread_local const RuntimeShaderCacheScope *runtimeShaderCache=nullptr;
 
 using dxil::CreateInstance;
-using dxil::converterFactory;
 using dxil::deterministicShaderRejection;
 using dxil::assemblerFactory;
 using dxil::ReleaseCom;
@@ -126,10 +126,19 @@ HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring
     const auto length=utf8->GetStringLength();
     if(!length||length>INT_MAX)return E_FAIL;
     const auto chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8->GetStringPointer(),static_cast<int>(length),nullptr,0);
-    if(!chars)return HRESULT_FROM_WIN32(GetLastError());
+    if(!chars)
+#if defined(_WIN32)
+        return HRESULT_FROM_WIN32(GetLastError());
+#else
+        return E_INVALIDARG;
+#endif
     output.resize(chars);
     if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8->GetStringPointer(),static_cast<int>(length),output.data(),chars)!=chars)
+#if defined(_WIN32)
         return HRESULT_FROM_WIN32(GetLastError());
+#else
+        return E_INVALIDARG;
+#endif
     return S_OK;
 }
 
@@ -575,10 +584,11 @@ bool runtimeShaderKey(std::string_view source,RuntimeShaderKey &key)
 }
 bool legacyConverterIdentity(RuntimeShaderKey &key)
 {
+#if defined(_WIN32)
     struct Identity {RuntimeShaderKey key{};bool valid=false;};
     static const auto identity=[]{
         Identity result;
-        if(!converterFactory())return result;
+        if(!dxil::converterFactory())return result;
         const auto module=GetModuleHandleW(L"dxilconv.dll");
         if(!module)return result;
         std::wstring path(32768,L'\0');
@@ -601,6 +611,10 @@ bool legacyConverterIdentity(RuntimeShaderKey &key)
     }();
     if(!identity.valid)return false;
     key=identity.key;return true;
+#else
+    (void)key;
+    return false;
+#endif
 }
 struct RuntimeShaderValue {
     UINT version=4,flags=0,resultBits=0,bytes=0;
@@ -666,7 +680,11 @@ bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey
             key.data(),key.size(),value.data(),&bytes);
         return status==S_OK&&bytes==value.size();
     }
+#if defined(_WIN32)
     return ShaderDiskCache<false>::read(key,value,sizeof(RuntimeShaderValue),limit);
+#else
+    return false;
+#endif
 }
 
 HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey &key,const std::vector<std::uint8_t> &value)
@@ -676,7 +694,11 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
         return scope->callbacks.pfnShaderCacheStoreValueCb(scope->device,scope->pipeline,&hash,
             key.data(),key.size(),value.data(),value.size());
     }
+#if defined(_WIN32)
     return ShaderDiskCache<false>::write(key,value);
+#else
+    return E_NOTIMPL;
+#endif
 }
 
 void storeRuntimeShader(const RuntimeShaderCacheScope *,const RuntimeShaderKey &,ModuleVariant,
@@ -767,12 +789,7 @@ struct ShaderVariantCache {
     std::unordered_map<std::string,std::shared_ptr<ShaderVariantCacheEntry>> entries;
     std::uint64_t age=0;
     std::size_t bytes=0;
-    std::size_t budget=0;
-    ShaderVariantCache(){
-        MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
-        if(GlobalMemoryStatusEx(&memory))
-            budget=static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
-    }
+    std::size_t budget=dxil::shaderCacheBudget();
     void trim(){
         if(bytes<=budget)return;
         while(bytes>budget){
@@ -909,9 +926,13 @@ static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage
     const auto run=[&](bool *reusable=nullptr){
         bool normalized=false;
         if(legacy){
+#if defined(_WIN32)
             const auto signatures=container?LegacyShaderSignatures{}:legacyShaderSignatures(*legacy,stage);
             status=dxil::convertLegacy<false>(code,bytes,container,signatures.input,signatures.inputCount,
                 signatures.output,signatures.outputCount,signatures.patch,signatures.patchCount,dxil,normalized);
+#else
+            status=E_NOTIMPL;
+#endif
         }else status=wrapProgram(code,bytes,dxil,normalized);
         const bool success=SUCCEEDED(status);
         if(reusable)*reusable=success&&normalized;

@@ -12,6 +12,7 @@
  * Wire protocol: src/core/protocol.h.
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,6 @@
 #include <systemd/sd-login.h>
 #include "protocol.h"
 
-#define VSOCK_PORT          3
 
 /* Absolute pointer range. We don't know the guest screen size before
  * accept, and it can change mid-session. We pick a coordinate space
@@ -406,56 +406,17 @@ static void do_physical_key(int ui_fd, uint32_t vk, uint32_t scan,
     }
 }
 
-/* ---- vsock listener ---- */
-
-static int vsock_listen(unsigned port)
+static int recv_exact(AsbConn *client, void *buf, int len)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { in_log("socket: %s", strerror(errno)); return -1; }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        in_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        in_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
-}
-
-static int recv_exact(int fd, void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t left = len;
-    while (left > 0 && !g_stop) {
-        struct pollfd pending = {.fd = fd, .events = POLLIN};
-        int ready = poll(&pending, 1, 1000);
-        if (ready < 0 && errno != EINTR) return -1;
-        if (ready <= 0) continue;
-        ssize_t n = recv(fd, p, left, MSG_DONTWAIT);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        p += n; left -= (size_t)n;
-    }
-    return left ? -1 : 0;
-}
-
-static int send_exact(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = buf;
-    while (len && !g_stop) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
+    uint8_t *p = buf;
+    while (len > 0 && !g_stop) {
+        int ready = asb_poll(client, 1000);
+        if (ready < 0) return -1;
+        if (!ready) continue;
+        int n = asb_recv(client, p, len);
         if (n <= 0) return -1;
         p += n;
-        len -= (size_t)n;
+        len -= n;
     }
     return len ? -1 : 0;
 }
@@ -509,13 +470,12 @@ static int get_pointer_position(uint32_t *x, uint32_t *y)
     return 1;
 }
 
-static void serve(int client_fd, int ui_fd)
+static void serve(AsbConn *client, int ui_fd)
 {
-    struct timeval timeout = {.tv_sec = 2};
-    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    asb_set_timeout(client, 0, 2000);
     /* Tell the host the guest is ready. */
     uint32_t ready = INPUT_READY_MAGIC;
-    if (send_exact(client_fd, &ready, sizeof(ready)) < 0) {
+    if (asb_send(client, &ready, sizeof(ready)) != (int)sizeof(ready)) {
         in_log("send IRDY: %s", strerror(errno));
         return;
     }
@@ -527,7 +487,7 @@ static void serve(int client_fd, int ui_fd)
     uint8_t held[KEY_CNT] = {0};
     while (!g_stop) {
         InputPacket pkt;
-        if (recv_exact(client_fd, &pkt, sizeof(pkt)) < 0) break;
+        if (recv_exact(client, &pkt, sizeof(pkt)) < 0) break;
         if (pkt.magic != INPUT_MAGIC) {
             in_log("bad magic 0x%08x — desync, closing", pkt.magic);
             break;
@@ -560,7 +520,7 @@ static void serve(int client_fd, int ui_fd)
                 else if (pkt.param1 >= INPUT_MOUSE_VERSION)
                     reply.param1 = INPUT_MOUSE_VERSION;
             }
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
             mouse_version = reply.param1;
             break;
         }
@@ -577,7 +537,7 @@ static void serve(int client_fd, int ui_fd)
             InputPacket reply = { INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
                 (uint32_t)INT32_MIN, (uint32_t)INT32_MIN, pkt.param1 };
             get_pointer_position(&reply.param1, &reply.param2);
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
             break;
         }
         case INPUT_KEYBOARD_QUERY: {
@@ -585,7 +545,7 @@ static void serve(int client_fd, int ui_fd)
             InputPacket reply = { INPUT_MAGIC, INPUT_KEYBOARD_REPLY,
                 pkt.param1 >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1,
                 pkt.param2, 0 };
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
             release_physical_keys(ui_fd, held);
             keyboard_version = reply.param1;
             break;
@@ -622,26 +582,21 @@ int main(void)
     if (ui < 0) return 1;
     in_log("uinput device created");
 
-    int srv = vsock_listen(VSOCK_PORT);
-    if (srv < 0) { uinput_close(ui); return 1; }
-    in_log("listening on vsock :%u", VSOCK_PORT);
+    if (asb_transport_init() != 0) { uinput_close(ui); return 1; }
+    AsbListener *srv = asb_listen(ASB_CH_INPUT);
+    if (!srv) { uinput_close(ui); return 1; }
+    in_log("listening on input channel");
 
     while (!g_stop) {
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
-        if (c < 0) {
-            if (errno == EINTR) continue;
-            in_log("accept: %s", strerror(errno));
-            break;
-        }
-        in_log("client connected (cid=%u)", peer.svm_cid);
-        serve(c, ui);
-        close(c);
+        AsbConn *client = asb_accept(srv, 1000);
+        if (!client) continue;
+        in_log("client connected");
+        serve(client, ui);
+        asb_close(client);
         in_log("client disconnected");
     }
 
-    close(srv);
+    asb_close_listener(srv);
     uinput_close(ui);
     return 0;
 }

@@ -72,15 +72,9 @@ if (hostBridge.isMac) {
     for (var i = 0; i < hide.length; i++) hide[i].style.display = 'none';
 }
 
-/* OS Type dropdown: drop guest types that aren't available on this host.
- * Windows host: macOS unavailable (Apple Virtualization is Mac-only).
- * macOS host:   Linux unavailable (Windows IS supported — QEMU+ivshmem). */
-{
-    var unavailable = hostBridge.isMac ? ['ubuntu2604lts'] : ['macos27'];
-    unavailable.forEach(function(v) {
-        var opt = document.querySelector('#os-type option[value="' + v + '"]');
-        if (opt) opt.remove();
-    });
+if (!hostBridge.isMac) {
+    var macOsOption = document.querySelector('#os-type option[value="macos27"]');
+    if (macOsOption) macOsOption.remove();
 }
 
 function applyOsTypeUI() {
@@ -313,15 +307,17 @@ function setGpuMemoryVisibility(prefix, visible) {
     }
 }
 
-function updateGpuOptions(select, isWindows) {
+function updateGpuOptions(select, osType) {
+    var isWindows = osType === 'windows11';
+    var isMacLinux = hostBridge.isMac && osType === 'ubuntu2604lts';
     if (hostBridge.isMac) {
-        select.options[0].hidden = select.options[0].disabled = isWindows;
-        select.options[1].textContent = isWindows ? 'Software (WARP)' : 'Default GPU';
+        select.options[0].hidden = select.options[0].disabled = isWindows || select.id === 'edit-gpu-mode';
+        select.options[1].textContent = isWindows ? 'Software (WARP)' : isMacLinux ? 'Software' : 'Default GPU';
     }
     var gpu = select.querySelector('option[value="gpu:' + virtualGpuId + '"]');
     if (gpu) {
-        gpu.hidden = !isWindows;
-        gpu.disabled = !isWindows || !lastHostInfo || !(lastHostInfo.gpus || []).some(function(choice) {
+        gpu.hidden = !(isWindows || isMacLinux);
+        gpu.disabled = gpu.hidden || !lastHostInfo || !(lastHostInfo.gpus || []).some(function(choice) {
             return choice.id === virtualGpuId;
         });
     }
@@ -331,7 +327,7 @@ function updateGpuOptions(select, isWindows) {
 }
 
 function updateCreateGpu() {
-    updateGpuOptions(document.getElementById('gpu-mode'), document.getElementById('os-type').value === 'windows11');
+    updateGpuOptions(document.getElementById('gpu-mode'), document.getElementById('os-type').value);
     setGpuMemoryVisibility('', selectedGpu('gpu-mode').gpuId === virtualGpuId);
 }
 
@@ -1383,7 +1379,7 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
-    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11';
+    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts';
     document.getElementById('edit-gpu-label').style.display = gpuEditable ? '' : 'none';
     document.getElementById('edit-gpu-row').style.display = gpuEditable ? '' : 'none';
     setGpuSelection('edit-gpu-mode', vm);
@@ -1423,7 +1419,7 @@ function editVmValues() {
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
     }
-    if (!hostBridge.isMac || editVmState.initial.osType === 'windows11') {
+    if (!hostBridge.isMac || editVmState.initial.osType === 'windows11' || editVmState.initial.osType === 'ubuntu2604lts') {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         if (values.gpuId === virtualGpuId) values.gpuMemoryMb = gpuMemoryValue('edit-');
     }
@@ -1448,7 +1444,7 @@ function updateEditVmModal() {
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
-    updateGpuOptions(document.getElementById('edit-gpu-mode'), vm.osType === 'windows11' && !vm.isTemplate);
+    updateGpuOptions(document.getElementById('edit-gpu-mode'), vm.osType);
     setGpuMemoryVisibility('edit-', selectedGpu('edit-gpu-mode').gpuId === virtualGpuId);
     var values = editVmValues();
     var conflict = false;

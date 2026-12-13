@@ -42,6 +42,8 @@ inline void applyPoolFeatures(DeviceReply &reply, const AsbSurfacePoolHeader &he
         reply.values[5] |= ExtendedTransportFeatureSystemMemory;
     if (nativeAllocation && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION))
         reply.values[5] |= ExtendedTransportFeatureNativeAllocation;
+    if (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO)
+        reply.values[5] |= ExtendedTransportFeatureSharedVideo;
 }
 
 class NativeMemoryAccount {
@@ -532,7 +534,8 @@ private:
         const bool validKind = texture
             ? (textureSurfaceKind(surface.kind) && texel && surface.width && surface.height &&
                surface.row_pitch >= std::uint64_t(surface.width) * texel && !(surface.row_pitch & 255) &&
-               std::uint64_t(surface.row_pitch) * surface.height <= surface.bytes &&
+               surface.row_pitch * asb_surface_rows(surface.format, surface.height) <= surface.bytes &&
+               asb_surface_valid_video_layout(&surface) &&
                (staging ? surface.format == 88 && !surface.flags :
                    (!(surface.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS)) ||
                     (surface.kind == 1 && surface.flags == (ASB_SURFACE_SIMULTANEOUS_ACCESS | ASB_SURFACE_UNORDERED_ACCESS)))))

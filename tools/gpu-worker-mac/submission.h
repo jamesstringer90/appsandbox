@@ -10,7 +10,9 @@
 #include "query-heaps.h"
 #include "sparse-resources.h"
 #include "viewer-bridge.h"
+#define BOOL ASBWindowsBOOL
 #include "command-stream.h"
+#undef BOOL
 #include <cstddef>
 #include <cstdint>
 #include <deque>

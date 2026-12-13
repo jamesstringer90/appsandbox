@@ -61,6 +61,11 @@ kernel void pack_video_array(texture2d<float, access::read> luma [[texture(0)]],
     packed.write(pack_video(luma, chroma, pos), pos, slice);
 }
 
+float3 unpack_444(float4 value, uint mode)
+{
+    return mode == 1 ? value.zyx : value.yxz * (65472.0f / 65535.0f);
+}
+
 void unpack_video(float4 value, texture2d<float, access::write> luma, texture2d<float, access::write> chroma, uint2 pos)
 {
     if (packing == 3) {
@@ -70,11 +75,8 @@ void unpack_video(float4 value, texture2d<float, access::write> luma, texture2d<
         luma.write(float4(value.x, 0, 0, 1), x0);
         luma.write(float4(value.z, 0, 0, 1), x0 + uint2(1, 0));
         chroma.write(float4(value.yw, 0, 1), pos);
-    } else if (packing == 1) {
-        luma.write(float4(value.z, 0, 0, 1), pos);
-        chroma.write(float4(value.yx, 0, 1), pos);
-    } else if (packing == 2) {
-        const float3 yuv = value.yxz * (65472.0f / 65535.0f);
+    } else {
+        const float3 yuv = unpack_444(value, packing);
         luma.write(float4(yuv.x, 0, 0, 1), pos);
         chroma.write(float4(yuv.yz, 0, 1), pos);
     }
@@ -93,6 +95,45 @@ kernel void unpack_video_array(texture2d<float, access::write> luma [[texture(0)
     constant uint &slice [[buffer(0)]], uint2 pos [[thread_position_in_grid]])
 {
     unpack_video(packed.read(pos, slice), luma, chroma, pos);
+}
+
+struct PlanarConversion {
+    uint2 source, destination;
+    uint mode, tenBit;
+};
+
+kernel void video_420(texture2d<float, access::read> input [[texture(0)]],
+    texture2d<float, access::read> uv [[texture(1)]],
+    texture2d<float, access::write> luma [[texture(2)]],
+    texture2d<float, access::write> chroma [[texture(3)]],
+    constant PlanarConversion &p [[buffer(0)]], device const ulong *predicate [[buffer(1)]],
+    uint2 pos [[thread_position_in_grid]])
+{
+    if (!predicate[0]) return;
+    const uint2 src = p.source + pos * 2;
+    const uint2 dst = p.destination + pos * 2;
+    float2 color = 0;
+    for (uint row = 0; row < 2; ++row) {
+        const uint2 xy = src + uint2(0, row);
+        float2 y;
+        if (p.mode == 0) {
+            const float4 pair = input.read(uint2(xy.x / 2, xy.y));
+            y = pair.xz;
+            color += pair.yw * 0.5f;
+        } else if (p.mode == 3) {
+            y = float2(input.read(xy).x, input.read(xy + uint2(1, 0)).x) * (65535.0f / 65280.0f);
+        } else {
+            const float3 first = unpack_444(input.read(xy), p.mode);
+            const float3 second = unpack_444(input.read(xy + uint2(1, 0)), p.mode);
+            y = float2(first.x, second.x);
+            color += (first.yz + second.yz) * 0.25f;
+        }
+        luma.write(float4(y.x, 0, 0, 1), dst + uint2(0, row));
+        luma.write(float4(y.y, 0, 0, 1), dst + uint2(1, row));
+    }
+    if (p.mode == 3) color = uv.read(src / 2).xy * (65535.0f / 65280.0f);
+    if (p.tenBit) color = round(color * (65535.0f / 64.0f)) * (64.0f / 65535.0f);
+    chroma.write(float4(color, 0, 1), dst / 2);
 }
 )MSL";
 
@@ -192,6 +233,15 @@ template<class T> struct CFHandle {
     CFHandle(const CFHandle &) = delete;
     CFHandle &operator=(const CFHandle &) = delete;
 };
+
+std::size_t encoderImage(VTCompressionSessionRef session, CFHandle<CVPixelBufferRef> &image)
+{
+    const auto pool = VTCompressionSessionGetPixelBufferPool(session);
+    if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &image.value) != kCVReturnSuccess)
+        return 0;
+    const auto surface = CVPixelBufferGetIOSurface(image.value);
+    return surface ? IOSurfaceGetAllocSize(surface) : CVPixelBufferGetDataSize(image.value);
+}
 
 OSType pixelFormat(std::uint32_t format)
 {
@@ -726,7 +776,7 @@ CFDataRef formatConfiguration(CMFormatDescriptionRef format, CFTypeRef atom)
 
 bool copyAnnexB(CMSampleBufferRef sample, const VideoCodecDescription &description,
     std::uint32_t aspectWidth, std::uint32_t aspectHeight, bool key, std::byte *destination,
-    std::size_t capacity, std::size_t &bytes)
+    std::size_t capacity, std::size_t &bytes, const EncodeFrameCommand *frame)
 {
     const bool hevc = description.codec == kCMVideoCodecType_HEVC;
     auto format = CMSampleBufferGetFormatDescription(sample);
@@ -759,6 +809,37 @@ bool copyAnnexB(CMSampleBufferRef sample, const VideoCodecDescription &descripti
         return nalBytes && nalBytes <= size - offset;
     };
     std::size_t offset = 0;
+    if (frame) {
+        if (hevc || key != bool(frame->keyFrame) || count != 2) return false;
+        const std::uint8_t *pps = nullptr;
+        std::size_t ppsSize = 0;
+        if (parameterSet(format, 1, &pps, &ppsSize, nullptr, nullptr) != noErr) return false;
+        NativeEncodeMetadata metadata{};
+        std::vector<std::uint8_t> slice, rewritten;
+        while (offset < size) {
+            std::size_t nalBytes = 0;
+            std::uint8_t header = 0;
+            if (!nalLength(offset, nalBytes) || CMBlockBufferCopyDataBytes(data, offset, 1, &header) != noErr)
+                return false;
+            const auto type = header & 31u;
+            if (type >= 1 && type <= 5) {
+                if (!rewritten.empty() || nalBytes > 64u * 1024 * 1024) return false;
+                slice.resize(nalBytes);
+                if (CMBlockBufferCopyDataBytes(data, offset, nalBytes, slice.data()) != noErr ||
+                    !encodeAvcSlice(*frame, unit, length, pps, ppsSize, slice.data(), nalBytes,
+                        rewritten, metadata.headerBits, metadata.averageQp)) return false;
+            }
+            offset += nalBytes;
+        }
+        if (rewritten.empty() || rewritten.size() > capacity) return false;
+        bytes = rewritten.size();
+        metadata.bytes = metadata.sliceBytes = bytes;
+        metadata.subregions = 1;
+        if (key) metadata.intraUnits = ((description.width + 15) / 16) * ((description.height + 15) / 16);
+        std::memcpy(destination, rewritten.data(), bytes);
+        std::memcpy(destination - sizeof(metadata), &metadata, sizeof(metadata));
+        return true;
+    }
     if (!hevc) {
         std::size_t first = 0, firstBytes = 0;
         std::uint8_t header = 0;
@@ -1011,12 +1092,16 @@ OSStatus VideoCodec::createDecoder(const VideoCodecDescription &desc, CMVideoFor
 }
 
 OSStatus VideoCodec::createEncoder(const VideoCodecDescription &desc, VTCompressionSessionRef *session,
-    const VideoEncoderConfiguration &configuration)
+    const VideoEncoderConfiguration &configuration, bool native)
 {
     auto profile = encoderProfile(desc);
     constexpr auto optionMask = VideoEncoderQuality | VideoEncoderKeyInterval | VideoEncoderCabac | VideoEncoderSpeed | VideoEncoderBufferSize | VideoEncoderLowLatency | VideoEncoderMaxBitRate | VideoEncoderFixedQp | VideoEncoderMinQp | VideoEncoderMaxQp | VideoEncoderAspectRatio;
     if ((configuration.options & ~optionMask) || configuration.quality > 100 || configuration.cabac > 1 ||
         configuration.qualityVsSpeed > 100 || configuration.lowLatency > 1 ||
+        (!(configuration.initialDelayPercent >= 0 && configuration.initialDelayPercent <= 100)) ||
+        (configuration.initialDelayPercent != 90 && (!native || !(configuration.options & VideoEncoderBufferSize))) ||
+        (configuration.predictedQp != UINT32_MAX && (!native || !(configuration.options & VideoEncoderFixedQp) ||
+            configuration.predictedQp > 51)) ||
         configuration.rateControl > VideoRateControl::PeakConstrainedVbr || configuration.fixedQp > 51 ||
         configuration.minQp > configuration.maxQp || configuration.maxQp > 51 ||
         !configuration.aspectWidth || !configuration.aspectHeight ||
@@ -1071,7 +1156,16 @@ OSStatus VideoCodec::createEncoder(const VideoCodecDescription &desc, VTCompress
             };
             set(kVTCompressionPropertyKey_PixelAspectRatio, (__bridge CFDictionaryRef)aspect);
         }
-        if (configuration.options & VideoEncoderKeyInterval && configuration.keyFrameInterval)
+        if (native) {
+            if (@available(macOS 13.0, *)) {
+                if (status == noErr) {
+                    const auto count = VTSessionSetProperty(*session, kVTCompressionPropertyKey_ReferenceBufferCount,
+                        (__bridge CFNumberRef)@1);
+                    if (count != kVTPropertyNotSupportedErr) status = count;
+                }
+            }
+            set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(INT32_MAX));
+        } else if (configuration.options & VideoEncoderKeyInterval && configuration.keyFrameInterval)
             set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(std::min(configuration.keyFrameInterval, std::uint32_t(INT32_MAX))));
         if (configuration.options & VideoEncoderCabac)
             set(kVTCompressionPropertyKey_H264EntropyMode, configuration.cabac ? kVTH264EntropyMode_CABAC : kVTH264EntropyMode_CAVLC);
@@ -1095,6 +1189,7 @@ OSStatus VideoCodec::createEncoder(const VideoCodecDescription &desc, VTCompress
             if (configuration.rateControl != VideoRateControl::Quality && configuration.rateControl != VideoRateControl::Default)
                 return kVTParameterErr;
             if (!hardware(*session, kVTCompressionPropertyKey_SupportsBaseFrameQP)) {
+                if (configuration.predictedQp != UINT32_MAX) return kVTPropertyNotSupportedErr;
                 if (desc.codec != kCMVideoCodecType_H264 && desc.codec != kCMVideoCodecType_HEVC) return kVTPropertyNotSupportedErr;
                 set(kVTCompressionPropertyKey_MinAllowedFrameQP, (__bridge CFNumberRef)@(configuration.fixedQp));
                 set(kVTCompressionPropertyKey_MaxAllowedFrameQP, (__bridge CFNumberRef)@(configuration.fixedQp));
@@ -1121,6 +1216,8 @@ OSStatus VideoCodec::createEncoder(const VideoCodecDescription &desc, VTCompress
                     if (buffer) {
                         const double duration = double(configuration.bufferBytes) * 8 / peak;
                         set(kVTCompressionPropertyKey_VBVBufferDuration, (__bridge CFNumberRef)@(duration));
+                        if (native)
+                            set(kVTCompressionPropertyKey_VBVInitialDelayPercentage, (__bridge CFNumberRef)@(configuration.initialDelayPercent));
                     }
                 } else status = kVTPropertyNotSupportedErr;
             } else {
@@ -1356,19 +1453,22 @@ bool VideoCodec::codecProperties(const VideoCodecDescription &desc, const void *
     return copied == noErr;
 }
 
-bool VideoCodec::supportsConfiguration(const VideoCodecDescription &desc, const void *config, std::size_t bytes)
+bool VideoCodec::supportsConfiguration(const VideoCodecDescription &desc, const void *config, std::size_t bytes,
+    bool nativeEncode, std::uint64_t *heapBytes)
 {
     if (desc.direction == VideoDirection::Encode) {
-        if (!config || (bytes != VideoEncoderConfiguration::baseBytes && bytes != offsetof(VideoEncoderConfiguration, aspectWidth) &&
-            bytes != sizeof(VideoEncoderConfiguration)) ||
-            !supports(desc, false)) return false;
+        if (!config || !VideoEncoderConfiguration::validBytes(bytes) || !supports(desc, false)) return false;
         VideoEncoderConfiguration configuration{};
         std::memcpy(&configuration, config, bytes);
         if (configuration.wireBytes() != bytes) return false;
         CFHandle<VTCompressionSessionRef> session;
-        const auto status = createEncoder(desc, &session.value, configuration);
+        const auto status = createEncoder(desc, &session.value, configuration, nativeEncode);
+        if (status == noErr && heapBytes) {
+            CFHandle<CVPixelBufferRef> image;
+            *heapBytes = encoderImage(session.value, image);
+        }
         if (session.value) VTCompressionSessionInvalidate(session.value);
-        return status == noErr;
+        return status == noErr && (!heapBytes || *heapBytes);
     }
     if (desc.direction != VideoDirection::Decode || (!startCodeCodec(desc.codec) && !av1Profile(desc)) ||
         !bytes || !supports(desc, false)) return false;
@@ -1387,29 +1487,86 @@ bool VideoCodec::supportsConfiguration(const VideoCodecDescription &desc, const 
     return status == noErr;
 }
 
+static std::uint32_t videoPacking(std::uint32_t format)
+{
+    return videoPixelsPerTexel(format) == 2 ? 0 : format == DXGI_FORMAT_AYUV ? 1 : format == DXGI_FORMAT_Y410 ? 2 : 3;
+}
+
 VideoProcessingPipelines::~VideoProcessingPipelines()
 {
     for (const auto &entry : pipelines_) [entry.second release];
+    [yuv420_ release];
     [library_ release];
 }
 
 bool VideoProcessingPipelines::encode(id<MTLCommandBuffer> commandBuffer, const NativeTextureStorage &source,
-    const NativeTextureStorage &destination, const ProcessVideoRgbCommand &command, id<MTLFence> fence, bool wait, id<MTLBuffer> predicate)
+    const NativeTextureStorage &destination, const ProcessVideoCommand &command, id<MTLFence> fence, bool wait, id<MTLBuffer> predicate)
 {
     const auto luma = source.primary, chroma = source.chroma, output = destination.primary;
-    const auto within = [](const std::int32_t (&r)[4], id<MTLTexture> texture) {
+    const auto within = [](const std::int32_t (&r)[4], id<MTLTexture> texture, unsigned pixels = 1) {
         return r[0] >= 0 && r[1] >= 0 && r[2] > r[0] && r[3] > r[1] &&
-            NSUInteger(r[2]) <= texture.width && NSUInteger(r[3]) <= texture.height;
+            NSUInteger(r[2]) <= texture.width * pixels && NSUInteger(r[3]) <= texture.height;
     };
     const bool ten = source.format == DXGI_FORMAT_P010;
     const auto mode = command.conversion;
-    const bool pq = mode >= VideoRgbConversion::Pq2020Left;
-    const bool scRgb = mode >= VideoRgbConversion::PqScRgbLeft;
+    if (mode == VideoConversion::Yuv420) {
+        const auto *src = command.sourceRect, *dst = command.destinationRect;
+        const bool outTen = destination.format == DXGI_FORMAT_P010;
+        if (!luma || !output || !destination.chroma || command.preserveAlpha || command.source == command.destination ||
+            (outTen ? source.format != DXGI_FORMAT_Y210 && source.format != DXGI_FORMAT_Y410 :
+                destination.format != DXGI_FORMAT_NV12 || (!ten && source.format != DXGI_FORMAT_YUY2 && source.format != DXGI_FORMAT_AYUV)) ||
+            !within(command.sourceRect, luma, videoPixelsPerTexel(source.format)) || !within(command.destinationRect, output) ||
+            !std::equal(dst, dst + 4, command.targetRect) ||
+            ((src[0] | src[1] | src[2] | src[3] | dst[0] | dst[1] | dst[2] | dst[3]) & 1) ||
+            src[2] - src[0] != dst[2] - dst[0] || src[3] - src[1] != dst[3] - dst[1] ||
+            !(output.usage & MTLTextureUsageShaderWrite) || !(destination.chroma.usage & MTLTextureUsageShaderWrite))
+            return false;
+        if (!yuv420_) {
+            NSError *error = nil;
+            auto library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:packedVideoSource] options:nil error:&error];
+            auto kernel = [library newFunctionWithName:@"video_420"];
+            if (kernel) yuv420_ = [device_ newComputePipelineStateWithFunction:kernel error:&error];
+            [kernel release];
+            [library release];
+            if (!yuv420_) {
+                if (error) NSLog(@"AppSandbox video processor: %@", error);
+                return false;
+            }
+        }
+        const auto plane = [](id<MTLTexture> texture, NSUInteger slice) -> id<MTLTexture> {
+            if (!texture || slice >= texture.arrayLength) return nil;
+            if (texture.textureType == MTLTextureType2D) return texture;
+            if (texture.textureType != MTLTextureType2DArray) return nil;
+            return [[texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:MTLTextureType2D
+                levels:NSMakeRange(0, 1) slices:NSMakeRange(slice, 1)] autorelease];
+        };
+        id<MTLTexture> planes[] = {plane(luma, command.sourceSlice), plane(ten ? chroma : luma, command.sourceSlice),
+            plane(output, command.destinationSlice), plane(destination.chroma, command.destinationSlice)};
+        if (!planes[0] || !planes[1] || !planes[2] || !planes[3]) return false;
+        auto encoder = [commandBuffer computeCommandEncoder];
+        if (!encoder) return false;
+        if (wait) [encoder waitForFence:fence];
+        [encoder setComputePipelineState:yuv420_];
+        [encoder setTextures:planes withRange:NSMakeRange(0, 4)];
+        const std::uint32_t parameters[] = {unsigned(src[0]), unsigned(src[1]), unsigned(dst[0]), unsigned(dst[1]),
+            videoPacking(source.format), outTen ? 1u : 0u};
+        [encoder setBytes:parameters length:sizeof(parameters) atIndex:0];
+        const std::uint64_t enabled = 1;
+        if (predicate) [encoder setBuffer:predicate offset:0 atIndex:1];
+        else [encoder setBytes:&enabled length:sizeof(enabled) atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake((dst[2] - dst[0]) / 2, (dst[3] - dst[1]) / 2, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [encoder updateFence:fence];
+        [encoder endEncoding];
+        return true;
+    }
+    const bool pq = mode >= VideoConversion::Pq2020Left;
+    const bool scRgb = mode >= VideoConversion::PqScRgbLeft;
     const auto outputFormat = output.pixelFormat;
     const bool array = luma.textureType == MTLTextureType2DArray;
     if (!luma || !chroma || !output || destination.chroma || luma == output || chroma == output ||
         (!ten && source.format != DXGI_FORMAT_NV12) || (pq && !ten) ||
-        mode <= VideoRgbConversion::None || mode > VideoRgbConversion::PqScRgbTopLeft ||
+        mode <= VideoConversion::None || mode > VideoConversion::PqScRgbTopLeft ||
         command.preserveAlpha > 1 || (!array && luma.textureType != MTLTextureType2D) ||
         chroma.textureType != luma.textureType ||
         (output.textureType != MTLTextureType2D && output.textureType != MTLTextureType2DArray) ||
@@ -1497,6 +1654,7 @@ std::shared_ptr<VideoCodec> VideoCodec::open(const std::shared_ptr<MetalDevice> 
     const bool dxvaHevc = mode == VideoPacketMode::DxvaHevc;
     const bool av1 = av1Profile(desc);
     const bool dxvaAv1 = mode == VideoPacketMode::DxvaAv1;
+    const bool nativeEncode = mode == VideoPacketMode::NativeEncode;
     if (dxvaAv1 ? !av1 || configBytes : av1 && mode != VideoPacketMode::Sample) return {};
     if (dxvaHevc && (desc.direction != VideoDirection::Decode || desc.codec != kCMVideoCodecType_HEVC ||
         (desc.format != DXGI_FORMAT_NV12 && desc.format != DXGI_FORMAT_P010 && hevcSurfaceChroma(desc.format) == 1) || configBytes)) return {};
@@ -1507,8 +1665,7 @@ std::shared_ptr<VideoCodec> VideoCodec::open(const std::shared_ptr<MetalDevice> 
             desc.format != DXGI_FORMAT_NV12 || configBytes != 0 :
         dxvaVp9 ? !vp9Profile(desc) || configBytes != 0 : desc.direction == VideoDirection::Decode ?
             configBytes > 65536 || (configBytes && !config) :
-            configBytes && (!config || (configBytes != VideoEncoderConfiguration::baseBytes &&
-                configBytes != offsetof(VideoEncoderConfiguration, aspectWidth) && configBytes != sizeof(VideoEncoderConfiguration))))))
+            configBytes && (!config || !VideoEncoderConfiguration::validBytes(configBytes)))))
         return {};
     std::vector<std::uint8_t> av1Configuration;
     if (av1 && configBytes && !av1NormalizeConfiguration(desc, config, configBytes, av1Configuration)) return {};
@@ -1529,8 +1686,7 @@ std::shared_ptr<VideoCodec> VideoCodec::open(const std::shared_ptr<MetalDevice> 
         NSError *error = nil;
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:packedVideoSource] options:nil error:&error];
         auto *constants = [MTLFunctionConstantValues new];
-        const std::uint32_t packing = videoPixelsPerTexel(desc.format) == 2 ? 0 :
-            desc.format == DXGI_FORMAT_AYUV ? 1 : desc.format == DXGI_FORMAT_Y410 ? 2 : 3;
+        const auto packing = videoPacking(desc.format);
         [constants setConstantValue:&packing type:MTLDataTypeUInt atIndex:0];
         const auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto kernel = [library newFunctionWithName:name constantValues:constants error:&error];
@@ -1569,12 +1725,14 @@ std::shared_ptr<VideoCodec> VideoCodec::open(const std::shared_ptr<MetalDevice> 
             std::memcpy(&configuration, config, configBytes);
             if (configuration.wireBytes() != configBytes) return {};
         }
-        status = createEncoder(desc, &codec->encoder_, configuration);
+        status = createEncoder(desc, &codec->encoder_, configuration, nativeEncode);
         codec->aspectWidth_ = configuration.aspectWidth;
         codec->aspectHeight_ = configuration.aspectHeight;
         if (status == noErr && (configuration.options & VideoEncoderFixedQp) &&
-            hardware(codec->encoder_, kVTCompressionPropertyKey_SupportsBaseFrameQP))
+            hardware(codec->encoder_, kVTCompressionPropertyKey_SupportsBaseFrameQP)) {
             codec->fixedQp_ = static_cast<int>(configuration.fixedQp);
+            if (configuration.predictedQp != UINT32_MAX) codec->predictedQp_ = static_cast<int>(configuration.predictedQp);
+        }
     }
     return status == noErr ? codec : nullptr;
 }
@@ -1617,7 +1775,7 @@ bool VideoCodec::transfer(CVPixelBufferRef image, const NativeTextureStorage &te
     }
     if (CVPixelBufferGetPlaneCount(image) != 2) return false;
     const bool packed = packedVideoStorageFormat(format) != 0;
-    const bool padded = !upload && nativeVideoPacket(mode_);
+    const bool padded = nativeVideoPacket(mode_);
     if (padded && (CVPixelBufferGetWidth(image) != description_.width ||
         CVPixelBufferGetHeight(image) != description_.height) &&
         (mode_ != VideoPacketMode::DxvaAv1 || CVPixelBufferGetWidth(image) != width ||
@@ -1727,7 +1885,9 @@ bool VideoCodec::submit(const VideoCodecPacket &packet, const BufferResource &bu
                 !validDxvaHevcPicture(description_, hevc->picture, hevc->extension) :
             mode_ == VideoPacketMode::DxvaAv1 ? !av1 || av1->tiles.empty() || chroma || packet.flags ||
                 !validDxvaAv1Picture(description_, av1->picture) ||
-                (av1->grainTexture && !(av1->picture.grain.flags & 1u)) : bool(frame)) ||
+                (av1->grainTexture && !(av1->picture.grain.flags & 1u)) :
+            mode_ == VideoPacketMode::NativeEncode ? !frame || !std::holds_alternative<EncodeFrameCommand>(*frame) ||
+                packet.offset != sizeof(NativeEncodeMetadata) || !(packet.flags & VideoAnnexB) : bool(frame)) ||
         !buffer.native || buffer.native.storageMode != MTLStorageModeShared || !buffer.native.contents ||
         !packet.bytes || packet.offset > buffer.length || packet.bytes > buffer.length - packet.offset ||
         !validPlanes || !texture.primary ||
@@ -1755,24 +1915,33 @@ bool VideoCodec::submit(const VideoCodecPacket &packet, const BufferResource &bu
 
 void VideoCodec::encode(VideoCodecPacket packet, std::shared_ptr<Operands> operands, std::shared_ptr<VideoCodecResult> result)
 {
+    CMTimeScale timescale = mediaTimescale;
+    if (mode_ == VideoPacketMode::NativeEncode) {
+        const auto &frame = std::get<EncodeFrameCommand>(*operands->frame);
+        if (!frame.keyFrame && (!frame.reference || frame.reference != encodeReference_ ||
+            frame.referenceSlice != encodeReferenceSlice_)) return finish(result, invalid);
+        encodeReference_ = 0;
+        timescale = description_.frameRateNumerator;
+        packet.duration = description_.frameRateDenominator;
+        if (encodeTime_ > INT64_MAX - packet.duration) return finish(result, invalid);
+        packet.time = encodeTime_;
+        encodeTime_ += packet.duration;
+    }
     CFHandle<CVPixelBufferRef> image;
-    auto pool = VTCompressionSessionGetPixelBufferPool(encoder_);
-    if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &image.value) != kCVReturnSuccess)
-        return finish(result, outOfMemory);
     NativeMemoryLease imageMemory;
-    const auto surface = CVPixelBufferGetIOSurface(image.value);
-    const auto imageBytes = surface ? IOSurfaceGetAllocSize(surface) : CVPixelBufferGetDataSize(image.value);
-    if (!owner_->reserveMemory(imageBytes, imageMemory)) return finish(result, outOfMemory);
+    const auto imageBytes = encoderImage(encoder_, image);
+    if (!imageBytes || !owner_->reserveMemory(imageBytes, imageMemory)) return finish(result, outOfMemory);
     if (!transfer(image.value, operands->texture, packet.slice, true)) return finish(result, unsupported);
-    const auto pts = CMTimeMake(packet.time, mediaTimescale);
-    const auto duration = CMTimeMake(packet.duration, mediaTimescale);
+    const auto pts = CMTimeMake(packet.time, timescale);
+    const auto duration = CMTimeMake(packet.duration, timescale);
     NSMutableDictionary *properties = nil;
     const bool forceKey = (packet.flags & VideoForceKeyFrame) && !proResChroma(description_.codec) &&
         description_.codec != kCMVideoCodecType_JPEG;
     if (forceKey || fixedQp_ >= 0) {
         properties = [NSMutableDictionary dictionary];
         if (forceKey) properties[(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame] = @YES;
-        if (fixedQp_ >= 0) properties[(__bridge NSString *)kVTEncodeFrameOptionKey_BaseFrameQP] = @(fixedQp_);
+        if (fixedQp_ >= 0)
+            properties[(__bridge NSString *)kVTEncodeFrameOptionKey_BaseFrameQP] = @(!forceKey && predictedQp_ >= 0 ? predictedQp_ : fixedQp_);
     }
     const auto atom = codecAtom(description_.codec);
     const auto description = description_;
@@ -1795,8 +1964,15 @@ void VideoCodec::encode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
             const bool annexB = packet.flags & VideoAnnexB;
             if (annexB) {
                 try {
-                    if (!copyAnnexB(sample, description, aspectWidth, aspectHeight, !notSync, destination, packet.bytes, bytes))
-                        return finish(result, failure);
+                    const auto *frame = operands->frame ? std::get_if<EncodeFrameCommand>(operands->frame.get()) : nullptr;
+                    if (!copyAnnexB(sample, description, aspectWidth, aspectHeight, !notSync, destination,
+                        packet.bytes, bytes, frame)) {
+                        if (!frame) return finish(result, failure);
+                        NativeEncodeMetadata metadata{};
+                        metadata.errors = 1;
+                        std::memcpy(destination - sizeof(metadata), &metadata, sizeof(metadata));
+                        return finish(result, 0);
+                    }
                 } catch (const std::bad_alloc &) { return finish(result, outOfMemory); }
             } else {
                 if (bytes > packet.bytes || configBytes > packet.bytes - bytes) return finish(result, outOfMemory);
@@ -1812,6 +1988,11 @@ void VideoCodec::encode(VideoCodecPacket packet, std::shared_ptr<Operands> opera
             finish(result, 0);
         });
     if (status != noErr) finish(result, failure, status);
+    else if (mode_ == VideoPacketMode::NativeEncode) {
+        const auto &frame = std::get<EncodeFrameCommand>(*operands->frame);
+        encodeReference_ = frame.reconstruction;
+        encodeReferenceSlice_ = frame.reconstructionSlice;
+    }
 }
 
 bool VideoCodec::beginVp9Frame(const NativeVp9Frame &frame, bool key)
