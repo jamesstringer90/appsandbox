@@ -14,7 +14,10 @@
   <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
 </p>
 
-[![App Sandbox on Windows with Windows 11 and Ubuntu running in separate viewer windows](https://github.com/user-attachments/assets/f66dcaff-201e-4cf5-8e23-bc480338f353)](https://appsandbox.io/)
+[![Animated demo of Codex testing playback and saving a track in Windows 11, Ubuntu and macOS VMs on one Mac](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
+
+<p align="center"><em>One Mac, three VMs. Codex tests the same build on Windows 11, Ubuntu and macOS.</em><br>
+<a href="docs/app-sandbox-demo.mp4?raw=true">Download the demo with audio (MP4, 8.5 MB)</a></p>
 
 > [!TIP]
 > **[December 2026 · v0.1.16](https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.16)**<br>
@@ -57,7 +60,7 @@ Opening App Sandbox starts the local HTTP API and MCP server. [Connect your MCP 
 
 > Launch the build on the desktop in the dev VM. Make the window as narrow as possible and try to save a file. Show me a screenshot if any controls overlap. Leave the app open so I can reproduce it.
 
-Watch the agent’s cursor in the viewer. Choose **Take control** to try it yourself, **Return control** to resume or **Stop agent** to cancel. You can also close the viewer or [run headless](tools/headless-api/README.md#start-appsandbox).
+When the agent requests desktop control, the viewer shows its name, model and task in the upper right. Its cursor appears when it moves the mouse. SSH and screenshots alone leave the overlay hidden. Choose **Take control** to try it yourself, **Return control** to resume or **Stop agent** to cancel. You can also close the viewer or [run headless](tools/headless-api/README.md#start-appsandbox).
 
 <details>
 <summary><strong>Capture the guest desktop from Python</strong></summary>
