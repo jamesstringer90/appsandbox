@@ -14,7 +14,7 @@
   <PropertyGroup>
     <AsbVersionMajor>0</AsbVersionMajor>
     <AsbVersionMinor>1</AsbVersionMinor>
-    <AsbVersionPatch>15</AsbVersionPatch>
+    <AsbVersionPatch>16</AsbVersionPatch>
     <AsbVersionRevision>0</AsbVersionRevision>
 
     <!-- Derived forms - do not edit. -->
@@ -47,5 +47,13 @@
   -->
   <PropertyGroup Condition="'$(Platform)' == 'ARM64' And '$(PROCESSOR_ARCHITECTURE)' != 'ARM64' And '$(PROCESSOR_ARCHITEW6432)' != 'ARM64'">
     <ApiValidator_Enable>false</ApiValidator_Enable>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'asb_umd12' Or '$(MSBuildProjectName)' == 'video-decoder-mft'">
+    <AsbGpuInputsRoot>$(MSBuildThisFileDirectory).build\gpu-build-inputs</AsbGpuInputsRoot>
+    <AsbRestoreGpuHeaders Condition="'$(AsbWdkIncludeRoot)' == ''">-Headers</AsbRestoreGpuHeaders>
+    <AsbRestoreGpuDxc Condition="'$(AsbDxcBinRoot)' == ''">-Dxc</AsbRestoreGpuDxc>
+    <AsbWdkIncludeRoot Condition="'$(AsbWdkIncludeRoot)' == ''">$(AsbGpuInputsRoot)\headers</AsbWdkIncludeRoot>
+    <AsbDxcBinRoot Condition="'$(AsbDxcBinRoot)' == ''">$(AsbGpuInputsRoot)\compiler</AsbDxcBinRoot>
   </PropertyGroup>
 </Project>

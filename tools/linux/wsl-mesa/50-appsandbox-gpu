@@ -18,7 +18,8 @@
 # behavior.
 
 WSL_MESA=/opt/wsl-mesa
-WSL_MESA_LIB="$WSL_MESA/lib/x86_64-linux-gnu"
+MESA_ARCH=$(uname -m)
+WSL_MESA_LIB="$WSL_MESA/lib/$MESA_ARCH-linux-gnu"
 WSL_LIB=/usr/lib/wsl/lib
 
 if [ -e /dev/dxg ] && [ -d "$WSL_MESA_LIB" ] &&
@@ -34,6 +35,10 @@ if [ -e /dev/dxg ] && [ -d "$WSL_MESA_LIB" ] &&
     echo "GALLIUM_DRIVER=d3d12"
     echo "MESA_LOADER_DRIVER_OVERRIDE=d3d12"
     echo "__GLX_VENDOR_LIBRARY_NAME=mesa"
-    [ -e "$WSL_MESA/share/vulkan/icd.d/dzn_icd.x86_64.json" ] && \
-        echo "VK_DRIVER_FILES=$WSL_MESA/share/vulkan/icd.d/dzn_icd.x86_64.json"
+    if [ -e "$WSL_MESA_LIB/dri/d3d12_drv_video.so" ]; then
+        echo "LIBVA_DRIVER_NAME=d3d12"
+        echo "LIBVA_DRIVERS_PATH=$WSL_MESA_LIB/dri"
+    fi
+    [ -e "$WSL_MESA/share/vulkan/icd.d/dzn_icd.$MESA_ARCH.json" ] && \
+        echo "VK_DRIVER_FILES=$WSL_MESA/share/vulkan/icd.d/dzn_icd.$MESA_ARCH.json"
 fi

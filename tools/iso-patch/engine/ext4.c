@@ -9,9 +9,11 @@
 #include "ext4.h"
 #include "log.h"
 
-#include <windows.h>
-#include <winioctl.h>
-#include <objbase.h>     /* CoCreateGuid */
+#ifdef _WIN32
+#include <objbase.h>
+#else
+#include "../../iso-patch-mac/engine/blockio.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,7 +309,7 @@ typedef struct {
 } inode_rec_t;
 
 struct ext4_writer {
-    HANDLE      phys;
+    ext4_device_t phys;
     uint64_t    part_lba_start;
     uint64_t    part_lba_count;
     uint64_t    part_bytes;
@@ -392,6 +394,7 @@ static uint32_t group_first_data_block(const ext4_writer_t *w, uint32_t g)
 static int part_write_direct(ext4_writer_t *w, uint64_t off,
                               const void *buf, size_t len)
 {
+#ifdef _WIN32
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)(w->part_lba_start * 512ULL + off);
     if (!SetFilePointerEx(w->phys, li, NULL, FILE_BEGIN)) {
@@ -411,6 +414,14 @@ static int part_write_direct(ext4_writer_t *w, uint64_t off,
         LOG_E("  off=%lld len=%zu wr=%lu", (long long)li.QuadPart, len, wr);
         return -1;
     }
+#else
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int result = blockio_pwrite(w->phys, w->part_lba_start * 512ULL + off, buf, len);
+    w->stat_flush_ticks += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    w->stat_flush_calls++;
+    w->stat_bytes_flushed += len;
+    if (result != 0) return -1;
+#endif
     return 0;
 }
 
@@ -711,7 +722,25 @@ static int inode_set_extents_indirect(struct ext4_writer *w, ext4_inode_t *inode
 
 /* ---- Layout planner + open ---- */
 
-ext4_writer_t *ext4_writer_open(HANDLE phys,
+static void *alloc_disk_buffer(size_t size)
+{
+#ifdef _WIN32
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    return malloc(size);
+#endif
+}
+
+static void free_disk_buffer(void *buffer)
+{
+#ifdef _WIN32
+    if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+#else
+    free(buffer);
+#endif
+}
+
+ext4_writer_t *ext4_writer_open(ext4_device_t phys,
                                 uint64_t partition_lba_start,
                                 uint64_t partition_lba_count,
                                 uint32_t est_inodes)
@@ -773,6 +802,7 @@ ext4_writer_t *ext4_writer_open(HANDLE phys,
     }
 
     /* Generate a fresh UUID and zero the label. */
+#ifdef _WIN32
     GUID g;
     if (CoCreateGuid(&g) != S_OK) {
         memset(w->uuid, 0, 16);
@@ -780,22 +810,24 @@ ext4_writer_t *ext4_writer_open(HANDLE phys,
         /* GUID layout matches ext4's UUID layout (16 bytes raw). */
         memcpy(w->uuid, &g, 16);
     }
+#else
+    arc4random_buf(w->uuid, sizeof(w->uuid));
+    w->uuid[6] = (uint8_t)((w->uuid[6] & 0x0f) | 0x40);
+    w->uuid[8] = (uint8_t)((w->uuid[8] & 0x3f) | 0x80);
+#endif
     memset(w->label, 0, sizeof(w->label));
 
     /* Allocate SB + GDT scratch buffers via VirtualAlloc (page-aligned).
      * The disk handle uses FILE_FLAG_NO_BUFFERING which requires
      * sector-aligned buffer pointers - malloc has no such guarantee. */
-    w->sb_buf  = (uint8_t *)VirtualAlloc(NULL, BLOCK_SIZE,
-                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    w->gdt_buf = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)w->gdt_blocks * BLOCK_SIZE,
-                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    w->sb_buf = alloc_disk_buffer(BLOCK_SIZE);
+    w->gdt_buf = alloc_disk_buffer((size_t)w->gdt_blocks * BLOCK_SIZE);
     w->coal_buf_cap = 16ULL * 1024ULL * 1024ULL;   /* 16 MiB */
-    w->coal_buf = (uint8_t *)VirtualAlloc(NULL, w->coal_buf_cap,
-                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    w->coal_buf = alloc_disk_buffer(w->coal_buf_cap);
     if (!w->sb_buf || !w->gdt_buf || !w->coal_buf) {
-        if (w->sb_buf)   VirtualFree(w->sb_buf,   0, MEM_RELEASE);
-        if (w->gdt_buf)  VirtualFree(w->gdt_buf,  0, MEM_RELEASE);
-        if (w->coal_buf) VirtualFree(w->coal_buf, 0, MEM_RELEASE);
+        free_disk_buffer(w->sb_buf);
+        free_disk_buffer(w->gdt_buf);
+        free_disk_buffer(w->coal_buf);
         free(w->next_free_block); free(w->blocks_used_in_group);
         free(w->inodes); free(w); return NULL;
     }
@@ -1559,9 +1591,9 @@ int ext4_writer_close(ext4_writer_t *w)
     }
 
     /* 6. Cleanup. */
-    VirtualFree(w->sb_buf, 0, MEM_RELEASE);
-    VirtualFree(w->gdt_buf, 0, MEM_RELEASE);
-    VirtualFree(w->coal_buf, 0, MEM_RELEASE);
+    free_disk_buffer(w->sb_buf);
+    free_disk_buffer(w->gdt_buf);
+    free_disk_buffer(w->coal_buf);
     free(w->next_free_block); free(w->blocks_used_in_group);
     for (uint32_t i = 1; i <= w->total_inodes; i++) {
         if (w->inodes[i]) {

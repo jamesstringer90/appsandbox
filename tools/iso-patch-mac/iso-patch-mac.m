@@ -17,15 +17,24 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <crt_externs.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <copyfile.h>
 #include <errno.h>
 #include <limits.h>
 #include "engine/gpt.h"
+#include "engine/fat32.h"
 #include "engine/win_disk.h"               /* from-scratch Windows-disk builder (apply WIM + stage) */
 #include "engine/wim.h"                    /* WIM XML reader -> install image's default UI language */
 #include "../provision/win_provision.h"    /* shared unattend/setup.cmd/SetupComplete.cmd generators */
+#include "../iso-patch/ubuntu_root.h"
+#include "../iso-patch/ubuntu_archive.h"
+#include "../iso-patch/prefetch_build_deps.h"
+#include "../iso-patch/prefetch_repo.h"
+#include "../iso-patch/prefetch_wsl_deps.h"
+#include "../iso-patch/target_arch.h"
+#include "../../src/core/linux_deps.h"
 
 /* ---- stdout protocol helpers ---- */
 
@@ -65,8 +74,8 @@ static void emit_error(NSString *msg)    { emit(@"ERROR",    msg); }
 
 /* ---- Subprocess runner ---- */
 
-static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
-                    NSString **stdoutStr, NSString **stderrStr) {
+static int run_tool_to_fd(NSString *launchPath, NSArray<NSString *> *args, int outputFD,
+                          NSString **stdoutStr, NSString **stderrStr) {
     check_cancelled();
     char **argv = calloc(args.count + 2, sizeof(char *));
     if (!argv) {
@@ -75,7 +84,7 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     }
     argv[0] = (char *)launchPath.fileSystemRepresentation;
     for (NSUInteger i = 0; i < args.count; ++i) argv[i + 1] = (char *)args[i].UTF8String;
-    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *outPipe = outputFD < 0 ? [NSPipe pipe] : nil;
     NSPipe *errPipe = [NSPipe pipe];
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
@@ -94,10 +103,13 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     }
     rc = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, outPipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions,
+        outPipe ? outPipe.fileHandleForWriting.fileDescriptor : outputFD, STDOUT_FILENO);
     if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, errPipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO);
-    for (NSFileHandle *handle in @[outPipe.fileHandleForReading, outPipe.fileHandleForWriting,
-                                   errPipe.fileHandleForReading, errPipe.fileHandleForWriting]) {
+    NSArray<NSFileHandle *> *handles = @[errPipe.fileHandleForReading, errPipe.fileHandleForWriting];
+    if (outPipe) handles = [handles arrayByAddingObjectsFromArray:
+        @[outPipe.fileHandleForReading, outPipe.fileHandleForWriting]];
+    for (NSFileHandle *handle in handles) {
         if (!rc) rc = posix_spawn_file_actions_addclose(&actions, handle.fileDescriptor);
     }
     pid_t pid = -1;
@@ -126,6 +138,11 @@ static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
     if (stderrStr)
         *stderrStr = [[NSString alloc] initWithData:errD encoding:NSUTF8StringEncoding];
     return waited < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static int run_tool(NSString *launchPath, NSArray<NSString *> *args,
+                    NSString **stdoutStr, NSString **stderrStr) {
+    return run_tool_to_fd(launchPath, args, -1, stdoutStr, stderrStr);
 }
 
 /* ---- Mount lifecycle ---- */
@@ -1159,6 +1176,16 @@ static int bw_manifest_add(FILE *mf, NSString *src, const char *dest) {
     return 1;
 }
 
+static NSString *bw_sha256_file(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data.length || data.length > UINT32_MAX) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (size_t i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
 /* ---- ISO mount lifecycle ---- */
 typedef struct { NSString *diskDev; NSString *mountPt; NSString *shadowPath; } IsoMount;
 static IsoMount g_iso_mount;
@@ -1218,16 +1245,432 @@ static void bw_unmount_iso(IsoMount *m) {
     m->diskDev = nil; m->mountPt = nil; m->shadowPath = nil;
 }
 
+static NSString *g_ubuntu_disk_pending;
+
 static void cleanup_worker(void) {
     g_cleaning_up = YES;
     unmount_and_detach(&g_mount);
     bw_unmount_iso(&g_iso_mount);
     if (g_worker_tmp) [[NSFileManager defaultManager] removeItemAtPath:g_worker_tmp error:nil];
+    if (g_ubuntu_disk_pending) unlink(g_ubuntu_disk_pending.fileSystemRepresentation);
+}
+
+static BOOL extract_ubuntu_iso(NSString *iso) {
+    char temp[PATH_MAX];
+    int length = snprintf(temp, sizeof(temp), "%s/asb-ubuntu-XXXXXX",
+                          NSTemporaryDirectory().fileSystemRepresentation);
+    if (length < 0 || (size_t)length >= sizeof(temp) || !mkdtemp(temp)) {
+        emit_error(@"Could not create the Ubuntu media staging directory");
+        return NO;
+    }
+    g_worker_tmp = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:temp length:strlen(temp)];
+    NSString *release = @"dists/" @UBUNTU_CODENAME @"/Release";
+    NSString *indexes = @"dists/" @UBUNTU_CODENAME @"/main/binary-*/Packages*";
+    NSArray *args = @[@"-xf", iso, @"-C", g_worker_tmp, @"--no-same-owner", @"--no-same-permissions",
+        @".disk/info", release, indexes, @"casper/minimal.squashfs", @"dists/" @UBUNTU_CODENAME @"/Release.gpg",
+        @"pool/main/*/*/*.deb"];
+    NSString *error = nil;
+    emit_status(@"Reading Ubuntu ISO");
+    if (run_tool(@"/usr/bin/tar", args, NULL, &error) != 0) {
+        emit_error([NSString stringWithFormat:@"Could not extract Ubuntu ISO files: %@", error ?: @"tar failed"]);
+        return NO;
+    }
+    return YES;
+}
+
+static int ubuntu_mac_tar(const char *archive, const char *directory, int strip_root) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *source = [files stringWithFileSystemRepresentation:archive length:strlen(archive)];
+    NSString *target = [files stringWithFileSystemRepresentation:directory length:strlen(directory)];
+    NSArray *args = @[@"-xf", source, @"-C", target, @"--no-same-owner", @"--no-same-permissions"];
+    if (strip_root) args = [args arrayByAddingObject:@"--strip-components=1"];
+    NSString *error = nil;
+    int result = run_tool(@"/usr/bin/tar", args, NULL, &error);
+    if (result != 0 && error.length) emit_log(error);
+    return result;
+}
+
+static int stage_guest_source(void *context, const char *source, const char *destination, int tree) {
+    char target[UBUNTU_ARCHIVE_PATH];
+    if (ubuntu_archive_join(target, "/opt/appsandbox", destination) != 0) return -1;
+    int result = tree ? ubuntu_stage_tree(context, source, target, check_cancelled)
+                      : ubuntu_stage_file(context, source, target, check_cancelled);
+    if (result != 0) emit_log([NSString stringWithFormat:@"Could not stage Ubuntu guest source %s", source]);
+    return result;
+}
+
+void prefetch_log(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    emit_log([[NSString alloc] initWithFormat:@(format) arguments:args]);
+    va_end(args);
+}
+
+int prefetch_http_attempt(const char *url, const char *path, char *reason, size_t capacity) {
+    check_cancelled();
+    @autoreleasepool {
+        NSURL *source = [NSURL URLWithString:@(url)];
+        if (!source) {
+            snprintf(reason, capacity, "Invalid URL");
+            return -1;
+        }
+        dispatch_semaphore_t complete = dispatch_semaphore_create(0);
+        __block NSData *downloaded = nil;
+        __block NSError *failure = nil;
+        __block NSInteger status = 0;
+        NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithURL:source
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                if ([response isKindOfClass:NSHTTPURLResponse.class]) status = [(NSHTTPURLResponse *)response statusCode];
+                if (!error && status == 200) downloaded = data;
+                else failure = error;
+                dispatch_semaphore_signal(complete);
+            }];
+        [task resume];
+        for (int elapsed = 0; elapsed < 180; ++elapsed) {
+            if (dispatch_semaphore_wait(complete, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0) {
+                if (failure) {
+                    snprintf(reason, capacity, "%s %ld: %s", failure.domain.UTF8String,
+                             (long)failure.code, failure.localizedDescription.UTF8String);
+                    if ([failure.domain isEqualToString:NSURLErrorDomain]) {
+                        switch (failure.code) {
+                            case NSURLErrorTimedOut:
+                            case NSURLErrorCannotFindHost:
+                            case NSURLErrorDNSLookupFailed:
+                            case NSURLErrorCannotConnectToHost:
+                            case NSURLErrorNetworkConnectionLost:
+                            case NSURLErrorNotConnectedToInternet:
+                            case NSURLErrorBadServerResponse:
+                            case NSURLErrorCannotParseResponse:
+                                return PREFETCH_TRANSIENT;
+                        }
+                    }
+                    return -1;
+                }
+                if (status != 200) {
+                    snprintf(reason, capacity, "HTTP %ld", (long)status);
+                    return status ? (int)status : PREFETCH_TRANSIENT;
+                }
+                if (!downloaded.length) {
+                    snprintf(reason, capacity, "Empty response");
+                    return PREFETCH_TRANSIENT;
+                }
+                NSError *writeError = nil;
+                if ([downloaded writeToFile:@(path) options:NSDataWritingAtomic error:&writeError]) return 0;
+                snprintf(reason, capacity, "%s", writeError.localizedDescription.UTF8String ?: "File write failed");
+                return -1;
+            }
+            check_cancelled();
+        }
+        [task cancel];
+        snprintf(reason, capacity, "Ubuntu download timed out");
+        return PREFETCH_TRANSIENT;
+    }
+}
+
+static int hash_ubuntu_package(const char *path, char *hex) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithContentsOfFile:@(path) options:NSDataReadingMappedIfSafe error:nil];
+        if (!data.length || data.length > UINT32_MAX) return -1;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+        for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+        return 0;
+    }
+}
+
+static int download_ubuntu_source(const char *url, const char *path) {
+    char source[320];
+    int length = snprintf(source, sizeof(source), "https://" UBUNTU_SOURCE_HOST "%s", url);
+    return length < 0 || length >= sizeof(source) ? -1 : prefetch_http_download(source, path);
+}
+
+static BOOL write_ubuntu_esp(blockio_t *disk, gpt_linux_layout_t layout, NSString *loader,
+                             const char *rootUUID) {
+    NSData *grub = [NSData dataWithContentsOfFile:loader];
+    char redirect[256];
+    int length = ubuntu_efi_redirect(rootUUID, redirect, sizeof(redirect));
+    if (!grub.length || length < 0) return NO;
+
+    fat32_writer_t *esp = fat32_open(disk, layout.esp_start_lba, layout.esp_count_lba, "ESP");
+    if (!esp) return NO;
+    int result = fat32_addfile(esp, "/" UBUNTU_EFI_BOOT UBUNTU_EFI_FALLBACK, grub.bytes, grub.length);
+    result |= fat32_addfile(esp, "/" UBUNTU_EFI_BOOT UBUNTU_EFI_CONFIG, redirect, (size_t)length);
+    result |= fat32_addfile(esp, "/" UBUNTU_EFI_VENDOR UBUNTU_EFI_CONFIG, redirect, (size_t)length);
+    return fat32_close(esp) == 0 && result == 0;
+}
+
+static void ubuntu_raw_progress(int percent, const char *step) {
+    emit_progress(percent, @(step));
+}
+
+static int cmd_build_ubuntu(int argc, char **argv) {
+    NSString *iso = nil, *output = nil, *cache = nil, *tag = nil, *manifest = nil;
+    BOOL gpuRuntime = NO;
+    unsigned long diskGb = 40;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--gpu-runtime")) {
+            gpuRuntime = YES;
+            continue;
+        }
+        if (i + 1 >= argc) return 64;
+        const char *option = argv[i];
+        NSString *value = @(argv[++i]);
+        if (!strcmp(option, "--iso")) iso = value;
+        else if (!strcmp(option, "--out")) output = value;
+        else if (!strcmp(option, "--cache-dir")) cache = value;
+        else if (!strcmp(option, "--tag")) tag = value;
+        else if (!strcmp(option, "--stage")) manifest = value;
+        else if (!strcmp(option, "--disk-gb")) {
+            char *end;
+            diskGb = strtoul(argv[i], &end, 10);
+            if (*argv[i] < '1' || *argv[i] > '9' || *end || diskGb < 40 || diskGb > INT_MAX) return 64;
+        } else return 64;
+    }
+    if (!iso.length || !output.length || !cache.length || !manifest.length ||
+        !ubuntu_archive_valid_tag(tag.UTF8String)) {
+        emit_error(@"build-ubuntu requires --iso, --out, --stage, --cache-dir and --tag");
+        return 64;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:output]) {
+        emit_error(@"Ubuntu destination disk already exists");
+        return 1;
+    }
+    if (ubuntu_stage_manifest(NULL, manifest.fileSystemRepresentation, 1, check_cancelled) != 0) {
+        emit_error(@"Ubuntu staging manifest must provide a valid admin user and a SHA-512 password hash");
+        return 1;
+    }
+    if (!extract_ubuntu_iso(iso)) return 1;
+
+    ubuntu_media_t media;
+    const char *error;
+    if (ubuntu_media_open(g_worker_tmp.fileSystemRepresentation, IP_DEB_ARCH_A, &media, &error) != 0) {
+        emit_error(@(error));
+        return 1;
+    }
+
+    emit_status(@"Preparing Ubuntu guest sources and boot loader");
+    NSString *client = [g_worker_tmp stringByAppendingPathComponent:@"appsandbox"];
+    NSString *dxgkrnl = [g_worker_tmp stringByAppendingPathComponent:@"dxgkrnl"];
+    NSString *grubRoot = [g_worker_tmp stringByAppendingPathComponent:@"grub"];
+    NSString *grub = [grubRoot stringByAppendingPathComponent:@UBUNTU_GRUB_MONOLITHIC];
+    int saveClient = 0, saveDxg = 0;
+    if (![fm createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil] ||
+        ubuntu_fetch_source(UBUNTU_SOURCE_CLIENT, tag.UTF8String, cache.fileSystemRepresentation,
+            client.fileSystemRepresentation, UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES, &saveClient, ubuntu_mac_tar, download_ubuntu_source) != 0 ||
+        ubuntu_fetch_source(UBUNTU_SOURCE_DXGKRNL, ASB_LINUX_DXGKRNL_TAG_A, cache.fileSystemRepresentation,
+            dxgkrnl.fileSystemRepresentation, 0, &saveDxg, ubuntu_mac_tar, download_ubuntu_source) != 0 ||
+        ubuntu_extract_deb(g_worker_tmp.fileSystemRepresentation, UBUNTU_GRUB_UNSIGNED_POOL,
+            UBUNTU_GRUB_UNSIGNED_PREFIX, grubRoot.fileSystemRepresentation, ubuntu_mac_tar) != 0 ||
+        ![fm fileExistsAtPath:grub]) {
+        sqfs_close(media.rootfs);
+        emit_error(@"Could not prepare Ubuntu guest sources or the ISO's GRUB boot loader");
+        return 1;
+    }
+    if (saveClient) ubuntu_cache_source(UBUNTU_SOURCE_CLIENT, tag.UTF8String,
+        cache.fileSystemRepresentation, client.fileSystemRepresentation);
+    if (saveDxg) ubuntu_cache_source(UBUNTU_SOURCE_DXGKRNL, ASB_LINUX_DXGKRNL_TAG_A,
+        cache.fileSystemRepresentation, dxgkrnl.fileSystemRepresentation);
+
+    NSString *runtime = [g_worker_tmp stringByAppendingPathComponent:@"wsl-deps"];
+    if (gpuRuntime) {
+        emit_status(@"Preparing Ubuntu GPU userspace packages");
+        if (ubuntu_archive_mkdir(runtime.fileSystemRepresentation) != 0 ||
+            ubuntu_prefetch_mesa(client.fileSystemRepresentation, ASB_LINUX_MESA_TAG_A,
+                g_worker_tmp.fileSystemRepresentation, 0, prefetch_http_download, hash_ubuntu_package) != 0 ||
+            ubuntu_prefetch_wsl_deps(runtime.fileSystemRepresentation, g_worker_tmp.fileSystemRepresentation,
+                ubuntu_mac_tar, prefetch_http_download) != 0) {
+            sqfs_close(media.rootfs);
+            emit_error(@"Could not prepare the Ubuntu GPU userspace packages");
+            return 1;
+        }
+    }
+
+    emit_status(@"Preparing Ubuntu guest build packages");
+    NSString *apt = [g_worker_tmp stringByAppendingPathComponent:@"local-apt-extras"];
+    if (![fm createDirectoryAtPath:apt withIntermediateDirectories:NO attributes:nil error:nil] ||
+        ubuntu_prefetch_build_deps(UBUNTU_CODENAME, media.kernel_version, apt.fileSystemRepresentation,
+            NULL, g_worker_tmp.fileSystemRepresentation, &media, UBUNTU_BOOT_QEMU,
+            prefetch_http_download, hash_ubuntu_package) != 0) {
+        sqfs_close(media.rootfs);
+        emit_error(@"Could not prepare the Ubuntu guest build packages");
+        return 1;
+    }
+
+    char temp[PATH_MAX];
+    int length = snprintf(temp, sizeof(temp), "%s.build-XXXXXX", output.fileSystemRepresentation);
+    int fd = length < 0 || (size_t)length >= sizeof(temp) ? -1 : mkstemp(temp);
+    if (fd < 0) {
+        sqfs_close(media.rootfs);
+        emit_error(@"Could not create the Ubuntu disk in its output directory");
+        return 1;
+    }
+    close(fd);
+    g_ubuntu_disk_pending = [fm stringWithFileSystemRepresentation:temp length:strlen(temp)];
+    blockio_t *disk = blockio_create(temp, (uint64_t)diskGb << 30);
+    gpt_linux_layout_t layout;
+    if (!disk || gpt_write_linux(disk, UBUNTU_ESP_MIB, &layout) != 0 || blockio_flush(disk) != 0) {
+        sqfs_close(media.rootfs);
+        blockio_close(disk);
+        emit_error(@"Could not partition the Ubuntu disk");
+        return 1;
+    }
+
+    uint64_t inodes = (uint64_t)sqfs_sb(media.rootfs)->inode_count * 2 + 4096;
+    ext4_writer_t *root = inodes <= UINT32_MAX ?
+        ext4_writer_open(disk, layout.root_start_lba, layout.root_count_lba, (uint32_t)inodes) : NULL;
+    if (!root) {
+        sqfs_close(media.rootfs);
+        blockio_close(disk);
+        emit_error(@"Could not initialize the Ubuntu root filesystem");
+        return 1;
+    }
+
+    char uuid[40];
+    ext4_writer_set_label(root, UBUNTU_ROOT_LABEL);
+    ext4_writer_get_uuid_text(root, uuid, sizeof(uuid));
+    emit_progress(10, @"Building rootfs");
+    BOOL success = ubuntu_ingest_rootfs(root, media.rootfs, ubuntu_raw_progress) == 0;
+    sqfs_close(media.rootfs);
+    if (success) {
+        emit_progress(78, @"Staging Ubuntu provisioning");
+        success = ubuntu_stage_iso_apt(root, g_worker_tmp.fileSystemRepresentation, check_cancelled) == 0 &&
+            ubuntu_stage_guest_sources(client.fileSystemRepresentation, dxgkrnl.fileSystemRepresentation,
+                UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES, stage_guest_source, root) == 0 &&
+            ubuntu_stage_tree(root, apt.fileSystemRepresentation, UBUNTU_LOCAL_APT_EXTRAS, check_cancelled) == 0 &&
+            ubuntu_write_boot_config(root, media.kernel_version, UBUNTU_BOOT_QEMU) == 0 &&
+            ubuntu_install_firstboot(root, UBUNTU_BOOT_QEMU) == 0 &&
+            ubuntu_stage_manifest(root, manifest.fileSystemRepresentation, 1, check_cancelled) == 0;
+    }
+    if (success && gpuRuntime) {
+        emit_progress(89, @"Staging Ubuntu GPU runtime");
+        NSString *mesa = [g_worker_tmp stringByAppendingPathComponent:@"wsl-mesa.tar.zst"];
+        NSString *mesaManifest = [g_worker_tmp stringByAppendingPathComponent:@"mesa-source-version.json"];
+        success = ubuntu_stage_tree(root, runtime.fileSystemRepresentation, "/opt/appsandbox/wsl-deps", check_cancelled) == 0 &&
+            ubuntu_stage_file(root, mesa.fileSystemRepresentation,
+                "/opt/appsandbox/wsl-mesa.tar.zst", check_cancelled) == 0 &&
+            ubuntu_stage_file(root, mesaManifest.fileSystemRepresentation,
+                "/opt/appsandbox/mesa-source-version.json", check_cancelled) == 0;
+    }
+    if (ext4_writer_close(root) != 0) success = NO;
+    if (success) {
+        emit_progress(92, @"Installing Ubuntu boot loader");
+        success = write_ubuntu_esp(disk, layout, grub, uuid);
+    }
+    if (blockio_close(disk) != 0) success = NO;
+    if (!success) {
+        emit_error(@"Could not complete the Ubuntu raw disk");
+        return 1;
+    }
+
+    check_cancelled();
+    if (renamex_np(temp, output.fileSystemRepresentation, RENAME_EXCL) != 0) {
+        emit_error([NSString stringWithFormat:@"Could not publish the Ubuntu disk: %s", strerror(errno)]);
+        return 1;
+    }
+    g_ubuntu_disk_pending = nil;
+    emit_progress(100, @"Disk complete");
+    emit_done(output);
+    return 0;
 }
 
 /* win_disk_build progress -> PROGRESS/STATUS lines. */
 static void bw_progress(int pct, const char *msg) {
     emit_progress(pct, msg ? [NSString stringWithUTF8String:msg] : @"");
+}
+
+static NSArray<NSString *> *bw_gpu_driver_files(void) {
+    return @[@"asb_umd12.dll", @"asb_video_decoder.dll", @"asb-dxcompiler-arm64.dll", @"asb-dxcompiler-x64.dll"];
+}
+
+static NSArray<NSString *> *bw_gpu_mesa_files(void) {
+    return @[@"appsandbox-mesa-opengl32.dll", @"gallium_wgl.dll", @"opengl32.dll", @"z-1.dll",
+             @"dxil.dll", @"vulkan_dzn.dll", @"dzn_icd.json", @"opengl32-mesa-arm64x.dll",
+             @"appsandbox-mesa-opengl32-x64.dll", @"gallium_wgl_x64.dll",
+             @"appsandbox-mesa-dxil-x64.dll", @"vulkan_dzn-x64.dll", @"dzn_icd-x64.json"];
+}
+
+static NSDictionary<NSString *, NSArray<NSString *> *> *bw_gpu_payload_files(void) {
+    return @{@"gpu": bw_gpu_driver_files(), @"win-mesa-gl": bw_gpu_mesa_files()};
+}
+
+static NSDictionary *bw_gpu_hashes(NSString *resources) {
+    NSData *data = [NSData dataWithContentsOfFile:[resources stringByAppendingPathComponent:@"gpu/sha256.json"]];
+    id hashes = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [hashes isKindOfClass:NSDictionary.class] ? hashes : nil;
+}
+
+static BOOL bw_validate_gpu_payload(NSString *resources) {
+    NSDictionary *hashes = bw_gpu_hashes(resources);
+    if (![hashes isKindOfClass:NSDictionary.class]) {
+        emit_error(@"The cached Windows ARM64 release does not contain a GPU payload manifest");
+        return NO;
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *files = bw_gpu_payload_files();
+    for (NSString *directory in files) {
+        for (NSString *file in files[directory]) {
+            NSString *entry = [NSString stringWithFormat:@"%@/%@", directory, file];
+            id expected = hashes[entry];
+            NSString *actual = bw_sha256_file([resources stringByAppendingPathComponent:entry]);
+            if (![expected isKindOfClass:NSString.class] || !actual || ![actual isEqualToString:expected]) {
+                emit_error([NSString stringWithFormat:@"The cached Windows ARM64 GPU payload failed validation: %@", entry]);
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static BOOL bw_extract_gpu_entry(NSString *zip, NSString *directory, NSString *entry) {
+    NSString *destination = [directory stringByAppendingPathComponent:entry];
+    int fd = open(destination.fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return NO;
+    NSString *member = [@"resources" stringByAppendingPathComponent:entry];
+    int status = run_tool_to_fd(@"/usr/bin/unzip", @[@"-p", zip, member], fd, NULL, NULL);
+    if (status == 11 && ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0) {
+        NSString *windows = [member stringByReplacingOccurrencesOfString:@"/" withString:@"\\\\"];
+        status = run_tool_to_fd(@"/usr/bin/unzip", @[@"-p", zip, windows], fd, NULL, NULL);
+    }
+    struct stat result;
+    BOOL extracted = status == 0 && fstat(fd, &result) == 0 && result.st_size > 0;
+    close(fd);
+    if (!extracted) unlink(destination.fileSystemRepresentation);
+    return extracted;
+}
+
+static int cmd_stage_windows_gpu(NSString *zip, NSString *directory) {
+    struct stat root;
+    if (!zip.isAbsolutePath || !directory.isAbsolutePath ||
+        lstat(directory.fileSystemRepresentation, &root) != 0 ||
+        !S_ISDIR(root.st_mode) || root.st_uid != geteuid() || (root.st_mode & 0777) != 0700) {
+        emit_error(@"Invalid Windows GPU staging directory or archive path");
+        return 2;
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *files = bw_gpu_payload_files();
+    for (NSString *folder in files) {
+        NSString *path = [directory stringByAppendingPathComponent:folder];
+        if (mkdir(path.fileSystemRepresentation, 0755) != 0) {
+            emit_error(@"Cannot create Windows GPU staging folders");
+            return 3;
+        }
+    }
+    if (!bw_extract_gpu_entry(zip, directory, @"gpu/sha256.json")) {
+        emit_error(@"The cached Windows ARM64 release does not contain a GPU payload manifest");
+        return 3;
+    }
+    for (NSString *folder in files) {
+        for (NSString *file in files[folder]) {
+            NSString *entry = [folder stringByAppendingPathComponent:file];
+            if (!bw_extract_gpu_entry(zip, directory, entry)) {
+                emit_error([NSString stringWithFormat:@"The cached Windows ARM64 release is missing %@", entry]);
+                return 3;
+            }
+        }
+    }
+    if (!bw_validate_gpu_payload(directory)) return 3;
+    emit_done(directory);
+    return 0;
 }
 
 static int cmd_build_windows(int argc, char **argv) {
@@ -1271,8 +1714,8 @@ static int cmd_build_windows(int argc, char **argv) {
         emit_error([NSString stringWithFormat:@"mkdir staging: %@", mkErr.localizedDescription]); return 3;
     }
 
-    /* The guest payload comes ONLY from the downloaded, signed release zip -- there is no bundled
-     * fallback. Extract the whole zip into this per-build temp (its own tmp, so concurrent creates
+    /* The base guest payload comes from the downloaded, signed release zip. Extract the whole zip
+     * into this per-build temp (its own tmp, so concurrent creates
      * never collide). A full extract (not a path-filtered subset) is required because the Windows-built
      * zip stores entries with backslash separators that forward-slash unzip include-patterns never
      * match (unzip would exit 11 and extract nothing); a full extract makes Info-ZIP rewrite the
@@ -1290,7 +1733,6 @@ static int cmd_build_windows(int argc, char **argv) {
         return 3;
     }
     emit_log(@"using downloaded signed guest payload");
-
     /* NetKVM (virtio-net) ships in its own small vendored zip (BSD-3-Clause), pulled + cached
      * separately because it changes independently of the signed release. Best-effort: a VM without it
      * still comes online over ivshmem (it just has no guest network). The zip is flat -- extract into
@@ -1317,13 +1759,8 @@ static int cmd_build_windows(int argc, char **argv) {
             @"vioscsi.cat": @"8051fd81961af6160b440d2543d30e17c5d9d63507b220e5e735ba5b67a12a61",
         };
         for (NSString *file in hashes) {
-            NSData *data = [NSData dataWithContentsOfFile:[vioscsiDir stringByAppendingPathComponent:file]];
-            if (!data.length || data.length > UINT32_MAX) { result = -1; continue; }
-            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-            NSMutableString *hex = [NSMutableString stringWithCapacity:64];
-            for (size_t i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
-            if (![hex isEqualToString:hashes[file]]) result = -1;
+            NSString *actual = bw_sha256_file([vioscsiDir stringByAppendingPathComponent:file]);
+            if (!actual || ![actual isEqualToString:hashes[file]]) result = -1;
         }
         if (result != 0) {
             [fm removeItemAtPath:tmp error:nil];
@@ -1552,6 +1989,9 @@ static void print_usage(void) {
         "      Mount the VM disk image, apply TSV manifest, unmount.\n"
         "      Must run through the elevated AppSandbox core.\n"
         "\n"
+        "  build-ubuntu --iso <path> --out <disk.img> --stage <manifest>\n"
+        "               --cache-dir <dir> --tag <tag> [--disk-gb <n>]\n"
+        "\n"
         "  build-windows --iso <path> --out <disk.img> --signed-payload-zip <zip> [--netkvm-zip <zip>]\n"
         "                [--devcon <devcon.exe>] [--ssh-msi <OpenSSH .msi>] [--vm-name <n>]\n"
         "                [--user <u>] [--pass <p>] [--prov-dir <dir>] [--lang <bcp47>] [--disk-gb <n>] [--image-index <n>]\n"
@@ -1559,6 +1999,9 @@ static void print_usage(void) {
         "      encoded host-side); without it they are generated here from --user/--pass/--vm-name.\n"
         "      From-scratch Windows VM disk: mount the ISO, apply install.wim with our\n"
         "      own NTFS writer, and stage the answer file + agent + test-signed drivers.\n"
+        "\n"
+        "  stage-windows-gpu <cached-release.zip> <private-output-directory>\n"
+        "      Stage the verified Windows GPU files for one VM run.\n"
         "\n");
 }
 
@@ -1574,7 +2017,9 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         const char *cmd = argv[1];
-        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "build-windows") == 0 || strcmp(cmd, "grow-disk") == 0) {
+        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "build-windows") == 0 ||
+            strcmp(cmd, "grow-disk") == 0 || strcmp(cmd, "stage-windows-gpu") == 0 ||
+            strcmp(cmd, "build-ubuntu") == 0) {
             atexit(cleanup_worker);
             struct sigaction action = {0};
             action.sa_handler = cancel_on_signal;
@@ -1591,7 +2036,8 @@ int main(int argc, char *argv[]) {
             char *end;
             unsigned long gb = strtoul(argv[3], &end, 10);
             if (*argv[3] < '1' || *argv[3] > '9' || *end || gb > INT_MAX ||
-                (strcmp(argv[4], "windows") != 0 && strcmp(argv[4], "macos") != 0)) return 64;
+                (strcmp(argv[4], "windows") != 0 && strcmp(argv[4], "macos") != 0 &&
+                 strcmp(argv[4], "linux") != 0)) return 64;
             if (!grow_disk_image(@(argv[2]), (uint64_t)gb << 30, strcmp(argv[4], "macos") == 0, YES))
                 return 1;
             emit_done(@(argv[2]));
@@ -1606,6 +2052,10 @@ int main(int argc, char *argv[]) {
         if (strcmp(cmd, "build-windows") == 0) {
             return cmd_build_windows(argc - 2, argv + 2);
         }
+        if (strcmp(cmd, "stage-windows-gpu") == 0 && argc == 4) {
+            return cmd_stage_windows_gpu(@(argv[2]), @(argv[3]));
+        }
+        if (strcmp(cmd, "build-ubuntu") == 0) return cmd_build_ubuntu(argc - 2, argv + 2);
         if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
             print_usage();
             return 0;

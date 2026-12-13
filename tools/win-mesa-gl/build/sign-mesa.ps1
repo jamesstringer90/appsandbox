@@ -46,7 +46,9 @@ Write-Host ("signtool     : {0}" -f $signtool)
 # --- the six DLLs ---
 $files = @()
 foreach ($arch in 'x64','arm64') {
-    foreach ($name in 'opengl32.dll','gallium_wgl.dll','z-1.dll') {
+    $names = @('opengl32.dll','gallium_wgl.dll','z-1.dll','vulkan_dzn.dll')
+    if ($arch -eq 'arm64') { $names += @('appsandbox-mesa-opengl32.dll','opengl32-mesa-arm64x.dll','appsandbox-mesa-opengl32-x64.dll','gallium_wgl_x64.dll','vulkan_dzn-x64.dll') }
+    foreach ($name in $names) {
         $p = Join-Path $PrebuiltDir "$arch\$name"
         if (Test-Path $p) { $files += (Resolve-Path $p).Path } else { Write-Warning "missing (skipped): $p" }
     }

@@ -20,8 +20,9 @@
 set -e
 
 WSL_MESA=/opt/wsl-mesa
-WSL_MESA_LIB="$WSL_MESA/lib/x86_64-linux-gnu"
-WSL_MESA_VK_ICD="$WSL_MESA/share/vulkan/icd.d/dzn_icd.x86_64.json"
+MESA_ARCH=$(uname -m)
+WSL_MESA_LIB="$WSL_MESA/lib/$MESA_ARCH-linux-gnu"
+WSL_MESA_VK_ICD="$WSL_MESA/share/vulkan/icd.d/dzn_icd.$MESA_ARCH.json"
 WSL_LIB=/usr/lib/wsl/lib
 
 if [ -e /dev/dxg ] && [ -d "$WSL_MESA_LIB" ]; then
@@ -42,6 +43,10 @@ if [ -e /dev/dxg ] && [ -d "$WSL_MESA_LIB" ]; then
     #   GLX but llvmpipe-on-EGL (or vice versa).
     export GALLIUM_DRIVER=d3d12
     export MESA_LOADER_DRIVER_OVERRIDE=d3d12
+    if [ -e "$WSL_MESA_LIB/dri/d3d12_drv_video.so" ]; then
+        export LIBVA_DRIVER_NAME=d3d12
+        export LIBVA_DRIVERS_PATH="$WSL_MESA_LIB/dri"
+    fi
 
     # Vulkan: load only the microsoft-experimental (dzn) ICD. Without
     # VK_DRIVER_FILES set, the loader would also pick up lavapipe + Ubuntu's

@@ -35,9 +35,6 @@ cp "$SRC/bin/vmnet-io" "$DST/bin/vmnet-io"
 
 cp "$SRC"/share/qemu/*.gz "$DST/share/qemu/" 2>/dev/null || true
 
-# License notices + written offer + version manifest travel in the bundle. The actual source
-# tarballs stay in the repo's source-mirror/ (referenced by the written offer), NOT bundled —
-# keeps the app small while staying GPL/LGPL compliant.
 VEN="$SRCROOT/vendor/qemu-ivshmem"
 [ -d "$VEN/LICENSES" ]          && { rm -rf "$DST/LICENSES"; cp -R "$VEN/LICENSES" "$DST/LICENSES"; }
 [ -f "$VEN/WRITTEN_OFFER.txt" ] && cp "$VEN/WRITTEN_OFFER.txt" "$DST/WRITTEN_OFFER.txt"
