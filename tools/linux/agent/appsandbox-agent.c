@@ -16,6 +16,7 @@
  * Run as:   systemd system service (root).
  */
 
+#include "asb_transport.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -48,7 +49,7 @@
 
 /* ---- Constants ---- */
 
-#define ASB_AGENT_VERSION       "0.1.15"
+#define ASB_AGENT_VERSION       "0.1.16"
 #define AGENT_PORT              1
 #define HEARTBEAT_INTERVAL_SEC  5
 #define LINE_BUF_MAX            4096
@@ -58,6 +59,7 @@
 
 static volatile sig_atomic_t g_stop      = 0;
 static volatile int          g_client_fd = -1;
+static volatile int          g_listener_fd = -1;
 static pthread_mutex_t       g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int report_external_ip;
 
@@ -175,23 +177,7 @@ static volatile int    g_clipboard_monitor_running = 0;
 
 static int vsock_bind_listen_privileged(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) return -1;
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("clipboard: bind vsock :%u failed: %s",
-                  port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        agent_log("clipboard: listen vsock :%u failed: %s",
-                  port, strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 /* Find the active user's Mutter-XWayland auth cookie. Sets *out to a
@@ -732,27 +718,8 @@ static void *ssh_proxy_proc(void *arg)
 {
     (void)arg;
 
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) {
-        agent_log("ssh proxy: socket(AF_VSOCK) failed: %s", strerror(errno));
-        return NULL;
-    }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = SSH_VSOCK_PORT;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("ssh proxy: bind vsock :%u failed: %s",
-                  SSH_VSOCK_PORT, strerror(errno));
-        close(s);
-        return NULL;
-    }
-    if (listen(s, 4) < 0) {
-        agent_log("ssh proxy: listen failed: %s", strerror(errno));
-        close(s);
-        return NULL;
-    }
-    agent_log("ssh proxy: listening on AF_VSOCK :%u", SSH_VSOCK_PORT);
+    int s = asb_posix_listen(SSH_VSOCK_PORT);
+    if (s < 0) return NULL;
 
     while (g_ssh_proxy_running) {
         struct pollfd pfd = { .fd = s, .events = POLLIN };
@@ -959,11 +926,11 @@ static int derive_mount_target(const char *share_name,
          * Tolerate either backslash or forward slash separators. */
         const char *bs = strrchr(wpath, '\\');
         const char *fs = strrchr(wpath, '/');
-        const char *leaf = bs > fs ? bs : fs;
+        const char *leaf = bs && (!fs || bs > fs) ? bs : fs;
         leaf = leaf ? leaf + 1 : wpath;
-        if (!*leaf) return -1;
-        snprintf(out, outsz, "%s/%s", WSL_DRV_BASE, leaf);
-        return 0;
+        if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -1;
+        int length = snprintf(out, outsz, "%s/%s", WSL_DRV_BASE, leaf);
+        return length < 0 || (size_t)length >= outsz ? -1 : 0;
     }
     return -1;
 }
@@ -988,19 +955,28 @@ static int mount_plan9_share(const char *share_name, const char *target)
     if (umount2(target, MNT_DETACH) == 0)
         agent_log("gpu_mount: lazy-unmounted stale %s", target);
 
-    v = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (v < 0) {
-        agent_log("gpu_mount: socket(AF_VSOCK): %s", strerror(errno));
-        return -1;
-    }
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_HOST;   /* 2 = host parent partition */
-    sa.svm_port   = VSOCK_PLAN9_PORT;
-    if (connect(v, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("gpu_mount: vsock connect (2,%u): %s",
-                  VSOCK_PLAN9_PORT, strerror(errno));
-        close(v);
-        return -1;
+    if (asb_transport_is_ivshmem()) {
+        int listener = asb_posix_listen(ASB_CH_9P);
+        if (listener < 0) return -1;
+        struct pollfd pending = {.fd = listener, .events = POLLIN};
+        v = poll(&pending, 1, 10000) > 0 ? accept4(listener, NULL, NULL, SOCK_CLOEXEC) : -1;
+        close(listener);
+        if (v < 0) return -1;
+    } else {
+        v = socket(AF_VSOCK, SOCK_STREAM, 0);
+        if (v < 0) {
+            agent_log("gpu_mount: socket(AF_VSOCK): %s", strerror(errno));
+            return -1;
+        }
+        sa.svm_family = AF_VSOCK;
+        sa.svm_cid    = VMADDR_CID_HOST;
+        sa.svm_port   = VSOCK_PLAN9_PORT;
+        if (connect(v, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+            agent_log("gpu_mount: vsock connect (2,%u): %s",
+                      VSOCK_PLAN9_PORT, strerror(errno));
+            close(v);
+            return -1;
+        }
     }
 
     snprintf(opts, sizeof(opts),
@@ -1051,6 +1027,57 @@ static void gpu_runtime_ready(void)
     if (ready >= 0) close(ready);
 }
 
+static int copy_metal_driver(const char *share, const char *target, char *filter)
+{
+    if (!filter || !*filter || strcmp(target, WSL_DRV_BASE "/asbmetal.inf_arm64_development"))
+        return -1;
+    int manifest = 0, libraries = 0;
+    for (char *name = filter; name;) {
+        char *end = strchr(name, ';');
+        if (end) *end = '\0';
+        size_t len = strlen(name);
+        if (!strcmp(name, "source-version.json")) {
+            ++manifest;
+        } else if (len > 3 && name[0] != '.' && !strcmp(name + len - 3, ".so") &&
+                   strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == len) {
+            ++libraries;
+        } else {
+            return -1;
+        }
+        if (end) *end = ' ';
+        name = end ? end + 1 : NULL;
+    }
+    if (manifest != 1 || !libraries) return -1;
+
+    char mount_dir[] = "/run/appsandbox/metal-gpu-XXXXXX";
+    if (mkpath_p("/run/appsandbox") < 0 || !mkdtemp(mount_dir)) return -1;
+    int rc = -1;
+    if (mount_plan9_share(share, mount_dir) == 0) {
+        char cmd[LINE_BUF_MAX + 2048];
+        int len = snprintf(cmd, sizeof(cmd),
+            "set -eu; src=%s; dst=%s; set -- %s; "
+            "trusted_dir() { [ -n \"$(find \"$1\" -maxdepth 0 -type d -uid 0 ! -perm /022 -print)\" ]; }; "
+            "for dir in /usr /usr/lib /usr/lib/wsl; do trusted_dir \"$dir\"; done; "
+            "mkdir -p \"${dst%%/*}\"; trusted_dir \"${dst%%/*}\"; "
+            "if [ -e \"$dst\" ] || [ -L \"$dst\" ]; then trusted_dir \"$dst\"; fi; "
+            "same=1; for file; do "
+            "[ -f \"$src/$file\" ] && [ ! -L \"$src/$file\" ] && [ -s \"$src/$file\" ] || exit 1; "
+            "if [ \"$same\" = 1 ]; then "
+            "[ -f \"$dst/$file\" ] && [ ! -L \"$dst/$file\" ] && cmp -s \"$src/$file\" \"$dst/$file\" || same=0; fi; done; "
+            "if [ \"$same\" = 1 ]; then exit 0; fi; "
+            "tmp=$(mktemp -d \"${dst%%/*}/.metal-update-XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; "
+            "for file; do install -m 755 \"$src/$file\" \"$tmp/\"; done; "
+            "chmod 644 \"$tmp/source-version.json\"; chmod 755 \"$tmp\"; "
+            "if [ -d \"$dst\" ]; then mv --exchange --no-copy -T \"$tmp\" \"$dst\"; "
+            "else mv --no-copy -T \"$tmp\" \"$dst\"; fi; ldconfig", mount_dir, target, filter);
+        if (len > 0 && (size_t)len < sizeof(cmd)) rc = run_sync(cmd);
+        umount2(mount_dir, MNT_DETACH);
+    }
+    rmdir(mount_dir);
+    agent_log("gpu_copy: Ubuntu Metal driver update %s", rc == 0 ? "complete" : "failed");
+    return rc;
+}
+
 static void handle_gpu_query_response(int fd, int n_shares)
 {
     if (n_shares <= 0 || n_shares > 64) {
@@ -1080,11 +1107,17 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
         const char *share = line;        /* before first '|' */
         const char *wpath = p1;          /* between '|'s */
-        (void)p2;                        /* filter — unused on Linux */
 
         char target[1024];
         if (derive_mount_target(share, wpath, target, sizeof(target)) < 0) {
             agent_log("gpu_query: unknown share name '%s', skipping", share);
+            continue;
+        }
+
+        if (asb_transport_is_ivshmem()) {
+            if (!strcmp(share, "AppSandbox.Drv.Metal") &&
+                copy_metal_driver(share, target, p2) == 0)
+                n_mounted++;
             continue;
         }
 
@@ -1101,6 +1134,11 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
     if (n_ldpaths > 0)
         refresh_ldconfig_for_mounts(ldpaths, n_ldpaths);
+    if (asb_transport_is_ivshmem() && n_mounted != n_shares) {
+        send_line(fd, "gpu_copy_error:Ubuntu Metal driver update failed");
+        shutdown(fd, SHUT_RDWR);
+        return;
+    }
     gpu_runtime_ready();
 
     /* Status reply to host. vm_agent.c just logs it; we send anyway so
@@ -1131,6 +1169,8 @@ static void handle_client(int fd)
         agent_log("handshake: send failed");
         goto out;
     }
+
+    if (asb_transport_is_ivshmem() && send_line(fd, "gpu_query") < 0) goto out;
 
     if (pthread_create(&hb, NULL, heartbeat_thread, NULL) != 0) {
         agent_log("heartbeat: pthread_create failed: %s", strerror(errno));
@@ -1208,9 +1248,7 @@ static void handle_client(int fd)
             gpu_runtime_ready();
         }
         else if (strcmp(cmd, "gpu_copy") == 0) {
-            /* Host asks us to re-trigger the share enumeration.
-             * Not implemented in v1. */
-            send_reply(fd, tag, "error:not_implemented");
+            send_reply(fd, tag, "gpu_query");
         }
         else {
             send_reply(fd, tag, "error:unknown");
@@ -1230,31 +1268,7 @@ out:
 
 static int listen_vsock(void)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    struct sockaddr_vm addr;
-
-    if (s < 0) {
-        agent_log("socket(AF_VSOCK) failed: %s", strerror(errno));
-        return -1;
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.svm_family = AF_VSOCK;
-    addr.svm_cid    = VMADDR_CID_ANY;
-    addr.svm_port   = AGENT_PORT;
-
-    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        agent_log("bind(vsock:%d) failed: %s", AGENT_PORT, strerror(errno));
-        close(s);
-        return -1;
-    }
-    if (listen(s, 1) < 0) {
-        agent_log("listen failed: %s", strerror(errno));
-        close(s);
-        return -1;
-    }
-    agent_log("listening on AF_VSOCK port %d", AGENT_PORT);
-    return s;
+    return asb_posix_listen(AGENT_PORT);
 }
 
 /* ---- Signal handling ---- */
@@ -1270,7 +1284,9 @@ static void on_term(int sig)
         static const char msg[] = "service_stopping\n";
         ssize_t w = write(fd, msg, sizeof(msg) - 1);
         (void)w;
+        shutdown(fd, SHUT_RD);
     }
+    if (g_listener_fd >= 0) shutdown(g_listener_fd, SHUT_RDWR);
 }
 
 /* ---- Main ---- */
@@ -1283,8 +1299,7 @@ int main(int argc, char **argv)
     if (argc==2 && !strcmp(argv[1],"--file-transfer-service")) {
         char home[ASB_FILES_PATH_MAX];uid_t uid;gid_t gid;
         if (geteuid()!=0 || !find_primary_user(home,sizeof(home),&uid,&gid)) return 1;
-        int listener=vsock_bind_listen_privileged(ASB_CH_FILES);
-        return listener<0?1:asb_files_posix_run(listener,home,uid,gid);
+        return asb_files_posix_run(STDERR_FILENO+1,home,uid,gid);
     }
 
     memset(&sa, 0, sizeof(sa));
@@ -1297,6 +1312,7 @@ int main(int argc, char **argv)
 
     ls = listen_vsock();
     if (ls < 0) return 1;
+    g_listener_fd = ls;
     asb_files_posix_start("/proc/self/exe");
 
     /* Start the clipboard monitor thread BEFORE accepting any control
@@ -1321,6 +1337,7 @@ int main(int argc, char **argv)
         close(c);
     }
 
+    g_listener_fd = -1;
     close(ls);
     asb_files_posix_stop();
     agent_log("agent stopped");

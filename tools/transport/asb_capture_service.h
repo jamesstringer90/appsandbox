@@ -14,6 +14,7 @@ extern "C" {
 #endif
 int asb_capture_service_request(const AsbCaptureService *,void *);
 uint32_t asb_capture_pack(const void *,uint32_t,AsbScreenshotReply *,unsigned char **);
+uint32_t asb_capture_pack_scrgb(const void *,uint32_t,AsbScreenshotReply *,unsigned char **);
 #ifdef __cplusplus
 }
 #endif

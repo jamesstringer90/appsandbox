@@ -1031,8 +1031,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         error=parse_actions(&json,actions,&count);
         if (error) goto done;
         for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE &&
-                _wcsicmp(target->os_type,L"Windows") && _wcsicmp(target->os_type,L"macOS")) {
+            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
                 error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
             }
     }
@@ -1401,6 +1400,11 @@ static int handle_request(PHTTP_REQUEST req)
         if (verb == HttpVerbPOST) {
             /* create */
             const wchar_t *body=request_body();
+            if (api_json_has_key(body, L"gpuMemoryMb")) {
+                send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                         "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                return 0;
+            }
             AsbVmConfig cfg; int iv; BOOL bv;
             wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
             wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
@@ -1616,6 +1620,11 @@ static int handle_request(PHTTP_REQUEST req)
                 int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
                 BOOL has_gpu, has_adapter, has_network_mode;
                 HRESULT hr = S_OK;
+                if (api_json_has_key(body, L"gpuMemoryMb")) {
+                    send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                             "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                    return 0;
+                }
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
                    produce. The GUI likewise disables the edit control while a VM is

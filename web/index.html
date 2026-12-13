@@ -130,6 +130,11 @@
                     <option value="1" selected>Default GPU</option>
                 </select>
             </div>
+            <label for="gpu-memory-size" id="gpu-memory-label" style="display:none">Dedicated GPU memory:</label>
+            <div class="form-row" id="gpu-memory-row" style="display:none">
+                <input type="number" id="gpu-memory-size" min="2048" step="1" class="input-sm" aria-describedby="gpu-memory-hint"> MiB
+                <span class="host-info" id="gpu-memory-hint"></span>
+            </div>
 
             <label for="net-mode" class="windows-host-only">Network:</label>
             <div class="form-row windows-host-only">
@@ -217,12 +222,17 @@
                     <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn"> GB
                 </div>
 
-                <label for="edit-gpu-mode" class="win-only">GPU:</label>
-                <div class="form-row win-only">
+                <label for="edit-gpu-mode" id="edit-gpu-label">GPU:</label>
+                <div class="form-row" id="edit-gpu-row">
                     <select id="edit-gpu-mode">
                         <option value="0">None</option>
                         <option value="1">Default GPU</option>
                     </select>
+                </div>
+                <label for="edit-gpu-memory-size" id="edit-gpu-memory-label" style="display:none">Dedicated GPU memory:</label>
+                <div class="form-row" id="edit-gpu-memory-row" style="display:none">
+                    <input type="number" id="edit-gpu-memory-size" min="2048" step="1" class="input-sm" aria-describedby="edit-gpu-memory-hint"> MiB
+                    <span class="host-info" id="edit-gpu-memory-hint"></span>
                 </div>
 
                 <label for="edit-net-mode" class="win-only">Network:</label>

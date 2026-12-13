@@ -16,6 +16,16 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 
 @interface IsoPatchMac : NSObject
 
++ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
+                       outDisk:(NSURL *)diskURL
+                        vmName:(NSString *)name
+                     adminUser:(NSString *)user
+                     adminPass:(NSString *)password
+                        diskGb:(int)diskGb
+                    sshEnabled:(BOOL)sshEnabled
+                      progress:(IsoPatchProgress)progress
+                    completion:(IsoPatchCompletion)completion;
+
 /* Path to the bundled iso-patch-mac binary; nil if not located. */
 + (nullable NSString *)toolPath;
 
@@ -24,7 +34,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                    completion:(IsoPatchCompletion)completion;
 
 + (void)stopWorkers;
-+ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb macGuest:(BOOL)macGuest
++ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb guestType:(NSString *)guestType
            completion:(IsoPatchCompletion)completion;
 
 + (void)installMacOSWithName:(NSString *)name
@@ -73,6 +83,10 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
  * members into its own per-build temp dir. Returns nil on failure (the caller must abort the build;
  * there is no bundled fallback). Blocking; call off-main. */
 + (nullable NSString *)ensureSignedWinPayloadZipCached;
+
++ (nullable NSTask *)stageWindowsGpuPayloadAtURL:(NSURL *)directory
+                                          releaseZip:(NSString *)zip
+                                           completion:(IsoPatchCompletion)completion;
 
 /* Ensure the vendored NetKVM (virtio-net) zip is cached locally. Mirrors ensureSignedWinPayloadZipCached:
  * downloads the small BSD-3 zip from the public repo on first use (single atomic write) and returns the

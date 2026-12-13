@@ -145,6 +145,14 @@ if [[ -d "$QDIR" ]]; then
         --entitlements "$ROOT/vendor/qemu-ivshmem/qemu.entitlements" \
         --sign "$SIGNID" "$QDIR/bin/qemu-system-aarch64"
     codesign --force --options runtime --timestamp --sign "$SIGNID" "$QDIR/bin/vmnet-io"
+    GPU_HOST="$APP_PATH/Contents/Resources/metal-gpu"
+    GPU_LAUNCHER="$APP_PATH/Contents/Helpers/asb-gpu-launch"
+    codesign --force --options runtime --timestamp --sign "$SIGNID" "$GPU_LAUNCHER"
+    for f in libasb-metal-core.dylib asb-metal-gpu-worker; do
+        codesign --force --options runtime --timestamp --sign "$SIGNID" "$GPU_HOST/$f"
+    done
+    codesign --verify --strict -R '=anchor apple and identifier "com.apple.libmetalirconverter"' \
+        "$GPU_HOST/libmetalirconverter.dylib"
     # re-seal the app bundle so CodeResources covers the re-signed qemu (preserve the app's own
     # entitlements/identifier/flags; nested frameworks keep their existing Developer ID signatures).
     codesign --force --options runtime --timestamp \

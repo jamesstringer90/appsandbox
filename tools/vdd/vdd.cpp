@@ -230,7 +230,8 @@ static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
 {
     MonitorContextWrapper* context = WdfObjectGet_MonitorContextWrapper(monitor);
     BOOL full = InterlockedCompareExchange(&context->pContext->fullModes, 0, 0) != 0;
-    BOOL gpu = InterlockedCompareExchange(&context->pContext->gpuModes, 0, 0) != 0;
+    BOOL gpu = InterlockedCompareExchange(&context->pContext->gpuModes, 0, 0) != 0 ||
+        InterlockedCompareExchange(&context->pContext->directRefreshSupported, 0, 0) != 0;
     UINT count = 0;
     for (UINT i = 0; i < context->modeCount; ++i) {
         ResolutionEntry mode = context->modes[i];
@@ -485,7 +486,7 @@ static HRESULT VddCreateStagingTexture(VDD_SWAP_PROC* proc, UINT width, UINT hei
     desc.Height             = height;
     desc.MipLevels          = 1;
     desc.ArraySize          = 1;
-    desc.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format             = proc->format;
     desc.SampleDesc.Count   = 1;
     desc.Usage              = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
@@ -510,8 +511,9 @@ static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpu
     if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
         !InterlockedCompareExchange(&ctx->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
-        (!request.handle || (!asb_transport_is_ivshmem() && request.handle >= DISPLAY_MIN_REFRESH &&
-                             request.handle <= DISPLAY_MAX_REFRESH)) &&
+        (!request.handle || ((!asb_transport_is_ivshmem() ||
+                              InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0)) &&
+                             request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
          (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT))) {
@@ -666,7 +668,8 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
     if (type == DISPLAY_GPU_CAPS) {
         packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE : 0;
         packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
-        if (proc->pOwner->hDisplayWork && !asb_transport_is_ivshmem()) {
+        if (proc->pOwner->hDisplayWork && (!asb_transport_is_ivshmem() ||
+            InterlockedCompareExchange(&proc->pOwner->directRefreshSupported, 0, 0))) {
             packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
             packet.handle = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->modes[0].refresh;
         }
@@ -781,6 +784,15 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             proc->gpuScreenshotSupported = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
             proc->gpuResizeSupported = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0 &&
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
+            if (memory) {
+                VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+                LONG hdr = (packet.reserved & DISPLAY_GPU_CAP_SCRGB) != 0;
+                LONG refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
+                BOOL changed = InterlockedExchange(&ctx->directHdrSupported, hdr) != hdr;
+                changed |= InterlockedExchange(&ctx->directRefreshSupported, refresh) != refresh;
+                if (changed && ctx->hDisplayWork && !InterlockedCompareExchange(&ctx->stopping, 0, 0))
+                    WdfWorkItemEnqueue(ctx->hDisplayWork);
+            }
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
             if (!VddHandleResize(proc, proc->hClientConn, packet)) {
                 VddCloseConn(&proc->hClientConn);
@@ -1308,7 +1320,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         proc->height = desc.Height;
                         proc->stride = desc.Width * 4;
                         proc->format = desc.Format;
-                        if (!scrgb) {
+                        VddLog("Frame: source %ux%u format=%u colorSpace=%u", desc.Width, desc.Height,
+                            (UINT)desc.Format, (UINT)colorSpace);
+                        if (!scrgb || asb_transport_is_ivshmem()) {
                             hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
                             if (FAILED(hr)) {
                                 pTexture->Release();
@@ -1332,6 +1346,13 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         bSentFullFrame = FALSE;
                     }
                     if (pTexture && scrgb) {
+                        if (asb_transport_is_ivshmem() && proc->pStagingTex) {
+                            proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
+                            proc->pDeviceContext->Flush();
+                        }
+                        asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
+                            proc->desktopFrameSeq, FALSE, 0);
+                        bHasFrame = FALSE;
                         pTexture->Release();
                         pTexture = nullptr;
                     }
@@ -1714,7 +1735,7 @@ static void VddFinishInit(VDD_DEVICE_CONTEXT* ctx)
 
 static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 60,
-    BOOL hdr = FALSE)
+    BOOL hdr = FALSE, BOOL directRefresh = FALSE)
 {
     VddLog("CreateMonitor: entered (ctx=%p, adapter=%p)", (void*)ctx, (void*)ctx->hAdapter);
 
@@ -1726,9 +1747,15 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     UINT modeCount = 1;
     modes[0] = { width, height, refresh };
     if (!matchWindow) {
+        if (directRefresh && refresh != 60) modes[modeCount++] = { width, height, 60 };
+        if (directRefresh && refresh != DISPLAY_MAX_REFRESH)
+            modes[modeCount++] = { width, height, DISPLAY_MAX_REFRESH };
         for (UINT i = 0; i < g_NumResolutions; ++i) {
-            if (g_SupportedResolutions[i].width != width || g_SupportedResolutions[i].height != height)
-                modes[modeCount++] = g_SupportedResolutions[i];
+            const auto &mode = g_SupportedResolutions[i];
+            if (mode.width != width || mode.height != height) {
+                modes[modeCount++] = mode;
+                if (directRefresh) modes[modeCount++] = { mode.width, mode.height, DISPLAY_MAX_REFRESH };
+            }
         }
     }
     BYTE edid[VDD_EDID_BYTES];
@@ -1768,6 +1795,7 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     pMonCtx->modeCount = modeCount;
     pMonCtx->matchWindow = matchWindow;
     pMonCtx->hdr = hdr;
+    pMonCtx->directRefresh = directRefresh;
     memcpy(pMonCtx->modes, modes, modeCount * sizeof(*modes));
     AcquireSRWLockExclusive(&ctx->swapLock);
     ctx->hMonitor = createOut.MonitorObject;
@@ -1825,11 +1853,13 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     if (request.type && (!proc || request.session != proc->gpuSession)) request.type = 0;
     InterlockedExchange(&ctx->gpuModes, gpu);
     BOOL fullModes = gpu || memory;
-    BOOL hdr = gpu && !memory && ctx->hdrSupported;
+    BOOL hdr = ctx->hdrSupported && ((!memory && gpu) ||
+        (memory && InterlockedCompareExchange(&ctx->directHdrSupported, 0, 0)));
+    BOOL directRefresh = memory && InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0);
     BOOL modesChanged = InterlockedExchange(&ctx->fullModes, fullModes) != fullModes;
     if (!monitor) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
-        NTSTATUS status = VddCreateMonitor(ctx);
+        NTSTATUS status = VddCreateMonitor(ctx, VDD_WIDTH, VDD_HEIGHT, FALSE, 60, hdr, directRefresh);
         if (!NT_SUCCESS(status) && ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
         return;
@@ -1857,7 +1887,13 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     }
     ResolutionEntry previous = mon->modes[0];
     BOOL previousMatch = mon->matchWindow;
-    recreate |= hdr != mon->hdr;
+    BOOL previousHdr = mon->hdr;
+    BOOL previousDirectRefresh = mon->directRefresh;
+    if (memory && !directRefresh && refresh > 60) {
+        refresh = 60;
+        recreate = TRUE;
+    }
+    recreate |= hdr != mon->hdr || directRefresh != mon->directRefresh;
     if (recreate) {
         InterlockedExchange(&ctx->reconfiguring, 1);
         ctx->hMonitor = NULL;
@@ -1866,7 +1902,7 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     ReleaseSRWLockExclusive(&ctx->swapLock);
     if (recreate) {
         VddDestroySwapProc(proc);
-        VddLog("Display: recreating monitor %ux%u matchWindow=%d gpu=%d", width, height, matchWindow, available);
+        VddLog("Display: recreating monitor %ux%u@%u matchWindow=%d gpu=%d", width, height, refresh, matchWindow, available);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
@@ -1877,12 +1913,13 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
             return;
         }
-        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr);
+        status = VddCreateMonitor(ctx, width, height, matchWindow, refresh, hdr, directRefresh);
         if (!NT_SUCCESS(status)) {
             VddLog("Display: resize failed 0x%08X; restoring monitor", status);
             status = VddCreateMonitor(ctx, available ? previous.width : VDD_WIDTH,
                 available ? previous.height : VDD_HEIGHT, available && previousMatch,
-                available ? previous.refresh : 60);
+                available && (!memory || directRefresh) ? previous.refresh : 60,
+                memory && hdr && previousHdr, directRefresh && previousDirectRefresh);
         }
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));

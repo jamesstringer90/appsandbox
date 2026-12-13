@@ -16,6 +16,8 @@
 @class VzVm, VzDisplayWindow, VmAgentMac, VmSshProxyMac;
 
 #define ASB_MAX_VMS 32
+#define ASB_MAC_METAL_GPU_ID @"appsandbox-metal"
+#define ASB_MAC_METAL_GPU_NAME @"App Sandbox Metal GPU"
 
 typedef struct {
     AsbVmId unique_id;
@@ -28,6 +30,8 @@ typedef struct {
     int     hdd_gb;
     int     cpu_cores;
     int     windows_storage_controller;
+    BOOL    windows_gpu_pv;
+    int     gpu_memory_mb;
     int     gpu_mode;
     int     network_mode;
     char    mac_address[18];
@@ -90,10 +94,14 @@ NSArray<NSDictionary *> *asb_mac_templates(void);
 NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm_name);
 
 NSString *asb_mac_validate_password(NSString *os_type, id password);
+NSArray<NSDictionary *> *asb_mac_gpu_choices(void);
+NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_id,
+                                          int memory_mb, int ram_mb, BOOL is_template);
+NSString *asb_mac_validate_gpu_memory_edit(const AsbVmMac *vm, int memory_mb);
 
 int  asb_mac_vm_create(const char *name, const char *os_type,
                         int ram_mb, int hdd_gb, int cpu_cores,
-                        int gpu_mode, int network_mode,
+                        int gpu_mode, const char *gpu_id, int gpu_memory_mb, int network_mode,
                         const char *image_path,
                         const char *disk_directory,
                         const char *admin_user,
@@ -109,6 +117,7 @@ int  asb_mac_vm_stop(AsbVmId vm_id, int force);
 int  asb_mac_vm_delete(AsbVmId vm_id);
 int asb_mac_template_delete(AsbTemplateId template_id);
 int  asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value);
+int  asb_mac_vm_set_gpu(AsbVmId vm_id, int mode, NSString *gpu_id, int memory_mb);
 void asb_mac_vm_set_disk_size(AsbVmId vm_id, const char *value, void (^completion)(int result, NSString *error));
 
 int asb_mac_get_api_port(void);

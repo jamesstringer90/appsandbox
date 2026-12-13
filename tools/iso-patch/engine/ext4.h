@@ -22,15 +22,22 @@
 #ifndef POC_EXT4_H
 #define POC_EXT4_H
 
-#include <windows.h>
 #include <stdint.h>
+#include <stddef.h>
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HANDLE ext4_device_t;
+#else
+typedef struct blockio *ext4_device_t;
+#endif
 
 typedef struct ext4_writer ext4_writer_t;
 
 /* Open a writer over [partition_lba_start, partition_lba_start+partition_lba_count)
  * on the given physical disk handle. Layout is computed but no I/O happens.
  * est_inodes is rounded up to a multiple of inodes_per_group. */
-ext4_writer_t *ext4_writer_open(HANDLE phys,
+ext4_writer_t *ext4_writer_open(ext4_device_t phys,
                                 uint64_t partition_lba_start,
                                 uint64_t partition_lba_count,
                                 uint32_t est_inodes);

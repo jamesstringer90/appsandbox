@@ -175,6 +175,9 @@ int  asb_transport_init(void);
 
 /* True if the Mac (ivshmem) backend is active; false = PC (AF_HYPERV). */
 int  asb_transport_is_ivshmem(void);
+#if defined(__linux__)
+int asb_posix_listen(int channel);
+#endif
 
 /* Stream channels (replaces socket+bind+listen / select+accept / connect / recv / send / close). */
 AsbListener *asb_listen(int channel);

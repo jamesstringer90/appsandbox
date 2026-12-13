@@ -11,6 +11,7 @@ typedef struct {
     uint64_t id,run_id,ssh_session,transfer_id;
     void *channel;
     unsigned ssh_port;
+    int gpu_pv;
     char name[256],os_type[32],user[128],key[2048],known_hosts[2048];
 } AsbMacHeadlessTarget;
 
