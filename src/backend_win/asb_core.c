@@ -2089,34 +2089,6 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
     }
 }
 
-static int spawn_iso_patch_prefetch(const wchar_t *args)
-{
-    wchar_t exe_dir[MAX_PATH];
-    GetModuleFileNameW(g_dll_module, exe_dir, MAX_PATH);
-    { wchar_t *s = wcsrchr(exe_dir, L'\\'); if (s) *s = L'\0'; }
-
-    wchar_t cmdline[2048];
-    swprintf_s(cmdline, 2048,
-        L"\"%s\\iso-patch.exe\" %s", exe_dir, args);
-
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = { 0 };
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        asb_log(L"prefetch: CreateProcess failed (%lu) for: %s",
-                GetLastError(), cmdline);
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD ec = 1;
-    GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return ec == 0 ? 0 : -1;
-}
-
 /* ---- Run iso-patch.exe --ubuntu-to-vhdx and stream its progress. ----
  *
  * Parallel helper for the Linux flow. Spawns iso-patch.exe, parses
@@ -2183,6 +2155,9 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *arguments,
                     cbuf[ci] = '\0';
                     if (ci > start) {
                         char *line = cbuf + start;
+                        if (strncmp(line, "STATUS:prefetch:", 16) == 0 ||
+                            strncmp(line, "ERROR:prefetch:", 15) == 0)
+                            asb_log(L"iso-patch: %hs", line);
                         if (strncmp(line, "PROGRESS:", 9) == 0) {
                             int pct = atoi(line + 9);
                             /* Match the Windows path exactly: staging flag
@@ -2300,7 +2275,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
             L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"",
             extras);
-        if (spawn_iso_patch_prefetch(args_buf) != 0) {
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0))) {
             args->result = E_FAIL;
             wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
                       L"Failed to download the pinned Linux guest dependencies.");
@@ -2329,7 +2304,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         swprintf_s(wsl_out, MAX_PATH, L"%s\\wsl-deps", extras);
         swprintf_s(args_buf, 2048,
             L"--prefetch-wsl-deps --out-dir \"%s\"", wsl_out);
-        if (spawn_iso_patch_prefetch(args_buf) != 0)
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0)))
             asb_log(L"WARN: prefetch-wsl-deps failed");
     }
 
