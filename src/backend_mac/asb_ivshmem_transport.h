@@ -31,6 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)close;
 
 @property (nonatomic, readonly) BOOL mapped;
+@property (nonatomic, copy, readonly) NSString *backingPath;
 
 @end
 

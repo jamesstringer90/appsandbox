@@ -48,6 +48,7 @@ struct display_gpu_slot {
     uint64_t free_value;
     uint64_t copy_value;
     int free_fd;
+    int source_fd;
 };
 
 struct display_gpu {
@@ -72,6 +73,8 @@ struct display_gpu {
     bool pq;
     bool hdr_capable;
     bool connected;
+    bool direct;
+    bool direct_hdr;
     ID3D12Resource *readback;
     void *pixels;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
@@ -116,13 +119,22 @@ static int gpu_native(struct display_gpu *gpu, ID3D12DeviceChild *object,
     if (FAILED(ID3D12Device_CreateSharedHandle(gpu->device, object, NULL,
                                               GENERIC_ALL, NULL, &handle))) return -1;
     memset(native, 0, sizeof(*native));
-    native->dxg_fd = gpu->dxg_fd;
     native->fd = (int)(uintptr_t)handle;
     if (gpu_ioctl(gpu->drm_fd, DRM_IOCTL_ASB_GPU_NATIVE, native) < 0) {
         close(native->fd);
         return -1;
     }
     return 0;
+}
+
+static int gpu_sync_file(struct display_gpu *gpu, const struct drm_asb_gpu_native *native,
+                         uint64_t value)
+{
+    struct drm_asb_gpu_sync_file sync = {
+        .device_handle = native->device_handle, .fence_handle = native->object_handle,
+        .value = value,
+    };
+    return gpu_ioctl(gpu->drm_fd, DRM_IOCTL_ASB_GPU_SYNC_FILE, &sync);
 }
 
 static int gpu_export(struct display_gpu *gpu, ID3D12DeviceChild *object, uint64_t *handle)
@@ -162,17 +174,26 @@ static int gpu_transfer(int socket_fd, void *data, size_t size, bool sending)
     return 0;
 }
 
+static void gpu_release_source(struct display_gpu_slot *slot)
+{
+    if (!slot->source) return;
+    ID3D12Resource_Release(slot->source);
+    slot->source = NULL;
+    close(slot->source_fd);
+}
+
 void display_gpu_disconnect(struct display_gpu *gpu)
 {
     if (!gpu) return;
     gpu->connected = false;
+    gpu->direct = gpu->direct_hdr = false;
     gpu_wait(gpu, gpu->complete, gpu->copied);
     for (unsigned i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
         struct display_gpu_slot *slot = &gpu->slots[i];
         if (slot->commands) ID3D12GraphicsCommandList_Release(slot->commands);
         if (slot->allocator) ID3D12CommandAllocator_Release(slot->allocator);
         if (slot->texture) ID3D12Resource_Release(slot->texture);
-        if (slot->source) ID3D12Resource_Release(slot->source);
+        gpu_release_source(slot);
         if (slot->fence) ID3D12Fence_Release(slot->fence);
         if (slot->free_fd >= 0) close(slot->free_fd);
         memset(slot, 0, sizeof(*slot));
@@ -193,7 +214,7 @@ void display_gpu_destroy(struct display_gpu *gpu)
     if (gpu->complete) display_gpu_disconnect(gpu);
     if (gpu->capture_slot.commands) ID3D12GraphicsCommandList_Release(gpu->capture_slot.commands);
     if (gpu->capture_slot.allocator) ID3D12CommandAllocator_Release(gpu->capture_slot.allocator);
-    if (gpu->capture_slot.source) ID3D12Resource_Release(gpu->capture_slot.source);
+    gpu_release_source(&gpu->capture_slot);
     if (gpu->readback) {
         if (gpu->pixels) ID3D12Resource_Unmap(gpu->readback, 0, NULL);
         ID3D12Resource_Release(gpu->readback);
@@ -268,7 +289,7 @@ struct display_gpu *display_gpu_create(int drm_fd)
     if (gpu_native(gpu, (ID3D12DeviceChild *)gpu->complete, &gpu->native_complete) < 0) goto fail;
     gpu->copy_fd = gpu->native_complete.fd;
     struct drm_asb_gpu_present present = {
-        .event_fd = gpu->event_fd, .dxg_fd = gpu->dxg_fd, .fence_fd = gpu->copy_fd,
+        .event_fd = gpu->event_fd, .fence_fd = gpu->copy_fd,
     };
     stage = "presenter registration";
     if (gpu_ioctl(gpu->drm_fd, DRM_IOCTL_ASB_GPU_PRESENT, &present) < 0) goto fail;
@@ -293,21 +314,17 @@ fail:
 int display_gpu_event(struct display_gpu *gpu)
 {
     if (!gpu) return -1;
-    if (gpu->connected) {
+    if (gpu->connected && !gpu->direct) {
         struct display_gpu_slot *slot = &gpu->slots[gpu->next];
         uint64_t completed = ID3D12Fence_GetCompletedValue(slot->fence);
         if (completed < slot->free_value) {
             if (slot->free_fd < 0) {
                 struct drm_asb_gpu_native native;
                 if (gpu_native(gpu, (ID3D12DeviceChild *)slot->fence, &native) < 0) return -1;
-                struct d3dkmt_createsyncfile sync = {
-                    .device.v = native.device_handle, .monitored_fence.v = native.object_handle,
-                    .fence_value = slot->free_value,
-                };
-                int result = gpu_ioctl(gpu->dxg_fd, LX_DXCREATESYNCFILE, &sync);
+                int result = gpu_sync_file(gpu, &native, slot->free_value);
                 close(native.fd);
                 if (result < 0) return -1;
-                slot->free_fd = (int)sync.sync_file_handle;
+                slot->free_fd = result;
             }
             return slot->free_fd;
         }
@@ -319,7 +336,6 @@ int display_gpu_event(struct display_gpu *gpu)
 static int gpu_commands(struct display_gpu *gpu, struct display_gpu_slot *slot)
 {
     if (gpu_wait(gpu, gpu->complete, slot->copy_value) < 0) return -1;
-    if (slot->source) { ID3D12Resource_Release(slot->source); slot->source = NULL; }
     if (!slot->allocator) {
         if (FAILED(ID3D12Device_CreateCommandAllocator(gpu->device, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &IID_ID3D12CommandAllocator, (void **)&slot->allocator))) return -1;
@@ -347,7 +363,7 @@ int display_gpu_active(struct display_gpu *gpu)
 
 int display_gpu_hdr_ready(const struct display_gpu *gpu)
 {
-    return gpu && gpu->connected && gpu->format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    return gpu && gpu->connected && (gpu->direct ? gpu->direct_hdr : gpu->format == DXGI_FORMAT_R10G10B10A2_UNORM);
 }
 
 static int gpu_acquire(struct display_gpu *gpu, struct drm_asb_gpu_acquire *frame);
@@ -371,7 +387,9 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
                         int resize, uint32_t size_mode, uint32_t refresh)
 {
     if (!gpu || query->magic != DISPLAY_GPU_MAGIC || query->version != DISPLAY_GPU_VERSION ||
-        query->type != DISPLAY_GPU_QUERY || !(query->reserved & DISPLAY_GPU_CAP_FENCE)) return 0;
+        query->type != DISPLAY_GPU_QUERY || !(query->reserved & (DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_IVSHMEM))) return 0;
+    bool direct = (query->reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0;
+    bool hdr = gpu->hdr_capable && (query->reserved & DISPLAY_GPU_COLOR_PQ);
     display_gpu_disconnect(gpu);
     struct drm_asb_gpu_acquire frame;
     int acquired = gpu_acquire(gpu, &frame);
@@ -384,12 +402,13 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
     if (format == DXGI_FORMAT_UNKNOWN || !width || !height ||
         width > DISPLAY_MAX_WIDTH || height > DISPLAY_MAX_HEIGHT ||
         (format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-         (!gpu->hdr_capable || query->format != DXGI_FORMAT_R10G10B10A2_UNORM)) ||
+         (!gpu->hdr_capable || (direct ? (pq && !hdr) : query->format != DXGI_FORMAT_R10G10B10A2_UNORM))) ||
         (pq && format != DXGI_FORMAT_R10G10B10A2_UNORM)) return 0;
 
     DisplayGpuPacket packet = {
         .magic = DISPLAY_GPU_MAGIC, .version = DISPLAY_GPU_VERSION, .type = DISPLAY_GPU_CAPS,
-        .session = query->session, .reserved = DISPLAY_GPU_CAP_FENCE,
+        .session = query->session, .reserved = direct ? DISPLAY_GPU_CAP_IVSHMEM : DISPLAY_GPU_CAP_FENCE,
+        .process_id = direct ? (uint32_t)getpid() : 0,
         .width = width, .height = height, .format = format,
         .slot = size_mode,
     };
@@ -399,6 +418,17 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
     if (resize && refresh && (query->reserved & DISPLAY_GPU_CAP_REFRESH)) {
         packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
         packet.handle = refresh;
+    }
+    if (direct) {
+        if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0) return -1;
+        *out_width = gpu->width = width;
+        *out_height = gpu->height = height;
+        gpu->format = format;
+        gpu->pq = pq;
+        gpu->direct = true;
+        gpu->direct_hdr = hdr;
+        gpu->connected = true;
+        return 1;
     }
     if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0 ||
         gpu_transfer(socket_fd, &packet, sizeof(packet), false) < 0) return -1;
@@ -453,14 +483,10 @@ static int gpu_acquire(struct display_gpu *gpu, struct drm_asb_gpu_acquire *fram
     uint64_t notification;
     while (read(gpu->event_fd, &notification, sizeof(notification)) > 0) {}
     if (FAILED(ID3D12Device_GetDeviceRemovedReason(gpu->device))) return -1;
-    struct d3dkmt_createsyncfile sync = {
-        .device.v = gpu->native_complete.device_handle,
-        .monitored_fence.v = gpu->native_complete.object_handle,
-        .fence_value = ++gpu->copied,
-    };
-    if (gpu_ioctl(gpu->dxg_fd, LX_DXCREATESYNCFILE, &sync) < 0) return -1;
+    int sync_fd = gpu_sync_file(gpu, &gpu->native_complete, ++gpu->copied);
+    if (sync_fd < 0) return -1;
     *frame = (struct drm_asb_gpu_acquire){
-        .complete_fd = (int)sync.sync_file_handle, .fd = -1, .sequence = gpu->sequence,
+        .complete_fd = sync_fd, .fd = -1, .sequence = gpu->sequence,
     };
     int result = gpu_ioctl(gpu->drm_fd, DRM_IOCTL_ASB_GPU_ACQUIRE, frame);
     int error = errno;
@@ -512,15 +538,32 @@ static int gpu_prepare_readback(struct display_gpu *gpu, uint32_t width, uint32_
 }
 
 static int gpu_copy(struct display_gpu *gpu, struct display_gpu_slot *slot,
-                    const struct drm_asb_gpu_acquire *frame,unsigned targets)
+                    struct drm_asb_gpu_acquire *frame,unsigned targets)
 {
+    if (frame->adapter_luid != gpu->adapter_luid) return -1;
     capture_changing(gpu->capture);
     if ((targets&GPU_COPY_READBACK) &&
         gpu_prepare_readback(gpu,frame->width,frame->height,gpu_frame_format(frame))<0) return -1;
+    bool reuse = false;
+    if (gpu->direct) {
+        for (unsigned i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
+            struct display_gpu_slot *candidate = &gpu->slots[i];
+            if (candidate->source && fcntl(candidate->source_fd, F_DUPFD_QUERY, frame->fd) == 1) {
+                slot = candidate;
+                reuse = true;
+                break;
+            }
+            if (candidate->copy_value < slot->copy_value) slot = candidate;
+        }
+    }
     if (gpu_commands(gpu, slot) < 0) return -1;
-    if (frame->adapter_luid != gpu->adapter_luid ||
-        FAILED(ID3D12Device_OpenSharedHandle(gpu->device, (HANDLE)(uintptr_t)frame->fd,
-            &IID_ID3D12Resource, (void **)&slot->source))) return -1;
+    if (!reuse) {
+        gpu_release_source(slot);
+        if (FAILED(ID3D12Device_OpenSharedHandle(gpu->device, (HANDLE)(uintptr_t)frame->fd,
+                &IID_ID3D12Resource, (void **)&slot->source))) return -1;
+        slot->source_fd = frame->fd;
+        frame->fd = -1;
+    }
     if (targets&GPU_COPY_VIEWER) {
         if (FAILED(ID3D12CommandQueue_Wait(gpu->queue, slot->fence, slot->free_value))) return -1;
         ID3D12GraphicsCommandList_CopyResource(slot->commands, slot->texture, slot->source);
@@ -549,27 +592,29 @@ static int gpu_copy(struct display_gpu *gpu, struct display_gpu_slot *slot,
 int display_gpu_frame(struct display_gpu *gpu)
 {
     if (!gpu || !gpu->connected) return 0;
-    struct display_gpu_slot *slot=&gpu->slots[gpu->next];
-    uint64_t completed=ID3D12Fence_GetCompletedValue(slot->fence);
-    if (completed==UINT64_MAX) return -1;
-    if (completed<slot->free_value) return 0;
+    struct display_gpu_slot *slot = &gpu->slots[gpu->next];
+    if (!gpu->direct) {
+        uint64_t completed=ID3D12Fence_GetCompletedValue(slot->fence);
+        if (completed==UINT64_MAX) return -1;
+        if (completed<slot->free_value) return 0;
+    }
     struct drm_asb_gpu_acquire frame;
     int result=gpu_acquire(gpu,&frame);
     if (result<=0) return result;
     if (frame.width != gpu->width || frame.height != gpu->height ||
         gpu_frame_format(&frame) != gpu->format ||
         ((frame.flags & ASB_DRM_GPU_SCANOUT_PQ) != 0) != gpu->pq) result=-2;
-    else result=gpu_copy(gpu,slot,&frame,GPU_COPY_VIEWER)<0?-1:1;
-    close(frame.fd);
+    else result=gpu_copy(gpu,slot,&frame,gpu->direct ? GPU_COPY_READBACK : GPU_COPY_VIEWER)<0?-1:1;
+    if (frame.fd >= 0) close(frame.fd);
     if (result<0) ID3D12CommandQueue_Signal(gpu->queue,gpu->complete,gpu->copied);
-    if (result>0) gpu->next=(gpu->next+1)%DISPLAY_GPU_SLOTS;
+    if (result>0 && !gpu->direct) gpu->next=(gpu->next+1)%DISPLAY_GPU_SLOTS;
     return result;
 }
 
 static int gpu_readback_raw(struct display_gpu *gpu, const void **pixels,
                          uint32_t *width, uint32_t *height, uint32_t *stride)
 {
-    if (!gpu || gpu->connected) return 0;
+    if (!gpu || gpu->connected || !display_gpu_active(gpu)) return 0;
     struct drm_asb_gpu_acquire frame;
     int result = gpu_acquire(gpu, &frame);
     if (result == -2) return 0;
@@ -577,7 +622,7 @@ static int gpu_readback_raw(struct display_gpu *gpu, const void **pixels,
     if (!result) goto done;
     if (gpu_copy(gpu, &gpu->capture_slot, &frame, GPU_COPY_READBACK) < 0 ||
         gpu_wait(gpu, gpu->complete, gpu->copied) < 0) goto fail;
-    close(frame.fd);
+    if (frame.fd >= 0) close(frame.fd);
 done:
     *pixels = gpu->pixels;
     *width = gpu->readback_width;
@@ -585,7 +630,7 @@ done:
     *stride = gpu->footprint.Footprint.RowPitch;
     return gpu->pixels ? 1 : 0;
 fail:
-    close(frame.fd);
+    if (frame.fd >= 0) close(frame.fd);
     ID3D12CommandQueue_Signal(gpu->queue, gpu->complete, gpu->copied);
     return -1;
 }
@@ -652,7 +697,7 @@ int display_gpu_readback(struct display_gpu *gpu, const void **pixels,
 
 struct display_gpu_capture {
     pthread_mutex_t lock;
-    int wanted,offered,shared,headless,drm_fd,event;
+    int wanted,offered,shared,direct,headless,drm_fd,event;
     uint64_t generation,offered_generation,sequence,value;
     uint32_t width,height,stride;
     DXGI_FORMAT format;
@@ -743,14 +788,15 @@ void display_gpu_capture_offer(struct display_gpu *gpu,struct display_gpu_captur
     while (read(capture->event,&notification,sizeof(notification))>0) {}
     if (!capture->offered) {
         capture->offered_generation=__atomic_load_n(&capture->generation,__ATOMIC_ACQUIRE);
-        capture->shared=shared>0;
-        if (gpu && gpu->device && gpu->registered) {
+        capture->direct=shared>0 && gpu && gpu->direct;
+        capture->shared=shared>0 && !capture->direct;
+        if (gpu && gpu->device && gpu->registered && display_gpu_active(gpu)) {
             capture->headless=shared<0;
             capture->device=gpu->device;ID3D12Device_AddRef(capture->device);
             capture->drm_fd=fcntl(gpu->drm_fd,F_DUPFD_CLOEXEC,0);
             capture->fence=gpu->complete;ID3D12Fence_AddRef(capture->fence);
             capture->value=gpu->copied;capture->sequence=gpu->sequence;
-            if (shared>0 && gpu->sequence) {
+            if (capture->shared && gpu->sequence) {
                 unsigned last=(gpu->next+DISPLAY_GPU_SLOTS-1)%DISPLAY_GPU_SLOTS;
                 capture->source=gpu->slots[last].texture;
                 capture->width=gpu->width;capture->height=gpu->height;
@@ -796,11 +842,7 @@ static int capture_reader(struct display_gpu_capture *capture)
         display_gpu_destroy(reader);return -1;
     }
     reader->copy_fd=reader->native_complete.fd;
-    struct drm_asb_gpu_query query={0};
-    if (gpu_ioctl(reader->drm_fd,DRM_IOCTL_ASB_GPU_QUERY,&query)<0) {
-        display_gpu_destroy(reader);return -1;
-    }
-    reader->adapter_luid=query.adapter_luid;
+    reader->adapter_luid=reader->native_complete.adapter_luid;
     capture->reader=reader;
     return 0;
 }
@@ -868,6 +910,6 @@ int display_gpu_capture_poll(struct display_gpu_capture *capture,const void **pi
         *pixels=reader->pixels;*stride=reader->footprint.Footprint.RowPitch;
     }
     *width=capture->width;*height=capture->height;
-    *sequence=capture->sequence;*shared=capture->shared;
+    *sequence=capture->sequence;*shared=capture->shared || capture->direct;
     return 1;
 }

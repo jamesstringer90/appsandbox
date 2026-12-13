@@ -1,0 +1,18 @@
+{
+  "commit": "35b0373c697b5f160d3db26b1cbb45a0d5ba788c",
+  "tag": "v0.8.1",
+  "files": [
+    {
+      "path": "xxhash.h",
+      "git_blob": "08ab79457233e00d5b804b51bbd83e77a9522cc4",
+      "sha256": "d4f2b91b547c79061649186721a6b331609f2bf8595485a21ea631c82ec3ef93",
+      "url": "https://raw.githubusercontent.com/Cyan4973/xxHash/35b0373c697b5f160d3db26b1cbb45a0d5ba788c/xxhash.h"
+    },
+    {
+      "path": "LICENSE",
+      "git_blob": "6bc30a1bc55d656ea145e87b35e618e7aedc4998",
+      "sha256": "553d0035773ddd1590045f8fdc3a4c6ead31e36336721aeca8421e88ed1c9f80",
+      "url": "https://raw.githubusercontent.com/Cyan4973/xxHash/35b0373c697b5f160d3db26b1cbb45a0d5ba788c/LICENSE"
+    }
+  ]
+}

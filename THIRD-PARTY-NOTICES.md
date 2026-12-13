@@ -37,13 +37,15 @@ corresponding source files.
   [`vendor/mesa-d3d12/MESA-LICENSE.txt`](vendor/mesa-d3d12/MESA-LICENSE.txt);
   the full per-component listing is at <https://docs.mesa3d.org/license.html>.
 - **Copyright:** Copyright (c) the Mesa contributors.
-- **Source:** [jamesstringer90/asb-mesa](https://github.com/jamesstringer90/asb-mesa),
+- **Source:** [asb-mesa, 2026-12-12](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-12),
   based on Mesa 26.2.6 with AppSandbox D3D12 display integration. The source
   revision and archive checksum are recorded in
   [`vendor/mesa-d3d12/source-version.json`](vendor/mesa-d3d12/source-version.json).
   The prebuilt archive is cached under `vendor/mesa-d3d12/prebuilt/` or downloaded
   from the release selected by [`src/core/linux_deps.h`](src/core/linux_deps.h).
   LLVM is an external guest package dependency, not bundled in that archive.
+  The Windows OpenGL and Vulkan build uses the same tag. Its source pin is in
+  [the Windows Mesa manifest](tools/win-mesa-gl/source-version.json).
 
 ## tools/vdd/ThirdParty/wdf/ — Microsoft Windows Driver Framework (WDF)
 
@@ -73,7 +75,10 @@ corresponding source files.
   firmware — BSD-2-Clause-Patent (`SPDX: BSD-2-Clause-Patent`).
 - **Copyright:** the QEMU, GLib, GNU gettext, PCRE2 (University of Cambridge),
   and TianoCore/EDK2 contributors.
-- The macOS host runs Windows guests on a vendored, patched build of **QEMU
+- **Source:** [asb-qemu, 2026-12-12](https://github.com/jamesstringer90/asb-qemu/tree/2026-12-12).
+  The exact revision and runtime dependency versions are recorded in
+  [`vendor/qemu-ivshmem/dist/VERSIONS.txt`](vendor/qemu-ivshmem/dist/VERSIONS.txt).
+- The macOS host runs Windows and Ubuntu guests on a vendored, patched build of **QEMU
   11.1.3** (ivshmem-plain on HVF) together with its GLib / gettext / PCRE2
   runtime and the EDK2 UEFI firmware, embedded under
   `AppSandbox.app/Contents/Resources/qemu/`. QEMU runs as a separate process

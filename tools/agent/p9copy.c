@@ -82,6 +82,8 @@ static GUID make_vsock_guid(UINT32 port)
 #define P9_MSIZE        65536
 #define P9_NOTAG        0xFFFF
 #define P9_NOFID        0xFFFFFFFF
+#define P9_IO_TIMEOUT_MS 10000
+#define P9_IO_POLL_MS   100
 
 /* ---- Per-session state (no globals) ---- */
 
@@ -95,6 +97,7 @@ typedef struct {
     UINT32   next_fid;
     UINT32   msize;
     int      files_copied;
+    BOOL     failed;
     P9CopyOptions options;
 } P9Session;
 
@@ -154,15 +157,69 @@ static void unpack_str(BYTE **p, char *out, int max)
 
 /* ---- Socket I/O ---- */
 
+static BOOL io_active(P9Session *s, ULONGLONG deadline)
+{
+    if (s->failed) return FALSE;
+    if (s->options.cancelled && s->options.cancelled(s->options.cancel_context)) {
+        P9LOG("9P copy cancelled.");
+        s->failed = TRUE;
+    } else if (GetTickCount64() >= deadline) {
+        P9LOG("9P I/O deadline exceeded.");
+        s->failed = TRUE;
+    }
+    return !s->failed;
+}
+
+static BOOL wait_io(P9Session *s, BOOL writing, ULONGLONG deadline)
+{
+    while (io_active(s, deadline)) {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG remaining;
+        if (now >= deadline) continue;
+        remaining = deadline - now;
+        int wait = remaining < P9_IO_POLL_MS ? (int)remaining : P9_IO_POLL_MS;
+        int ready;
+        if (s->is_ivshmem) {
+            ready = asb_poll(s->conn, wait);
+        } else {
+            fd_set sockets, errors;
+            struct timeval timeout;
+            FD_ZERO(&sockets);
+            FD_SET(s->sock, &sockets);
+            FD_ZERO(&errors);
+            FD_SET(s->sock, &errors);
+            timeout.tv_sec = 0;
+            timeout.tv_usec = wait * 1000;
+            ready = select(0, writing ? NULL : &sockets,
+                           writing ? &sockets : NULL, &errors, &timeout);
+        }
+        if (ready > 0) return io_active(s, deadline);
+        if (ready < 0) {
+            s->failed = TRUE;
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOL sock_send(P9Session *s, BYTE *data, int size)
 {
-    if (s->is_ivshmem)
-        return asb_send(s->conn, data, size) == size;
+    ULONGLONG deadline = GetTickCount64() + P9_IO_TIMEOUT_MS;
     int sent = 0;
     while (sent < size) {
-        int n = send(s->sock, (char *)(data + sent), size - sent, 0);
+        int n;
+        if (!io_active(s, deadline)) return FALSE;
+        if (s->is_ivshmem) {
+            n = asb_send(s->conn, data + sent, size - sent);
+            if (n < 0 && asb_poll(s->conn, 0) >= 0) continue;
+        } else {
+            if (!wait_io(s, TRUE, deadline)) return FALSE;
+            n = send(s->sock, (char *)(data + sent), size - sent, 0);
+            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+        }
         if (n <= 0) {
             P9LOG("9P send failed: %d", WSAGetLastError());
+            s->failed = TRUE;
             return FALSE;
         }
         sent += n;
@@ -170,38 +227,40 @@ static BOOL sock_send(P9Session *s, BYTE *data, int size)
     return TRUE;
 }
 
+static BOOL sock_recv_bytes(P9Session *s, BYTE *data, int size, ULONGLONG deadline)
+{
+    int received = 0;
+    while (received < size) {
+        int n;
+        if (!wait_io(s, FALSE, deadline)) return FALSE;
+        n = s->is_ivshmem ? asb_recv(s->conn, data + received, size - received)
+                          : recv(s->sock, (char *)data + received, size - received, 0);
+        if (!s->is_ivshmem && n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+            continue;
+        if (n <= 0) {
+            P9LOG("9P recv failed.");
+            s->failed = TRUE;
+            return FALSE;
+        }
+        received += n;
+    }
+    return TRUE;
+}
+
 static BOOL sock_recv_msg(P9Session *s)
 {
     UINT32 size;
-    int recvd = 0;
+    ULONGLONG deadline = GetTickCount64() + P9_IO_TIMEOUT_MS;
 
-    /* Read 4-byte size header */
-    while (recvd < 4) {
-        int n = s->is_ivshmem ? asb_recv(s->conn, (char *)(s->recvbuf + recvd), 4 - recvd)
-                              : recv(s->sock, (char *)(s->recvbuf + recvd), 4 - recvd, 0);
-        if (n <= 0) {
-            P9LOG("9P recv failed.");
-            return FALSE;
-        }
-        recvd += n;
-    }
+    if (!sock_recv_bytes(s, s->recvbuf, 4, deadline)) return FALSE;
     memcpy(&size, s->recvbuf, 4);
     if (size < 7 || size > s->msize) {
         P9LOG("9P bad message size: %u", size);
+        s->failed = TRUE;
         return FALSE;
     }
 
-    /* Read rest of message */
-    while (recvd < (int)size) {
-        int n = s->is_ivshmem ? asb_recv(s->conn, (char *)(s->recvbuf + recvd), (int)size - recvd)
-                              : recv(s->sock, (char *)(s->recvbuf + recvd), (int)size - recvd, 0);
-        if (n <= 0) {
-            P9LOG("9P recv failed.");
-            return FALSE;
-        }
-        recvd += n;
-    }
-    return TRUE;
+    return sock_recv_bytes(s, s->recvbuf + 4, (int)size - 4, deadline);
 }
 
 /* Parse response header. Returns message type. Sets *payload to start of payload. */
@@ -234,6 +293,7 @@ static BOOL check_error(BYTE *payload, UINT8 type)
 
 static UINT16 next_tag(P9Session *s)
 {
+    if (s->tag == P9_NOTAG) s->tag = 0;
     return s->tag++;
 }
 
@@ -408,8 +468,8 @@ static BOOL p9_read(P9Session *s, UINT32 fid, UINT64 offset, UINT32 count,
         nread = unpack_u32(&payload);
         /* payload now points at recvbuf + 11 (size[4] type[1] tag[2] count[4]) */
         avail = (msg_size >= 11) ? (msg_size - 11) : 0;
-        if (nread > avail) {
-            P9LOG("9P Rread count %u exceeds payload %u", nread, avail);
+        if (nread > avail || nread > count) {
+            P9LOG("9P Rread count %u exceeds payload %u or request %u", nread, avail, count);
             return FALSE;
         }
         *nread_out = nread;
@@ -557,7 +617,48 @@ static BOOL should_refresh_file(P9Session *s, const char *name)
     return FALSE;
 }
 
-/* Copy a single file from the 9P share to local disk. */
+static int compare_file(P9Session *s, UINT32 fid, const wchar_t *path,
+                        UINT64 file_size, UINT32 iounit)
+{
+    HANDLE file;
+    LARGE_INTEGER size;
+    BYTE *local;
+    UINT64 offset = 0;
+    int result = 0;
+
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (!GetFileSizeEx(file, &size) || (UINT64)size.QuadPart != file_size) {
+        CloseHandle(file);
+        return 0;
+    }
+    local = (BYTE *)malloc(iounit);
+    if (!local) {
+        CloseHandle(file);
+        return -1;
+    }
+    while (offset < file_size) {
+        BYTE *remote;
+        UINT32 received;
+        UINT64 remaining = file_size - offset;
+        UINT32 count = remaining < iounit ? (UINT32)remaining : iounit;
+        DWORD read;
+        if (!p9_read(s, fid, offset, count, &remote, &received) || !received) {
+            result = -1;
+            goto done;
+        }
+        if (!ReadFile(file, local, received, &read, NULL) || read != received ||
+            memcmp(local, remote, received)) goto done;
+        offset += received;
+    }
+    result = 1;
+done:
+    free(local);
+    CloseHandle(file);
+    return result;
+}
+
 static BOOL copy_file(P9Session *s, UINT32 parent_fid, const char *name,
                       const wchar_t *local_path, UINT64 file_size)
 {
@@ -569,24 +670,22 @@ static BOOL copy_file(P9Session *s, UINT32 parent_fid, const char *name,
     BOOL created;
     const char *names[1];
     wchar_t target[MAX_PATH] = { 0 }, temporary[MAX_PATH] = { 0 };
+    BOOL (*commit)(const wchar_t *, const wchar_t *) = s->options.commit_default;
 
     if (skip_excluded_file(s, name)) return TRUE;
     if (s->options.resolve_target && !s->options.resolve_target(local_path, target)) return FALSE;
     if (target[0]) {
         if (!s->options.commit_file) return FALSE;
         local_path = target;
+        commit = s->options.commit_file;
     }
     if (skip_preserved_file(s, name, local_path)) return TRUE;
 
-    /* Check if file exists and same size — skip if so */
-    {
-        WIN32_FILE_ATTRIBUTE_DATA attr;
-        if (GetFileAttributesExW(local_path, GetFileExInfoStandard, &attr)) {
-            UINT64 local_size = ((UINT64)attr.nFileSizeHigh << 32) | attr.nFileSizeLow;
-            if (local_size == file_size && !should_refresh_file(s, name)) {
-                P9LOG("9P skip (exists, same size): %s", name);
-                return TRUE;
-            }
+    if (!s->is_ivshmem && !should_refresh_file(s, name)) {
+        WIN32_FILE_ATTRIBUTE_DATA attributes;
+        if (GetFileAttributesExW(local_path, GetFileExInfoStandard, &attributes)) {
+            UINT64 size = ((UINT64)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
+            if (size == file_size) return TRUE;
         }
     }
 
@@ -602,7 +701,17 @@ static BOOL copy_file(P9Session *s, UINT32 parent_fid, const char *name,
     if (iounit == 0 || iounit > s->msize - 24)
         iounit = s->msize - 24;
 
-    if (target[0]) {
+    if (s->is_ivshmem && !should_refresh_file(s, name)) {
+        int equal = compare_file(s, fid, local_path, file_size, iounit);
+        if (equal != 0) {
+            p9_clunk(s, fid);
+            if (equal < 0) return FALSE;
+            P9LOG("9P skip (identical content): %s", name);
+            return TRUE;
+        }
+    }
+
+    if (commit && !s->options.keep_existing) {
         wchar_t folder[MAX_PATH], *slash;
         if (wcscpy_s(folder, MAX_PATH, local_path) || !(slash = wcsrchr(folder, L'\\'))) {
             p9_clunk(s, fid);
@@ -657,11 +766,15 @@ static BOOL copy_file(P9Session *s, UINT32 parent_fid, const char *name,
         offset += nread;
     }
 
+    if (ok && temporary[0] && !FlushFileBuffers(hfile)) ok = FALSE;
     CloseHandle(hfile);
     p9_clunk(s, fid);
 
     if (temporary[0]) {
-        if (ok) ok = s->options.commit_file(temporary, local_path);
+        if (ok && !commit(temporary, local_path)) {
+            P9LOG("9P cannot replace file: %ls (error %lu)", local_path, GetLastError());
+            ok = FALSE;
+        }
         DeleteFileW(temporary);
     } else if (!ok && created && !DeleteFileW(local_path))
         P9LOG("9P cannot remove incomplete file: %ls (error %lu)",
@@ -844,29 +957,36 @@ static BOOL copy_filtered_files(P9Session *s, UINT32 root_fid,
 
 /* ---- Connection ---- */
 
-static SOCKET connect_hvsocket(UINT32 port)
+static BOOL connect_hvsocket(P9Session *s, UINT32 port)
 {
     SOCKADDR_HV addr;
-    SOCKET sock;
+    u_long nonblocking = 1;
+    ULONGLONG deadline = GetTickCount64() + P9_IO_TIMEOUT_MS;
 
-    sock = socket(AF_HYPERV, SOCK_STREAM, 1 /* HV_PROTOCOL_RAW */);
-    if (sock == INVALID_SOCKET) {
+    s->sock = socket(AF_HYPERV, SOCK_STREAM, 1 /* HV_PROTOCOL_RAW */);
+    if (s->sock == INVALID_SOCKET) {
         P9LOG("9P socket(AF_HYPERV) failed: %d", WSAGetLastError());
-        return INVALID_SOCKET;
+        return FALSE;
     }
+    if (ioctlsocket(s->sock, FIONBIO, &nonblocking) == SOCKET_ERROR) return FALSE;
 
     ZeroMemory(&addr, sizeof(addr));
     addr.Family = AF_HYPERV;
     addr.VmId = HV_GUID_PARENT;
     addr.ServiceId = make_vsock_guid(port);
 
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        P9LOG("9P connect failed: %d", WSAGetLastError());
-        closesocket(sock);
-        return INVALID_SOCKET;
+    if (connect(s->sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        int error = WSAGetLastError();
+        int length = sizeof(error);
+        if ((error != WSAEWOULDBLOCK && error != WSAEINPROGRESS) ||
+            !wait_io(s, TRUE, deadline)) return FALSE;
+        if (getsockopt(s->sock, SOL_SOCKET, SO_ERROR, (char *)&error, &length) == SOCKET_ERROR || error) {
+            P9LOG("9P connect failed: %d", error);
+            return FALSE;
+        }
     }
 
-    return sock;
+    return io_active(s, deadline);
 }
 
 /* ---- Public API ---- */
@@ -905,9 +1025,9 @@ int p9_copy_share_ex(UINT32 port, const char *share_name,
             result = P9_ERR_CONN;
             goto done;
         }
+        asb_set_timeout(s.conn, 0, P9_IO_POLL_MS);
     } else {
-        s.sock = connect_hvsocket(port);
-        if (s.sock == INVALID_SOCKET) {
+        if (!connect_hvsocket(&s, port)) {
             result = P9_ERR_CONN;
             goto done;
         }

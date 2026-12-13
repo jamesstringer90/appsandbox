@@ -20,7 +20,7 @@
 
 #import <Cocoa/Cocoa.h>
 
-@class AsbIvshmemTransport;
+@class AsbGpuDisplayFrame, AsbIvshmemTransport;
 
 @interface IddDisplayWindow : NSWindowController
 
@@ -35,10 +35,12 @@
    VM is Running. `name` titles the window. The controller starts a ch2 reader
    thread that connects + reconstructs frames, and writes ch3 input on demand. */
 - (instancetype)initWithName:(NSString *)name
-                   transport:(AsbIvshmemTransport *)transport vmId:(uint64_t)vmId;
+                   transport:(AsbIvshmemTransport *)transport vmId:(uint64_t)vmId
+                    metalGpu:(BOOL)metalGpu;
 - (void)showDisplay;
 - (void)setClipboardSyncEnabled:(BOOL)enabled;
 - (void)setClipboardSharingEnabled:(BOOL)enabled;
 - (BOOL)clipboardSharingEnabled;
+- (AsbGpuDisplayFrame *)screenshotFrame;
 
 @end

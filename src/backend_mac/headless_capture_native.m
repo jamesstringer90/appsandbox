@@ -6,6 +6,8 @@
 #import "vz_display.h"
 #import "vz_vm.h"
 #import "agent_overlay.h"
+#import "idd_display.h"
+#import "asb_gpu_display.h"
 #include "headless_vm.h"
 #include "../../tools/transport/asb_capture_service.h"
 #include <stdlib.h>
@@ -89,7 +91,7 @@ static void copy_frame(AsbCaptureSource *source,FrameCopied copied) {
 
 @interface AsbFrameCapture:NSObject
 @property uint64_t identity,run;
-@property BOOL expired,completed,inflight;
+@property BOOL expired,completed,inflight,gpuViewer;
 @property uint32_t result;
 @property dispatch_semaphore_t ready;
 @property AsbScreenshotReply reply;
@@ -124,10 +126,55 @@ static NSMutableDictionary<NSNumber *,AsbFrameCapture *> *captures;
     if (captures[@(self.identity)]) { [self finish:ASB_BUSY];return; }
     captures[@(self.identity)]=self;[self poll];
 }
+- (void)copyViewFrame:(AsbCaptureSource *)source gpuFrame:(AsbGpuDisplayFrame *)gpuFrame {
+    self.inflight=YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
+        FrameCopied copied=^(uint32_t result,AsbScreenshotReply reply,unsigned char *pixels) {
+            dispatch_async(dispatch_get_main_queue(),^{
+                self.inflight=NO;
+                AsbVmMac *current=asb_mac_vm_find_by_id(self.identity);
+                uint32_t finalResult=result;
+                if (!current || current->run_id!=self.run || !current->running || current->shutting_down) finalResult=ASB_NOT_READY;
+                @synchronized(self) {
+                    if (self.expired || self.completed || finalResult) free(pixels);
+                    else { self.pixels=pixels;self.reply=reply; }
+                }
+                [self finish:finalResult];
+            });
+        };
+        if (gpuFrame) {
+            __attribute__((objc_precise_lifetime)) AsbGpuDisplayFrame *lease=gpuFrame;
+            AsbDirectFrame packet=lease.packet;
+            AsbScreenshotReply reply={.magic=ASB_SCREENSHOT_REPLY_MAGIC,.version=ASB_SCREENSHOT_VERSION,
+                .width=packet.width,.height=packet.height,.frame_seq=packet.sequence,
+                .capture_time_ms=asb_mac_milliseconds(),.flags=ASB_SCREENSHOT_GPU_SHARED};
+            unsigned char *pixels=NULL;
+            uint32_t error=packet.format==10
+                ? asb_capture_pack_scrgb([lease completedPixels],packet.rowPitch,&reply,&pixels)
+                : asb_capture_pack([lease completedPixels],packet.rowPitch,&reply,&pixels);
+            if (!error && packet.format==28) {
+                for (uint32_t i=0;i<reply.data_size;i+=4) {
+                    unsigned char red=pixels[i];
+                    pixels[i]=pixels[i+2];
+                    pixels[i+2]=red;
+                }
+            }
+            copied(error,reply,pixels);
+        } else copy_frame(source,copied);
+    }});
+}
 - (void)poll {
     @synchronized(self) { if (self.completed) return;if (self.expired) { [self finish:ASB_TIMEOUT];return; } }
     AsbVmMac *vm=asb_mac_vm_find_by_id(self.identity);
     if (!vm || vm->run_id!=self.run || !vm->running || vm->shutting_down) { [self finish:ASB_NOT_READY];return; }
+    if (self.gpuViewer) {
+        id display=vm->display;
+        AsbGpuDisplayFrame *frame=[display isKindOfClass:IddDisplayWindow.class] && ![display userClosed]
+            ? [(IddDisplayWindow *)display screenshotFrame] : nil;
+        if (frame) [self copyViewFrame:nil gpuFrame:frame];
+        else [self finish:ASB_NOT_SUPPORTED];
+        return;
+    }
     VzDisplayWindow *viewer=vm->display;
     if (!self.view) {
         if (viewer && !viewer.userClosed && viewer.window.visible && !viewer.window.miniaturized &&
@@ -151,22 +198,7 @@ static NSMutableDictionary<NSNumber *,AsbFrameCapture *> *captures;
         if (self.offscreen) [self.view layoutSubtreeIfNeeded];
         AsbCaptureSource *source=frame_source(self.view.layer);
         if (!source) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ [self poll]; });return; }
-        self.inflight=YES;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
-            copy_frame(source,^(uint32_t result,AsbScreenshotReply reply,unsigned char *pixels) {
-                dispatch_async(dispatch_get_main_queue(),^{
-                    self.inflight=NO;
-                    AsbVmMac *current=asb_mac_vm_find_by_id(self.identity);
-                    uint32_t finalResult=result;
-                    if (!current || current->run_id!=self.run || !current->running || current->shutting_down) finalResult=ASB_NOT_READY;
-                    @synchronized(self) {
-                        if (self.expired || self.completed || finalResult) free(pixels);
-                        else { self.pixels=pixels;self.reply=reply; }
-                    }
-                    [self finish:finalResult];
-                });
-            });
-        }});
+        [self copyViewFrame:source gpuFrame:nil];
     } @catch(NSException *exception) { NSLog(@"Native VZ frame acquisition: %@",exception);[self finish:ASB_NOT_READY]; }
 }
 @end
@@ -176,6 +208,7 @@ uint32_t asb_mac_native_capture(const AsbMacHeadlessTarget *target,unsigned time
     *pixels=NULL;if (!timeout || timeout>10000 || NSThread.isMainThread) return ASB_INVALID;
     @autoreleasepool {
         AsbFrameCapture *capture=[AsbFrameCapture new];capture.identity=target->id;capture.run=target->run_id;
+        capture.gpuViewer=target->gpu_pv;
         capture.ready=dispatch_semaphore_create(0);dispatch_async(dispatch_get_main_queue(),^{ [capture begin]; });
         long timedOut=dispatch_semaphore_wait(capture.ready,dispatch_time(DISPATCH_TIME_NOW,(int64_t)timeout*NSEC_PER_MSEC));
         uint32_t error;

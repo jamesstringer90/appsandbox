@@ -17,6 +17,7 @@
  * then rect_cnt RECT(int32 ltrb), then u32 data_size, then BGRA bytes).
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,23 +95,7 @@ static void agent_log(const char *fmt, ...)
 
 static int vsock_listen(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { agent_log("socket: %s", strerror(errno)); return -1; }
-
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, port==ASB_CH_SCREENSHOT?8:1) < 0) {
-        agent_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 static ssize_t send_all(int fd, const void *buf, size_t len)
@@ -1008,6 +993,11 @@ static int display_session(int argc, char **argv)
         unsetenv("GALLIUM_DRIVER");
         unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
         unsetenv("VK_DRIVER_FILES");
+        const char *va_driver = getenv("LIBVA_DRIVER_NAME");
+        if (va_driver && strcmp(va_driver, "d3d12") == 0) {
+            unsetenv("LIBVA_DRIVER_NAME");
+            unsetenv("LIBVA_DRIVERS_PATH");
+        }
         setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     }
     agent_log("starting compositor with %s rendering", accelerated ? "GPU" : "software");
@@ -1098,15 +1088,13 @@ int main(int argc, char **argv)
         struct pollfd pending[]={{.fd=srv,.events=POLLIN},
             {.fd=display_gpu_capture_event(capture.gpu),.events=POLLIN}};
         if (poll(pending,2,1000)<=0 || !(pending[0].revents&POLLIN)) continue;
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
+        int c = accept(srv, NULL, NULL);
         if (c < 0) {
             if (errno == EINTR) continue;
             agent_log("accept: %s", strerror(errno));
             break;
         }
-        agent_log("client connected (cid=%u)", peer.svm_cid);
+        agent_log("client connected");
         struct timeval timeout = {.tv_sec = 2};
         setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         capture_loop(c, drm_fd, &gpu, &config,&capture);

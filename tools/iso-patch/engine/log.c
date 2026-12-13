@@ -1,11 +1,17 @@
 /* log.c - implementation of the two-sink logger. */
 #include "log.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
 #include <sys/timeb.h>
+#else
+#include <sys/stat.h>
+#include <sys/time.h>
+#endif
 
 #define MAX_PHASE_DEPTH 8
 
@@ -27,10 +33,19 @@ static const char *level_str(log_level_t lvl)
 static void emit_line_prefix(FILE *fp, log_level_t lvl,
                              const char *file, int line)
 {
+    struct tm lt;
+    unsigned milliseconds;
+#ifdef _WIN32
     struct _timeb tb;
     _ftime64_s(&tb);
-    struct tm lt;
     localtime_s(&lt, &tb.time);
+    milliseconds = tb.millitm;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    localtime_r(&tv.tv_sec, &lt);
+    milliseconds = (unsigned)(tv.tv_usec / 1000);
+#endif
 
     const char *base = file;
     for (const char *p = file; *p; p++) {
@@ -38,7 +53,7 @@ static void emit_line_prefix(FILE *fp, log_level_t lvl,
     }
 
     fprintf(fp, "[%02d:%02d:%02d.%03u] [%s] [%s] %s:%d ",
-            lt.tm_hour, lt.tm_min, lt.tm_sec, tb.millitm,
+            lt.tm_hour, lt.tm_min, lt.tm_sec, milliseconds,
             g_phase_stack[g_phase_depth - 1],
             level_str(lvl),
             base, line);
@@ -46,15 +61,20 @@ static void emit_line_prefix(FILE *fp, log_level_t lvl,
 
 int log_open(const char *path)
 {
-    char auto_path[MAX_PATH];
+    char auto_path[128];
 
     if (path == NULL) {
         time_t now = time(NULL);
         struct tm lt;
+#ifdef _WIN32
         localtime_s(&lt, &now);
-        CreateDirectoryA("out", NULL);  /* ok if exists */
+        CreateDirectoryA("out", NULL);
+#else
+        localtime_r(&now, &lt);
+        mkdir("out", 0700);
+#endif
         snprintf(auto_path, sizeof(auto_path),
-                 "out\\pocbuild-%04d%02d%02d-%02d%02d%02d.log",
+                 "out/pocbuild-%04d%02d%02d-%02d%02d%02d.log",
                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
                  lt.tm_hour, lt.tm_min, lt.tm_sec);
         path = auto_path;
@@ -153,6 +173,7 @@ void log_hex(log_level_t lvl, const char *label, const void *buf, size_t len)
     }
 }
 
+#ifdef _WIN32
 void log_win32_fail(const char *file, int line, const char *call, DWORD err)
 {
     char buf[512] = { 0 };
@@ -172,3 +193,4 @@ void log_win32_fail(const char *file, int line, const char *call, DWORD err)
              "WIN32 FAIL: %s err=0x%08lx (%lu) - %s",
              call, err, err, buf);
 }
+#endif

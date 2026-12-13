@@ -28,11 +28,13 @@ Windows features:
 - Local API, MCP server, and Python SDK
 
 Mac features:
-- macOS or Windows 11 ARM VM support
+- macOS or Windows 11 ARM, or Ubuntu 26.04 ARM VM support
 - Zero touch install
 - Copy and Paste
+- GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12 (Windows only), OpenGL, Vulkan, Metal (macOS only)
+- GPU Hardware Video Decoder/Encoder support
+- HDR (Windows and Ubuntu 26.04 Guests)
 - 2 Channel Audio
-- macOS: GPU Acceleration via Paravirtualization with support for Metal, Windows: No GPU Acceleration
 - SSH via virtio-vsock (no network required)
 - File Transfer
 - Host to client hot-key support
