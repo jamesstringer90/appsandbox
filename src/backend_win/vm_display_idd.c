@@ -344,7 +344,6 @@ struct VmDisplayIdd {
     BOOL             share_clipboard;
 
     /* Audio playback channel (:0004 — guest→host render) */
-    volatile SOCKET  audio_socket;
     HANDLE           audio_recv_thread;
     volatile BOOL    audio_muted;
 
@@ -1099,7 +1098,9 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
 
 /* ---- Reliable recv: read exactly `len` bytes ---- */
 
-static BOOL recv_exact(VmDisplayIdd *d, SOCKET s, void *buf, int len, BOOL idle)
+enum { RECV_PAYLOAD, RECV_AUDIO, RECV_DISPLAY };
+
+static BOOL recv_exact(VmDisplayIdd *d, SOCKET s, void *buf, int len, int idle)
 {
     char *p = (char *)buf;
     int remaining = len;
@@ -1109,7 +1110,7 @@ static BOOL recv_exact(VmDisplayIdd *d, SOCKET s, void *buf, int len, BOOL idle)
         struct timeval timeout = {0, 100000};
         int n;
         if (d->stop) return FALSE;
-        if (idle && remaining == len && s == d->frame_socket &&
+        if (idle == RECV_DISPLAY && remaining == len &&
             !idd_send_size_request(d, s)) return FALSE;
         if ((!idle || remaining != len) && GetTickCount64() >= deadline)
             return FALSE;
@@ -1269,25 +1270,11 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
             continue;
         }
 
-        /* Blocking recv for the session */
-        {
-            DWORD no_timeout = 0;
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&no_timeout, sizeof(no_timeout));
-        }
-        EnterCriticalSection(&d->frame_cs);
-        if (d->stop) {
-            LeaveCriticalSection(&d->frame_cs);
-            closesocket(s);
-            break;
-        }
-        d->audio_socket = s;
-        LeaveCriticalSection(&d->frame_cs);
-
         /* Read one-shot AudioHeader.
            The guest closes without sending a header when the VAD endpoint
            isn't ready yet (e.g. before user login / audio stack init).
            Log only the first miss per run so we don't spam. */
-        if (!recv_exact(d, s, &hdr, sizeof(hdr), FALSE) || hdr.magic != AUDIO_HEADER_MAGIC) {
+        if (!recv_exact(d, s, &hdr, sizeof(hdr), RECV_PAYLOAD) || hdr.magic != AUDIO_HEADER_MAGIC) {
             if (header_misses == 0)
                 idd_log(d, L"Audio header bad/absent - guest not ready, retrying quietly.");
             header_misses++;
@@ -1362,7 +1349,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
             UINT32 frames_in_payload;
             UINT32 frame_offset = 0;
 
-            if (!recv_exact(d, s, &fh, sizeof(fh), TRUE)) break;
+            if (!recv_exact(d, s, &fh, sizeof(fh), RECV_AUDIO)) break;
             if (fh.bytes == 0 || fh.bytes > 4 * 1024 * 1024 ||
                 !render_block_align || fh.bytes % render_block_align) break;
 
@@ -1374,7 +1361,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
                 scratch = nb;
                 scratch_cap = fh.bytes;
             }
-            if (!recv_exact(d, s, scratch, (int)fh.bytes, FALSE)) break;
+            if (!recv_exact(d, s, scratch, (int)fh.bytes, RECV_PAYLOAD)) break;
 
             /* Host-side mute: keep draining the socket but don't push to WASAPI */
             if (d->audio_muted) continue;
@@ -1431,9 +1418,6 @@ session_cleanup:
         if (pEnum)  { IMMDeviceEnumerator_Release(pEnum); pEnum = NULL; }
         if (renderfmt) { CoTaskMemFree(renderfmt); renderfmt = NULL; }
 
-        EnterCriticalSection(&d->frame_cs);
-        d->audio_socket = INVALID_SOCKET;
-        LeaveCriticalSection(&d->frame_cs);
         closesocket(s);
         if (session_logged) {
             idd_log(d, L"Audio session ended.");
@@ -1564,6 +1548,7 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     fence = d->shared_slots[index].fence;
     value = d->shared_slots[index].fence_value;
     hr = S_OK;
+    BOOL poll = mutex && d->fixed_scrgb;
     if (mutex) mutex->lpVtbl->AddRef(mutex);
     else if (fence) {
         ID3D11Fence_AddRef(fence);
@@ -1572,9 +1557,9 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
             if (SUCCEEDED(hr)) d->shared_slots[index].fence_waiting = value;
         }
     } else hr = E_FAIL;
-    LeaveCriticalSection(&d->frame_cs);
+    if (!poll) LeaveCriticalSection(&d->frame_cs);
 
-    if (mutex) hr = mutex->lpVtbl->AcquireSync(mutex, 1, timeout);
+    if (mutex) hr = mutex->lpVtbl->AcquireSync(mutex, 1, poll ? 0 : timeout);
     else if (fence && SUCCEEDED(hr)) {
         UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
         if (completed < value && timeout) {
@@ -1585,7 +1570,7 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
              completed >= value ? S_OK : WAIT_TIMEOUT;
     }
 
-    EnterCriticalSection(&d->frame_cs);
+    if (!poll) EnterCriticalSection(&d->frame_cs);
     if (d->stop || !d->shared_ready || d->shared_session != session ||
         d->shared_slots[index].mutex != mutex || d->shared_slots[index].fence != fence) {
         if (hr == S_OK && mutex) mutex->lpVtbl->ReleaseSync(mutex, 0);
@@ -1689,7 +1674,10 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         EnterCriticalSection(&d->frame_cs);
         can_acquire = idd_shared_can_acquire(d);
         LeaveCriticalSection(&d->frame_cs);
-        if (can_acquire && !d->render_pending) continue;
+        if (can_acquire && !d->render_pending) {
+            if (d->fixed_scrgb && !render) WaitForSingleObject(d->shared_wake, 1);
+            continue;
+        }
         if (d->render_pending && d->present_event) {
             events[count++] = d->present_event;
         }
@@ -2921,13 +2909,13 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             BOOL resolution_changed = FALSE;
 
             /* Peek at magic to determine message type */
-            if (!recv_exact(d, s, &magic, sizeof(magic), d->shared_ready))
+            if (!recv_exact(d, s, &magic, sizeof(magic), d->shared_ready ? RECV_DISPLAY : RECV_PAYLOAD))
                 break;
 
             if (magic == DISPLAY_GPU_MAGIC) {
                 DisplayGpuPacket packet;
                 packet.magic = magic;
-                if (!recv_exact(d, s, (BYTE *)&packet + sizeof(magic), sizeof(packet) - sizeof(magic), FALSE))
+                if (!recv_exact(d, s, (BYTE *)&packet + sizeof(magic), sizeof(packet) - sizeof(magic), RECV_PAYLOAD))
                     break;
                 if (packet.version != DISPLAY_GPU_VERSION) {
                     d->shared_disabled = TRUE;
@@ -2966,6 +2954,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     if (packet.slot >= DISPLAY_GPU_SLOTS) break;
                     EnterCriticalSection(&d->frame_cs);
                     if (packet.status != S_OK) {
+                        if (d->shared_ready) d->shared_disabled = TRUE;
                         d->shared_rejected = TRUE;
                         idd_shared_release(d);
                         LeaveCriticalSection(&d->frame_cs);
@@ -3020,7 +3009,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 CursorHeader chdr;
                 chdr.magic = magic;
                 if (!recv_exact(d, s, (BYTE *)&chdr + sizeof(UINT32),
-                                sizeof(CursorHeader) - sizeof(UINT32), FALSE))
+                                sizeof(CursorHeader) - sizeof(UINT32), RECV_PAYLOAD))
                     break;
 
                 BOOL cursor_changed = d->cursor_visible != (chdr.visible != 0);
@@ -3037,7 +3026,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                                                     chdr.shape_data_size);
                     if (!cursor_buf) break;
 
-                    if (!recv_exact(d, s, cursor_buf, (int)chdr.shape_data_size, FALSE)) {
+                    if (!recv_exact(d, s, cursor_buf, (int)chdr.shape_data_size, RECV_PAYLOAD)) {
                         HeapFree(GetProcessHeap(), 0, cursor_buf);
                         break;
                     }
@@ -3072,7 +3061,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             /* Read rest of frame header (already read magic) */
             hdr.magic = magic;
             if (!recv_exact(d, s, (BYTE *)&hdr + sizeof(UINT32),
-                            sizeof(FrameHeader) - sizeof(UINT32), FALSE))
+                            sizeof(FrameHeader) - sizeof(UINT32), RECV_PAYLOAD))
                 break;
 
             /* Sanity checks */
@@ -3092,12 +3081,12 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
             /* Read dirty rects */
             if (rect_count > 0) {
-                if (!recv_exact(d, s, dirty_rects, (int)(rect_count * sizeof(RECT)), FALSE))
+                if (!recv_exact(d, s, dirty_rects, (int)(rect_count * sizeof(RECT)), RECV_PAYLOAD))
                     break;
             }
 
             /* Read data_size */
-            if (!recv_exact(d, s, &data_size, 4, FALSE))
+            if (!recv_exact(d, s, &data_size, 4, RECV_PAYLOAD))
                 break;
 
             if (data_size > MAX_FRAME_DATA_SIZE) {
@@ -3113,7 +3102,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
             /* Read pixel data */
             if (data_size > 0) {
-                if (!recv_exact(d, s, recv_buf, (int)data_size, FALSE))
+                if (!recv_exact(d, s, recv_buf, (int)data_size, RECV_PAYLOAD))
                     break;
             }
 
@@ -3710,8 +3699,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             EnterCriticalSection(&d->frame_cs);
             if (d->frame_socket != INVALID_SOCKET)
                 shutdown(d->frame_socket, SD_BOTH);
-            if (d->audio_socket != INVALID_SOCKET)
-                shutdown(d->audio_socket, SD_BOTH);
             LeaveCriticalSection(&d->frame_cs);
             if (d->recv_thread) {
                 idd_join_thread(d->recv_thread);
@@ -4190,7 +4177,6 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     InitializeSRWLock(&d->input_lock);
     d->keyboard_version   = 1;
     d->input_socket       = INVALID_SOCKET;
-    d->audio_socket       = INVALID_SOCKET;
     d->frame_socket       = INVALID_SOCKET;
     d->shared_front       = -1;
     d->shared_pending     = -1;
@@ -4228,25 +4214,24 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     return d;
 }
 
-void vm_display_idd_destroy(VmDisplayIdd *display)
+void vm_display_idd_request_close(VmDisplayIdd *display)
 {
-    if (!display) return;
-
-    /* Signal stop */
+    if (!display || display->stop) return;
     display->stop = TRUE;
     display->open = FALSE;
     if (display->shared_wake) SetEvent(display->shared_wake);
+    if (display->hwnd) PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
+}
 
-    EnterCriticalSection(&display->frame_cs);
-    if (display->frame_socket != INVALID_SOCKET)
-        shutdown(display->frame_socket, SD_BOTH);
-    if (display->audio_socket != INVALID_SOCKET)
-        shutdown(display->audio_socket, SD_BOTH);
-    LeaveCriticalSection(&display->frame_cs);
+BOOL vm_display_idd_finished(VmDisplayIdd *display)
+{
+    return display && WaitForSingleObject(display->window_thread, 0) == WAIT_OBJECT_0;
+}
 
-    /* Close the window to unblock the message pump */
-    if (display->hwnd && IsWindow(display->hwnd))
-        PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
+void vm_display_idd_destroy(VmDisplayIdd *display)
+{
+    if (!display) return;
+    vm_display_idd_request_close(display);
 
     /* Wait for window thread (pumping messages to stay responsive) */
     if (display->window_thread) {

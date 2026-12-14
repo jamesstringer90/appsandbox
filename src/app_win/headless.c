@@ -123,7 +123,7 @@ static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
 static void display_reap_stale(UINT64 vm_id)
 {
     DisplayEntry *e = display_find(vm_id);
-    if (e && e->disp && !vm_display_idd_is_active(e->disp))
+    if (e && vm_display_idd_finished(e->disp))
         display_drop(e);
 }
 /* A-gate: can this process put a window on a visible desktop? FALSE in a service /
@@ -1856,6 +1856,10 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
+                if (e && !vm_display_idd_is_active(e->disp)) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is closing.");
+                    return 0;
+                }
                 if (e) {
                     vm_display_idd_focus(e->disp);            /* already open -> bring to front */
                 } else {
@@ -1880,7 +1884,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             if (verb == HttpVerbDELETE) {
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
-                else display_drop(display_find(v->unique_id));
+                else {
+                    DisplayEntry *entry = display_find(v->unique_id);
+                    if (entry) vm_display_idd_request_close(entry->disp);
+                }
                 send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
                 return 0;
             }

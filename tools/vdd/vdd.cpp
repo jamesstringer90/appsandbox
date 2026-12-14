@@ -925,9 +925,9 @@ failed:
     VddLog("GPU: handoff failed slot=%u status=0x%08X; resuming full CPU frame", failedSlot, hr);
     proc->bGpuPoolFailed = TRUE;
     VddStopGpuIo(proc, TRUE);
-    VddReleaseGpuTexture(proc, FALSE);
     VddSendGpuPacket(proc, DISPLAY_GPU_READY,
         hr == (HRESULT)WAIT_ABANDONED || hr == (HRESULT)WAIT_TIMEOUT ? E_FAIL : hr, failedSlot);
+    VddReleaseGpuTexture(proc, FALSE);
     return FALSE;
 }
 

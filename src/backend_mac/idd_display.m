@@ -2231,9 +2231,14 @@ static __weak IddDisplayWindow *g_mouseOwner;
     while (!_stop) {
         int fd = [_transport connectChannel:ASB_CH_AUDIO timeoutMs:2000];
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
+        if (_stop) {
+            pthread_mutex_unlock(&_pcmLock);
+            close(fd);
+            break;
+        }
         _audioFd = fd;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
 
         AudioHeader h;
         if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
@@ -2256,9 +2261,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
     closed:
         if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
         if (_audioFd == fd) _audioFd = -1;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
         close(fd);
         if (!_stop) usleep(100000);
     }
@@ -2841,14 +2846,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _hasDisplayFrame = NO;
     _displaySizing = NO;
     memset(&_sizeRequest, 0, sizeof(_sizeRequest));
-    int afd = _audioFd; _audioFd = -1;
     int cwfd = _clipWriterFd; _clipWriterFd = -1;
     int crfd = _clipReaderFd; _clipReaderFd = -1;
     pthread_mutex_unlock(&_inputLock);
     if (dfd >= 0) shutdown(dfd, SHUT_RDWR);
     /* Audio + clipboard threads block in recv on their published fd; shutdown() forces EOF so the
        join below can't hang (same close-hang fix as display). */
-    if (afd >= 0) shutdown(afd, SHUT_RDWR);
+    pthread_mutex_lock(&_pcmLock);
+    if (_audioFd >= 0) shutdown(_audioFd, SHUT_RDWR);
+    pthread_mutex_unlock(&_pcmLock);
     if (cwfd >= 0) shutdown(cwfd, SHUT_RDWR);
     if (crfd >= 0) shutdown(crfd, SHUT_RDWR);
     if (_threadsStarted) {
