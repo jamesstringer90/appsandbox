@@ -234,6 +234,7 @@ struct VmDisplayIdd {
     IDXGISwapChain          *swap_chain;
     DXGI_FORMAT              swap_format;
     BOOL                    swap_pq;
+    BOOL                    fixed_scrgb;
     UINT                    swap_flags;
     HANDLE                  present_event;
     BOOL                    present_ready;
@@ -357,7 +358,7 @@ struct VmDisplayIdd {
 static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 static DWORD WINAPI     idd_window_thread_proc(LPVOID param);
 static DWORD WINAPI     idd_recv_thread_proc(LPVOID param);
-static void d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format);
+static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format);
 static void d3d_render_frame(VmDisplayIdd *d);
 static void d3d_recover(VmDisplayIdd *d);
 static void d3d_refresh_gpu(VmDisplayIdd *d);
@@ -1539,6 +1540,12 @@ static void idd_shared_fail(VmDisplayIdd *d)
     if (d->frame_socket != INVALID_SOCKET) shutdown(d->frame_socket, SD_BOTH);
 }
 
+static BOOL idd_shared_can_acquire(VmDisplayIdd *d)
+{
+    return d->shared_ready && (!d->fixed_scrgb || !d->rtv || d->shared_pending < 0) &&
+        !d->shared_slots[d->shared_next].acquired && !d->shared_slots[d->shared_next].screenshot_yielded;
+}
+
 static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
 {
     IDXGIKeyedMutex *mutex;
@@ -1547,8 +1554,7 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     UINT64 session, value;
     HRESULT hr;
     EnterCriticalSection(&d->frame_cs);
-    if (d->stop || !d->shared_ready || d->shared_slots[d->shared_next].acquired ||
-        d->shared_slots[d->shared_next].screenshot_yielded) {
+    if (d->stop || !idd_shared_can_acquire(d)) {
         LeaveCriticalSection(&d->frame_cs);
         return S_FALSE;
     }
@@ -1681,8 +1687,7 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         if (render || d->render_pending) d3d_render_frame(d);
         if (d->stop) break;
         EnterCriticalSection(&d->frame_cs);
-        can_acquire = d->shared_ready && !d->shared_slots[d->shared_next].acquired &&
-            !d->shared_slots[d->shared_next].screenshot_yielded;
+        can_acquire = idd_shared_can_acquire(d);
         LeaveCriticalSection(&d->frame_cs);
         if (can_acquire && !d->render_pending) continue;
         if (d->render_pending && d->present_event) {
@@ -2065,23 +2070,24 @@ static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
 static HRESULT d3d_frame_texture(VmDisplayIdd *d)
 {
     D3D11_TEXTURE2D_DESC desc = {0};
+    D3D11_USAGE usage = d->shared_ready ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC;
     ID3D11Texture2D *texture = NULL;
     ID3D11ShaderResourceView *srv = NULL;
     HRESULT hr;
     if (d->frame_tex) {
         d->frame_tex->lpVtbl->GetDesc(d->frame_tex, &desc);
-        if (desc.Width == d->frame_width && desc.Height == d->frame_height) return S_OK;
+        if (desc.Width == d->frame_width && desc.Height == d->frame_height && desc.Usage == usage) return S_OK;
     }
     ZeroMemory(&desc, sizeof(desc));
     desc.Width = d->frame_width;
     desc.Height = d->frame_height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = d->fixed_scrgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.Usage = usage;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    desc.CPUAccessFlags = usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
     hr = d->device->lpVtbl->CreateTexture2D(d->device, &desc, NULL, &texture);
     if (SUCCEEDED(hr))
         hr = d->device->lpVtbl->CreateShaderResourceView(d->device,
@@ -2134,10 +2140,41 @@ static BOOL d3d_init(VmDisplayIdd *d)
         IDXGIAdapter *adapter = d->software_renderer ? NULL : idd_gpu_adapter(d->gpu_id);
         hr = E_FAIL;
         if (adapter) {
-            hr = D3D11CreateDeviceAndSwapChain(
-                adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
-                NULL, 0, D3D11_SDK_VERSION,
-                &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+            DXGI_ADAPTER_DESC desc;
+            if (!_wcsicmp(d->os_type, L"Windows") && SUCCEEDED(adapter->lpVtbl->GetDesc(adapter, &desc)) &&
+                desc.VendorId == 0x8086) {
+                IDXGIFactory2 *factory = NULL;
+                IDXGISwapChain1 *chain = NULL;
+                DXGI_SWAP_CHAIN_DESC1 info = {0};
+                MONITORINFO monitor = { sizeof(monitor) };
+                if (GetMonitorInfoW(MonitorFromWindow(d->render_hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                    info.Width = monitor.rcMonitor.right - monitor.rcMonitor.left;
+                    info.Height = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
+                }
+                info.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                info.SampleDesc = scd.SampleDesc;
+                info.BufferUsage = scd.BufferUsage;
+                info.BufferCount = scd.BufferCount;
+                info.Scaling = DXGI_SCALING_NONE;
+                info.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                info.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                    NULL, 0, D3D11_SDK_VERSION, &d->device, &feature_level, &d->ctx);
+                if (SUCCEEDED(hr)) hr = adapter->lpVtbl->GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+                if (SUCCEEDED(hr)) hr = factory->lpVtbl->CreateSwapChainForHwnd(factory, (IUnknown *)d->device,
+                    d->render_hwnd, &info, NULL, NULL, &chain);
+                if (factory) factory->lpVtbl->Release(factory);
+                if (SUCCEEDED(hr)) {
+                    d->swap_chain = (IDXGISwapChain *)chain;
+                    scd.BufferDesc.Format = info.Format;
+                    scd.Flags = info.Flags;
+                }
+            } else {
+                hr = D3D11CreateDeviceAndSwapChain(
+                    adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                    NULL, 0, D3D11_SDK_VERSION,
+                    &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+            }
             adapter->lpVtbl->Release(adapter);
             if (FAILED(hr)) {
                 ui_log(L"IDD: selected GPU device creation failed (0x%08X); using raw display", hr);
@@ -2173,6 +2210,7 @@ static BOOL d3d_init(VmDisplayIdd *d)
 
     d->swap_flags = scd.Flags;
     d->swap_format = scd.BufferDesc.Format;
+    d->fixed_scrgb = d->swap_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     d->swap_pq = FALSE;
 
     {
@@ -2255,13 +2293,22 @@ static BOOL d3d_init(VmDisplayIdd *d)
     return TRUE;
 }
 
-static void d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
+static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
 {
     RECT rc;
-    HRESULT hr;
+    HRESULT hr = S_OK;
+    BOOL resize = TRUE;
     ID3D11Texture2D *back_buf = NULL;
 
-    if (!d->swap_chain) return;
+    if (!d->swap_chain || !GetClientRect(d->render_hwnd, &rc)) return FALSE;
+    if (d->fixed_scrgb && rc.right > 0 && rc.bottom > 0) {
+        DXGI_SWAP_CHAIN_DESC desc;
+        if (SUCCEEDED(IDXGISwapChain_GetDesc(d->swap_chain, &desc)) &&
+            (UINT)rc.right <= desc.BufferDesc.Width && (UINT)rc.bottom <= desc.BufferDesc.Height) {
+            if (d->rtv) return TRUE;
+            resize = FALSE;
+        }
+    }
 
     /* Release old render target */
     if (d->rtv) {
@@ -2270,7 +2317,6 @@ static void d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
         d->rtv = NULL;
     }
 
-    GetClientRect(d->render_hwnd, &rc);
     idd_log(d, L"Resize: render_hwnd client=%dx%d, frame=%ux%u",
             rc.right, rc.bottom, d->frame_width, d->frame_height);
     if (rc.right == 0 || rc.bottom == 0) {
@@ -2286,22 +2332,25 @@ static void d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
             }
             d->shared_front = -1;
         }
-        return;
+        return FALSE;
     }
 
-    hr = IDXGISwapChain_ResizeBuffers(d->swap_chain, 0, (UINT)rc.right, (UINT)rc.bottom,
-                                     format, d->swap_flags);
-    if (FAILED(hr)) {
-        ui_log(L"IDD: ResizeBuffers failed (0x%08X)", hr);
-        return;
-    }
-    hr = d->swap_chain->lpVtbl->GetBuffer(d->swap_chain, 0,
-                                   &IID_ID3D11Texture2D, (void **)&back_buf);
+    if (resize)
+        hr = IDXGISwapChain_ResizeBuffers(d->swap_chain, 0, (UINT)rc.right, (UINT)rc.bottom,
+                                         format, d->swap_flags);
+    if (SUCCEEDED(hr))
+        hr = d->swap_chain->lpVtbl->GetBuffer(d->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&back_buf);
     if (SUCCEEDED(hr)) {
-        d->device->lpVtbl->CreateRenderTargetView(d->device,
+        hr = d->device->lpVtbl->CreateRenderTargetView(d->device,
                 (ID3D11Resource *)back_buf, NULL, &d->rtv);
         back_buf->lpVtbl->Release(back_buf);
     }
+    if (FAILED(hr)) {
+        ui_log(L"IDD: Resize failed (0x%08X)", hr);
+        d3d_recover(d);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void d3d_render_frame(VmDisplayIdd *d)
@@ -2313,6 +2362,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     float clear_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     BOOL frame_uploaded = FALSE;
     BOOL shared = FALSE;
+    IddSharedSlot *retired = NULL;
     ID3D11ShaderResourceView *frame_srv;
     ID3D11ShaderResourceView *null_srv = NULL;
 
@@ -2325,11 +2375,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
         d3d_recover(d);
         return;
     }
-    if (!d->rtv) {
-        GetClientRect(d->render_hwnd, &rc);
-        if (rc.right > 0 && rc.bottom > 0) d3d_recover(d);
-        return;
-    }
+    if (!d->rtv) return;
 
     if (d->present_event && !d->present_ready) {
         DWORD wait = WaitForSingleObject(d->present_event, 0);
@@ -2353,8 +2399,8 @@ static void d3d_render_frame(VmDisplayIdd *d)
             if (!d->shared_slots[d->shared_pending].acquired) goto shared_error;
             if (d->shared_front >= 0) {
                 IddSharedSlot *old = &d->shared_slots[d->shared_front];
-                hr = idd_shared_unlock(d, old);
-                if (hr != S_OK) goto shared_error;
+                if (d->fixed_scrgb) retired = old;
+                else if (idd_shared_unlock(d, old) != S_OK) goto shared_error;
             }
             d->shared_front = d->shared_pending;
             d->shared_pending = -1;
@@ -2400,9 +2446,17 @@ static void d3d_render_frame(VmDisplayIdd *d)
     }
 
     DXGI_FORMAT format = shared ? d->shared_format : DXGI_FORMAT_B8G8R8A8_UNORM;
+    BOOL convert_sdr = d->fixed_scrgb && format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (convert_sdr) {
+        format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (shared && frame_uploaded) {
+            if (FAILED(d3d_frame_texture(d))) goto shared_error;
+            d->ctx->lpVtbl->CopyResource(d->ctx, (ID3D11Resource *)d->frame_tex,
+                (ID3D11Resource *)d->shared_slots[d->shared_front].texture);
+        }
+    }
     BOOL pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && (d->shared_color_flags & DISPLAY_GPU_COLOR_PQ);
-    if (format != d->swap_format) d3d_resize_swap_chain(d, format);
-    if (!d->rtv) {
+    if (format != d->swap_format && !d3d_resize_swap_chain(d, format)) {
         LeaveCriticalSection(&d->frame_cs);
         return;
     }
@@ -2459,7 +2513,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
 
     d->ctx->lpVtbl->VSSetShader(d->ctx, d->vs, NULL, 0);
     d->ctx->lpVtbl->PSSetShader(d->ctx, d->ps, NULL, 0);
-    frame_srv = shared ? d->shared_slots[d->shared_front].srv : d->frame_srv;
+    frame_srv = shared && !convert_sdr ? d->shared_slots[d->shared_front].srv : d->frame_srv;
     d->ctx->lpVtbl->PSSetShaderResources(d->ctx, 0, 1, &frame_srv);
     d->ctx->lpVtbl->PSSetSamplers(d->ctx, 0, 1, &d->sampler);
 
@@ -2468,6 +2522,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     d->ctx->lpVtbl->PSSetShaderResources(d->ctx, 0, 1, &null_srv);
     if (shared) {
         d->ctx->lpVtbl->Flush(d->ctx);
+        if (retired && idd_shared_unlock(d, retired) != S_OK) goto shared_error;
     }
 
     LeaveCriticalSection(&d->frame_cs);
@@ -3730,8 +3785,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT wr;
         BOOL match_window = FALSE;
         if (d) {
-            match_window = d->size_mode == DISPLAY_SIZE_WINDOW &&
-                d->shared_ready && d->shared_resize && !d->shared_disabled;
+            match_window = d->size_mode == DISPLAY_SIZE_WINDOW && !d->shared_disabled &&
+                (d->shared_ready ? d->shared_resize : GetTickCount64() < d->size_reconnect_until);
         }
         wr.left = 0; wr.top = 0;
         wr.right = match_window ? DISPLAY_MIN_WIDTH : 320;

@@ -492,8 +492,9 @@ static HRESULT VddCreateStagingTexture(VDD_SWAP_PROC* proc, UINT width, UINT hei
     desc.ArraySize          = 1;
     desc.Format             = proc->format;
     desc.SampleDesc.Count   = 1;
-    desc.Usage              = D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+    BOOL readback = proc->format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Usage              = readback ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags     = readback ? D3D11_CPU_ACCESS_READ : 0;
 
     return proc->pDevice->CreateTexture2D(&desc, nullptr, &proc->pStagingTex);
 }
@@ -1248,7 +1249,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             /* On timeout with a connected client and a cached frame, resend
                the staging texture contents to keep the connection alive. */
             if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && !proc->bGpuPresented && bHasFrame &&
-                proc->hClientConn != NULL && proc->pStagingTex)
+                proc->format == DXGI_FORMAT_B8G8R8A8_UNORM && proc->hClientConn != NULL && proc->pStagingTex)
             {
                 D3D11_MAPPED_SUBRESOURCE mapped = {};
                 hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
@@ -1336,13 +1337,11 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         proc->outputRange = outputRange;
                         VddLog("Frame: source %ux%u format=%u colorSpace=%u outputRange=%u", desc.Width, desc.Height,
                             (UINT)desc.Format, (UINT)colorSpace, outputRange);
-                        if (!scrgb || asb_transport_is_ivshmem()) {
-                            hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
-                            if (FAILED(hr)) {
-                                pTexture->Release();
-                                pSurface->Release();
-                                break;
-                            }
+                        hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
+                        if (FAILED(hr)) {
+                            pTexture->Release();
+                            pSurface->Release();
+                            break;
                         }
                     }
                     proc->bGpuSourceKnown = TRUE;
@@ -1360,13 +1359,11 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         bSentFullFrame = FALSE;
                     }
                     if (pTexture && (scrgb || (proc->bGpuPresented && proc->hClientConn && proc->bGpuSourceCompatible))) {
-                        if (asb_transport_is_ivshmem() && proc->pStagingTex) {
-                            proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
-                            proc->pDeviceContext->Flush();
-                        }
+                        proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
+                        proc->pDeviceContext->Flush();
                         asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                             proc->desktopFrameSeq, FALSE, 0);
-                        bHasFrame = !scrgb;
+                        bHasFrame = TRUE;
                         bSentFullFrame = FALSE;
                         pTexture->Release();
                         pTexture = nullptr;
