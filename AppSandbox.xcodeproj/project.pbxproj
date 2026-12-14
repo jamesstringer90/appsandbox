@@ -8,10 +8,8 @@
 
 /* Begin PBXBuildFile section */
         A5B4D0000000000000000010 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000000; };
-        A5B4D0000000000000000013 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000003; };
         A5B4D0000000000000000015 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000005; };
         A5B4D0000000000000000016 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000006; };
-        A5B4D0000000000000000017 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000007; settings = {ATTRIBUTES = (Weak, ); }; };
         A5F110000000000000000001 = {isa = PBXBuildFile; fileRef = A5F110000000000000000011; };
         A5F110000000000000000002 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
         A5F110000000000000000003 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
@@ -77,13 +75,9 @@
 		2064000000000000000000BB /* idd_display.m in Sources */ = {isa = PBXBuildFile; fileRef = 1064000000000000000000AA /* idd_display.m */; };
 		/* appsandbox-clipboard CLI target */
 		2040000000000000000000EE /* appsandbox-clipboard.m in Sources */ = {isa = PBXBuildFile; fileRef = 1040000000000000000000EE /* appsandbox-clipboard.m */; };
-		2040000000000000000000EF = {isa = PBXBuildFile; fileRef = 1040000000000000000000EF; };
 		4040000000000000000000EE /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3006000000000000000000AA /* Foundation.framework */; };
-		4040000000000000000000EF = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB; };
 		4041000000000000000000EE /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA /* Cocoa.framework */; };
-		4041000000000000000000EF = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA; };
 		6034000000000000000000DD /* appsandbox-clipboard in Embed agent_mac */ = {isa = PBXBuildFile; fileRef = C040000000000000000000EE /* appsandbox-clipboard */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
-		6034000000000000000000EF = {isa = PBXBuildFile; fileRef = C040000000000000000000EF; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		6035000000000000000000DD /* com.appsandbox.clipboard.plist in Embed agent_mac */ = {isa = PBXBuildFile; fileRef = 1034000000000000000000DD /* com.appsandbox.clipboard.plist */; };
 		/* iso-patch-mac CLI target */
 		2020000000000000000000CC /* iso-patch-mac.m in Sources */ = {isa = PBXBuildFile; fileRef = 1020000000000000000000CC /* iso-patch-mac.m */; };
@@ -172,13 +166,6 @@
 			remoteGlobalIDString = 8040000000000000000000EE;
 			remoteInfo = "appsandbox-clipboard";
 		};
-		D040000000000000000000EF = {
-			isa = PBXContainerItemProxy;
-			containerPortal = B001000000000000000000AA;
-			proxyType = 1;
-			remoteGlobalIDString = 8040000000000000000000EF;
-			remoteInfo = "gamepad-tester";
-		};
 		A90F00000000000000000009 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = B001000000000000000000AA /* Project object */;
@@ -222,7 +209,6 @@
 				6032000000000000000000DD /* com.appsandbox.firstboot.plist in Embed agent_mac */,
 				6033000000000000000000DD /* firstboot.sh in Embed agent_mac */,
 				6034000000000000000000DD /* appsandbox-clipboard in Embed agent_mac */,
-				6034000000000000000000EF,
 				6035000000000000000000DD /* com.appsandbox.clipboard.plist in Embed agent_mac */,
 			);
 			name = "Embed agent_mac";
@@ -234,11 +220,8 @@
         A5B4D0000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "src/backend_mac/vm_gamepad.m"; sourceTree = SOURCE_ROOT; };
         A5B4D0000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/backend_mac/vm_gamepad.h"; sourceTree = SOURCE_ROOT; };
         A5B4D0000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/core/gamepad.h"; sourceTree = SOURCE_ROOT; };
-        A5B4D0000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VirtualGamepad.swift"; sourceTree = "<group>"; };
-        A5B4D0000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "appsandbox-agent.entitlements"; sourceTree = "<group>"; };
         A5B4D0000000000000000005 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
         A5B4D0000000000000000006 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreHaptics.framework; path = System/Library/Frameworks/CoreHaptics.framework; sourceTree = SDKROOT; };
-        A5B4D0000000000000000007 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreHID.framework; path = System/Library/Frameworks/CoreHID.framework; sourceTree = SDKROOT; };
         A5F110000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = file_transfer.c; sourceTree = "<group>"; };
         A5F110000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files.c; sourceTree = SOURCE_ROOT; };
         A5F110000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files_posix.c; sourceTree = SOURCE_ROOT; };
@@ -317,9 +300,7 @@
 		1065000000000000000000AA /* idd_display.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_display.h; sourceTree = "<group>"; };
 		1034000000000000000000DD /* com.appsandbox.clipboard.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = com.appsandbox.clipboard.plist; sourceTree = "<group>"; };
 		1040000000000000000000EE /* appsandbox-clipboard.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-clipboard.m"; sourceTree = "<group>"; };
-		1040000000000000000000EF = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "gamepad-tester.m"; sourceTree = "<group>"; };
 		C040000000000000000000EE /* appsandbox-clipboard */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "appsandbox-clipboard"; sourceTree = BUILT_PRODUCTS_DIR; };
-		C040000000000000000000EF = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "gamepad-tester"; sourceTree = BUILT_PRODUCTS_DIR; };
 		1018000000000000000000AA /* asb_types.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = asb_types.h; sourceTree = "<group>"; };
 		1070000000000000000000AA /* protocol.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = protocol.h; sourceTree = "<group>"; };
 		1020000000000000000000BB /* AppSandboxCore-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "AppSandboxCore-Info.plist"; sourceTree = "<group>"; };
@@ -432,7 +413,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				4030000000000000000000DD /* Foundation.framework in Frameworks */,
-				A5B4D0000000000000000017,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -443,15 +423,6 @@
 
 				4040000000000000000000EE /* Foundation.framework in Frameworks */,
 				4041000000000000000000EE /* Cocoa.framework in Frameworks */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		A041000000000000000000EF = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				4040000000000000000000EF,
-				4041000000000000000000EF,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -542,14 +513,11 @@
 			children = (
 
 				1030000000000000000000DD /* appsandbox-agent.m */,
-				A5B4D0000000000000000003,
-				A5B4D0000000000000000004,
 				1031000000000000000000DD /* com.appsandbox.agent.plist */,
 				1032000000000000000000DD /* com.appsandbox.firstboot.plist */,
 				1033000000000000000000DD /* firstboot.sh */,
 				1034000000000000000000DD /* com.appsandbox.clipboard.plist */,
 				1040000000000000000000EE /* appsandbox-clipboard.m */,
-				1040000000000000000000EF,
 				A90F00000000000000000001 /* appsandbox-upgrade.m */,
 			);
 			name = agent_mac;
@@ -687,7 +655,6 @@
 				3017000000000000000000BB /* IOKit.framework */,
 				A5B4D0000000000000000005,
 				A5B4D0000000000000000006,
-				A5B4D0000000000000000007,
 				3005000000000000000000AA /* Security.framework */,
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
@@ -704,7 +671,6 @@
 				C020000000000000000000CC /* iso-patch-mac */,
 				C030000000000000000000DD /* appsandbox-agent */,
 				C040000000000000000000EE /* appsandbox-clipboard */,
-				C040000000000000000000EF,
 				A90F00000000000000000002 /* appsandbox-upgrade */,
 			);
 			name = Products;
@@ -746,7 +712,6 @@
 				E020000000000000000000CC /* PBXTargetDependency */,
 				E030000000000000000000DD /* PBXTargetDependency */,
 				E040000000000000000000EE /* PBXTargetDependency */,
-				E040000000000000000000EF,
 				A90F0000000000000000000A /* PBXTargetDependency */,
 			);
 			name = AppSandbox;
@@ -802,23 +767,6 @@
 			name = "appsandbox-clipboard";
 			productName = "appsandbox-clipboard";
 			productReference = C040000000000000000000EE /* appsandbox-clipboard */;
-			productType = "com.apple.product-type.tool";
-		};
-		8040000000000000000000EF = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = 8042000000000000000000EF;
-			buildPhases = (
-				A90F0000000000000000001E,
-				A040000000000000000000EF,
-				A041000000000000000000EF,
-			);
-			buildRules = (
-			);
-			dependencies = (
-			);
-			name = "gamepad-tester";
-			productName = "gamepad-tester";
-			productReference = C040000000000000000000EF;
 			productType = "com.apple.product-type.tool";
 		};
 		8010000000000000000000BB /* AppSandboxCore */ = {
@@ -897,7 +845,6 @@
 				8020000000000000000000CC /* iso-patch-mac */,
 				8030000000000000000000DD /* appsandbox-agent */,
 				8040000000000000000000EE /* appsandbox-clipboard */,
-				8040000000000000000000EF,
 				A90F00000000000000000008 /* appsandbox-upgrade */,
 			);
 		};
@@ -987,17 +934,6 @@
 			shellScript = "set -e\nversion=$(\"$SRCROOT/tools/sign/asb-version.sh\" short)\nprintf '#define ASB_VERSION_STRING \"%s\"\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_1\"\n";
 		};
 		A90F0000000000000000000E /* Generate component build version */ = {
-			isa = PBXShellScriptBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			inputPaths = ("$(SRCROOT)/Directory.Build.props", "$(SRCROOT)/tools/sign/asb-version.sh");
-			name = "Generate component build version";
-			outputPaths = ("$(DERIVED_FILE_DIR)/asb-component-version.plist");
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -e\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
-		};
-		A90F0000000000000000001E = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
 			files = ();
@@ -1124,7 +1060,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				2030000000000000000000DD /* appsandbox-agent.m in Sources */,
-				A5B4D0000000000000000013,
                 A5F110000000000000000003,
                 A5F110000000000000000004,
 			);
@@ -1137,14 +1072,6 @@
                 A5BC11000000000000000002,
 
 				2040000000000000000000EE /* appsandbox-clipboard.m in Sources */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		A040000000000000000000EF = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				2040000000000000000000EF,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1178,11 +1105,6 @@
 			isa = PBXTargetDependency;
 			target = 8040000000000000000000EE /* appsandbox-clipboard */;
 			targetProxy = D040000000000000000000EE /* PBXContainerItemProxy */;
-		};
-		E040000000000000000000EF = {
-			isa = PBXTargetDependency;
-			target = 8040000000000000000000EF;
-			targetProxy = D040000000000000000000EF;
 		};
 		A90F0000000000000000000A /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -1453,9 +1375,6 @@
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
-				CODE_SIGN_ENTITLEMENTS = "tools/agent_mac/appsandbox-agent.entitlements";
-				SWIFT_VERSION = 5.0;
-				SWIFT_OBJC_INTERFACE_HEADER_NAME = "AppSandboxAgent-Swift.h";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1475,9 +1394,6 @@
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
-				CODE_SIGN_ENTITLEMENTS = "tools/agent_mac/appsandbox-agent.entitlements";
-				SWIFT_VERSION = 5.0;
-				SWIFT_OBJC_INTERFACE_HEADER_NAME = "AppSandboxAgent-Swift.h";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-agent";
 				PRODUCT_NAME = "appsandbox-agent";
 				SKIP_INSTALL = YES;
@@ -1502,23 +1418,6 @@
 			};
 			name = Debug;
 		};
-		9040000000000000000000EF = {
-			isa = XCBuildConfiguration;
-			baseConfigurationReference = B0B0000000000000000000FF;
-			buildSettings = {
-				ARCHS = arm64;
-				CODE_SIGNING_ALLOWED = YES;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				ONLY_ACTIVE_ARCH = NO;
-				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.gamepad-tester";
-				PRODUCT_NAME = "gamepad-tester";
-				SKIP_INSTALL = YES;
-			};
-			name = Debug;
-		};
 		9041000000000000000000EE /* Release */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = B0B0000000000000000000FF /* Local.xcconfig */;
@@ -1532,23 +1431,6 @@
 				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.appsandbox-clipboard";
 				PRODUCT_NAME = "appsandbox-clipboard";
-				SKIP_INSTALL = YES;
-			};
-			name = Release;
-		};
-		9041000000000000000000EF = {
-			isa = XCBuildConfiguration;
-			baseConfigurationReference = B0B0000000000000000000FF;
-			buildSettings = {
-				ARCHS = arm64;
-				CODE_SIGNING_ALLOWED = YES;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				ONLY_ACTIVE_ARCH = NO;
-				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = "$(DERIVED_FILE_DIR)/asb-component-version.plist";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.appsandbox.gamepad-tester";
-				PRODUCT_NAME = "gamepad-tester";
 				SKIP_INSTALL = YES;
 			};
 			name = Release;
@@ -1636,15 +1518,6 @@
 			buildConfigurations = (
 				9040000000000000000000EE /* Debug */,
 				9041000000000000000000EE /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		8042000000000000000000EF = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				9040000000000000000000EF,
-				9041000000000000000000EF,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

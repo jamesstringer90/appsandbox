@@ -2,7 +2,6 @@
 #include "../core/file_transfer.h"
 #include "../../tools/transport/asb_transport.h"
 #include <strings.h>
-#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -22,7 +21,7 @@ struct AsbMacInput {
     AsbMacHeadlessTarget target;
     AsbInputRouter router;
     AsbMacInputStatus labels;
-    int fd,pad_fd,pad_connecting,gamepads,viewer,claiming,retired,connected;
+    int fd,gamepads,viewer,claiming,retired,connected;
     uint32_t keyboard,mouse;
 };
 
@@ -47,13 +46,10 @@ static int emit(void *context,const InputPacket *packet)
 {
     AsbMacInput *s=context;
     if (s->fd<0 || !s->connected) return 0;
-    int pad=(packet->type&255)==INPUT_PAD_STATE || packet->type==INPUT_PAD_REMOVE || packet->type==INPUT_PAD_QUERY;
-    int fd=pad?s->pad_fd:s->fd;
-    if (fd<0) return 0;
-    ssize_t n=send(fd,packet,sizeof(*packet),0);
+    ssize_t n=send(s->fd,packet,sizeof(*packet),0);
     if (n==(ssize_t)sizeof(*packet)) return 1;
     if (packet->type!=INPUT_PAD_REMOVE && n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
-    shutdown(fd,SHUT_RDWR);return 0;
+    shutdown(s->fd,SHUT_RDWR);return 0;
 }
 
 void asb_mac_input_release(AsbMacInput *s)
@@ -78,21 +74,6 @@ void asb_mac_input_gamepads(AsbMacInput *s,int enable)
     pthread_mutex_unlock(&s->lock);
 }
 
-static void connect_gamepads(void *context)
-{
-    AsbMacInput *s=context;
-    int pad=0,fd=asb_mac_channel_connect(&s->target,ASB_CH_INPUT,500);
-    int ready=fd>=0 && asb_mac_input_versions(fd,input_stopped,s,NULL,NULL,&pad) && pad;
-    pthread_mutex_lock(&s->lock);
-    if (ready && s->connected && !s->retired) {
-        s->pad_fd=fd;s->router.gamepads.version=pad;fd=-1;
-    }
-    s->pad_connecting=0;
-    pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
-    if (fd>=0) close(fd);
-    asb_mac_input_release(s);
-}
-
 static void *input_worker(void *context)
 {
     AsbMacInput *s=context;
@@ -115,61 +96,39 @@ static void *input_worker(void *context)
             close(fd);usleep(100000);continue;
         }
         fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
-        uint64_t retry=0;
         pthread_mutex_lock(&s->lock);
         s->router.gamepads.version=pad;
-        if (!native) s->pad_fd=fd;
         s->fd=fd;s->connected=1;s->keyboard=keyboard;s->mouse=mouse;
-        pthread_cond_broadcast(&s->changed);
-        InputPacket packets[2];size_t count[2]={0};
-        for (;;) {
-            needed=s->gamepads || s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
-            if (!needed || s->retired) { pthread_mutex_unlock(&s->lock);break; }
-            int extra=native?s->pad_fd:-1;
-            if (native && extra<0 && !s->pad_connecting && asb_mac_milliseconds()>=retry) {
-                retry=asb_mac_milliseconds()+2000;
-                s->pad_connecting=1;atomic_fetch_add(&s->references,1);
-                dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),s,connect_gamepads);
-            }
-            pthread_mutex_unlock(&s->lock);
-            struct pollfd pending[]={{fd,POLLIN,0},{extra,POLLIN,0}};
-            int result=poll(pending,2,10);
-            if (result<0 && errno!=EINTR) break;
-            int lost=0;
-            for (unsigned i=0;result>0 && i<2;++i) {
-                if (!pending[i].revents) continue;
-                InputPacket *response=&packets[i];
-                ssize_t n=recv(pending[i].fd,(char *)response+count[i],sizeof(*response)-count[i],0);
-                if (n<0 && (errno==EINTR || errno==EAGAIN)) continue;
-                if (n>0) count[i]+=(size_t)n;
-                if (n>0 && count[i]<sizeof(*response)) continue;
-                count[i]=0;
-                if (n<=0 || response->magic!=INPUT_MAGIC) {
-                    if (!i) { lost=1;break; }
-                    pthread_mutex_lock(&s->lock);
-                    s->pad_fd=-1;
-                    memset(&s->router.gamepads,0,sizeof(s->router.gamepads));
-                    pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
-                    close(extra);
-                    continue;
-                }
-                pthread_mutex_lock(&s->lock);
-                if (!asb_input_router_reply(&s->router,response) && !i && s->viewer>=0 &&
-                    send(s->viewer,response,sizeof(*response),0)!=(ssize_t)sizeof(*response))
-                    shutdown(s->viewer,SHUT_RDWR);
-                pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
-            }
-            if (lost) break;
+        pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
+        InputPacket response;size_t count=0;
+        while (!atomic_load(&s->stop)) {
             pthread_mutex_lock(&s->lock);
+            needed=s->gamepads || s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
+            pthread_mutex_unlock(&s->lock);
+            if (!needed) break;
+            struct pollfd pending={fd,POLLIN,0};
+            int result=poll(&pending,1,10);
+            if (result<0 && errno==EINTR) continue;
+            if (result<0) break;
+            if (!result) continue;
+            ssize_t n=recv(fd,(char *)&response+count,sizeof(response)-count,0);
+            if (n<0 && (errno==EINTR || errno==EAGAIN)) continue;
+            if (n<=0) break;
+            count+=(size_t)n;
+            if (count<sizeof(response)) continue;
+            count=0;
+            if (response.magic!=INPUT_MAGIC) break;
+            pthread_mutex_lock(&s->lock);
+            if (!asb_input_router_reply(&s->router,&response) && s->viewer>=0 &&
+                send(s->viewer,&response,sizeof(response),0)!=(ssize_t)sizeof(response))
+                shutdown(s->viewer,SHUT_RDWR);
+            pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         }
         pthread_mutex_lock(&s->lock);
-        int extra=native?s->pad_fd:-1;
-        s->pad_fd=-1;
         s->fd=-1;s->connected=0;s->keyboard=1;s->mouse=0;
         asb_input_router_disconnect(&s->router);
         if (s->viewer>=0) shutdown(s->viewer,SHUT_RDWR);
         pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
-        if (extra>=0) close(extra);
         close(fd);
     }
     return NULL;
@@ -200,7 +159,7 @@ AsbMacInput *asb_mac_input_session(const AsbMacHeadlessTarget *target)
     if (!result && empty>=0) {
         result=calloc(1,sizeof(*result));
         if (result) {
-            atomic_init(&result->references,1);result->fd=result->pad_fd=result->viewer=-1;
+            atomic_init(&result->references,1);result->fd=result->viewer=-1;
             pthread_mutex_init(&result->lock,NULL);pthread_cond_init(&result->changed,NULL);
             result->target=*target;asb_mac_channel_retain(target->channel);
             asb_input_router_init(&result->router,emit,result);
@@ -285,7 +244,7 @@ uint32_t asb_mac_input_barrier(AsbMacInput *s,uint32_t lease,uint32_t devices,un
     uint32_t error=s->retired?ASB_NOT_READY:asb_input_router_barrier(&s->router,lease,devices,&pending);
     if (!error) {
         uint64_t deadline=asb_mac_milliseconds()+timeout;
-        while (*pending && (devices==ASB_BATCH_DESKTOP || s->router.gamepads.version) && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
+        while (*pending && s->router.generation==lease && asb_mac_milliseconds()<deadline) wait_changed(s,50);
         error=asb_input_router_result(&s->router,lease,devices,pending);
     }
     pthread_mutex_unlock(&s->lock);return error;
@@ -296,8 +255,6 @@ uint32_t asb_mac_input_begin_batch(AsbMacInput *s,uint32_t lease,uint32_t device
     if (!s) return ASB_NOT_READY;
     pthread_mutex_lock(&s->lock);
     uint64_t deadline=asb_mac_milliseconds()+10000;
-    while (devices!=ASB_BATCH_DESKTOP && s->pad_connecting && !s->retired && s->router.generation==lease &&
-           asb_mac_milliseconds()<deadline) wait_changed(s,50);
     uint32_t error;
     while ((error=s->retired?ASB_NOT_READY:asb_input_router_begin_batch(&s->router,lease,devices))==ASB_BUSY &&
            devices!=ASB_BATCH_DESKTOP) {

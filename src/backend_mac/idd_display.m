@@ -23,6 +23,7 @@
 #import "asb_gpu_display.h"
 #import "vm_dir.h"
 #import "agent_overlay.h"
+#import "vm_gamepad.h"
 #include "headless_vm.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
 #import <AudioToolbox/AudioToolbox.h>
@@ -433,6 +434,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 @end
 
 @implementation IddDisplayWindow {
+    AsbGamepads *_gamepads;
     AsbMacInput *_asbInput;
     AsbAgentOverlay *_agentOverlay;
     /* ch2 framebuffer, reconstructed from the VDD wire stream by the reader thread. The reader writes
@@ -2659,6 +2661,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (!_gamepads) _gamepads = [[AsbGamepads alloc] initWithVmId:self.vmId];
     (void)notification;
     [self setClipboardSyncEnabled:NSApp.isActive && !self.window.isMiniaturized];
     [self updateKeyboardCapture];
@@ -2666,6 +2669,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
+    _gamepads = nil;
     (void)notification;
     [self setClipboardSyncEnabled:NO];
     [self releaseKeyboardCapture];
@@ -2707,6 +2711,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    _gamepads = nil;
     self.userClosed = YES;   /* mark closed (X button or programmatic) before teardown */
     asb_mac_display_did_close(self.vmId, self);
     asb_events_changed();

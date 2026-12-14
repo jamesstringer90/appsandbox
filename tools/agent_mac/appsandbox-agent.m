@@ -12,11 +12,6 @@
 
 #import <Foundation/Foundation.h>
 #import "clipboard_xpc.h"
-#import "AppSandboxAgent-Swift.h"
-#include "../../src/core/protocol.h"
-#include "../transport/asb_transport.h"
-#include "../transport/asb_socket_io.h"
-#include <fcntl.h>
 #include "asb_agent_build_version.h"
 #include "../transport/asb_files.h"
 #include "../transport/asb_files_posix.h"
@@ -708,107 +703,6 @@ static int open_listener(unsigned port) {
     return s;
 }
 
-static NSData *gamepad_report(const InputPadState *state)
-{
-    unsigned buttons=state->buttons;
-    uint16_t keys=((buttons>>2)&15)|((buttons>>6)&0x30)|((buttons&2)<<5)|((buttons&1)<<7)|((buttons>>4)&0xf00);
-    static const uint8_t hats[]={8,0,4,8,6,7,5,6,2,1,3,2,8,0,4,8};
-    uint8_t report[15]={(uint8_t)keys,(uint8_t)(keys>>8),hats[(buttons>>6)&15]};
-    int16_t axes[]={state->lx,state->ly==INT16_MIN?INT16_MAX:-state->ly,
-                    state->rx,state->ry==INT16_MIN?INT16_MAX:-state->ry};
-    memcpy(report+3,axes,sizeof(axes));
-    memcpy(report+11,&state->left_trigger,sizeof(state->left_trigger));
-    memcpy(report+13,&state->right_trigger,sizeof(state->right_trigger));
-    return [NSData dataWithBytes:report length:sizeof(report)];
-}
-
-static int gamepad_send(int fd,void *data,size_t length)
-{
-    uint8_t *bytes=data;
-    while (length) {
-        ssize_t sent=asb_socket_io(fd,-1,bytes,length,1,1000,NULL,NULL);
-        if (sent<=0) { shutdown(fd,SHUT_RDWR);return 0; }
-        bytes+=sent;length-=(size_t)sent;
-    }
-    return 1;
-}
-
-API_AVAILABLE(macos(15.0))
-static void serve_gamepads(int fd)
-{
-    uint32_t ready=INPUT_READY_MAGIC,active=0;
-    if (!gamepad_send(fd,&ready,sizeof(ready))) return;
-    ASBVirtualGamepad *pads[INPUT_PAD_SLOTS]={nil};
-    NSMutableSet *outputs=[NSMutableSet set];
-    NSObject *tokens[INPUT_PAD_SLOTS]={nil};
-    int enabled=0;
-    while (!g_stop) @autoreleasepool {
-        InputPacket packet;
-        ssize_t n=recv(fd,&packet,sizeof(packet),MSG_WAITALL);
-        if (n<0 && errno==EINTR) continue;
-        if (n!=(ssize_t)sizeof(packet) || packet.magic!=INPUT_MAGIC) break;
-        if (packet.type==INPUT_PAD_QUERY) {
-            InputPacket reply=input_pad_reply(&packet);
-            enabled=reply.param1!=0;
-            @synchronized(outputs) { if (!gamepad_send(fd,&reply,sizeof(reply))) break; }
-            continue;
-        }
-        InputPadState state={0};
-        uint32_t slot;
-        if (!enabled || !input_pad_decode(&packet,&slot,&state)) continue;
-        uint32_t previous=active,error=0;
-        if (packet.type!=INPUT_PAD_REMOVE) {
-            if (!pads[slot]) {
-                NSObject *token=[NSObject new];
-                tokens[slot]=token;
-                @synchronized(outputs) { [outputs addObject:token]; }
-                pads[slot]=[[ASBVirtualGamepad alloc] initWithSlot:slot feedback:^(NSData *data){
-                    InputPacket motors={INPUT_MAGIC,INPUT_PAD_MOTORS,slot,0,0};
-                    if (data.length!=8) return;
-                    memcpy((uint8_t *)&motors+offsetof(InputPacket,param2),data.bytes,8);
-                    @synchronized(outputs) {
-                        if ([outputs containsObject:token]) gamepad_send(fd,&motors,sizeof(motors));
-                    }
-                }];
-            }
-            if (pads[slot]) {
-                dispatch_semaphore_t done=dispatch_semaphore_create(0);
-                __block BOOL success=NO;
-                [pads[slot] submit:gamepad_report(&state) completion:^(BOOL result){
-                    success=result;dispatch_semaphore_signal(done);
-                }];
-                if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))) error=ETIMEDOUT;
-                else if (!success) error=EIO;
-                else active|=1u<<slot;
-            } else error=ENODEV;
-        }
-        if (packet.type==INPUT_PAD_REMOVE || error) {
-            @synchronized(outputs) { if (tokens[slot]) [outputs removeObject:tokens[slot]]; }
-            tokens[slot]=nil;pads[slot]=nil;active&=~(1u<<slot);
-        }
-        if (error || previous!=active) {
-            InputPacket reply=input_pad_status(active,error,slot);
-            @synchronized(outputs) { if (!gamepad_send(fd,&reply,sizeof(reply))) break; }
-        }
-    }
-    @synchronized(outputs) { [outputs removeAllObjects]; }
-}
-
-static void *gamepad_accept(void *argument)
-{
-    int listener=open_listener(ASB_CH_INPUT);
-    if (listener<0) return NULL;
-    fcntl(listener,F_SETFD,FD_CLOEXEC);
-    while (!g_stop) {
-        int fd=accept(listener,NULL,NULL);
-        if (fd<0) { if (errno==EINTR) continue;break; }
-        fcntl(fd,F_SETFD,FD_CLOEXEC);
-        if (@available(macOS 15.0,*)) { @autoreleasepool { serve_gamepads(fd); } }
-        close(fd);
-    }
-    close(listener);return NULL;
-}
-
 static void handle_signal(int sig) {
     (void)sig;
     g_stop = 1;
@@ -860,11 +754,6 @@ int main(int argc, char *argv[]) {
      * pasteboard protocol directly on them. */
     start_clip_xpc_listener();
     start_clip_accept();
-    if (@available(macOS 15.0,*)) {
-        pthread_t gamepads;
-        if (!pthread_create(&gamepads,NULL,gamepad_accept,NULL)) pthread_detach(gamepads);
-        else agent_log("Gamepad listener failed to start");
-    }
 
     char *grow[] = {"sh", "-c",
         "set -eu; info=$(/usr/sbin/diskutil info -plist /System/Volumes/Data); "

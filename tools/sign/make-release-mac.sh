@@ -180,10 +180,7 @@ UPGRADE_PAYLOAD="$UPGRADE_APP/Contents/Resources/agent_mac"
 [[ "$(lipo -archs "$UPGRADE_TOOL")" == arm64 ]] || die "wrong architecture: guest upgrade tool"
 mkdir -p "$UPGRADE_APP/Contents/MacOS" "$UPGRADE_PAYLOAD"
 ditto "$UPGRADE_TOOL" "$UPGRADE_APP/Contents/MacOS/appsandbox-upgrade"
-codesign -d --entitlements - "$GUEST_PAYLOAD/appsandbox-agent" 2>/dev/null |
-    plutil -convert xml1 -o - - | grep -A1 '<key>com.apple.developer.hid.virtual.device</key>' |
-    grep -q '<true/>' || die "missing virtual HID entitlement on macOS guest agent"
-for component in appsandbox-agent appsandbox-clipboard gamepad-tester; do
+for component in appsandbox-agent appsandbox-clipboard; do
     [[ "$(lipo -archs "$GUEST_PAYLOAD/$component")" == arm64 ]] || die "wrong architecture: $component"
     codesign --verify --strict "$GUEST_PAYLOAD/$component"
     ditto "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component"
@@ -205,7 +202,7 @@ plutil -insert LSMinimumSystemVersion -string 13.0 "$UPGRADE_INFO"
 plutil -insert NSHighResolutionCapable -bool YES "$UPGRADE_INFO"
 codesign --force --options runtime --timestamp --sign "$SIGNID" "$UPGRADE_APP"
 codesign --verify --deep --strict --verbose=1 "$UPGRADE_APP"
-for component in appsandbox-agent appsandbox-clipboard gamepad-tester com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
+for component in appsandbox-agent appsandbox-clipboard com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
     cmp -s "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component" || die "upgrade payload differs from release: $component"
 done
 "$UPGRADE_APP/Contents/MacOS/appsandbox-upgrade" --verify-package

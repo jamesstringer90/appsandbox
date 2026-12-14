@@ -99,13 +99,12 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
     };
     uint8_t received[sizeof(uint32_t) + sizeof(InputPacket)];
     size_t sent = 0, count = 0;
-    size_t length = ((padVersion ? 1 : 0) + (keyboardVersion ? 2 : 0)) * sizeof(InputPacket);
+    size_t length = sizeof(queries) - (padVersion ? 0 : sizeof(InputPacket));
     const uint8_t *data = (const uint8_t *)&queries[padVersion ? 0 : 1];
     BOOL greeted = NO, keyboardReplied = NO, mouseReplied = NO;
-    BOOL padReplied = NO;
     if (padVersion) *padVersion = 0;
-    if (keyboardVersion) *keyboardVersion = 1;
-    if (mouseVersion) *mouseVersion = 0;
+    *keyboardVersion = 1;
+    *mouseVersion = 0;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (!cancelled(context)) {
@@ -148,11 +147,10 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
                 if (reply.magic == INPUT_MAGIC && reply.param3 == 0) {
                     if (padVersion && reply.type == INPUT_PAD_REPLY && reply.param2 == queries[0].param2) {
                         if (reply.param1 == INPUT_PAD_VERSION) *padVersion = INPUT_PAD_VERSION;
-                        padReplied = YES;
-                    } else if (keyboardVersion && reply.type == INPUT_KEYBOARD_REPLY && reply.param2 == queries[1].param2) {
+                    } else if (reply.type == INPUT_KEYBOARD_REPLY && reply.param2 == queries[1].param2) {
                         *keyboardVersion = reply.param1 == INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1;
                         keyboardReplied = YES;
-                    } else if (mouseVersion && reply.type == INPUT_MOUSE_REPLY && reply.param2 == queries[2].param2) {
+                    } else if (reply.type == INPUT_MOUSE_REPLY && reply.param2 == queries[2].param2) {
                         *mouseVersion = reply.param1 >= INPUT_MOUSE_VERSION &&
                             reply.param1 <= INPUT_MOUSE_NORMALIZED_VERSION ? (int)reply.param1 : 0;
                         mouseReplied = YES;
@@ -160,9 +158,9 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
                 }
             }
         }
-        if (sent == length && (keyboardVersion ? keyboardReplied && mouseReplied : padReplied))
-            return mouseVersion && *mouseVersion >= INPUT_MOUSE_VERSION && count ? 0 : 1;
+        if (sent == length && keyboardReplied && mouseReplied)
+            return *mouseVersion >= INPUT_MOUSE_VERSION && count ? 0 : 1;
     }
-    if (mouseVersion && *mouseVersion >= INPUT_MOUSE_VERSION && count) return 0;
+    if (*mouseVersion >= INPUT_MOUSE_VERSION && count) return 0;
     return sent && sent < length ? 0 : 1;
 }
