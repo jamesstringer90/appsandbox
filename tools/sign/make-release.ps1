@@ -369,7 +369,7 @@ if ($Platform -eq 'ARM64') {
 # WebView2Loader.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
 $msBinaries = @('WebView2Loader.dll', 'devcon.exe')
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
-    ($_.Name -notin $msBinaries) -and
+    ($_.Name -notin $msBinaries) -and ($_.Name -ne 'gamepad-tester.exe') -and
     (-not $unchangedMicrosoft.ContainsKey($_.FullName)) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
     (-not $_.FullName.StartsWith("$bin\cuda\", [StringComparison]::OrdinalIgnoreCase)) -and
@@ -463,7 +463,7 @@ foreach ($sub in @('resources', 'drivers', 'web')) {
     if ($sub -eq 'resources' -and $Platform -eq 'ARM64') {
         $excludedDirs = @('/XD', (Join-Path $srcSub 'gpu'), (Join-Path $srcSub 'gpu-candidate'))
     }
-    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer @excludedDirs | Out-Null
+    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer gamepad-tester.exe @excludedDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy $sub failed (exit $LASTEXITCODE)." }
     $global:LASTEXITCODE = 0   # robocopy 0..7 = success
 }
@@ -544,7 +544,7 @@ Write-Host "Guest upgrade package: $upgradeZip"
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
     'AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
-    'drivers\devcon.exe', 'resources\gamepad-tester.exe', 'web', $upgradeZip,
+    'drivers\devcon.exe', 'resources', 'web', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
 ) + $driverFiles
 if ($Platform -eq 'x64') {
