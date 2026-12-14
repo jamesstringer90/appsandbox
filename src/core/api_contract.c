@@ -300,11 +300,11 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
     const char *source=asb_api_operations_json();
     size_t size=strlen(source)+1;
     wchar_t *wide=calloc(size,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(8192,sizeof(*tokens)),*values=calloc(8192,sizeof(*values));
+    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens)),*values=calloc(ASB_API_JSON_TOKENS,sizeof(*values));
     ApiJson catalog,request;int valid=wide && tokens && values;
     if (valid) {
         for (size_t i=0;i<size;++i) wide[i]=(unsigned char)source[i];
-        valid=api_json_parse(&catalog,wide,tokens,8192) && api_json_parse(&request,body && *body?body:L"{}",values,8192);
+        valid=api_json_parse(&catalog,wide,tokens,ASB_API_JSON_TOKENS) && api_json_parse(&request,body && *body?body:L"{}",values,ASB_API_JSON_TOKENS);
     }
     if (valid) {
         int array=api_json_field(&catalog,0,L"operations");
@@ -353,9 +353,9 @@ static const Field fields[]={
 
 int asb_api_validate_body(const wchar_t *body)
 {
-    ApiJson json;ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     if (!tokens) return 0;
-    int valid=api_json_parse(&json,body && body[0]?body:L"{}",tokens,8192) &&
+    int valid=api_json_parse(&json,body && body[0]?body:L"{}",tokens,ASB_API_JSON_TOKENS) &&
         tokens[0].type==API_JSON_OBJECT;
     wchar_t *decoded=NULL;
     if (valid) {

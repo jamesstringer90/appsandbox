@@ -1013,12 +1013,12 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         }
         asb_file_free(json);return;
     }
-    ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     Action actions[128]={0};int count=0,timeout=5000;
     AsbInputStatus context={0},status={0};
     DWORD error=0;AsbInputSession *session=NULL;
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
-    if (!api_json_parse(&json,body,tokens,4096) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
+    if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
     if (!wcscmp(operation,L"screenshot")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
@@ -1044,14 +1044,6 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         }
         goto done;
     }
-    if (!wcscmp(operation,L"input")) {
-        error=parse_actions(&json,actions,&count);
-        if (error) goto done;
-        for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
-                error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
-            }
-    }
     if (!wcscmp(operation,L"request_control") &&
         (!label(&json,L"identity",context.identity,ARRAYSIZE(context.identity),80) ||
          !label(&json,L"vendor",context.vendor,ARRAYSIZE(context.vendor),80) ||
@@ -1065,7 +1057,13 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         asb_input_status(session,&status);
         if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
         else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
-        else error=perform(session,actions,count,status.generation);
+        else {
+            error=parse_actions(&json,actions,&count);
+            for (int i=0;i<count && !error;++i)
+                if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows"))
+                    error=ERROR_CALL_NOT_IMPLEMENTED;
+            if (!error) error=perform(session,actions,count,status.generation);
+        }
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;

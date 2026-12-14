@@ -785,11 +785,11 @@ static void input_sleep(unsigned ms) { usleep(ms*1000); }
 static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
 {
     NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
+    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
     uint32_t error=wide && tokens?0:ASB_MEMORY;
     if (!error) {
         for (NSUInteger i=0;i<source.length;++i) wide[i]=[source characterAtIndex:i];
-        if (!api_json_parse(&json,wide,tokens,8192)) error=ASB_INVALID;
+        if (!api_json_parse(&json,wide,tokens,ASB_API_JSON_TOKENS)) error=ASB_INVALID;
         else error=asb_api_parse_input(&json,actions,&count);
     }
     for (int i=0;i<count && !error;++i) {
