@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
+#include "headless_vm.h"
 
 @interface AsbGamepads:NSObject
-- (instancetype)initWithVmId:(uint64_t)identity;
+- (instancetype)initWithInput:(AsbMacInput *)input;
 @end

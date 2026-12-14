@@ -1,7 +1,6 @@
 #import "vm_gamepad.h"
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
-#include "headless_vm.h"
 #include "../core/gamepad.h"
 
 static int send_pad(void *input,const InputPacket *packet)
@@ -126,12 +125,11 @@ static int send_pad(void *input,const InputPacket *packet)
     NSMutableArray<AsbController *> *_controllers;
     NSTimer *_timer;
     uint32_t _generation;
-    uint64_t _identity;
 }
 
-- (instancetype)initWithVmId:(uint64_t)identity {
+- (instancetype)initWithInput:(AsbMacInput *)input {
     if (!(self=[super init])) return nil;
-    _identity=identity;
+    _input=input;
     _controllers=[NSMutableArray array];
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(refresh:) name:GCControllerDidConnectNotification object:nil];
@@ -156,8 +154,7 @@ static int send_pad(void *input,const InputPacket *packet)
     }
     if (!_controllers.count) {
         [_timer invalidate];_timer=nil;
-        asb_mac_input_gamepads(_input,0);
-        asb_mac_input_release(_input);_input=NULL;_generation=0;
+        _generation=0;
     } else if (!_timer) {
         __weak AsbGamepads *owner=self;
         _timer=[NSTimer timerWithTimeInterval:1.0/120 repeats:YES block:^(NSTimer *timer){ [owner poll]; }];
@@ -167,13 +164,6 @@ static int send_pad(void *input,const InputPacket *packet)
 }
 
 - (void)poll {
-    if (!_input) {
-        AsbMacHeadlessTarget target;
-        if (!asb_mac_target(_identity,&target)) return;
-        _input=asb_mac_input_session(&target);asb_mac_channel_release(target.channel);
-        if (!_input) return;
-        asb_mac_input_gamepads(_input,1);
-    }
     AsbMacInputStatus status;
     asb_mac_input_status(_input,&status);
     BOOL active=status.gamepads.version && (status.flags&ASB_STATUS_USER_HAS_CONTROL);
@@ -190,6 +180,5 @@ static int send_pad(void *input,const InputPacket *packet)
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_timer invalidate];
     for (AsbController *pad in _controllers) [pad detach:_input];
-    asb_mac_input_gamepads(_input,0);asb_mac_input_release(_input);
 }
 @end

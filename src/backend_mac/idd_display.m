@@ -2661,7 +2661,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
-    if (!_gamepads) _gamepads = [[AsbGamepads alloc] initWithVmId:self.vmId];
+    if (_asbInput && !_gamepads) _gamepads = [[AsbGamepads alloc] initWithInput:_asbInput];
     (void)notification;
     [self setClipboardSyncEnabled:NSApp.isActive && !self.window.isMiniaturized];
     [self updateKeyboardCapture];
@@ -2711,7 +2711,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
-    _gamepads = nil;
     self.userClosed = YES;   /* mark closed (X button or programmatic) before teardown */
     asb_mac_display_did_close(self.vmId, self);
     asb_events_changed();
@@ -2721,6 +2720,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 #pragma mark - Teardown
 
 - (void)teardown {
+    _gamepads = nil;
     [_agentOverlay invalidate];_agentOverlay=nil;
     if (_stop) return;
     atomic_fetch_add(&_clipGeneration, 1);

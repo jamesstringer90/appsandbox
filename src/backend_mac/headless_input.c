@@ -21,7 +21,7 @@ struct AsbMacInput {
     AsbMacHeadlessTarget target;
     AsbInputRouter router;
     AsbMacInputStatus labels;
-    int fd,gamepads,viewer,claiming,retired,connected;
+    int fd,viewer,claiming,retired,connected;
     uint32_t keyboard,mouse;
 };
 
@@ -66,21 +66,13 @@ static int input_stopped(void *context)
     return atomic_load(&((AsbMacInput *)context)->stop)!=0;
 }
 
-void asb_mac_input_gamepads(AsbMacInput *s,int enable)
-{
-    if (!s) return;
-    pthread_mutex_lock(&s->lock);
-    if (s->gamepads!=enable) { s->gamepads=enable;pthread_cond_broadcast(&s->changed); }
-    pthread_mutex_unlock(&s->lock);
-}
-
 static void *input_worker(void *context)
 {
     AsbMacInput *s=context;
     int native=!strcasecmp(s->target.os_type,"macOS");
     while (!atomic_load(&s->stop)) {
         pthread_mutex_lock(&s->lock);
-        int needed=s->gamepads || s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
+        int needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
         if (!needed) wait_changed(s,100);
         pthread_mutex_unlock(&s->lock);
         if (!needed) continue;
@@ -103,7 +95,7 @@ static void *input_worker(void *context)
         InputPacket response;size_t count=0;
         while (!atomic_load(&s->stop)) {
             pthread_mutex_lock(&s->lock);
-            needed=s->gamepads || s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
+            needed=s->viewer>=0 || s->claiming || s->router.working || s->router.transition;
             pthread_mutex_unlock(&s->lock);
             if (!needed) break;
             struct pollfd pending={fd,POLLIN,0};
