@@ -202,13 +202,15 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         UBUNTU_CLIENT_IVSHMEM_FILES(CLIENT_SOURCE)
     }, pointer[] = {
         UBUNTU_CLIENT_POINTER_FILES(CLIENT_SOURCE)
+    }, gamepad[] = {
+        UBUNTU_CLIENT_GAMEPAD_FILES(CLIENT_SOURCE)
 #undef CLIENT_SOURCE
     };
     static const struct { const struct client_file *files; size_t count; } groups[] = {
 #define SOURCE_GROUP(files) { files, sizeof(files) / sizeof(*files) }
         SOURCE_GROUP(required), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
         SOURCE_GROUP(clipboard), SOURCE_GROUP(transfer), SOURCE_GROUP(ivshmem),
-        SOURCE_GROUP(pointer),
+        SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad),
 #undef SOURCE_GROUP
     };
     sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
@@ -221,6 +223,7 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
             if (stage && stage(context, path, entry->destination, 0) != 0) return -1;
             ++found;
         }
+        if (!found && groups[i].files == gamepad) continue;
         if ((found || i == 0 || (policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES)) &&
             found != groups[i].count) return -1;
     }

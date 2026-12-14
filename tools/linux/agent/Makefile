@@ -18,7 +18,7 @@ POINTER_EXT   := appsandbox-pointer@appsandbox
 EXTENSIONDIR  := /usr/share/gnome-shell/extensions/$(POINTER_EXT)
 
 # Daemons get added here as each phase lands.
-BINS := appsandbox-agent appsandbox-display appsandbox-input appsandbox-audio appsandbox-clipboard
+BINS := appsandbox-agent appsandbox-display appsandbox-input appsandbox-audio appsandbox-clipboard gamepad-tester
 
 SYSTEM_UNITS := systemd/appsandbox-agent.service \
                 systemd/appsandbox-display.service \
@@ -45,6 +45,9 @@ appsandbox-display: appsandbox-display.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) d
 	       -o $@ appsandbox-display.c display-gpu.c $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_service.c \
 	       $(TRANSPORT_SRC) $(LDFLAGS) $(shell pkg-config --libs libdrm) -ldl -lsystemd -lm
 
+gamepad-tester: gamepad-tester.c $(wildcard gamepad-panel.h ../../gamepad/gamepad-panel.h protocol.h ../../../src/core/protocol.h)
+	$(CC) $(CFLAGS) -I../../gamepad -I../../../src/core -o $@ $< $(LDFLAGS) -lxcb
+
 appsandbox-input: appsandbox-input.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
@@ -65,6 +68,7 @@ install-pointer:
 install: $(BINS) install-pointer
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 0755 $(BINS) $(DESTDIR)$(BINDIR)/
+	install -Dm 0644 appsandbox-gamepad-tester.desktop $(DESTDIR)$(PREFIX)/share/applications/appsandbox-gamepad-tester.desktop
 	install -d $(DESTDIR)$(SYSTEMDDIR)
 	for u in $(SYSTEM_UNITS); do \
 	    install -m 0644 $$u $(DESTDIR)$(SYSTEMDDIR)/; \

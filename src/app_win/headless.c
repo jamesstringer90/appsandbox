@@ -756,6 +756,19 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_bool(&b,L"agent_finished",!!(s->flags&ASB_STATUS_AGENT_FINISHED));
     jb_bool(&b,L"agent_cancelled",!!(s->flags&ASB_STATUS_AGENT_CANCELLED));
     jb_bool(&b,L"revoked",!!(s->flags&ASB_STATUS_USER_PAUSED));
+    jb_int(&b,L"gamepadVersion",s->gamepads.version);
+    jb_int(&b,L"gamepadError",asb_gamepad_error(&s->gamepads));
+    jb_append(&b,L",\"gamepads\":[");
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+        wchar_t pad[256];
+        const BYTE *m=(const BYTE *)s->gamepads.motors[i];
+        swprintf_s(pad,ARRAYSIZE(pad),L"%s{\"slot\":%u,\"attached\":%s,\"active\":%s,\"motorSequence\":%u,"
+            L"\"low\":%u,\"high\":%u,\"leftTrigger\":%u,\"rightTrigger\":%u,\"durationMs\":%u}",
+            i?L",":L"",i,s->gamepads.attached&(1u<<i)?L"true":L"false",s->gamepads.active&(1u<<i)?L"true":L"false",
+            s->gamepads.motor_sequence[i],m[3],m[4],m[1],m[2],m[5]*10);
+        jb_append(&b,pad);
+    }
+    jb_append(&b,L"]");
     jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
@@ -915,7 +928,7 @@ static DWORD text_key(AsbInputSession *session,UINT32 lease,wchar_t character)
     return error;
 }
 
-typedef struct { AsbInputSession *session;UINT32 lease; } InputExecution;
+typedef struct { AsbInputSession *session;UINT32 lease,devices; } InputExecution;
 
 static uint32_t input_execute_send(void *context,const InputPacket *packet)
 {
@@ -927,21 +940,22 @@ static uint32_t input_execute_text(void *context,uint32_t scalar)
     InputExecution *e=context;return text_key(e->session,e->lease,(wchar_t)scalar);
 }
 
-static uint32_t input_execute_barrier(void *context)
+static uint32_t input_execute_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
 static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
 {
-    DWORD error=asb_input_begin_batch(session);
+    UINT32 devices=asb_api_input_devices(actions,count);
+    DWORD error=asb_input_begin_batch(session,lease,devices);
     if (error) return error;
-    InputExecution context={session,lease};
+    InputExecution context={session,lease,devices};
     AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
     error=asb_api_perform_input(actions,count,&context,&ops);
-    asb_input_end_batch(session);return error;
+    asb_input_end_batch(session,devices);return error;
 }
 
 static DWORD png(const AsbCapture *capture,char **encoded)
@@ -1049,8 +1063,9 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     else if (!wcscmp(operation,L"finish")) error=asb_input_control(session,ASB_INPUT_AGENT_END,0);
     else if (!wcscmp(operation,L"input")) {
         asb_input_status(session,&status);
-        error=status.flags&ASB_STATUS_AGENT_CANCELLED?ERROR_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ERROR_ACCESS_DENIED:perform(session,actions,count,status.generation);
+        if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
+        else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
+        else error=perform(session,actions,count,status.generation);
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;

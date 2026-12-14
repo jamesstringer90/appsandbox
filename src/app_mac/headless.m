@@ -726,7 +726,15 @@ static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,cons
     __block BOOL open=NO,focused=NO;
     on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=vm && vm->display && !vm->display.userClosed;
         focused=open && vm->display.window.isKeyWindow; });
+    NSMutableArray *pads=[NSMutableArray array];
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+        const uint8_t *m=(const uint8_t *)s->gamepads.motors[i];
+        [pads addObject:@{@"slot":@(i),@"attached":@((BOOL)!!(s->gamepads.attached&(1u<<i))),
+            @"active":@((BOOL)!!(s->gamepads.active&(1u<<i))),@"motorSequence":@(s->gamepads.motor_sequence[i]),
+            @"low":@(m[3]),@"high":@(m[4]),@"leftTrigger":@(m[1]),@"rightTrigger":@(m[2]),@"durationMs":@(m[5]*10)}];
+    }
     NSMutableDictionary *result=[@{@"vmId":@(identity),@"vm":@(target->name),
+        @"gamepadVersion":@(s->gamepads.version),@"gamepadError":@(asb_gamepad_error(&s->gamepads)),@"gamepads":pads,
         @"state":(s->flags&ASB_STATUS_AGENT_HAS_CONTROL)?@"agent":(s->flags&ASB_STATUS_USER_PAUSED)?@"user":@"available",
         @"generation":@(s->generation),@"work_id":@(s->work_id),
         @"agent_has_control":@((BOOL)((s->flags&ASB_STATUS_AGENT_HAS_CONTROL)!=0)),
@@ -757,7 +765,7 @@ static NSData *capture_png(AsbScreenshotReply *reply,unsigned char *pixels)
     return ok?data:nil;
 }
 
-typedef struct { AsbMacInput *session;uint32_t lease; } InputExecution;
+typedef struct { AsbMacInput *session;uint32_t lease,devices; } InputExecution;
 static uint32_t input_send_packet(void *context,const InputPacket *packet)
 {
     InputExecution *e=context;return asb_mac_input_send(e->session,1,e->lease,packet);
@@ -768,9 +776,9 @@ static uint32_t input_text_packet(void *context,uint32_t scalar)
     for (unsigned i=0;i<count && !error;++i) error=input_send_packet(context,&packets[i]);
     return error;
 }
-static uint32_t input_barrier(void *context)
+static uint32_t input_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
@@ -798,10 +806,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
             asb_mac_input_dimensions(target->id,(unsigned)actions[i].width,(unsigned)actions[i].height);
     }
     if (!error) {
-        error=asb_mac_input_begin_batch(session);
+        uint32_t devices=asb_api_input_devices(actions,count);
+        error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
-            InputExecution context={session,lease};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
-            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session);
+            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
+            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
     for (int i=0;i<count;++i) free(actions[i].text);

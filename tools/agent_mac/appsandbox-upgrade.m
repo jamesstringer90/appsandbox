@@ -25,6 +25,7 @@ typedef struct {
 static const InstallFile files[] = {
     {"appsandbox-agent", "/Library/AppSandbox/appsandbox-agent", 0755},
     {"appsandbox-clipboard", "/Library/AppSandbox/appsandbox-clipboard", 0755},
+    {"gamepad-tester", "/Library/AppSandbox/gamepad-tester", 0755},
     {"com.appsandbox.agent.plist", "/Library/AppSandbox/com.appsandbox.agent.plist", 0644},
     {"com.appsandbox.clipboard.plist", "/Library/AppSandbox/com.appsandbox.clipboard.plist", 0644},
     {"com.appsandbox.agent.plist", "/Library/LaunchDaemons/com.appsandbox.agent.plist", 0644},
@@ -177,7 +178,7 @@ static BOOL expected_plist(NSString *path, NSString *label, NSString *program)
 static BOOL valid_payload(NSString *payload, NSString *version)
 {
     if (!version.length) return NO;
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < 3; i++) {
         NSString *path = [payload stringByAppendingPathComponent:path_string(files[i].name)];
         struct stat st;
         if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -266,7 +267,7 @@ static NSString *inventory(NSString *payload, NSString *target, BOOL *current, B
     *current = YES;
     *compatible = YES;
     NSMutableString *table = [NSMutableString stringWithFormat:@"%-26s  %-18s  %s\n", "Component", "Installed", "Package"];
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < 3; i++) {
         NSString *name = path_string(files[i].name);
         NSString *path = path_string(files[i].destination);
         NSString *version = binary_version(path);
@@ -279,7 +280,7 @@ static NSString *inventory(NSString *payload, NSString *target, BOOL *current, B
         [table appendFormat:@"%-26s  %-18s  %s\n", name.UTF8String, shown.UTF8String, target.UTF8String];
     }
     BOOL definitions_current = YES;
-    for (size_t i = 2; i < COUNT(files); i++) {
+    for (size_t i = 3; i < COUNT(files); i++) {
         NSString *src = [payload stringByAppendingPathComponent:path_string(files[i].name)];
         NSDictionary *expected = [NSDictionary dictionaryWithContentsOfFile:src];
         NSDictionary *installed = [NSDictionary dictionaryWithContentsOfFile:path_string(files[i].destination)];
@@ -357,10 +358,10 @@ static int install_upgrade(BOOL quiet, BOOL force)
     for (size_t i = 0; i < COUNT(files); i++)
         if (!installed_file(path_string(files[i].destination), &existed[i]))
             return fail(@"The installed AppSandbox files have unexpected ownership or type.", quiet);
-    if (!existed[0] || !existed[4] ||
+    if (!existed[0] || !existed[5] ||
         !expected_plist(agent_plist, @"com.appsandbox.agent", @"/Library/AppSandbox/appsandbox-agent"))
         return fail(@"No compatible installed AppSandbox macOS guest was found.", quiet);
-    if (existed[5] && !expected_plist(clipboard_plist, @"com.appsandbox.clipboard", @"/Library/AppSandbox/appsandbox-clipboard"))
+    if (existed[6] && !expected_plist(clipboard_plist, @"com.appsandbox.clipboard", @"/Library/AppSandbox/appsandbox-clipboard"))
         return fail(@"The installed clipboard service configuration is unexpected.", quiet);
     if (!valid_payload(payload, target))
         return fail(@"The upgrade package is incomplete or has invalid component versions.", quiet);

@@ -683,6 +683,9 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
         @"%@/firstboot.sh\tLibrary/AppSandbox/firstboot.sh\t0755\troot:wheel\n"
         @"%@/com.appsandbox.firstboot.plist\tLibrary/LaunchDaemons/com.appsandbox.firstboot.plist\t0644\troot:wheel\n",
         binPath, dir, dir, dir];
+    NSString *tester = [binPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gamepad-tester"];
+    if ([fm fileExistsAtPath:tester])
+        [m appendFormat:@"%@\tLibrary/AppSandbox/gamepad-tester\t0755\troot:wheel\n", tester];
     if (haveClip) {
         [m appendFormat:@"%@\tLibrary/AppSandbox/appsandbox-clipboard\t0755\troot:wheel\n",
             clipBin];

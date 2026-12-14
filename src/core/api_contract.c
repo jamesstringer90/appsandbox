@@ -1,4 +1,5 @@
 #include "api_contract.h"
+#include "input_router.h"
 #include "api_operations.h"
 #include "asb_events.h"
 #include <stdlib.h>
@@ -78,12 +79,54 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
             a->type=INPUT_MOUSE_BUTTON;
             if (!input_integer(json,token,L"button",&a->button,0,0) || a->button<0 || a->button>2 ||
                 !input_boolean(json,token,L"down",&a->down,1)) return 87;
+        } else if (!wcscmp(type,L"gamepad")) {
+            int slot,connected,lx,ly,rx,ry,lt,rt;
+            if (!input_integer(json,token,L"slot",&slot,0,0) || slot<0 || slot>=4 ||
+                !input_boolean(json,token,L"connected",&connected,1) ||
+                !input_integer(json,token,L"lx",&lx,0,0) || lx<-32768 || lx>32767 ||
+                !input_integer(json,token,L"ly",&ly,0,0) || ly<-32768 || ly>32767 ||
+                !input_integer(json,token,L"rx",&rx,0,0) || rx<-32768 || rx>32767 ||
+                !input_integer(json,token,L"ry",&ry,0,0) || ry<-32768 || ry>32767 ||
+                !input_integer(json,token,L"lt",&lt,0,0) || lt<0 || lt>1023 ||
+                !input_integer(json,token,L"rt",&rt,0,0) || rt<0 || rt>1023) return 87;
+            uint32_t mask=0;
+            int buttons=api_json_field(json,token,L"buttons");
+            if (buttons!=-1) {
+                if (buttons<0 || json->tokens[buttons].type!=API_JSON_ARRAY) return 87;
+                static const wchar_t *const names[]={L"menu",L"view",L"a",L"b",L"x",L"y",L"up",L"down",
+                    L"left",L"right",L"lb",L"rb",L"ls",L"rs",L"guide",L"share"};
+                for (int j=buttons+1;j<json->tokens[buttons].next;j=json->tokens[j].next) {
+                    wchar_t name[16];unsigned bit=0;
+                    if (!api_json_string(json,j,name,16)) return 87;
+                    while (bit<16 && wcscmp(name,names[bit])) ++bit;
+                    if (bit==16 || (mask&(1u<<bit))) return 87;
+                    mask|=1u<<bit;
+                }
+            }
+            if (!connected && (mask || lx || ly || rx || ry || lt || rt)) return 87;
+            a->type=INPUT_PAD_STATE;
+            a->pad=input_pad_state(slot,mask,lt,rt,lx,ly,rx,ry);
+            if (!connected) a->pad=(InputPacket){INPUT_MAGIC,INPUT_PAD_REMOVE,(uint32_t)slot,0,0};
         } else if (!wcscmp(type,L"scroll")) {
             a->type=INPUT_MOUSE_WHEEL;
             if (!input_integer(json,token,L"delta",&a->delta,0,1) || a->delta < -12000 || a->delta>12000) return 87;
         } else return 87;
     }
     return *count?0:87;
+}
+
+uint32_t asb_api_input_devices(const AsbApiInputAction *actions,int count)
+{
+    uint32_t devices=0;
+    for (int i=0;i<count;++i) {
+        if (actions[i].type!=INPUT_PAD_STATE) devices|=ASB_BATCH_DESKTOP;
+        else {
+            uint32_t slot;InputPadState state;
+            if (!input_pad_decode(&actions[i].pad,&slot,&state)) return 0;
+            devices|=ASB_BATCH_GAMEPAD(slot);
+        }
+    }
+    return devices;
 }
 
 static uint32_t input_send(void *context,const AsbApiInputOps *ops,uint32_t type,uint32_t a,uint32_t b,uint32_t c)
@@ -116,13 +159,15 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
                     error=ops->text(context,scalar);
                 }
                 ops->sleep(20);
-                if (!error && !(++sent%32)) error=ops->barrier(context);
+                if (!error && !(++sent%32)) error=ops->barrier(context,0);
             }
-        } else if (a->type==INPUT_KEY_PHYSICAL)
+        } else if (a->type==INPUT_PAD_STATE) error=ops->send(context,&a->pad);
+        else if (a->type==INPUT_KEY_PHYSICAL)
             error=input_send(context,ops,a->type,0,(uint32_t)a->scan,(a->extended?INPUT_KEY_EXTENDED:0)|(a->down?0:INPUT_KEY_UP));
         else if (a->type==INPUT_MOUSE_BUTTON) error=input_send(context,ops,a->type,(uint32_t)a->button,(uint32_t)a->down,0);
         else error=input_send(context,ops,a->type,(uint32_t)a->delta,0,0);
-        if (!error) error=ops->barrier(context);
+        if (!error && (a->type!=INPUT_PAD_STATE || i+1==count || actions[i+1].type!=INPUT_PAD_STATE))
+            error=ops->barrier(context,a->type==INPUT_PAD_STATE);
     }
     return error;
 }

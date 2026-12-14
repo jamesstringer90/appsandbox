@@ -1,4 +1,5 @@
 #import "agent_overlay.h"
+#import "vm_gamepad.h"
 #import "file_explorer.h"
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -54,6 +55,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbViewerWindow {
     NSInteger _fullscreenTransition;
+    AsbGamepads *_gamepads;
 }
 - (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backing defer:(BOOL)defer {
     self = [super initWithContentRect:rect styleMask:style backing:backing defer:defer];
@@ -64,6 +66,16 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
                                       NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
         [center addObserver:self selector:@selector(fullscreenChanged:) name:name object:self];
     return self;
+}
+
+- (void)becomeKeyWindow {
+    [super becomeKeyWindow];
+    if (!_gamepads && self.vmId) _gamepads=[[AsbGamepads alloc] initWithVmId:self.vmId];
+}
+
+- (void)resignKeyWindow {
+    _gamepads=nil;
+    [super resignKeyWindow];
 }
 
 - (BOOL)viewerFullscreen {

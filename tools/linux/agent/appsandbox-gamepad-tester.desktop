@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=App Sandbox Gamepad Tester
+Exec=gamepad-tester
+Icon=input-gaming
+Categories=Utility;
+Terminal=false

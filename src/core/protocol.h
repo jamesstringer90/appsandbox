@@ -19,6 +19,14 @@
 #define INPUT_MOUSE_POSITION_QUERY 10
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
+#define INPUT_PAD_QUERY        26u
+#define INPUT_PAD_REPLY        27u
+#define INPUT_PAD_STATUS       28u
+#define INPUT_PAD_MOTORS       29u
+#define INPUT_PAD_REMOVE       30u
+#define INPUT_PAD_STATE        0x80u
+#define INPUT_PAD_VERSION      1u
+#define INPUT_PAD_SLOTS        4u
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_NORMALIZED 1u
@@ -52,6 +60,50 @@ typedef struct {
     uint32_t param3;
 } InputPacket;
 #pragma pack(pop)
+
+static inline InputPacket input_pad_reply(const InputPacket *query)
+{
+    InputPacket reply={INPUT_MAGIC,INPUT_PAD_REPLY,
+        query->param1==INPUT_PAD_VERSION && !query->param3?INPUT_PAD_VERSION:0,query->param2,0};
+    return reply;
+}
+
+static inline InputPacket input_pad_status(uint32_t active,uint32_t error,uint32_t slot)
+{
+    InputPacket reply={INPUT_MAGIC,INPUT_PAD_STATUS,active,error,slot};
+    return reply;
+}
+
+static inline InputPacket input_pad_state(uint32_t slot,uint32_t buttons,uint32_t lt,uint32_t rt,
+                                          int lx,int ly,int rx,int ry)
+{
+    InputPacket p={INPUT_MAGIC,INPUT_PAD_STATE|(slot<<8)|(lt<<10)|(rt<<20),buttons,
+                   (uint16_t)lx|((uint32_t)(uint16_t)ly<<16),(uint16_t)rx|((uint32_t)(uint16_t)ry<<16)};
+    return p;
+}
+
+typedef struct {
+    uint16_t buttons,left_trigger,right_trigger;
+    int16_t lx,ly,rx,ry;
+} InputPadState;
+
+static inline int input_pad_decode(const InputPacket *p,uint32_t *slot,InputPadState *state)
+{
+    if (p->type==INPUT_PAD_REMOVE) {
+        *slot=p->param1;
+        return *slot<INPUT_PAD_SLOTS && !p->param2 && !p->param3;
+    }
+    if ((p->type&255)!=INPUT_PAD_STATE || (p->type>>30) || p->param1>65535) return 0;
+    *slot=(p->type>>8)&3;
+    state->buttons=(uint16_t)p->param1;
+    state->left_trigger=(p->type>>10)&1023;
+    state->right_trigger=(p->type>>20)&1023;
+    state->lx=(int16_t)p->param2;
+    state->ly=(int16_t)(p->param2>>16);
+    state->rx=(int16_t)p->param3;
+    state->ry=(int16_t)(p->param3>>16);
+    return 1;
+}
 
 #define DISPLAY_GPU_MAGIC     0x50475341u
 #define DISPLAY_GPU_VERSION   3
