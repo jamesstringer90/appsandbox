@@ -717,8 +717,8 @@ static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
     return result;
 }
 
-typedef struct { ApiClient *client;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
-static _Atomic unsigned g_service_count;
+typedef struct { ApiClient *client;_Atomic unsigned *count;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
+static _Atomic unsigned g_service_count,g_ssh_read_count;
 
 static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,const AsbMacInputStatus *s)
 {
@@ -827,7 +827,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         if (!strcmp(operation,"ssh_open")) {
             NSString *command=body[@"command"] ?: @"";
             if (command.length>16384) return ASB_INVALID;
-            error=asb_mac_ssh_open(target,command.UTF8String,&session);
+            error=asb_mac_ssh_open(target,command.UTF8String,[body[@"pty"] boolValue],&session);
         } else if (!strcmp(operation,"ssh_close")) error=asb_mac_ssh_close(target->id,session);
         else if (!strcmp(operation,"ssh_read")) {
             AsbMacSshOutput output;error=asb_mac_ssh_read(target->id,session,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:1000,&output);
@@ -994,7 +994,7 @@ static void *service_thread(void *context)
                 send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
             }
         }
-        asb_mac_channel_release(call->target.channel);client_close(call->client);free(call);--g_service_count;
+        asb_mac_channel_release(call->target.channel);client_close(call->client);--*call->count;free(call);
     }
     return NULL;
 }
@@ -1002,8 +1002,10 @@ static void *service_thread(void *context)
 static int defer_service(int fd,const HttpReq *request,uint64_t identity,const wchar_t *operation,uint64_t session_id)
 {
     ServiceCall *call=calloc(1,sizeof(*call));if (!call) { send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");return 0; }
-    if (atomic_fetch_add(&g_service_count,1)>=64) {
-        --g_service_count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_service_count;
+    if (atomic_fetch_add(call->count,1)>=(reading?ASB_MAX_SSH_SESSIONS:64)) {
+        --*call->count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
     }
     __block BOOL exists=NO,running=NO;__block AsbMacHeadlessTarget target={0};
     on_main(^{
@@ -1016,13 +1018,13 @@ static int defer_service(int fd,const HttpReq *request,uint64_t identity,const w
     });
     if (!exists || (!running && wcscmp(operation,L"input_status") && wcscmp(operation,L"edit_disk") &&
         wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel"))) {
-        --g_service_count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
+        --*call->count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
     }
     call->target=target;call->target.ssh_session=session_id;call->target.transfer_id=session_id;call->client=g_serving_client;
     for (size_t i=0;operation[i] && i+1<sizeof(call->operation);++i) call->operation[i]=(char)operation[i];
     memcpy(call->body,request->body,strlen(request->body)+1);pthread_t thread;
     if (pthread_create(&thread,NULL,service_thread,call)) {
-        --g_service_count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
+        --*call->count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
     }
     return 2;
 }

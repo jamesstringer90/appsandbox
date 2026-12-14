@@ -55,7 +55,7 @@ void asb_mac_input_dimensions(uint64_t,unsigned,unsigned);
 void asb_mac_input_forget(uint64_t);
 uint32_t asb_mac_capture(const AsbMacHeadlessTarget *,unsigned,AsbScreenshotReply *,unsigned char **);
 uint32_t asb_mac_native_capture(const AsbMacHeadlessTarget *,unsigned,AsbScreenshotReply *,unsigned char **);
-uint32_t asb_mac_ssh_open(const AsbMacHeadlessTarget *,const char *,uint64_t *);
+uint32_t asb_mac_ssh_open(const AsbMacHeadlessTarget *,const char *,int,uint64_t *);
 uint32_t asb_mac_ssh_read(uint64_t,uint64_t,unsigned,AsbMacSshOutput *);
 uint32_t asb_mac_ssh_write(uint64_t,uint64_t,const void *,size_t,int);
 uint32_t asb_mac_ssh_close(uint64_t,uint64_t);

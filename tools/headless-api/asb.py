@@ -219,8 +219,10 @@ class Client:
             raise ValueError('Invalid SSH session ID')
         return value
 
-    def ssh_open(self,name=None,command='',*,vm_id=None):
-        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions',{'command':command})
+    def ssh_open(self,name=None,command='',*,vm_id=None,pty=False):
+        body={'command':command}
+        if pty: body['pty']=pty
+        return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions',body)
 
     def ssh_read(self,name=None,ssh_session_id=None,timeout_ms=1000,*,vm_id=None):
         return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions/'+self._ssh_id(ssh_session_id)+'/read',{'timeoutMs':timeout_ms})

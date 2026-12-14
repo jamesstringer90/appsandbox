@@ -72,7 +72,7 @@ static HANDLE g_server_thread;
 static unsigned g_api_subscription;
 static BOOL g_api_initialized;
 static LONG g_sse_count;
-static LONG g_headless_count;
+static LONG g_headless_count,g_ssh_read_count;
 static LONG g_mcp_count;
 static AsbMcp *g_mcp;
 static HINSTANCE g_hinst;   /* captured in run_headless; passed to vm_display_idd */
@@ -793,7 +793,10 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
         if (!command) return ERROR_NOT_ENOUGH_MEMORY;
         int field=api_json_field(json,0,L"command");
         if (field!=-1 && !api_json_string(json,field,command,16385)) error=ERROR_INVALID_PARAMETER;
-        if (!error) error=asb_ssh_open(target,command,&session);
+        BOOL pty=FALSE;
+        field=api_json_field(json,0,L"pty");
+        if (field!=-1 && !api_json_bool(json,field,&pty)) error=ERROR_INVALID_PARAMETER;
+        if (!error) error=asb_ssh_open_ex(target,command,pty,&session);
         free(command);
     } else if (!wcscmp(operation,L"ssh_close")) error=asb_ssh_close(target->id,session);
     else if (!wcscmp(operation,L"ssh_read")) {
@@ -1079,6 +1082,7 @@ typedef struct {
     HTTP_REQUEST_ID request;
     AsbHeadlessTarget target;
     const wchar_t *operation;
+    LONG *count;
     wchar_t body[65536];
 } AutomationCall;
 
@@ -1088,9 +1092,10 @@ static DWORD WINAPI headless_http_thread(void *context)
     HeadlessResult result;
     headless_execute(&call->target,call->operation,call->body,&result);
     send_json(call->request,result.status,"Automation Result",result.json?result.json:"{}");
-    free(result.json);free(call);
+    free(result.json);
     EnterCriticalSection(&g_ev_cs);
-    --g_headless_count;
+    --*call->count;
+    free(call);
     WakeAllConditionVariable(&g_ev_cv);
     LeaveCriticalSection(&g_ev_cs);
     return 0;
@@ -1117,16 +1122,18 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     call->target.transfer_id=session_id;
     call->request=request->RequestId;call->operation=operation;
     EnterCriticalSection(&g_ev_cs);
-    if (g_headless_count>=8) {
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_headless_count;
+    if (*call->count>=(reading?ASB_MAX_SSH_SESSIONS:8)) {
         LeaveCriticalSection(&g_ev_cs);free(call);
         send_err(request->RequestId,503,"Service Unavailable","busy","Too many active headless requests.");return;
     }
-    ++g_headless_count;
+    ++*call->count;
     LeaveCriticalSection(&g_ev_cs);
     HANDLE thread=CreateThread(NULL,0,headless_http_thread,call,CREATE_SUSPENDED,NULL);
     if (!thread) {
+        EnterCriticalSection(&g_ev_cs);--*call->count;LeaveCriticalSection(&g_ev_cs);
         free(call);
-        EnterCriticalSection(&g_ev_cs);--g_headless_count;LeaveCriticalSection(&g_ev_cs);
         send_err(request->RequestId,500,"Internal Server Error","thread","Worker creation failed.");return;
     }
     if (asb_api_busy()) g_gui_call->deferred=TRUE;
@@ -2334,7 +2341,7 @@ void asb_api_stop(void)
         CloseHandle(g_server_thread); g_server_thread = NULL;
     }
     EnterCriticalSection(&g_ev_cs);
-    while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
+    while (g_sse_count || g_headless_count || g_ssh_read_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
     LeaveCriticalSection(&g_ev_cs);
     asb_mcp_destroy(g_mcp);g_mcp=NULL;
     if (g_url_group) { HttpCloseUrlGroup(g_url_group); g_url_group = 0; }

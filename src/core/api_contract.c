@@ -150,6 +150,7 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
         (AsbApiOperationError){403,"permission_denied","The guest has not granted access to the requested feature."};
     case 1223:return (AsbApiOperationError){410,"agent_cancelled","The user stopped this work. Finish it and do not start it again without a new user instruction."};
     case 1460:case 258:return (AsbApiOperationError){504,"timeout","The operation timed out waiting for the guest."};
+    case ASB_SSH_SESSION_LIMIT:return (AsbApiOperationError){409,"ssh_session_limit_reached","All host SSH sessions are in use. Read completed sessions through exit or close an unused session with ssh_close."};
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};
@@ -294,7 +295,7 @@ static const Field fields[]={
     {L"sshEnabled",API_JSON_TRUE,0},{L"sshDeployKey",API_JSON_TRUE,0},
     {L"testMode",API_JSON_TRUE,0},{L"isTemplate",API_JSON_TRUE,0},
     {L"openDisplay",API_JSON_TRUE,0},{L"force",API_JSON_TRUE,0},
-    {L"closeStdin",API_JSON_TRUE,0},
+    {L"closeStdin",API_JSON_TRUE,0},{L"pty",API_JSON_TRUE,0},
     {L"automaticallyDisableExtraDisplays",API_JSON_TRUE,0},
     {L"fullscreen",API_JSON_TRUE,0},
     {L"name",API_JSON_STRING,255},{L"osType",API_JSON_STRING,31},

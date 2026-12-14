@@ -1,20 +1,19 @@
 #include "headless_ssh.h"
+#include "../core/ssh_registry.h"
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
+struct SshSession {
     SRWLOCK lock;
     volatile LONG refs;
-    UINT64 id;AsbVmId vm_id;
     HANDLE process,stdin_pipe,stdout_pipe,stderr_pipe,writer,stop,ready;
     BYTE pending[65536];
     UINT32 head,tail;
     DWORD error;
     BOOL closing,close_stdin;
-} SshSession;
+};
 
-static SRWLOCK registry=SRWLOCK_INIT;
-static SshSession *sessions[16];
+static void retain(SshSession *s) { InterlockedIncrement(&s->refs); }
 
 static void release(SshSession *s)
 {
@@ -23,18 +22,6 @@ static void release(SshSession *s)
         for (unsigned i=0;i<ARRAYSIZE(handles);++i) if (handles[i]) CloseHandle(handles[i]);
         free(s);
     }
-}
-
-static SshSession *find(AsbVmId vm,UINT64 id)
-{
-    SshSession *result=NULL;
-    AcquireSRWLockShared(&registry);
-    for (unsigned i=0;i<ARRAYSIZE(sessions);++i)
-        if (sessions[i] && sessions[i]->id==id && sessions[i]->vm_id==vm) {
-            result=sessions[i];InterlockedIncrement(&result->refs);break;
-        }
-    ReleaseSRWLockShared(&registry);
-    return result;
 }
 
 static DWORD WINAPI write_thread(void *context)
@@ -90,6 +77,11 @@ static BOOL argument(wchar_t *line,size_t capacity,const wchar_t *value)
 
 ASB_API DWORD asb_ssh_open(const AsbHeadlessTarget *target,const wchar_t *command,UINT64 *id)
 {
+    return asb_ssh_open_ex(target,command,FALSE,id);
+}
+
+ASB_API DWORD asb_ssh_open_ex(const AsbHeadlessTarget *target,const wchar_t *command,BOOL pty,UINT64 *id)
+{
     if (!target->ssh_port || !target->user[0]) return ERROR_NOT_READY;
     wchar_t executable[MAX_PATH],base[MAX_PATH],key[MAX_PATH],known[MAX_PATH+80],port[16],destination[160];
     UINT length=GetSystemDirectoryW(executable,ARRAYSIZE(executable));
@@ -103,7 +95,7 @@ ASB_API DWORD asb_ssh_open(const AsbHeadlessTarget *target,const wchar_t *comman
     if (GetFileAttributesW(key)==INVALID_FILE_ATTRIBUTES) return ERROR_NOT_READY;
     wchar_t *line=calloc(32768,sizeof(wchar_t));
     if (!line) return ERROR_NOT_ENOUGH_MEMORY;
-    const wchar_t *args[]={executable,L"-T",L"-o",L"BatchMode=yes",L"-o",L"StrictHostKeyChecking=accept-new",
+    const wchar_t *args[]={executable,pty?L"-tt":L"-T",L"-e",L"none",L"-o",L"BatchMode=yes",L"-o",L"StrictHostKeyChecking=accept-new",
         L"-o",known,L"-i",key,L"-p",port,L"--",destination};
     BOOL valid=TRUE;
     for (unsigned i=0;i<ARRAYSIZE(args);++i) if (!argument(line,32768,args[i])) valid=FALSE;
@@ -111,8 +103,8 @@ ASB_API DWORD asb_ssh_open(const AsbHeadlessTarget *target,const wchar_t *comman
     if (!valid) { free(line);return ERROR_INVALID_PARAMETER; }
     SshSession *s=calloc(1,sizeof(*s));
     if (!s) { free(line);return ERROR_NOT_ENOUGH_MEMORY; }
-    InitializeSRWLock(&s->lock);s->refs=1;s->vm_id=target->id;
-    s->id=asb_vm_id_new();
+    InitializeSRWLock(&s->lock);s->refs=1;
+    UINT64 session=asb_vm_id_new();BOOL reserved=FALSE;
     HANDLE child_in=NULL,child_out=NULL,child_err=NULL;
     SECURITY_ATTRIBUTES security={sizeof(security),NULL,TRUE};
     DWORD error=0;
@@ -120,7 +112,7 @@ ASB_API DWORD asb_ssh_open(const AsbHeadlessTarget *target,const wchar_t *comman
     startup.StartupInfo.cb=sizeof(startup);
     startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
     SIZE_T attribute_size=0;BOOL attributes_ready=FALSE;
-    if (!s->id || !CreatePipe(&child_in,&s->stdin_pipe,&security,65536) ||
+    if (!session || !CreatePipe(&child_in,&s->stdin_pipe,&security,65536) ||
         !CreatePipe(&s->stdout_pipe,&child_out,&security,65536) ||
         !CreatePipe(&s->stderr_pipe,&child_err,&security,65536)) { error=GetLastError();if (!error) error=ERROR_GEN_FAILURE;goto done; }
     SetHandleInformation(s->stdin_pipe,HANDLE_FLAG_INHERIT,0);
@@ -134,26 +126,23 @@ ASB_API DWORD asb_ssh_open(const AsbHeadlessTarget *target,const wchar_t *comman
     HANDLE inherited[]={child_in,child_out,child_err};
     if (!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),NULL,NULL)) { error=GetLastError();goto done; }
     startup.StartupInfo.hStdInput=child_in;startup.StartupInfo.hStdOutput=child_out;startup.StartupInfo.hStdError=child_err;
+    reserved=reserve_session(target->id,session);
+    if (!reserved) { error=ASB_SSH_SESSION_LIMIT;goto done; }
     if (!CreateProcessW(executable,line,NULL,NULL,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&startup.StartupInfo,&process)) { error=GetLastError();goto done; }
     s->process=process.hProcess;CloseHandle(process.hThread);
     s->stop=CreateEventW(NULL,TRUE,FALSE,NULL);s->ready=CreateEventW(NULL,TRUE,FALSE,NULL);
     if (!s->stop || !s->ready) { error=GetLastError();goto done; }
-    InterlockedIncrement(&s->refs);
-    s->writer=CreateThread(NULL,0,write_thread,s,CREATE_SUSPENDED,NULL);
-    if (!s->writer) { InterlockedDecrement(&s->refs);error=GetLastError();goto done; }
-    AcquireSRWLockExclusive(&registry);
-    int slot=-1;
-    for (unsigned i=0;i<ARRAYSIZE(sessions);++i) if (!sessions[i]) { slot=(int)i;break; }
-    if (slot>=0) sessions[slot]=s;
-    ReleaseSRWLockExclusive(&registry);
-    if (slot<0) { error=ERROR_BUSY;SetEvent(s->stop); }
-    ResumeThread(s->writer);
-    if (!error) *id=s->id;
+    retain(s);
+    s->writer=CreateThread(NULL,0,write_thread,s,0,NULL);
+    if (!s->writer) { error=GetLastError();release(s);goto done; }
+    if (!publish_session(target->id,session,s)) { error=ERROR_NOT_READY;SetEvent(s->stop);goto done; }
+    *id=session;
 done:
     if (attributes_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);free(line);
     if (child_in) CloseHandle(child_in);if (child_out) CloseHandle(child_out);if (child_err) CloseHandle(child_err);
     if (error) {
+        if (reserved) remove_session(target->id,session);
         if (s->process) TerminateProcess(s->process,1);
         if (s->writer) WaitForSingleObject(s->writer,10000);
         release(s);
@@ -163,7 +152,7 @@ done:
 
 ASB_API DWORD asb_ssh_write(AsbVmId vm,UINT64 id,const BYTE *bytes,DWORD count,BOOL close_stdin)
 {
-    SshSession *s=find(vm,id);
+    SshSession *s=find_session(vm,id,NULL);
     if (!s) return ERROR_NOT_FOUND;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->closing?ERROR_NOT_FOUND:s->close_stdin || !s->stdin_pipe?ERROR_BROKEN_PIPE:s->error;
@@ -176,33 +165,47 @@ ASB_API DWORD asb_ssh_write(AsbVmId vm,UINT64 id,const BYTE *bytes,DWORD count,B
     ReleaseSRWLockExclusive(&s->lock);release(s);return error;
 }
 
-static DWORD read_pipe(HANDLE pipe,BYTE **bytes,DWORD *size)
+static DWORD read_pipe(HANDLE pipe,BYTE **bytes,DWORD *size,BOOL *drained)
 {
     DWORD available=0;
-    if (!PeekNamedPipe(pipe,NULL,0,NULL,&available,NULL)) return GetLastError()==ERROR_BROKEN_PIPE?0:GetLastError();
-    available=min(available,65536u);
+    if (!PeekNamedPipe(pipe,NULL,0,NULL,&available,NULL)) {
+        DWORD error=GetLastError();
+        return error==ERROR_BROKEN_PIPE?0:error;
+    }
     if (!available) return 0;
-    *bytes=malloc(available);
+    DWORD count=min(available,65536u);
+    *bytes=malloc(count);
     if (!*bytes) return ERROR_NOT_ENOUGH_MEMORY;
-    return ReadFile(pipe,*bytes,available,size,NULL)?0:GetLastError();
+    if (!ReadFile(pipe,*bytes,count,size,NULL)) return GetLastError();
+    if (*size<available) *drained=FALSE;
+    return 0;
 }
 
 ASB_API DWORD asb_ssh_read(AsbVmId vm,UINT64 id,DWORD timeout,AsbSshOutput *out)
 {
     memset(out,0,sizeof(*out));
     if (timeout>10000) return ERROR_INVALID_PARAMETER;
-    SshSession *s=find(vm,id);
-    if (!s) return ERROR_NOT_FOUND;
+    SshExit status={0};
+    SshSession *s=find_session(vm,id,&status);
+    if (!s) {
+        if (!status.id) return ERROR_NOT_FOUND;
+        out->exit_code=status.exit_code;out->stdin_error=status.stdin_error;return 0;
+    }
     ULONGLONG deadline=GetTickCount64()+timeout;
     DWORD error=0;
     do {
         AcquireSRWLockExclusive(&s->lock);
         if (s->closing) error=ERROR_NOT_FOUND;
-        if (!error) error=read_pipe(s->stdout_pipe,&out->stdout_bytes,&out->stdout_size);
-        if (!error) error=read_pipe(s->stderr_pipe,&out->stderr_bytes,&out->stderr_size);
-        DWORD code=STILL_ACTIVE;
-        if (!error && !GetExitCodeProcess(s->process,&code)) error=GetLastError();
-        out->running=code==STILL_ACTIVE;out->exit_code=code;out->stdin_error=s->error;
+        DWORD state=WaitForSingleObject(s->process,0);
+        if (state==WAIT_FAILED) error=GetLastError();
+        out->running=state!=WAIT_OBJECT_0;out->exit_code=STILL_ACTIVE;out->stdin_error=s->error;
+        if (!error && !out->running && !GetExitCodeProcess(s->process,&out->exit_code)) error=GetLastError();
+        BOOL drained=!out->running;
+        if (!error) error=read_pipe(s->stdout_pipe,&out->stdout_bytes,&out->stdout_size,&drained);
+        if (!error) error=read_pipe(s->stderr_pipe,&out->stderr_bytes,&out->stderr_size,&drained);
+        if (!error && drained && finish_session(vm,id,out->exit_code,out->stdin_error)) {
+            s->close_stdin=TRUE;SetEvent(s->stop);release(s);
+        }
         ReleaseSRWLockExclusive(&s->lock);
         if (error || !out->running || out->stdout_size || out->stderr_size || GetTickCount64()>=deadline) break;
         Sleep(20);
@@ -217,14 +220,8 @@ ASB_API void asb_ssh_output_free(AsbSshOutput *out)
     free(out->stdout_bytes);free(out->stderr_bytes);memset(out,0,sizeof(*out));
 }
 
-ASB_API DWORD asb_ssh_close(AsbVmId vm,UINT64 id)
+static DWORD stop_session(SshSession *s)
 {
-    SshSession *s=NULL;
-    AcquireSRWLockExclusive(&registry);
-    for (unsigned i=0;i<ARRAYSIZE(sessions);++i)
-        if (sessions[i] && sessions[i]->vm_id==vm && sessions[i]->id==id) { s=sessions[i];sessions[i]=NULL;break; }
-    ReleaseSRWLockExclusive(&registry);
-    if (!s) return ERROR_NOT_FOUND;
     AcquireSRWLockExclusive(&s->lock);s->closing=TRUE;ReleaseSRWLockExclusive(&s->lock);
     SetEvent(s->stop);CancelSynchronousIo(s->writer);
     if (WaitForSingleObject(s->process,0)==WAIT_TIMEOUT) TerminateProcess(s->process,1);
@@ -232,14 +229,15 @@ ASB_API DWORD asb_ssh_close(AsbVmId vm,UINT64 id)
     release(s);return result;
 }
 
+ASB_API DWORD asb_ssh_close(AsbVmId vm,UINT64 id)
+{
+    if (!vm || !id) return ERROR_NOT_FOUND;
+    SshSession *s=remove_session(vm,id);
+    return s?stop_session(s):0;
+}
+
 ASB_API void asb_ssh_shutdown(AsbVmId vm)
 {
-    for (;;) {
-        UINT64 id=0;AsbVmId target=0;
-        AcquireSRWLockShared(&registry);
-        for (unsigned i=0;i<ARRAYSIZE(sessions);++i) if (sessions[i] && (!vm || sessions[i]->vm_id==vm)) { id=sessions[i]->id;target=sessions[i]->vm_id;break; }
-        ReleaseSRWLockShared(&registry);
-        if (!id) break;
-        asb_ssh_close(target,id);
-    }
+    SshSession *s;
+    while ((s=remove_session(vm,0))!=NULL) stop_session(s);
 }
