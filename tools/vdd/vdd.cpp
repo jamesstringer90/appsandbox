@@ -671,7 +671,7 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
     packet.slot = slot;
     if (type == DISPLAY_GPU_CAPS) {
         packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE : 0;
-        packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+        packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT | proc->outputRange;
         if (proc->pOwner->hDisplayWork && (!asb_transport_is_ivshmem() ||
             InterlockedCompareExchange(&proc->pOwner->directRefreshSupported, 0, 0))) {
             packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
@@ -680,7 +680,7 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
         packet.slot = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->matchWindow
             ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
         if (asb_transport_is_ivshmem()) {
-            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM | DISPLAY_GPU_CAP_PRESENTED | proc->outputRange;
+            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM | DISPLAY_GPU_CAP_PRESENTED;
         } else {
             IDXGIDevice* device = NULL;
             IDXGIAdapter* adapter = NULL;
@@ -1317,7 +1317,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         pSurface->Release();
                         break;
                     }
-                    UINT outputRange = scrgb && asb_transport_is_ivshmem()
+                    UINT outputRange = scrgb
                         ? (UINT)InterlockedCompareExchange(&monitor->outputRange, 0, 0) : 0;
                     if (proc->format != desc.Format || proc->outputRange != outputRange) {
                         if (proc->bGpuSourceKnown) {
@@ -2345,7 +2345,7 @@ NTSTATUS VddAdapterCommitModes2(
         UINT flags = (UINT)pInArgs->pPaths[i].Flags;
         BOOL active = (flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
         BOOL changed = (flags & IDDCX_PATH_FLAGS_CHANGED) != 0;
-        if (active && asb_transport_is_ivshmem()) {
+        if (active) {
             const IDDCX_PATH2& path = pInArgs->pPaths[i];
             LONG range = 0;
             if (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G2084_P2020)

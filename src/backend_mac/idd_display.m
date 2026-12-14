@@ -474,7 +474,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbGpuDisplayFrame         *_gpuFrame;
     NSString                  *_gpuSocketPath;
     uint64_t                   _gpuDisplaySession;
-    BOOL                       _confirmGpuPresentation, _clearGpuFrame, _gpuOutputFP16, _gpuOutputHDR;
+    BOOL                       _confirmGpuPresentation, _clearGpuFrame, _gpuOutputFP16;
+    uint64_t                   _gpuOutputRange;
     #define IDD_SURF_COUNT 3
     IOSurfaceRef               _surf[IDD_SURF_COUNT];
     id<MTLTexture>             _surfTex[IDD_SURF_COUNT];
@@ -767,6 +768,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self performSelector:@selector(flushDisplaySize) withObject:nil afterDelay:0.15];
 }
 
+- (BOOL)canToggleDisplayHdrWithState:(BOOL *)checked {
+    *checked = NO;
+    if (!_gpuFrame) return NO;
+    pthread_mutex_lock(&_inputLock);
+    BOOL current = !_stop && _displayFd >= 0 && _displaySession == _gpuDisplaySession && _hasDisplayFrame;
+    pthread_mutex_unlock(&_inputLock);
+    if (!current) return NO;
+    int state = asb_mac_vm_display_hdr_state(self.vmId);
+    MTLPixelFormat format = _gpuFrame.texture.pixelFormat;
+    state = display_hdr_frame_state(state, format == MTLPixelFormatRGBA16Float,
+                                    format == MTLPixelFormatRGB10A2Unorm && _gpuColorPQ, _gpuOutputRange);
+    *checked = state > 0;
+    return (_gpuColorPQ ? _mtlPqPS : _mtlHdrPS) && state >= 0;
+}
+
 - (void)populateViewerOptions:(NSMenu *)menu {
     NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
     mute.target = self;
@@ -790,11 +806,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     match.state = _matchWindow ? NSControlStateValueOn : NSControlStateValueOff;
     match.enabled = [self canMatchWindowSize];
     if (_gpuSocketPath.length) {
-        int state = asb_mac_vm_display_hdr_state(self.vmId);
+        BOOL checked;
         NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
         hdr.target = self;
-        hdr.enabled = state >= 0 && _gpuFrame && _mtlHdrPS;
-        hdr.state = (state >= 0 ? state > 0 : _gpuDisplay && _gpuOutputHDR) ? NSControlStateValueOn : NSControlStateValueOff;
+        hdr.enabled = [self canToggleDisplayHdrWithState:&checked];
+        hdr.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
     }
     NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
     sas.target = self;
@@ -821,7 +837,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)toggleDisplayHdr:(NSMenuItem *)sender {
-    if (asb_mac_vm_set_display_hdr_enabled(self.vmId, sender.state != NSControlStateValueOn) != ASB_OK)
+    BOOL checked;
+    if (![self canToggleDisplayHdrWithState:&checked] || checked != (sender.state == NSControlStateValueOn)) return;
+    if (asb_mac_vm_set_display_hdr_enabled(self.vmId, !checked) != ASB_OK)
         NSLog(@"IDD [%@]: Could not queue the HDR setting.", self.name);
 }
 
@@ -1318,6 +1336,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self updateKeyboardCapture];
 }
 
+- (BOOL)gpuFrameIsHDR {
+    int state = _gpuOutputFP16 && !_gpuColorPQ && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
+    return display_frame_is_hdr(state, _gpuOutputFP16, _gpuColorPQ, _gpuOutputRange);
+}
+
 /* Render-timer body (main thread): flush a coalesced move, mirror the guest HW cursor onto the
    macOS cursor, and copy a freshly reconstructed frame into the render buffer + redraw. */
 - (void)renderTick {
@@ -1327,6 +1350,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self flushMove];
     [self.view updateGuestCursor];
     if (!_gpuDisplay) [self renderMetal];
+    else if (_gpuFrame && _metalLayer.wantsExtendedDynamicRangeContent != [self gpuFrameIsHDR]) {
+        _needsRedraw = YES;
+        [self renderMetal];
+    }
 }
 
 #pragma mark - GPU render (Metal, main thread)
@@ -1375,8 +1402,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _gpuDisplaySession = session;
     _gpuColorPQ = packet.format == 24 && (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
     _gpuOutputFP16 = _gpuColorPQ || packet.format == 10;
-    _gpuOutputHDR = _gpuColorPQ || (_gpuOutputFP16 && ((packet.reserved & DISPLAY_GPU_OUTPUT_HDR) != 0 ||
-        (!(packet.reserved & DISPLAY_GPU_OUTPUT_SDR) && asb_mac_vm_display_hdr_state(self.vmId) != 0)));
+    _gpuOutputRange = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
     _confirmGpuPresentation = (packet.reserved & DISPLAY_GPU_CAP_PRESENTED) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
         source:packet ownerUID:[VmDir ownerUID]
@@ -1483,7 +1509,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     if (!texture && !clear) return;
     BOOL fp16 = clear ? _metalLayer.pixelFormat == MTLPixelFormatRGBA16Float : _gpuDisplay && _gpuOutputFP16;
-    BOOL hdr = clear ? _metalLayer.wantsExtendedDynamicRangeContent : _gpuDisplay && _gpuOutputHDR;
+    BOOL hdr = gpuFrame && [self gpuFrameIsHDR];
     MTLPixelFormat outputFormat = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     id<MTLRenderPipelineState> pipeline = _gpuColorPQ ? _mtlPqPS : fp16 ? _mtlHdrPS : _mtlPS;
     if (!pipeline) return;

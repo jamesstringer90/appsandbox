@@ -1,4 +1,5 @@
 #include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -3777,6 +3778,20 @@ ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled)
 {
     if (asb_vm_display_monitor_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     return vm_agent_send(vm_inst(vm), enabled ? "display_monitor:1" : "display_monitor:0",
+                         NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
+ASB_API int asb_vm_display_hdr_state(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !inst->agent_online || !inst->idd_ready || inst->gpu_mode != GPU_DEFAULT) return -1;
+    return InterlockedCompareExchange(&inst->display_hdr_state, 0, 0) - 1;
+}
+
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled)
+{
+    if (asb_vm_display_hdr_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), enabled ? DISPLAY_HDR_ENABLE : DISPLAY_HDR_DISABLE,
                          NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
 }
 

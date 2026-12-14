@@ -141,7 +141,9 @@ struct AsbConn {
     int       channel;
     int       is_ivshmem;
     DWORD     send_timeout_ms;
-    HANDLE    input_timer;
+#ifdef _WIN32
+    HANDLE    wait_timer;
+#endif
     /* PC */
     SOCKET    sock;
     /* Mac: pointers into the BAR for this slot */
@@ -500,9 +502,11 @@ AsbConn *asb_accept(AsbListener *l, int timeout_ms) {
                             }
                             *c = tmp; c->channel = l->channel; c->is_ivshmem = 1;
                             c->my_owner_id = oid; c->my_host_token = tok;
-                            if (c->channel == ASB_CH_INPUT)
-                                c->input_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                                                       TIMER_MODIFY_STATE | SYNCHRONIZE);
+#ifdef _WIN32
+                            if (c->channel == ASB_CH_INPUT || c->channel == ASB_CH_9P)
+                                c->wait_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                                      TIMER_MODIFY_STATE | SYNCHRONIZE);
+#endif
                             MemoryBarrier();
                             hb_register(c);   /* begin beating this slot's liveness word */
                             return c;
@@ -589,10 +593,23 @@ int asb_send(AsbConn *c, const void *buf, int len) {
     }
 }
 
+#ifdef _WIN32
+static void wait_for_ring(AsbConn *c, unsigned microseconds) {
+    if (c->wait_timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -10LL * microseconds;
+        if (SetWaitableTimer(c->wait_timer, &due, 0, NULL, NULL, FALSE) &&
+            WaitForSingleObject(c->wait_timer, INFINITE) != WAIT_FAILED)
+            return;
+    }
+    Sleep(1);
+}
+#endif
+
 int asb_recv(AsbConn *c, void *buf, int len) {
     if (!c) return -1;
     if (c->is_ivshmem) {
-        int waits = 0;
+        int spins = 0;
         for (;;) {
             int n;
             MemoryBarrier();
@@ -604,25 +621,20 @@ int asb_recv(AsbConn *c, void *buf, int len) {
             MemoryBarrier();
             /* Connector closed or re-armed the slot (left ESTABLISHED, or new host_token) -> EOF (C4). */
             if (*c->state != ASB_SLOT_ESTABLISHED) return 0;
+#ifdef _WIN32
             if (c->channel == ASB_CH_INPUT) {
-                if (c->input_timer && waits < 32) {
-                    LARGE_INTEGER due;
-                    due.QuadPart = -10000;
-                    ++waits;
-                    if (SetWaitableTimer(c->input_timer, &due, 0, NULL, NULL, FALSE) &&
-                        WaitForSingleObject(c->input_timer, INFINITE) != WAIT_FAILED)
-                        continue;
-                }
-                Sleep(1);
+                if (spins < 32) { spins++; wait_for_ring(c, 1000); }
+                else Sleep(1);
                 continue;
             }
+#endif
             /* Empty ring: spin-yield briefly so an actively-streaming producer keeps full
                throughput / low latency, then fall back to Sleep(1) once the ring stays
                empty — so an idle receiver (e.g. input/clipboard blocking while the host
                viewer is open) does not peg a CPU core. The spin window resets per call, so
                a steady transfer (ring rarely empties) is unaffected. ivshmem-only; the PC
                recv() path below is byte-for-byte unchanged (Windows-to-Windows untouched). */
-            if (waits < 2000) { waits++; Sleep(0); }
+            if (spins < 2000) { spins++; Sleep(0); }
             else Sleep(1);
         }
     }
@@ -640,6 +652,12 @@ int asb_poll(AsbConn *c, int timeout_ms) {
             if (c->h2g->tail != c->h2g->head) return 1;       /* inbound bytes available */
             if (*c->state != ASB_SLOT_ESTABLISHED) return -1;
             if (timeout_ms >= 0 && GetTickCount64() - started >= (ULONGLONG)timeout_ms) return 0;
+#ifdef _WIN32
+            if (c->channel == ASB_CH_9P) {
+                wait_for_ring(c, 250);
+                continue;
+            }
+#endif
             Sleep(1);
         }
     }
@@ -679,7 +697,9 @@ void asb_close(AsbConn *c) {
         }
     }
     else if (c->sock != INVALID_SOCKET) closesocket(c->sock);
-    if (c->input_timer) CloseHandle(c->input_timer);
+#ifdef _WIN32
+    if (c->wait_timer) CloseHandle(c->wait_timer);
+#endif
     free(c);
 }
 
@@ -693,7 +713,9 @@ void asb_abandon(AsbConn *c) {
     /* Free the wrapper only; leave the slot/socket untouched (the new owner controls it now). */
     if (!c) return;
     hb_unregister(c);   /* this wrapper is dead; the new owner registers its own conn */
-    if (c->input_timer) CloseHandle(c->input_timer);
+#ifdef _WIN32
+    if (c->wait_timer) CloseHandle(c->wait_timer);
+#endif
     free(c);
 }
 

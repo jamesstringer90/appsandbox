@@ -146,8 +146,7 @@ struct ViewerBridge::Impl {
             inputBytes=0;
             if(input.magic!=ASB_DIRECT_DISPLAY_MAGIC||input.reserved){disconnect();return;}
             if(input.type==ASB_DIRECT_HELLO&&!greeted&&input.sourcePid&&input.sequence==ASB_DIRECT_SOURCE_EVENTS){
-                if((input.width||input.height||input.format)&&
-                   (!input.width||!input.height||input.width>8192||input.height>8192||!asb_direct_format_bytes(input.format))){
+                if(!input.width||!input.height||input.width>8192||input.height>8192||!asb_direct_format_bytes(input.format)){
                     disconnect();return;
                 }
                 greeted=true;pid=input.sourcePid;
@@ -232,7 +231,7 @@ bool ViewerBridge::capture(std::uint32_t pid,std::uint64_t processKey,id<MTLComm
         source.pixelFormat==MTLPixelFormatRGBA8Unorm?28:
         source.pixelFormat==MTLPixelFormatRGB10A2Unorm?24:
         source.pixelFormat==MTLPixelFormatRGBA16Float?10:0;
-    if(!format||(s.sourceFormat&&(source.width!=s.sourceWidth||source.height!=s.sourceHeight||format!=s.sourceFormat)))return false;
+    if(source.width!=s.sourceWidth||source.height!=s.sourceHeight||format!=s.sourceFormat)return false;
     try {
         if(!s.configure(source.device,static_cast<std::uint32_t>(source.width),static_cast<std::uint32_t>(source.height),format))return false;
         auto g=s.active;unsigned index=0;

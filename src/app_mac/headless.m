@@ -1469,26 +1469,33 @@ static int handle_request(int fd, HttpReq *r) {
         if ([sub isEqualToString:@"display"]) {
             BOOL isDELETE = strcmp(r->method, "DELETE") == 0;
             if (strcmp(r->method, "PUT") == 0) {
-                id enabled = requestBody[@"automaticallyDisableExtraDisplays"];
-                id fullscreen=requestBody[@"fullscreen"];
-                if ((!enabled && !fullscreen) ||
-                    (enabled && (![enabled isKindOfClass:NSNumber.class] ||
-                    CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID())) ||
-                    (fullscreen && (![fullscreen isKindOfClass:NSNumber.class] ||
-                    CFGetTypeID((__bridge CFTypeRef)fullscreen) != CFBooleanGetTypeID()))) {
-                    send_err(fd, 400, "Bad Request", @"invalid_arg",
-                             @"provide fullscreen or automaticallyDisableExtraDisplays as booleans");
+                NSNumber *enabled = requestBody[@"automaticallyDisableExtraDisplays"];
+                NSNumber *fullscreen = requestBody[@"fullscreen"];
+                NSNumber *hdr = requestBody[@"hdrEnabled"];
+                const char *error = asb_api_validate_display_options(enabled != nil, fullscreen != nil, hdr != nil);
+                if (error) {
+                    send_err(fd, 400, "Bad Request", @"invalid_arg", @(error));
                     return 0;
                 }
-                __block int result = ASB_NOT_SUPPORTED;
-                __block BOOL viewerReady=YES;
+                __block int result = ASB_OK;
+                __block BOOL open = YES, viewerReady = YES;
                 on_main(^{
-                    result=enabled?asb_mac_vm_set_display_monitor_enabled(vm_id,[enabled boolValue]):ASB_OK;
-                    if (result==ASB_OK && fullscreen) viewerReady=asb_mac_set_display_fullscreen(vm_id,[fullscreen boolValue]);
+                    if (fullscreen) {
+                        AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
+                        open = v && v->display && !v->display.userClosed;
+                        if (!open) return;
+                    }
+                    if (hdr) result = asb_mac_vm_set_display_hdr_enabled(vm_id, hdr.boolValue);
+                    else if (enabled) result = asb_mac_vm_set_display_monitor_enabled(vm_id, enabled.boolValue);
+                    if (result == ASB_OK && fullscreen)
+                        viewerReady = asb_mac_set_display_fullscreen(vm_id, fullscreen.boolValue);
                 });
-                if (result == ASB_NOT_SUPPORTED)
+                if (!open)
+                    send_err(fd, 409, "Conflict", @"no_display", @"open the viewer before configuring fullscreen");
+                else if (result == ASB_NOT_SUPPORTED)
                     send_err(fd, 409, "Conflict", @"not_supported",
-                             @"the connected Windows guest does not support watcher controls");
+                             hdr ? @"HDR control is unavailable for this guest display" :
+                                   @"the connected Windows guest does not support watcher controls");
                 else if (result != ASB_OK)
                     send_err(fd, 409, "Conflict", @"busy", @"the guest agent is busy; retry shortly");
                 else if (!viewerReady)
@@ -1530,13 +1537,14 @@ static int handle_request(int fd, HttpReq *r) {
                    a Windows guest streams VDD frames over ivshmem and is ready only once its IDD
                    driver is up (idd_ready) -- matching the open precondition (asb_mac_open_display). */
                 __block BOOL open = NO, ready = NO;
-                __block int monitor = -1;
+                __block int monitor = -1, hdr = -1;
                 __block BOOL sas = NO,fullscreen=NO;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (!v) return;
                     BOOL is_win = (strcasecmp(v->os_type, "Windows") == 0);
                     monitor = asb_mac_vm_display_monitor_state(vm_id);
+                    hdr = asb_mac_vm_display_hdr_state(vm_id);
                     sas = asb_mac_vm_sas_supported(vm_id);
                     fullscreen=asb_mac_display_fullscreen(vm_id);
                     open  = (v->display != nil && !v->display.userClosed);
@@ -1546,11 +1554,12 @@ static int handle_request(int fd, HttpReq *r) {
                           json_str(@{ @"open": open ? @YES : @NO,
                                       @"ready": ready ? @YES : @NO,
                                       @"automaticallyDisableExtraDisplays": monitor < 0 ? NSNull.null : (monitor ? @YES : @NO),
+                                      @"hdrEnabled": hdr < 0 ? NSNull.null : (hdr ? @YES : @NO),
                                       @"sasSupported": @(sas), @"fullscreen":@(fullscreen) }));
                 return 0;
             }
             send_err(fd, 405, "Method Not Allowed", @"method",
-                     @"use GET to read state, PUT to configure the watcher, POST to open the display, DELETE to close it");
+                     @"use GET to read state, PUT to configure the display, POST to open it, DELETE to close it");
             return 0;
         }
 

@@ -1795,25 +1795,30 @@ static int handle_request(PHTTP_REQUEST req)
             VmInstance *v = asb_vm_instance(vm);
             if (!v) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
             if (verb == HttpVerbPUT) {
-                BOOL enabled = FALSE,fullscreen=FALSE;
+                BOOL enabled = FALSE,fullscreen=FALSE,hdr=FALSE;
                 const wchar_t *body = request_body();
                 BOOL has_monitor=api_json_has_key(body,L"automaticallyDisableExtraDisplays");
                 BOOL has_fullscreen=api_json_has_key(body,L"fullscreen");
-                if (!asb_api_validate_body(body) || (!has_monitor && !has_fullscreen) ||
+                BOOL has_hdr=api_json_has_key(body,L"hdrEnabled");
+                const char *error = asb_api_validate_display_options(has_monitor,has_fullscreen,has_hdr);
+                if (error ||
+                    (has_hdr && !api_json_get_bool(body,L"hdrEnabled",&hdr)) ||
                     (has_monitor && !api_json_get_bool(body,L"automaticallyDisableExtraDisplays",&enabled)) ||
                     (has_fullscreen && !api_json_get_bool(body,L"fullscreen",&fullscreen))) {
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                             "provide fullscreen or automaticallyDisableExtraDisplays as booleans");
+                             error ? error : "display settings must be booleans");
                     return 0;
                 }
                 if (has_fullscreen && !display_is_open(v->unique_id)) {
                     send_err(req->RequestId,409,"Conflict","no_display","open the viewer before configuring fullscreen");
                     return 0;
                 }
-                HRESULT result = has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
+                HRESULT result = has_hdr ? asb_vm_set_display_hdr_enabled(vm, hdr) :
+                                 has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
                 if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
                     send_err(req->RequestId, 409, "Conflict", "not_supported",
-                             "the connected Windows guest does not support watcher controls");
+                             has_hdr ? "HDR control is unavailable for this guest display" :
+                                       "the connected Windows guest does not support watcher controls");
                 else if (FAILED(result))
                     send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
                 else if (has_fullscreen && !display_set_fullscreen(v->unique_id,fullscreen))
@@ -1888,9 +1893,11 @@ static int handle_request(PHTTP_REQUEST req)
                 BOOL open = display_is_open(v->unique_id);
                 BOOL ready = open || asb_vm_idd_ready(vm);
                 int monitor = asb_vm_display_monitor_state(vm);
-                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
+                int hdr = asb_vm_display_hdr_state(vm);
+                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"hdrEnabled\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
                           open ? "true" : "false", ready ? "true" : "false",
                           monitor < 0 ? "null" : monitor ? "true" : "false",
+                          hdr < 0 ? "null" : hdr ? "true" : "false",
                           asb_vm_sas_supported(vm) ? "true" : "false",display_is_fullscreen(v->unique_id)?"true":"false");
                 send_json(req->RequestId, 200, "OK", b);
                 return 0;

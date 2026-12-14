@@ -40,7 +40,7 @@ static int update_hdr(const DISPLAYCONFIG_PATH_TARGET_INFO *target, int requeste
         setting.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE;
         setting.header.size = sizeof(setting);
         setting.enableHdr = requested != 0;
-        if (DisplayConfigSetDeviceInfo(&setting.header) == ERROR_SUCCESS &&
+        if (DisplayConfigSetDeviceInfo(&setting.header) != ERROR_SUCCESS ||
             DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS) return -1;
     }
     return (int)info.highDynamicRangeUserEnabled;
@@ -59,6 +59,7 @@ static int update_displays(int requested_hdr, BOOL prune)
     DISPLAYCONFIG_MODE_INFO *modes = NULL;
     UINT32 path_count = 0, mode_count = 0;
     LONG result = ERROR_INSUFFICIENT_BUFFER;
+    int hdr = -1;
 
     if (!input_desktop || !SetThreadDesktop(input_desktop)) {
         result = (LONG)GetLastError();
@@ -83,25 +84,22 @@ static int update_displays(int requested_hdr, BOOL prune)
         if (result != ERROR_INSUFFICIENT_BUFFER) break;
     }
 
-    if (g_display_events[ASB_DISPLAY_HDR_ON]) {
-        int hdr = -1;
-        if (result == ERROR_SUCCESS && paths && WaitForSingleObject(g_display_stop, 0) == WAIT_TIMEOUT) {
-            for (UINT32 i = 0; i < path_count; ++i) {
-                if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) || !is_appsandbox_display(&paths[i])) continue;
-                hdr = update_hdr(&paths[i].targetInfo, requested_hdr);
-                break;
-            }
-        }
-        if (hdr != 1) ResetEvent(g_display_events[ASB_DISPLAY_HDR_ON]);
-        if (hdr != 0) ResetEvent(g_display_events[ASB_DISPLAY_HDR_OFF]);
-        if (hdr >= 0) SetEvent(g_display_events[hdr ? ASB_DISPLAY_HDR_ON : ASB_DISPLAY_HDR_OFF]);
-    }
-    if (result == ERROR_SUCCESS && paths && modes && prune) {
+    if (result == ERROR_SUCCESS && paths && modes) {
         UINT32 kept = 0, active = 0;
         BOOL activate = FALSE;
+        BOOL query_hdr = g_display_events[ASB_DISPLAY_HDR_ON] && WaitForSingleObject(g_display_stop, 0) == WAIT_TIMEOUT;
         for (UINT32 i = 0; i < path_count; i++) {
-            if (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) active++;
-            if (!paths[i].targetInfo.targetAvailable || !is_appsandbox_display(&paths[i])) continue;
+            BOOL is_active = (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            if (is_active) active++;
+            BOOL candidate = prune && paths[i].targetInfo.targetAvailable;
+            if (!candidate && !(query_hdr && is_active)) continue;
+            if (!is_appsandbox_display(&paths[i])) continue;
+            if (query_hdr && is_active) {
+                hdr = update_hdr(&paths[i].targetInfo, requested_hdr);
+                query_hdr = FALSE;
+                if (!prune) break;
+            }
+            if (!candidate) continue;
             UINT32 j;
             for (j = 0; j < kept; j++) {
                 if (paths[j].targetInfo.id == paths[i].targetInfo.id &&
@@ -109,7 +107,7 @@ static int update_displays(int requested_hdr, BOOL prune)
                     paths[j].targetInfo.adapterId.HighPart == paths[i].targetInfo.adapterId.HighPart) break;
             }
             if (j < kept) continue;
-            if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) {
+            if (!is_active) {
                 activate = TRUE;
                 paths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
             }
@@ -144,6 +142,11 @@ static int update_displays(int requested_hdr, BOOL prune)
         }
     }
 done:
+    if (g_display_events[ASB_DISPLAY_HDR_ON]) {
+        if (hdr != 1) ResetEvent(g_display_events[ASB_DISPLAY_HDR_ON]);
+        if (hdr != 0) ResetEvent(g_display_events[ASB_DISPLAY_HDR_OFF]);
+        if (hdr >= 0) SetEvent(g_display_events[hdr ? ASB_DISPLAY_HDR_ON : ASB_DISPLAY_HDR_OFF]);
+    }
     free(modes);
     free(paths);
     if (input_desktop) {

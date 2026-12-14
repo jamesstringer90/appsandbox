@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "vm_agent.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "asb_events.h"
 #include "file_transfer.h"
 #include "vm_ssh_proxy.h"
@@ -53,7 +54,8 @@ typedef struct AgentConn {
     SOCKET         sock;
     volatile BOOL  stop;
     /* Command synchronization */
-    volatile BOOL  cmd_pending;
+    SRWLOCK        cmd_lock;
+    volatile LONG  cmd_pending;
     HANDLE         cmd_done;     /* Event: signaled when response is ready */
     char           cmd[64];
     char           rsp[256];
@@ -86,6 +88,7 @@ static AgentConn *alloc_conn(VmInstance *vm)
             g_conns[i].vm_id = vm->unique_id;
             wcscpy_s(g_conns[i].disk, MAX_PATH, vm->vhdx_path);
             g_conns[i].sock = INVALID_SOCKET;
+            InitializeSRWLock(&g_conns[i].cmd_lock);
             g_conns[i].cmd_done = CreateEventW(NULL, FALSE, FALSE, NULL);
             return &g_conns[i];
         }
@@ -271,6 +274,7 @@ static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
                 keep trying to reconnect). */
 static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, const char *buf)
 {
+    int hdr;
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
     } else if (strcmp(buf, "os_shutdown") == 0) {
@@ -319,8 +323,12 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         }
     } else if (strcmp(buf, ASB_FILES_CAPABILITY) == 0) {
         if (asb_file_set_supported(vm->unique_id, &vm->runtime_id, TRUE)) asb_events_changed();
-    } else if (strncmp(buf, "display_monitor:", 16) == 0) {
-        LONG state = !strcmp(buf + 16, "enabled") ? 1 : !strcmp(buf + 16, "disabled") ? 2 : 0;
+    } else if (display_hdr_parse(buf, &hdr)) {
+        InterlockedExchange(&vm->display_hdr_state, hdr + 1);
+        asb_events_changed();
+    } else if (!strncmp(buf, "display_monitor:", 16)) {
+        const char *value = buf + 16;
+        LONG state = !strcmp(value, "enabled") ? 1 : !strcmp(value, "disabled") ? 2 : 0;
         InterlockedExchange(&vm->display_monitor_state, state);
         asb_events_changed();
     } else if (strncmp(buf, "idd_status:", 11) == 0) {
@@ -444,8 +452,9 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         if (InterlockedExchange(&vm->disk_resize_supported, FALSE)) state_changed = TRUE;
         conn->shim_delivery.requested = 0;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
-        vm->agent_online = TRUE;
+        InterlockedExchange(&vm->display_hdr_state, 0);
         InterlockedExchange(&vm->display_monitor_state, 0);
+        vm->agent_online = TRUE;
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
         vm->shutdown_requested = FALSE;
@@ -501,7 +510,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             int ret;
 
             /* Check for pending command first */
-            if (conn->cmd_pending) {
+            if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
                 char tagged[512];
                 conn->cmd_seq++;
                 sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, conn->cmd);
@@ -509,12 +518,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                 /* Read lines until we get our tagged response */
                 for (;;) {
                     n = recv_line(s, conn->rsp, sizeof(conn->rsp));
-                    if (n <= 0) {
-                        conn->rsp[0] = '\0';
-                        conn->cmd_pending = FALSE;
-                        SetEvent(conn->cmd_done);
-                        goto disconnected;
-                    }
+                    if (n <= 0) goto disconnected;
                     /* Check for our sequence tag */
                     {
                         char prefix[32];
@@ -530,8 +534,8 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                     /* Untagged = async message, process inline */
                     process_async_message(conn, vm, s, conn->rsp);
                 }
-                conn->cmd_pending = FALSE;
                 SetEvent(conn->cmd_done);
+                InterlockedExchange(&conn->cmd_pending, FALSE);
                 continue;
             }
 
@@ -558,6 +562,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         vm->agent_online = FALSE;
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);
+        InterlockedExchange(&vm->display_hdr_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;
         /* Atomically claim the socket so we never double-close a handle that
@@ -573,10 +578,10 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         notify_agent_status(vm);
 
         /* Wake up any blocked command sender */
-        if (conn->cmd_pending) {
+        if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
             conn->rsp[0] = '\0';
-            conn->cmd_pending = FALSE;
             SetEvent(conn->cmd_done);
+            InterlockedExchange(&conn->cmd_pending, FALSE);
         }
 
         /* Don't reconnect if the VM is no longer running */
@@ -652,13 +657,14 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
         return FALSE;
     }
 
-    /* Hand the command to the connection thread (it owns the socket and is the
-       sole sender). NOTE: this is a single slot per VM (conn->cmd), not a queue,
-       so concurrent callers for the SAME VM would clobber -- safe here because
-       per VM only one caller exists (shutdown). */
+    if (!TryAcquireSRWLockExclusive(&conn->cmd_lock)) return FALSE;
+    if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
+        return FALSE;
+    }
     ResetEvent(conn->cmd_done);
     strcpy_s(conn->cmd, sizeof(conn->cmd), command);
-    conn->cmd_pending = TRUE;
+    InterlockedExchange(&conn->cmd_pending, TRUE);
 
     /* timeout_ms == 0  =>  FIRE-AND-FORGET. Used for shutdown/restart, which ride
        the guest powering off: the agent replies "ok" then kills itself, so there
@@ -667,15 +673,17 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
        we return immediately, so we never block the single-threaded HTTP request
        loop / the GUI thread. Delivery is confirmed by the HCS SystemExited
        monitor, not by this reply. */
-    if (timeout_ms == 0)
+    if (timeout_ms == 0) {
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
         return TRUE;
+    }
 
     /* Otherwise wait up to timeout_ms for the agent's tagged reply (idd_connect
        expects a prompt "ok"). A real disconnect unblocks us: agent_thread_proc
        SetEvent()s cmd_done with an empty rsp on recv<=0, so we return FALSE. */
     if (WaitForSingleObject(conn->cmd_done, timeout_ms) != WAIT_OBJECT_0) {
         ui_log(L"Agent: command \"%S\" timed out", command);
-        conn->cmd_pending = FALSE;
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
         return FALSE;
     }
 
@@ -684,6 +692,7 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
 
     ok = (strcmp(conn->rsp, "ok") == 0);
     ui_log(L"Agent: %S -> %S", command, conn->rsp);
+    ReleaseSRWLockExclusive(&conn->cmd_lock);
     return ok;
 }
 

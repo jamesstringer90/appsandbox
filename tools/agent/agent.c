@@ -29,6 +29,7 @@
 #include "p9copy.h"
 #include "gl_vk_provision.h"
 #include "display_settings.h"
+#include "../../src/core/protocol.h"
 #include "../transport/asb_transport.h"
 #include "../transport/asb_files.h"
 
@@ -1840,10 +1841,9 @@ static void ensure_display_monitor(void)
     PROCESS_INFORMATION pi;
     wchar_t exe_path[MAX_PATH], cmd[MAX_PATH + 112 + 21 * ASB_DISPLAY_EVENT_COUNT];
     DWORD session_id;
-    BOOL monitor_hdr = asb_transport_is_ivshmem();
 
     AcquireSRWLockExclusive(&g_display_lock);
-    if ((!g_display_monitor_enabled && !monitor_hdr) || WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) goto done;
+    if (WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) goto done;
     session_id = WTSGetActiveConsoleSessionId();
     if (g_display_process && g_display_session == session_id &&
         WaitForSingleObject(g_display_process, 0) != WAIT_OBJECT_0) goto done;
@@ -1861,8 +1861,7 @@ static void ensure_display_monitor(void)
     }
     int used = swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --stop-event %lu", exe_path, GetCurrentProcessId());
     if (used < 0) goto done;
-    UINT event_count = monitor_hdr ? ASB_DISPLAY_EVENT_COUNT : 1;
-    for (UINT i = 0; i < event_count; ++i) {
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i) {
         events[i] = CreateEventW(NULL, i < ASB_DISPLAY_HDR_DISABLE, FALSE, NULL);
         if (!events[i]) goto done;
         int length = swprintf_s(cmd + used, ARRAYSIZE(cmd) - used, L":%llu",
@@ -1870,7 +1869,7 @@ static void ensure_display_monitor(void)
         if (length < 0) goto done;
         used += length;
     }
-    if (monitor_hdr && wcscat_s(cmd, ARRAYSIZE(cmd), g_display_monitor_enabled ?
+    if (wcscat_s(cmd, ARRAYSIZE(cmd), g_display_monitor_enabled ?
         L" --monitor-hdr" : L" --monitor-hdr-only")) goto done;
 
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &cur_token)) {
@@ -1939,12 +1938,12 @@ static DWORD set_display_monitor_enabled(BOOL enabled)
     if (result == ERROR_SUCCESS) {
         BOOL changed = g_display_monitor_enabled != (enabled != FALSE);
         g_display_monitor_enabled = enabled != FALSE;
-        if (!g_display_monitor_enabled || (changed && asb_transport_is_ivshmem())) close_display_helper();
+        if (changed) close_display_helper();
     }
     ReleaseSRWLockExclusive(&g_display_lock);
     if (result == ERROR_SUCCESS) {
         if (enabled) ensure_vdd_running();
-        if (enabled || asb_transport_is_ivshmem()) ensure_display_monitor();
+        ensure_display_monitor();
     }
     return (DWORD)result;
 }
@@ -2129,13 +2128,10 @@ static void handle_client(AsbConn *client)
         int ret;
         DWORD now;
 
-        if (asb_transport_is_ivshmem()) {
-            int hdr = display_hdr_state(-1);
-            if (hdr != last_hdr) {
-                if (send_line(client, hdr < 0 ? "display_hdr:unsupported" :
-                    hdr ? "display_hdr:enabled" : "display_hdr:disabled") <= 0) break;
-                last_hdr = hdr;
-            }
+        int hdr = display_hdr_state(-1);
+        if (hdr != last_hdr) {
+            if (send_line(client, display_hdr_report(hdr)) <= 0) break;
+            last_hdr = hdr;
         }
         ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
         if (ret < 0) break;
@@ -2171,6 +2167,7 @@ static void handle_client(AsbConn *client)
         /* Extract sequence tag (e.g. "42:ping" → tag="42:", cmd="ping") */
         {
             char *cmd = buf;
+            int hdr_requested;
             char tag[32] = {0};
             char *colon = strchr(buf, ':');
             if (colon && colon > buf && colon - buf < 16) {
@@ -2353,8 +2350,8 @@ static void handle_client(AsbConn *client)
                 REPLY(response);
             }
         }
-        else if (!strcmp(cmd, "display_hdr:0") || !strcmp(cmd, "display_hdr:1")) {
-            int state = display_hdr_state(cmd[12] == '1');
+        else if (display_hdr_request(cmd, &hdr_requested)) {
+            int state = display_hdr_state(hdr_requested);
             REPLY(state < 0 ? "error:display_hdr:unsupported" : "ok");
         }
         else if (!strcmp(cmd, "display_monitor:0") || !strcmp(cmd, "display_monitor:1")) {

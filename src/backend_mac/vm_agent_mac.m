@@ -1,5 +1,6 @@
 #import "vm_agent_mac.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
 #import "vm_plan9_mac.h"
@@ -480,9 +481,9 @@
         self.sasSupported = !strcmp(line + 4, "supported");
         return;
     }
-    if (strncmp(line, "display_hdr:", 12) == 0) {
-        self.displayHdrState = !strcmp(line + 12, "enabled") ? 1 :
-            !strcmp(line + 12, "disabled") ? 0 : -1;
+    int hdr;
+    if (display_hdr_parse(line, &hdr)) {
+        self.displayHdrState = hdr;
         return;
     }
     if (strncmp(line, "display_monitor:", 16) == 0) {
@@ -545,6 +546,10 @@
     if (!self.online) return nil;
 
     [_cmdCond lock];
+    if (timeoutSec == 0 && _cmdPending) {
+        [_cmdCond unlock];
+        return nil;
+    }
     _cmdPending = [cmd copy];
     _cmdResponse = nil;
     _cmdReady = NO;

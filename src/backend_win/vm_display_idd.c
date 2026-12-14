@@ -265,7 +265,7 @@ struct VmDisplayIdd {
     BOOL                    shared_refresh;
     BOOL                    shared_screenshot;
     DXGI_FORMAT              shared_format;
-    BOOL                    shared_pq;
+    UINT64                  shared_color_flags;
     UINT                    shared_refresh_rate;
     UINT                    shared_width;
     UINT                    shared_height;
@@ -384,7 +384,8 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_SEND_SAS       0x1060
 #define IDM_FULLSCREEN     0x1070
 #define IDM_FILE_TRANSFER  0x1080
-static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE,IDM_FILE_TRANSFER};
+#define IDM_USE_HDR        0x1090
+static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -1522,7 +1523,7 @@ static void idd_shared_release(VmDisplayIdd *d)
     d->shared_refresh = FALSE;
     d->shared_screenshot = FALSE;
     d->shared_format = DXGI_FORMAT_UNKNOWN;
-    d->shared_pq = FALSE;
+    d->shared_color_flags = 0;
     d->shared_refresh_rate = 0;
     ZeroMemory(&d->size_request, sizeof(d->size_request));
     d->shared_next = 0;
@@ -1757,7 +1758,7 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
         d->shared_width = caps->width;
         d->shared_height = caps->height;
         d->shared_format = (DXGI_FORMAT)caps->format;
-        d->shared_pq = (caps->reserved & DISPLAY_GPU_COLOR_PQ) != 0;
+        d->shared_color_flags = caps->reserved & DISPLAY_GPU_COLOR_PQ;
         d->shared_resize = (caps->reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
         d->shared_refresh = (caps->reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
         d->shared_refresh_rate = d->shared_refresh ? (UINT)caps->handle : 60;
@@ -2399,7 +2400,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     }
 
     DXGI_FORMAT format = shared ? d->shared_format : DXGI_FORMAT_B8G8R8A8_UNORM;
-    BOOL pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && d->shared_pq;
+    BOOL pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && (d->shared_color_flags & DISPLAY_GPU_COLOR_PQ);
     if (format != d->swap_format) d3d_resize_swap_chain(d, format);
     if (!d->rtv) {
         LeaveCriticalSection(&d->frame_cs);
@@ -2892,6 +2893,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
                     d->shared_format = (DXGI_FORMAT)packet.format;
+                    d->shared_color_flags = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
                     d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
                     d->shared_width = packet.width;
                     d->shared_height = packet.height;
@@ -3250,6 +3252,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
                             L"Automatically disable non AppSandbox displays");
             AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
+            AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
             if (!_wcsicmp(d->os_type, L"Windows"))
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
             AppendMenuW(sysmenu, MF_STRING, IDM_SHOW_LOG, L"Show Log");
@@ -3430,11 +3433,28 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
     return d->fullscreen==enabled;
 }
 
+static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
+{
+    int state = asb_vm_display_hdr_state(vm);
+    if (state < 0) return -1;
+    EnterCriticalSection(&d->frame_cs);
+    BOOL ready = d->shared_ready && !d->shared_disabled && d->shared_front >= 0;
+    state = display_hdr_frame_state(state, d->shared_format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+        d->shared_format == DXGI_FORMAT_R10G10B10A2_UNORM && (d->shared_color_flags & DISPLAY_GPU_COLOR_PQ),
+        d->shared_color_flags);
+    LeaveCriticalSection(&d->frame_cs);
+    return ready ? state : -1;
+}
+
 static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
 {
+    AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
+    int hdr = idd_viewer_hdr_state(d, vm);
     *enabled=28;*checked=0;
+    if (hdr >= 0) *enabled|=64;
+    if (hdr > 0) *checked|=64;
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
-    if (asb_vm_sas_supported((AsbVm)asb_find_vm_by_id(d->vm_id))) *enabled|=1;
+    if (asb_vm_sas_supported(vm)) *enabled|=1;
     if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
         (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
     if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
@@ -3522,6 +3542,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && (wp & 0xFFF0) == IDM_SEND_SAS) {
             if (FAILED(asb_vm_send_sas((AsbVm)asb_find_vm_by_id(d->vm_id))))
                 idd_log(d, L"Could not queue Ctrl+Alt+Del.");
+            return 0;
+        }
+        if (d && (wp & 0xFFF0) == IDM_USE_HDR) {
+            AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
+            int state = idd_viewer_hdr_state(d, vm);
+            if (state >= 0 && FAILED(asb_vm_set_display_hdr_enabled(vm, !state)))
+                idd_log(d, L"Could not queue the HDR setting.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_AUTO_DISPLAYS) {
