@@ -707,6 +707,7 @@ static void do_connect_idd(int idx)
     if (idx < 0 || idx >= asb_vm_count()) return;
     v = asb_vm_instance(asb_vm_get(idx));
     if (!v || !v->running) { ui_log(L"VM \"%s\" is not running.", v ? v->name : L"?"); return; }
+    if (v->shutdown_requested) return;
     if (g_idd_displays[idx] && vm_display_idd_is_active(g_idd_displays[idx])) {
         vm_display_idd_focus(g_idd_displays[idx]);
         return;
@@ -1056,6 +1057,7 @@ static void tray_show_menu(HWND hwnd)
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         if (!vm) return;
+        ui_display_close(vm->unique_id);
         asb_vm_shutdown((AsbVm)vm);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {

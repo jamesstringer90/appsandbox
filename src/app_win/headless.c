@@ -120,11 +120,13 @@ static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
 /* If the user closed the window (X), vm_display_idd has already stopped its threads
    and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
    so the slot frees. Called before acting on any display request. */
-static void display_reap_stale(UINT64 vm_id)
+static BOOL display_reap_stale(UINT64 vm_id, DWORD timeout)
 {
     DisplayEntry *e = display_find(vm_id);
-    if (e && vm_display_idd_finished(e->disp))
-        display_drop(e);
+    if (!e) return TRUE;
+    if (!vm_display_idd_wait_closed(e->disp, timeout)) return FALSE;
+    display_drop(e);
+    return TRUE;
 }
 /* A-gate: can this process put a window on a visible desktop? FALSE in a service /
    non-interactive session, so we refuse instead of spawning an invisible window. */
@@ -1740,24 +1742,29 @@ static int handle_request(PHTTP_REQUEST req)
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"shutdown") == 0)
-            { send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"stop") == 0)
-            { send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop") || !wcscmp(sub, L"delete"))) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
                covers the whole build including its staging phase. */
             VmInstance *dv = asb_vm_instance(vm);
-            if (dv && dv->building_vhdx) {
+            if (dv && dv->building_vhdx && !wcscmp(sub, L"delete")) {
                 send_err(req->RequestId, 409, "Conflict", "vm_building",
                          "cannot delete a VM while it is building/staging; "
                          "wait for the build to finish, then delete");
                 return 0;
             }
-            if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);
-            if (dv) display_drop(display_find(dv->unique_id));   /* close its display window first */
-            send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
+            if (g_gui_hwnd) ui_display_close(vm_id);
+            else {
+                DisplayEntry *entry = display_find(vm_id);
+                if (entry) vm_display_idd_request_close(entry->disp);
+                if (!display_reap_stale(vm_id, 2000) && wcscmp(sub, L"stop")) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is still closing.");
+                    return 0;
+                }
+            }
+            if (!wcscmp(sub, L"shutdown")) send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm));
+            else if (!wcscmp(sub, L"stop")) send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm));
+            else send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
 
@@ -1826,7 +1833,7 @@ static int handle_request(PHTTP_REQUEST req)
                 else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
                 return 0;
             }
-            display_reap_stale(v->unique_id);   /* drop a self-closed (X) display first */
+            display_reap_stale(v->unique_id, 0);   /* drop a self-closed (X) display first */
             if (verb == HttpVerbPOST) {
                 DisplayEntry *e;
                 if (!host_can_show_window()) {
@@ -1835,9 +1842,9 @@ static int handle_request(PHTTP_REQUEST req)
                              "(the daemon is in a non-interactive/service session)");
                     return 0;
                 }
-                if (!v->running) {
+                if (!v->running || v->shutdown_requested) {
                     send_err(req->RequestId, 409, "Conflict", "not_running",
-                             "VM is not running; start it before opening the display");
+                             "VM is stopped or shutting down.");
                     return 0;
                 }
                 /* Gate on display readiness -- a passive read of agent-online + the

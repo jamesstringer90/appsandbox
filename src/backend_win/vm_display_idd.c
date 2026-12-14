@@ -48,6 +48,7 @@
 #include "resource.h"
 #include "gpu_broker.h"
 #include "agent_overlay.h"
+#include "dcomp_c.h"
 #include "asb_events.h"
 #include "headless_vm.h"
 #include "file_transfer.h"
@@ -234,7 +235,8 @@ struct VmDisplayIdd {
     IDXGISwapChain          *swap_chain;
     DXGI_FORMAT              swap_format;
     BOOL                    swap_pq;
-    BOOL                    fixed_scrgb;
+    AsbDCompDevice          *composition;
+    AsbDCompTarget          *target;
     UINT                    swap_flags;
     HANDLE                  present_event;
     BOOL                    present_ready;
@@ -257,6 +259,7 @@ struct VmDisplayIdd {
     IddSharedSlot            shared_slots[DISPLAY_GPU_SLOTS];
     int                     shared_front;
     int                     shared_pending;
+    int                     shared_queued;
     UINT64                  shared_session;
     BOOL                    shared_offered;
     BOOL                    shared_rejected;
@@ -1503,6 +1506,7 @@ static void idd_shared_release(VmDisplayIdd *d)
     }
     d->shared_front = -1;
     d->shared_pending = -1;
+    d->shared_queued = -1;
     d->shared_ready = FALSE;
     d->shared_resize = FALSE;
     d->shared_refresh = FALSE;
@@ -1526,8 +1530,7 @@ static void idd_shared_fail(VmDisplayIdd *d)
 
 static BOOL idd_shared_can_acquire(VmDisplayIdd *d)
 {
-    return d->shared_ready && (!d->fixed_scrgb || !d->rtv || d->shared_pending < 0) &&
-        !d->shared_slots[d->shared_next].acquired && !d->shared_slots[d->shared_next].screenshot_yielded;
+    return d->shared_ready && !d->shared_slots[d->shared_next].acquired && !d->shared_slots[d->shared_next].screenshot_yielded;
 }
 
 static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
@@ -1538,7 +1541,7 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     UINT64 session, value;
     HRESULT hr;
     EnterCriticalSection(&d->frame_cs);
-    if (d->stop || !idd_shared_can_acquire(d)) {
+    if (d->stop || !idd_shared_can_acquire(d) || (d->composition && d->rtv && !d->present_ready)) {
         LeaveCriticalSection(&d->frame_cs);
         return S_FALSE;
     }
@@ -1548,7 +1551,6 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     fence = d->shared_slots[index].fence;
     value = d->shared_slots[index].fence_value;
     hr = S_OK;
-    BOOL poll = mutex && d->fixed_scrgb;
     if (mutex) mutex->lpVtbl->AddRef(mutex);
     else if (fence) {
         ID3D11Fence_AddRef(fence);
@@ -1557,9 +1559,9 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
             if (SUCCEEDED(hr)) d->shared_slots[index].fence_waiting = value;
         }
     } else hr = E_FAIL;
-    if (!poll) LeaveCriticalSection(&d->frame_cs);
+    LeaveCriticalSection(&d->frame_cs);
 
-    if (mutex) hr = mutex->lpVtbl->AcquireSync(mutex, 1, poll ? 0 : timeout);
+    if (mutex) hr = mutex->lpVtbl->AcquireSync(mutex, 1, timeout);
     else if (fence && SUCCEEDED(hr)) {
         UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
         if (completed < value && timeout) {
@@ -1570,7 +1572,7 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
              completed >= value ? S_OK : WAIT_TIMEOUT;
     }
 
-    if (!poll) EnterCriticalSection(&d->frame_cs);
+    EnterCriticalSection(&d->frame_cs);
     if (d->stop || !d->shared_ready || d->shared_session != session ||
         d->shared_slots[index].mutex != mutex || d->shared_slots[index].fence != fence) {
         if (hr == S_OK && mutex) mutex->lpVtbl->ReleaseSync(mutex, 0);
@@ -1587,13 +1589,14 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     if (hr == S_OK) {
         BOOL first_frame = d->shared_front < 0 && d->shared_pending < 0;
         d->shared_slots[index].acquired = TRUE;
-        if (d->shared_pending >= 0) {
-            IddSharedSlot *old = &d->shared_slots[d->shared_pending];
-            hr = idd_shared_unlock(d, old);
-            d->shared_pending = -1;
+        if (d->shared_pending >= 0 && (!d->composition || d->shared_queued >= 0)) {
+            hr = idd_shared_unlock(d, &d->shared_slots[d->shared_pending]);
+            d->shared_pending = d->shared_queued;
+            d->shared_queued = -1;
         }
         if (hr == S_OK) {
-            d->shared_pending = (int)index;
+            if (d->shared_pending < 0) d->shared_pending = (int)index;
+            else d->shared_queued = (int)index;
             if (first_frame) {
                 BOOL size_changed = d->display_width != d->shared_width ||
                     d->display_height != d->shared_height;
@@ -1651,7 +1654,7 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
             if (hr == S_OK) {
                 slot->screenshot_yielded = 0;
                 slot->acquired = TRUE;
-                if ((int)i != d->shared_front && (int)i != d->shared_pending)
+                if ((int)i != d->shared_front && (int)i != d->shared_pending && (int)i != d->shared_queued)
                     hr = idd_shared_unlock(d, slot);
                 render = TRUE;
             } else if (hr == (HRESULT)WAIT_TIMEOUT &&
@@ -1674,16 +1677,13 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         EnterCriticalSection(&d->frame_cs);
         can_acquire = idd_shared_can_acquire(d);
         LeaveCriticalSection(&d->frame_cs);
-        if (can_acquire && !d->render_pending) {
-            if (d->fixed_scrgb && !render) WaitForSingleObject(d->shared_wake, 1);
-            continue;
-        }
-        if (d->render_pending && d->present_event) {
+        if (d->present_event && (d->render_pending ||
+            (d->composition && d->rtv && can_acquire && !d->present_ready))) {
             events[count++] = d->present_event;
-        }
+        } else if (can_acquire && !d->render_pending) continue;
         wait = WaitForMultipleObjects(count, events, FALSE, screenshot_pending ? 1 : 1000);
         if (count == 2 && wait == WAIT_OBJECT_0 + 1) d->present_ready = TRUE;
-        else if (wait == WAIT_TIMEOUT) InterlockedExchange(&d->render_requested, 1);
+        else if (wait == WAIT_TIMEOUT && !d->composition) InterlockedExchange(&d->render_requested, 1);
         else if (wait == WAIT_FAILED) d3d_recover(d);
     }
     if (task) AvRevertMmThreadCharacteristics(task);
@@ -2071,7 +2071,7 @@ static HRESULT d3d_frame_texture(VmDisplayIdd *d)
     desc.Height = d->frame_height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = d->fixed_scrgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = d->composition ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = usage;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -2089,6 +2089,20 @@ static HRESULT d3d_frame_texture(VmDisplayIdd *d)
     d->frame_srv = srv;
     d->frame_tex = texture;
     return S_OK;
+}
+
+static void d3d_release_composition(VmDisplayIdd *d)
+{
+    if (d->target) {
+        d->target->lpVtbl->SetRoot(d->target, NULL);
+        d->composition->lpVtbl->Commit(d->composition);
+        d->target->lpVtbl->Release(d->target);
+        d->target = NULL;
+    }
+    if (d->composition) {
+        d->composition->lpVtbl->Release(d->composition);
+        d->composition = NULL;
+    }
 }
 
 static BOOL d3d_init(VmDisplayIdd *d)
@@ -2133,6 +2147,7 @@ static BOOL d3d_init(VmDisplayIdd *d)
                 desc.VendorId == 0x8086) {
                 IDXGIFactory2 *factory = NULL;
                 IDXGISwapChain1 *chain = NULL;
+                AsbDCompVisual *visual = NULL;
                 DXGI_SWAP_CHAIN_DESC1 info = {0};
                 MONITORINFO monitor = { sizeof(monitor) };
                 if (GetMonitorInfoW(MonitorFromWindow(d->render_hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -2143,19 +2158,31 @@ static BOOL d3d_init(VmDisplayIdd *d)
                 info.SampleDesc = scd.SampleDesc;
                 info.BufferUsage = scd.BufferUsage;
                 info.BufferCount = scd.BufferCount;
-                info.Scaling = DXGI_SCALING_NONE;
+                info.Scaling = DXGI_SCALING_STRETCH;
+                info.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
                 info.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                info.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                info.Flags = scd.Flags;
                 hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
                     NULL, 0, D3D11_SDK_VERSION, &d->device, &feature_level, &d->ctx);
                 if (SUCCEEDED(hr)) hr = adapter->lpVtbl->GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
-                if (SUCCEEDED(hr)) hr = factory->lpVtbl->CreateSwapChainForHwnd(factory, (IUnknown *)d->device,
-                    d->render_hwnd, &info, NULL, NULL, &chain);
+                if (SUCCEEDED(hr)) hr = factory->lpVtbl->CreateSwapChainForComposition(factory,
+                    (IUnknown *)d->device, &info, NULL, &chain);
                 if (factory) factory->lpVtbl->Release(factory);
+                if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(NULL, &ASB_IID_DCOMP_DEVICE, (void **)&d->composition);
+                if (SUCCEEDED(hr)) hr = d->composition->lpVtbl->CreateTargetForHwnd(d->composition,
+                    d->render_hwnd, FALSE, &d->target);
+                if (SUCCEEDED(hr)) hr = d->composition->lpVtbl->CreateVisual(d->composition, (IUnknown **)&visual);
+                if (SUCCEEDED(hr)) hr = visual->lpVtbl->SetContent(visual, (IUnknown *)chain);
+                if (SUCCEEDED(hr)) hr = d->target->lpVtbl->SetRoot(d->target, (IUnknown *)visual);
+                if (SUCCEEDED(hr)) hr = d->composition->lpVtbl->Commit(d->composition);
+                if (visual) visual->lpVtbl->Release(visual);
+                if (FAILED(hr)) {
+                    d3d_release_composition(d);
+                    if (chain) chain->lpVtbl->Release(chain);
+                }
                 if (SUCCEEDED(hr)) {
                     d->swap_chain = (IDXGISwapChain *)chain;
                     scd.BufferDesc.Format = info.Format;
-                    scd.Flags = info.Flags;
                 }
             } else {
                 hr = D3D11CreateDeviceAndSwapChain(
@@ -2198,7 +2225,6 @@ static BOOL d3d_init(VmDisplayIdd *d)
 
     d->swap_flags = scd.Flags;
     d->swap_format = scd.BufferDesc.Format;
-    d->fixed_scrgb = d->swap_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     d->swap_pq = FALSE;
 
     {
@@ -2289,7 +2315,7 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
     ID3D11Texture2D *back_buf = NULL;
 
     if (!d->swap_chain || !GetClientRect(d->render_hwnd, &rc)) return FALSE;
-    if (d->fixed_scrgb && rc.right > 0 && rc.bottom > 0) {
+    if (d->composition && rc.right > 0 && rc.bottom > 0) {
         DXGI_SWAP_CHAIN_DESC desc;
         if (SUCCEEDED(IDXGISwapChain_GetDesc(d->swap_chain, &desc)) &&
             (UINT)rc.right <= desc.BufferDesc.Width && (UINT)rc.bottom <= desc.BufferDesc.Height) {
@@ -2387,11 +2413,13 @@ static void d3d_render_frame(VmDisplayIdd *d)
             if (!d->shared_slots[d->shared_pending].acquired) goto shared_error;
             if (d->shared_front >= 0) {
                 IddSharedSlot *old = &d->shared_slots[d->shared_front];
-                if (d->fixed_scrgb) retired = old;
+                if (d->composition) retired = old;
                 else if (idd_shared_unlock(d, old) != S_OK) goto shared_error;
             }
             d->shared_front = d->shared_pending;
-            d->shared_pending = -1;
+            d->shared_pending = d->shared_queued;
+            d->shared_queued = -1;
+            d->frame_dirty = d->shared_pending >= 0;
             frame_uploaded = TRUE;
         }
         if (d->shared_front < 0 || !d->shared_slots[d->shared_front].acquired) {
@@ -2434,7 +2462,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     }
 
     DXGI_FORMAT format = shared ? d->shared_format : DXGI_FORMAT_B8G8R8A8_UNORM;
-    BOOL convert_sdr = d->fixed_scrgb && format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    BOOL convert_sdr = d->composition && format == DXGI_FORMAT_B8G8R8A8_UNORM;
     if (convert_sdr) {
         format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         if (shared && frame_uploaded) {
@@ -2528,6 +2556,7 @@ shared_error:
 
 static void d3d_cleanup(VmDisplayIdd *d)
 {
+    d3d_release_composition(d);
     if (d->present_event) CloseHandle(d->present_event);
     d->present_event = NULL;
     d->swap_flags = 0;
@@ -2824,6 +2853,14 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     while (!d->stop) {
         SOCKET s;
         FrameHeader hdr;
+
+        if (!d->main_hwnd) {
+            vm = asb_find_vm_by_id(d->vm_id);
+            if (!vm || !vm->running || !IsEqualGUID(&vm->runtime_id, &d->runtime_id)) {
+                vm_display_idd_request_close(d);
+                break;
+            }
+        }
 
         /* Clipboard module (handles :0005 + :0006 internally) */
         if (!d->clipboard) {
@@ -4180,6 +4217,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->frame_socket       = INVALID_SOCKET;
     d->shared_front       = -1;
     d->shared_pending     = -1;
+    d->shared_queued      = -1;
     d->clipboard          = NULL;
     d->cursor_visible     = TRUE;
     d->agent_control = d->agent_x = d->agent_y = -1;
@@ -4223,9 +4261,9 @@ void vm_display_idd_request_close(VmDisplayIdd *display)
     if (display->hwnd) PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
 }
 
-BOOL vm_display_idd_finished(VmDisplayIdd *display)
+BOOL vm_display_idd_wait_closed(VmDisplayIdd *display, DWORD timeout)
 {
-    return display && WaitForSingleObject(display->window_thread, 0) == WAIT_OBJECT_0;
+    return display && WaitForSingleObject(display->window_thread, timeout) == WAIT_OBJECT_0;
 }
 
 void vm_display_idd_destroy(VmDisplayIdd *display)

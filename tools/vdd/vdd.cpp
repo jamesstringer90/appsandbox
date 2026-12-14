@@ -1071,6 +1071,75 @@ static void VddSendCursorUpdate(VDD_SWAP_PROC* proc)
 }
 
 
+static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rectCount)
+{
+    AsbConn* s = proc->hClientConn;
+    if (!s || !proc->pStagingTex) return FALSE;
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    ULONGLONG deadline = GetTickCount64() + 100;
+    HRESULT hr;
+    do {
+        hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING) break;
+    } while (GetTickCount64() < deadline && WaitForSingleObject(proc->hTerminateEvent, 1) == WAIT_TIMEOUT);
+    if (FAILED(hr)) return FALSE;
+
+    RECT full = { 0, 0, (LONG)proc->width, (LONG)proc->height };
+    UINT32 dataSize = 0;
+    UINT32 count = 0;
+    for (UINT32 i = 0; i < rectCount; ++i) {
+        RECT rect = dirtyRects[i];
+        rect.left = max(0L, rect.left);
+        rect.top = max(0L, rect.top);
+        rect.right = min(full.right, rect.right);
+        rect.bottom = min(full.bottom, rect.bottom);
+        if (rect.left >= rect.right || rect.top >= rect.bottom) continue;
+        UINT32 bytes = (rect.right - rect.left) * 4 * (rect.bottom - rect.top);
+        if (bytes >= proc->stride * proc->height - dataSize) {
+            count = 0;
+            break;
+        }
+        dirtyRects[count++] = rect;
+        dataSize += bytes;
+    }
+
+    VDD_WIRE_FRAME_HEADER whdr = {};
+    whdr.magic            = VDD_FRAME_MAGIC;
+    whdr.width            = proc->width;
+    whdr.height           = proc->height;
+    whdr.stride           = proc->stride;
+    whdr.frame_seq        = ++proc->frameSeq;
+    whdr.dirty_rect_count = count;
+    if (!count) {
+        dirtyRects = &full;
+        dataSize = proc->stride * proc->height;
+    }
+    BOOL send_ok = VddSendAll(s, (const char*)&whdr, sizeof(whdr)) == 0 &&
+        (!count || VddSendAll(s, (const char*)dirtyRects, count * sizeof(RECT)) == 0) &&
+        VddSendAll(s, (const char*)&dataSize, sizeof(dataSize)) == 0;
+    for (UINT32 i = 0; send_ok && i < (count ? count : 1); ++i) {
+        const RECT& rect = dirtyRects[i];
+        for (LONG row = rect.top; row < rect.bottom; ++row) {
+            const char* pixels = (const char*)mapped.pData + row * mapped.RowPitch + rect.left * 4;
+            if (VddSendAll(s, pixels, (rect.right - rect.left) * 4) != 0) {
+                send_ok = FALSE;
+                break;
+            }
+        }
+    }
+    proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
+    if (!send_ok) {
+        VddLog("Frame: send failed, disconnecting (seq=%llu)", proc->frameSeq);
+        VddCloseConn(&proc->hClientConn);
+    } else if (proc->frameSeq == 1) {
+        VddLog("Frame: first frame sent (%ux%u, %u bytes)",
+               proc->width, proc->height, proc->stride * proc->height);
+    }
+    return send_ok;
+}
+
 static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 {
     IDXGIDevice* pDxgiDevice = NULL;
@@ -1249,48 +1318,8 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             /* On timeout with a connected client and a cached frame, resend
                the staging texture contents to keep the connection alive. */
             if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && !proc->bGpuPresented && bHasFrame &&
-                proc->format == DXGI_FORMAT_B8G8R8A8_UNORM && proc->hClientConn != NULL && proc->pStagingTex)
-            {
-                D3D11_MAPPED_SUBRESOURCE mapped = {};
-                hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
-                if (SUCCEEDED(hr))
-                {
-                    VDD_WIRE_FRAME_HEADER whdr;
-                    UINT32 data_size = proc->stride * proc->height;
-                    BOOL send_ok = TRUE;
-                    AsbConn* s = proc->hClientConn;
-
-                    proc->frameSeq++;
-                    whdr.magic            = VDD_FRAME_MAGIC;
-                    whdr.width            = proc->width;
-                    whdr.height           = proc->height;
-                    whdr.stride           = proc->stride;
-                    whdr.frame_seq        = proc->frameSeq;
-                    whdr.dirty_rect_count = 0;
-
-                    if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                        VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0) {
-                        send_ok = FALSE;
-                    }
-                    if (send_ok) {
-                        for (UINT row = 0; row < proc->height; row++) {
-                            if (VddSendAll(s, (const char*)((const BYTE*)mapped.pData + row * mapped.RowPitch),
-                                           proc->stride) != 0) {
-                                send_ok = FALSE;
-                                break;
-                            }
-                        }
-                    }
-
-                    proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
-
-                    if (!send_ok) {
-                        VddLog("Frame: resend failed, disconnecting (seq=%llu)", proc->frameSeq);
-                        VddCloseConn(&proc->hClientConn);
-                        bSentFullFrame = FALSE;
-                    }
-                }
-            }
+                proc->hClientConn != NULL && proc->pStagingTex)
+                bSentFullFrame = VddSendStagedFrame(proc, NULL, 0);
 
             continue;
         } else if (SUCCEEDED(hr)) {
@@ -1298,6 +1327,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             retryDelay = RETRY_DELAY_INIT;
             retryCount = 0;
 
+            RECT dirtyRects[VDD_MAX_DIRTY_RECTS];
+            UINT32 rectCount = 0;
+            BOOL staged = FALSE;
             /* New frame from IddCx — capture and send to host if connected */
             if (pSurface)
             {
@@ -1377,132 +1409,18 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         break;
                     }
                     proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
-
-                    D3D11_MAPPED_SUBRESOURCE mapped = {};
-                    hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
-                    if (SUCCEEDED(hr))
-                    {
-                        bHasFrame = TRUE;
-
-                        if (proc->hClientConn != NULL)
-                        {
-                            RECT dirtyRects[VDD_MAX_DIRTY_RECTS];
-                            UINT32 rectCount = 0;
-                            BOOL sendFull = !bSentFullFrame;  /* first frame must be full */
-
-                            /* Query dirty rects from IddCx.  If GetDirtyRects returns
-                               0 rects OR fails, fall back to sending a full frame.
-                               0 rects does NOT reliably mean "identical" — during early
-                               boot the presenter may not supply dirty rect metadata,
-                               and skipping would stall updates until the E_PENDING
-                               timeout resend path fires ~100ms later. */
-                            if (!sendFull) {
-                                IDARG_IN_GETDIRTYRECTS drIn = {};
-                                IDARG_OUT_GETDIRTYRECTS drOut = {};
-                                drIn.DirtyRectInCount = VDD_MAX_DIRTY_RECTS;
-                                drIn.pDirtyRects = dirtyRects;
-                                HRESULT drHr = IddCxSwapChainGetDirtyRects(proc->hSwapChain, &drIn, &drOut);
-                                if (SUCCEEDED(drHr) && drOut.DirtyRectOutCount > 0) {
-                                    rectCount = drOut.DirtyRectOutCount;
-                                } else {
-                                    sendFull = TRUE;
-                                }
-                            }
-
-                            VDD_WIRE_FRAME_HEADER whdr;
-                            BOOL send_ok = TRUE;
-                            AsbConn* s = proc->hClientConn;
-
-                            proc->frameSeq++;
-                            whdr.magic            = VDD_FRAME_MAGIC;
-                            whdr.width            = proc->width;
-                            whdr.height           = proc->height;
-                            whdr.stride           = proc->stride;
-                            whdr.frame_seq        = proc->frameSeq;
-
-                            if (sendFull) {
-                                /* Full frame */
-                                UINT32 data_size = proc->stride * proc->height;
-                                whdr.dirty_rect_count = 0;
-
-                                if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                                    VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0)
-                                    send_ok = FALSE;
-
-                                if (send_ok) {
-                                    for (UINT row = 0; row < proc->height; row++) {
-                                        if (VddSendAll(s, (const char*)((const BYTE*)mapped.pData + row * mapped.RowPitch),
-                                                       proc->stride) != 0) {
-                                            send_ok = FALSE;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (send_ok) bSentFullFrame = TRUE;
-                            } else {
-                                /* Dirty rects only */
-                                UINT32 data_size = 0;
-                                UINT32 i;
-
-                                /* Clamp rects to frame bounds and calculate total data size */
-                                for (i = 0; i < rectCount; i++) {
-                                    if (dirtyRects[i].left < 0) dirtyRects[i].left = 0;
-                                    if (dirtyRects[i].top  < 0) dirtyRects[i].top  = 0;
-                                    if (dirtyRects[i].right  > (LONG)proc->width)  dirtyRects[i].right  = proc->width;
-                                    if (dirtyRects[i].bottom > (LONG)proc->height) dirtyRects[i].bottom = proc->height;
-                                    if (dirtyRects[i].left < dirtyRects[i].right &&
-                                        dirtyRects[i].top < dirtyRects[i].bottom) {
-                                        UINT rw = (UINT)(dirtyRects[i].right - dirtyRects[i].left);
-                                        UINT rh = (UINT)(dirtyRects[i].bottom - dirtyRects[i].top);
-                                        data_size += rw * 4 * rh;
-                                    }
-                                }
-
-                                /* All rects zero area after clamping — skip send */
-                                if (data_size == 0) goto skip_send;
-
-                                whdr.dirty_rect_count = rectCount;
-
-                                if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                                    VddSendAll(s, (const char*)dirtyRects, rectCount * sizeof(RECT)) != 0 ||
-                                    VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0)
-                                    send_ok = FALSE;
-
-                                /* Send per-rect pixel rows */
-                                if (send_ok) {
-                                    for (i = 0; i < rectCount && send_ok; i++) {
-                                        LONG left = dirtyRects[i].left;
-                                        LONG top  = dirtyRects[i].top;
-                                        UINT rw   = (UINT)(dirtyRects[i].right - left);
-                                        UINT rh   = (UINT)(dirtyRects[i].bottom - top);
-                                        if (rw == 0 || rh == 0) continue;
-                                        for (UINT row = 0; row < rh; row++) {
-                                            const BYTE *src = (const BYTE*)mapped.pData
-                                                              + ((UINT)top + row) * mapped.RowPitch
-                                                              + (UINT)left * 4;
-                                            if (VddSendAll(s, (const char*)src, rw * 4) != 0) {
-                                                send_ok = FALSE;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!send_ok) {
-                                VddLog("Frame: send failed, disconnecting (seq=%llu)", proc->frameSeq);
-                                VddCloseConn(&proc->hClientConn);
-                                bSentFullFrame = FALSE;
-                            } else if (proc->frameSeq == 1) {
-                                VddLog("Frame: first frame sent (%ux%u, %u bytes)",
-                                       proc->width, proc->height, proc->stride * proc->height);
-                            }
-                        skip_send:;
-                        }
-
-                        proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
+                    proc->pDeviceContext->Flush();
+                    bHasFrame = TRUE;
+                    staged = TRUE;
+                    if (proc->hClientConn && bSentFullFrame) {
+                        IDARG_IN_GETDIRTYRECTS drIn = {};
+                        IDARG_OUT_GETDIRTYRECTS drOut = {};
+                        drIn.DirtyRectInCount = VDD_MAX_DIRTY_RECTS;
+                        drIn.pDirtyRects = dirtyRects;
+                        if (SUCCEEDED(IddCxSwapChainGetDirtyRects(proc->hSwapChain, &drIn, &drOut)) &&
+                            drOut.DirtyRectOutCount <= VDD_MAX_DIRTY_RECTS)
+                            rectCount = drOut.DirtyRectOutCount;
                     }
-
                     asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                         proc->desktopFrameSeq, FALSE, 0);
                     pTexture->Release();
@@ -1513,19 +1431,19 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 pSurface->Release();
             }
 
-            /* Check for cursor update alongside frame */
-            if (proc->hCursorEvent &&
-                WaitForSingleObject(proc->hCursorEvent, 0) == WAIT_OBJECT_0) {
-                VddSendCursorUpdate(proc);
-            }
-
-
             hr = IddCxSwapChainFinishedProcessingFrame(proc->hSwapChain);
             if (FAILED(hr)) {
                 VddLog("SwapChainRunCore: FinishedProcessingFrame FAILED hr=0x%08X, exiting for reassignment", hr);
                 break;
             }
             if (proc->bGpuPoolReady) proc->pDeviceContext->Flush();
+            if (staged && proc->hClientConn)
+                bSentFullFrame = VddSendStagedFrame(proc, dirtyRects, rectCount);
+
+            if (proc->hCursorEvent &&
+                WaitForSingleObject(proc->hCursorEvent, 0) == WAIT_OBJECT_0) {
+                VddSendCursorUpdate(proc);
+            }
         } else {
             /* ACCESS_LOST can be transient (display mode change) — retry with
                exponential backoff up to MAX_RETRIES.  All other errors: exit

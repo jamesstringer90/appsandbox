@@ -13,7 +13,7 @@ typedef struct VmDisplayIdd VmDisplayIdd;
 VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd);
 
 void vm_display_idd_request_close(VmDisplayIdd *display);
-BOOL vm_display_idd_finished(VmDisplayIdd *display);
+BOOL vm_display_idd_wait_closed(VmDisplayIdd *display, DWORD timeout);
 void vm_display_idd_destroy(VmDisplayIdd *display);
 BOOL vm_display_idd_is_active(VmDisplayIdd *display);
 BOOL vm_display_idd_is_open(VmDisplayIdd *display);
