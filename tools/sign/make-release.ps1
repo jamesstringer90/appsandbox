@@ -313,7 +313,7 @@ Write-Host ("EV YubiKey present: {0} [{1}]" -f $ev.Subject, $ev.Thumbprint)
 $padDriver = Join-Path $bin 'drivers\AppSandboxPad.sys'
 $padIdentity = (Get-Item -LiteralPath $padDriver).VersionInfo.FileDescription
 if ($padIdentity -notlike 'App Sandbox Virtual Gamepad (VID * PID *)') {
-    throw 'Build AppSandboxPad with an assigned AsbPadVid and AsbPadPid before signing a release.'
+    throw 'Rebuild AppSandboxPad to include the virtual gamepad identity before signing.'
 }
 $signtool = Find-SignTool
 

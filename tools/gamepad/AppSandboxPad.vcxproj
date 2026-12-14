@@ -45,18 +45,20 @@
     <KMDFVersionMajor>1</KMDFVersionMajor>
     <KMDFVersionMinor>33</KMDFVersionMinor>
     <TargetName>AppSandboxPad</TargetName>
+    <AsbPadVid>0xA53B</AsbPadVid>
+    <AsbPadPid>0x0003</AsbPadPid>
   </PropertyGroup>
   <ImportGroup Label="PropertySheets">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <PreprocessorDefinitions Condition="'$(AsbPadVid)' != '' And '$(AsbPadPid)' != ''">ASB_PAD_VID=$(AsbPadVid);ASB_PAD_PID=$(AsbPadPid);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>ASB_PAD_VID=$(AsbPadVid);ASB_PAD_PID=$(AsbPadPid);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
     <ResourceCompile>
-      <PreprocessorDefinitions Condition="'$(AsbPadVid)' != '' And '$(AsbPadPid)' != ''">ASB_FILE_DESC=App Sandbox Virtual Gamepad (VID $(AsbPadVid) PID $(AsbPadPid));%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>ASB_FILE_DESC=App Sandbox Virtual Gamepad (VID $(AsbPadVid) PID $(AsbPadPid));%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ResourceCompile>
     <Link>
       <AdditionalDependencies>Cng.lib;%(AdditionalDependencies)</AdditionalDependencies>

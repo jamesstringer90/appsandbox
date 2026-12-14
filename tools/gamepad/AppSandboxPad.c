@@ -10,12 +10,7 @@
 #include <bcrypt.h>
 #include "AppSandboxPad.h"
 
-#ifndef ASB_PAD_VID
-#define ASB_PAD_VID 0xffff
-#define ASB_PAD_PID 0x4153
-#else
 C_ASSERT(ASB_PAD_VID>0 && ASB_PAD_VID<0xffff);
-#endif
 C_ASSERT(ASB_PAD_PID>0 && ASB_PAD_PID<=0xffff);
 
 typedef struct {
