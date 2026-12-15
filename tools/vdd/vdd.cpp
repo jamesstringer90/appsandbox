@@ -1185,6 +1185,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 
     BOOL bHasFrame = FALSE;
     BOOL bSentFullFrame = FALSE;   /* TRUE after first full frame sent to current client */
+    BOOL waitForSurface = FALSE;
 
 
     /* Main frame acquisition loop */
@@ -1275,22 +1276,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             }
         }
 
-        /* Use v2 acquire when available */
-#pragma warning(suppress: 4127)
-        if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
-            IDARG_IN_RELEASEANDACQUIREBUFFER2 bufferInArgs = { 0 };
-            IDARG_OUT_RELEASEANDACQUIREBUFFER2 buffer = { 0 };
-            bufferInArgs.Size = sizeof(bufferInArgs);
-            hr = IddCxSwapChainReleaseAndAcquireBuffer2(proc->hSwapChain, &bufferInArgs, &buffer);
-            pSurface = buffer.MetaData.pSurface;
-            colorSpace = buffer.MetaData.SurfaceColorSpace;
-        } else {
-            IDARG_OUT_RELEASEANDACQUIREBUFFER buffer = { 0 };
-            hr = IddCxSwapChainReleaseAndAcquireBuffer(proc->hSwapChain, &buffer);
-            pSurface = buffer.MetaData.pSurface;
-        }
-
-        if (hr == E_PENDING) {
+        if (waitForSurface || proc->bGpuPendingFrame) {
             VDD_GPU_SLOT* cached = &proc->gpuSlots[proc->gpuLastSlot];
             asb_vdd_screenshot_poll(&proc->screenshot, proc->pStagingTex,
                 proc->bGpuPendingFrame ? proc->pGpuPendingTex : NULL,
@@ -1321,8 +1307,30 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 proc->hClientConn != NULL && proc->pStagingTex)
                 bSentFullFrame = VddSendStagedFrame(proc, NULL, 0);
 
+            if (waitResult == WAIT_OBJECT_0) waitForSurface = FALSE;
             continue;
-        } else if (SUCCEEDED(hr)) {
+        }
+
+        /* Use v2 acquire when available */
+#pragma warning(suppress: 4127)
+        if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
+            IDARG_IN_RELEASEANDACQUIREBUFFER2 bufferInArgs = { 0 };
+            IDARG_OUT_RELEASEANDACQUIREBUFFER2 buffer = { 0 };
+            bufferInArgs.Size = sizeof(bufferInArgs);
+            hr = IddCxSwapChainReleaseAndAcquireBuffer2(proc->hSwapChain, &bufferInArgs, &buffer);
+            pSurface = buffer.MetaData.pSurface;
+            colorSpace = buffer.MetaData.SurfaceColorSpace;
+        } else {
+            IDARG_OUT_RELEASEANDACQUIREBUFFER buffer = { 0 };
+            hr = IddCxSwapChainReleaseAndAcquireBuffer(proc->hSwapChain, &buffer);
+            pSurface = buffer.MetaData.pSurface;
+        }
+
+        if (hr == E_PENDING) {
+            waitForSurface = TRUE;
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
             /* Reset retry state on successful acquisition */
             retryDelay = RETRY_DELAY_INIT;
             retryCount = 0;
