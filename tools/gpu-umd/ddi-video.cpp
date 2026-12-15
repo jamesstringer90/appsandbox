@@ -467,8 +467,10 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         if (available && profile->mode == VideoPacketMode::DxvaAv1)
             data->ConfigurationFlags = D3D12DDI_VIDEO_DECODE_CONFIGURATION_FLAG_0020_POST_PROCESSING_SUPPORTED;
         data->DecodeTier = !available ? D3D12DDI_VIDEO_DECODE_TIER_0020_NOT_SUPPORTED :
-            (profile->mode == VideoPacketMode::DxvaHevc && device->nativeHevcExtendedReferences) ||
-            profile->mode == VideoPacketMode::DxvaAv1 ? D3D12DDI_VIDEO_DECODE_TIER_0020_2 : D3D12DDI_VIDEO_DECODE_TIER_0020_1;
+            profile->mode == VideoPacketMode::DxvaAvc || profile->mode == VideoPacketMode::DxvaVp9 ||
+            profile->mode == VideoPacketMode::DxvaAv1 ||
+            (profile->mode == VideoPacketMode::DxvaHevc && device->nativeHevcExtendedReferences) ?
+                D3D12DDI_VIDEO_DECODE_TIER_0020_2 : D3D12DDI_VIDEO_DECODE_TIER_0020_1;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_BITSTREAM_ENCRYPTION_SCHEME_COUNT: {
@@ -751,6 +753,30 @@ bool validSurface(const Resource *resource, const VideoDecodeHeapState &heap, UI
         subresource < resource->description.depthOrArraySize && !resource->sparseTotalTiles;
 }
 
+template<class Reference, std::size_t N>
+bool resolveDecodeReferences(const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 &input,
+    const VideoDecodeHeapState &heap, const Resource &output, UINT outputSlice,
+    const std::array<std::uint8_t, N> &indices, std::array<Reference, N> &references, std::size_t count = N)
+{
+    const auto &refs = input.ReferenceFrames;
+    if (refs.NumTexture2Ds > 128 || count > N) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto index = indices[i];
+        if (index == 0xff) continue;
+        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds) return false;
+        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
+        const auto slice = refs.pSubresources ? refs.pSubresources[index] : 0u;
+        if (!validSurface(reference, heap, slice) ||
+            (reference == &output && slice == outputSlice) ||
+            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
+                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
+            return false;
+        references[i].texture = reference->identity;
+        references[i].slice = slice;
+    }
+    return true;
+}
+
 ObjectId ensureVideoSession(CommandList &list, const VideoDecoder &decoder, const VideoDecodeHeap &heap, VideoPacketMode mode)
 {
     std::lock_guard<std::mutex> lock(heap->mutex);
@@ -795,23 +821,9 @@ try {
         grainOutput = destination.identity;
         grainSlice = output.OutputSubresource;
     }
-    const auto &refs = input.ReferenceFrames;
-    if (refs.NumTexture2Ds > 128) return list.error(E_INVALIDARG);
     std::array<DxvaVp9Reference, 8> references{};
-    for (unsigned slot = 0; slot != references.size(); ++slot) {
-        const auto index = frame.referenceIndices[slot];
-        if (index == 255) continue;
-        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds)
-            return list.error(E_INVALIDARG);
-        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-        const auto slice = refs.pSubresources ? refs.pSubresources[index] : 0u;
-        if (!validSurface(reference, *heap, slice) ||
-            (reference == referenceOutput && slice == referenceSlice) ||
-            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
-            return list.error(E_INVALIDARG);
-        references[slot] = {reference->identity, slice, 0};
-    }
+    if (!resolveDecodeReferences(input, *heap, *referenceOutput, referenceSlice, frame.referenceIndices, references))
+        return list.error(E_INVALIDARG);
     list.record([&](CommandStream &stream) {
         const auto session = ensureVideoSession(list, decoder, heap, VideoPacketMode::DxvaAv1);
         if (!session) return;
@@ -829,21 +841,9 @@ void decodeHevc(CommandList &list, const VideoDecoder &decoder, const VideoDecod
     const auto status = frame.prepare(heap->description, heap->maxPictures, list.device->nativeHevcExtendedReferences,
         params.data, params.bytes, matrix.data, matrix.bytes, slices.data, slices.bytes, compressed.Size);
     if (FAILED(status)) return list.error(status);
-    const auto &refs = input.ReferenceFrames;
-    if (refs.NumTexture2Ds > 128) return list.error(E_INVALIDARG);
-    for (UINT i = 0; i != frame.referenceCount; ++i) {
-        const auto index = frame.referenceIndices[i];
-        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds || !refs.pSubresources)
-            return list.error(E_INVALIDARG);
-        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-        if (!validSurface(reference, *heap, refs.pSubresources[index]) ||
-            (reference == &destination && refs.pSubresources[index] == outputSubresource) ||
-            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
-            return list.error(E_INVALIDARG);
-        frame.references[i].texture = reference->identity;
-        frame.references[i].slice = refs.pSubresources[index];
-    }
+    if (!resolveDecodeReferences(input, *heap, destination, outputSubresource,
+            frame.referenceIndices, frame.references, frame.referenceCount))
+        return list.error(E_INVALIDARG);
     list.record([&](CommandStream &stream) {
         const auto session = ensureVideoSession(list, decoder, heap, VideoPacketMode::DxvaHevc);
         if (session) frame.record(stream, session, source.identity, compressed.Offset, compressed.Size,
@@ -935,30 +935,14 @@ void APIENTRY decodeFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEODECODER_0
         decodeHevc(*list, decoder, heap, *source, *decodeOutput, *input, decodeSlice, params, matrix, slices);
         return copyDisplayOutput();
     }
-    const auto resolveReferences = [&](auto &frame, UINT count) {
-        const auto &refs = input->ReferenceFrames;
-        if (refs.NumTexture2Ds > 128) return false;
-        for (UINT i = 0; i < count; ++i) {
-            const auto index = frame.referenceIndices[i];
-            if (index == 0xff) continue;
-            if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds || !refs.pSubresources) return false;
-            const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-            if (!validSurface(reference, *heap, refs.pSubresources[index]) ||
-                (reference == decodeOutput && refs.pSubresources[index] == decodeSlice) ||
-                (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                    refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input->hDrvVideoDecoderHeap.pDrvPrivate))
-                return false;
-            frame.references[i].texture = reference->identity;
-            frame.references[i].slice = refs.pSubresources[index];
-        }
-        return true;
-    };
     if (avc) {
         AvcDecodeFrame frame;
         const auto status = frame.prepare(heap->description, heap->maxPictures, params.data, params.bytes,
             matrix.data, matrix.bytes, slices.data, slices.bytes, compressed.Size);
         if (FAILED(status)) return list->error(status);
-        if (!resolveReferences(frame, frame.referenceCount)) return list->error(E_INVALIDARG);
+        if (!resolveDecodeReferences(*input, *heap, *decodeOutput, decodeSlice,
+                frame.referenceIndices, frame.references, frame.referenceCount))
+            return list->error(E_INVALIDARG);
         list->record([&](CommandStream &stream) {
             const auto session = ensureVideoSession(*list, decoder, heap, VideoPacketMode::DxvaAvc);
             if (session) frame.record(stream, session, source->identity, compressed.Offset, compressed.Size,
@@ -968,7 +952,8 @@ void APIENTRY decodeFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEODECODER_0
         Vp9DecodeFrame frame;
         const auto status = frame.prepare(heap->description, params.data, params.bytes, slices.data, slices.bytes, compressed.Size);
         if (FAILED(status)) return list->error(status);
-        if (!resolveReferences(frame, static_cast<UINT>(frame.references.size()))) return list->error(E_INVALIDARG);
+        if (!resolveDecodeReferences(*input, *heap, *decodeOutput, decodeSlice, frame.referenceIndices, frame.references))
+            return list->error(E_INVALIDARG);
         list->record([&](CommandStream &stream) {
             const auto session = ensureVideoSession(*list, decoder, heap, VideoPacketMode::DxvaVp9);
             if (session) frame.record(stream, session, source->identity, compressed.Offset, decodeOutput->identity, decodeSlice);
