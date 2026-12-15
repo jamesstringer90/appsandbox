@@ -37,7 +37,7 @@ corresponding source files.
   [`vendor/mesa-d3d12/MESA-LICENSE.txt`](vendor/mesa-d3d12/MESA-LICENSE.txt);
   the full per-component listing is at <https://docs.mesa3d.org/license.html>.
 - **Copyright:** Copyright (c) the Mesa contributors.
-- **Source:** [asb-mesa, 2026-12-12](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-12),
+- **Source:** [asb-mesa, 2026-12-14](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-14),
   based on Mesa 26.2.6 with AppSandbox D3D12 display integration. The source
   revision and archive checksum are recorded in
   [`vendor/mesa-d3d12/source-version.json`](vendor/mesa-d3d12/source-version.json).
