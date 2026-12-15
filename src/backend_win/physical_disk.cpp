@@ -285,6 +285,30 @@ HRESULT checkDisk(HANDLE handle, DWORD expected)
                ? S_OK
                : HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
 }
+
+// HCS PassThru expects a PhysicalDrive name. The storage interface used for
+// access grants can be accepted by HcsGrantVmAccess but rejected on SCSI Add.
+// Validate the alias on every attempt, keeping both metadata handles open
+// through the synchronous HCS operation. Never use the alias for restoration.
+HRESULT attachOfflineDisk(void *system, HANDLE pin, DWORD number, unsigned lun)
+{
+    HRESULT hr = checkDisk(pin, number);
+    if (FAILED(hr)) return hr;
+    wchar_t drive[64];
+    swprintf_s(drive, L"\\\\.\\PhysicalDrive%lu", number);
+    Handle alias(CreateFileW(drive, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, 0, nullptr));
+    if (alias.get() == INVALID_HANDLE_VALUE) return last();
+    hr = checkDisk(alias.get(), number);
+    if (FAILED(hr)) return hr;
+    GET_DISK_ATTRIBUTES state = {};
+    if (!ioctl(alias.get(), IOCTL_DISK_GET_DISK_ATTRIBUTES, &state, sizeof(state))) return last();
+    if (!(state.Attributes & DISK_ATTRIBUTE_OFFLINE)) return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+    if (state.Attributes & DISK_ATTRIBUTE_READ_ONLY) return HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT);
+    hr = checkDisk(pin, number);
+    if (FAILED(hr)) return hr;
+    return physical_hcs_change(system, drive, lun);
+}
 } // namespace
 
 BOOL physical_valid_id(const wchar_t *id)
@@ -429,12 +453,8 @@ try {
     locks.clear();
     if (SUCCEEDED(hr)) {
         disk.reset();
-        // Use the same interface as the access grant. A PhysicalDrive number
-        // can be reassigned to another USB disk during surprise removal.
         for (unsigned attempt = 0; attempt < 10; ++attempt) {
-            hr = checkDisk(pin.get(), d.number);
-            if (FAILED(hr)) break;
-            hr = physical_hcs_change(system, d.path, lun);
+            hr = attachOfflineDisk(system, pin.get(), d.number, lun);
             if (hr != HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) break;
             Sleep(100);
         }
