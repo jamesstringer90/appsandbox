@@ -91,8 +91,23 @@
 		20E10000000000000000000B /* xpress.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000B /* xpress.c */; };
 		20E10000000000000000000C /* lzms.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000C /* lzms.c */; };
 		20E10000000000000000000D /* resource.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E10000000000000000000D /* resource.c */; };
+		20E200000000000000000001 /* ubuntu_media.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000001 /* ubuntu_media.c */; };
+		20E20000000000000000000D /* ubuntu_archive.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000D /* ubuntu_archive.c */; };
+		20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000F /* prefetch_wsl_deps.c */; };
+		20E20000000000000000000E /* prefetch_repo.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000E /* prefetch_repo.c */; };
+		20E200000000000000000002 /* squashfs.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000002 /* squashfs.c */; };
+		20E200000000000000000003 /* log.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000003 /* log.c */; };
+		20E200000000000000000004 /* xz_dec_stream.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000004 /* xz_dec_stream.c */; };
+		20E200000000000000000005 /* xz_dec_lzma2.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000005 /* xz_dec_lzma2.c */; };
+		20E200000000000000000006 /* xz_dec_bcj.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000006 /* xz_dec_bcj.c */; };
+		20E200000000000000000007 /* xz_crc32.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000007 /* xz_crc32.c */; };
+		20E200000000000000000008 /* xz_crc64.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000008 /* xz_crc64.c */; };
+		20E200000000000000000009 /* ubuntu_root.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000009 /* ubuntu_root.c */; };
+		20E20000000000000000000B /* prefetch_build_deps.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000B /* prefetch_build_deps.c */; };
+		20E20000000000000000000A /* ext4.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000A /* ext4.c */; };
 		20E1000000000000000000C1 /* win_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E1000000000000000000C1 /* win_provision.c */; };
 		20E1000000000000000000C2 /* win_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E1000000000000000000C1 /* win_provision.c */; };
+		20E20000000000000000000C /* linux_provision.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000C /* linux_provision.c */; };
 		4020000000000000000000CC /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3006000000000000000000AA /* Foundation.framework */; };
 		4021000000000000000000CC /* Virtualization.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3003000000000000000000AA /* Virtualization.framework */; };
 		6020000000000000000000CC /* iso-patch-mac in Embed Resources */ = {isa = PBXBuildFile; fileRef = C020000000000000000000CC /* iso-patch-mac */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
@@ -305,6 +320,21 @@
 		10E10000000000000000000C /* lzms.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = lzms.c; path = "tools/iso-patch-mac/engine/lzms.c"; sourceTree = SOURCE_ROOT; };
 		10E10000000000000000000D /* resource.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = resource.c; path = "tools/iso-patch-mac/engine/resource.c"; sourceTree = SOURCE_ROOT; };
 		10E1000000000000000000C1 /* win_provision.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = win_provision.c; path = "tools/provision/win_provision.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000C /* linux_provision.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = linux_provision.c; path = "src/core/linux_provision.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000001 /* ubuntu_media.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_media.c; path = "tools/iso-patch/ubuntu_media.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000D /* ubuntu_archive.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_archive.c; path = "tools/iso-patch/ubuntu_archive.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000F /* prefetch_wsl_deps.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_wsl_deps.c; path = "tools/iso-patch/prefetch_wsl_deps.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000E /* prefetch_repo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_repo.c; path = "tools/iso-patch/prefetch_repo.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000002 /* squashfs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = squashfs.c; path = "tools/iso-patch/engine/squashfs.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000003 /* log.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = log.c; path = "tools/iso-patch/engine/log.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000004 /* xz_dec_stream.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_stream.c; path = "tools/iso-patch/engine/xz/xz_dec_stream.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000005 /* xz_dec_lzma2.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_lzma2.c; path = "tools/iso-patch/engine/xz/xz_dec_lzma2.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000006 /* xz_dec_bcj.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_bcj.c; path = "tools/iso-patch/engine/xz/xz_dec_bcj.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000007 /* xz_crc32.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_crc32.c; path = "tools/iso-patch/engine/xz/xz_crc32.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000008 /* xz_crc64.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_crc64.c; path = "tools/iso-patch/engine/xz/xz_crc64.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000009 /* ubuntu_root.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_root.c; path = "tools/iso-patch/ubuntu_root.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000B /* prefetch_build_deps.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_build_deps.c; path = "tools/iso-patch/prefetch_build_deps.c"; sourceTree = SOURCE_ROOT; };
+		10E20000000000000000000A /* ext4.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ext4.c; path = "tools/iso-patch/engine/ext4.c"; sourceTree = SOURCE_ROOT; };
 		1021000000000000000000CC /* iso-patch-mac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "iso-patch-mac.entitlements"; sourceTree = "<group>"; };
 		C020000000000000000000CC /* iso-patch-mac */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "iso-patch-mac"; sourceTree = BUILT_PRODUCTS_DIR; };
 		1030000000000000000000DD /* appsandbox-agent.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-agent.m"; sourceTree = "<group>"; };
@@ -449,6 +479,20 @@
 				10E10000000000000000000A /* lzx.c */,
 				10E10000000000000000000B /* xpress.c */,
 				10E10000000000000000000C /* lzms.c */,
+				10E200000000000000000001 /* ubuntu_media.c */,
+				10E20000000000000000000D /* ubuntu_archive.c */,
+				10E20000000000000000000F /* prefetch_wsl_deps.c */,
+				10E20000000000000000000E /* prefetch_repo.c */,
+				10E200000000000000000002 /* squashfs.c */,
+				10E200000000000000000003 /* log.c */,
+				10E200000000000000000004 /* xz_dec_stream.c */,
+				10E200000000000000000005 /* xz_dec_lzma2.c */,
+				10E200000000000000000006 /* xz_dec_bcj.c */,
+				10E200000000000000000007 /* xz_crc32.c */,
+				10E200000000000000000008 /* xz_crc64.c */,
+				10E200000000000000000009 /* ubuntu_root.c */,
+				10E20000000000000000000B /* prefetch_build_deps.c */,
+				10E20000000000000000000A /* ext4.c */,
 				10E10000000000000000000D /* resource.c */,
 			);
 			name = engine;
@@ -949,6 +993,7 @@
 				2029000000000000000000BB /* vm_agent_mac.m in Sources */,
 				2030000000000000000000BB /* iso_patch_mac.m in Sources */,
 				20E1000000000000000000C2 /* win_provision.c in Sources */,
+				20E20000000000000000000C /* linux_provision.c in Sources */,
 				2031000000000000000000BB /* vm_ssh_proxy_mac.m in Sources */,
 				2032000000000000000000BB /* vm_clipboard_mac.m in Sources */,
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
@@ -976,6 +1021,20 @@
 				20E10000000000000000000B /* xpress.c in Sources */,
 				20E10000000000000000000C /* lzms.c in Sources */,
 				20E10000000000000000000D /* resource.c in Sources */,
+				20E200000000000000000001 /* ubuntu_media.c in Sources */,
+				20E20000000000000000000D /* ubuntu_archive.c in Sources */,
+				20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */,
+				20E20000000000000000000E /* prefetch_repo.c in Sources */,
+				20E200000000000000000002 /* squashfs.c in Sources */,
+				20E200000000000000000003 /* log.c in Sources */,
+				20E200000000000000000004 /* xz_dec_stream.c in Sources */,
+				20E200000000000000000005 /* xz_dec_lzma2.c in Sources */,
+				20E200000000000000000006 /* xz_dec_bcj.c in Sources */,
+				20E200000000000000000007 /* xz_crc32.c in Sources */,
+				20E200000000000000000008 /* xz_crc64.c in Sources */,
+				20E200000000000000000009 /* ubuntu_root.c in Sources */,
+				20E20000000000000000000B /* prefetch_build_deps.c in Sources */,
+				20E20000000000000000000A /* ext4.c in Sources */,
 				20E1000000000000000000C1 /* win_provision.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

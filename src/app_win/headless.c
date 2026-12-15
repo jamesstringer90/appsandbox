@@ -120,11 +120,13 @@ static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
 /* If the user closed the window (X), vm_display_idd has already stopped its threads
    and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
    so the slot frees. Called before acting on any display request. */
-static void display_reap_stale(UINT64 vm_id)
+static BOOL display_reap_stale(UINT64 vm_id, DWORD timeout)
 {
     DisplayEntry *e = display_find(vm_id);
-    if (e && e->disp && !vm_display_idd_is_active(e->disp))
-        display_drop(e);
+    if (!e) return TRUE;
+    if (!vm_display_idd_wait_closed(e->disp, timeout)) return FALSE;
+    display_drop(e);
+    return TRUE;
 }
 /* A-gate: can this process put a window on a visible desktop? FALSE in a service /
    non-interactive session, so we refuse instead of spawning an invisible window. */
@@ -1031,8 +1033,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         error=parse_actions(&json,actions,&count);
         if (error) goto done;
         for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE &&
-                _wcsicmp(target->os_type,L"Windows") && _wcsicmp(target->os_type,L"macOS")) {
+            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
                 error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
             }
     }
@@ -1741,10 +1742,13 @@ static int handle_request(PHTTP_REQUEST req)
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"shutdown") == 0)
-            { send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"stop") == 0)
-            { send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm)); return 0; }
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop"))) {
+            DisplayEntry *entry = display_find(vm_id);
+            if (entry) vm_display_idd_request_close(entry->disp);
+            if (!wcscmp(sub, L"shutdown")) send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm));
+            else send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm));
+            return 0;
+        }
         if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
@@ -1756,8 +1760,15 @@ static int handle_request(PHTTP_REQUEST req)
                          "wait for the build to finish, then delete");
                 return 0;
             }
-            if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);
-            if (dv) display_drop(display_find(dv->unique_id));   /* close its display window first */
+            if (g_gui_hwnd) ui_display_close(vm_id);
+            else {
+                DisplayEntry *entry = display_find(vm_id);
+                if (entry) vm_display_idd_request_close(entry->disp);
+                if (!display_reap_stale(vm_id, 2000)) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is still closing.");
+                    return 0;
+                }
+            }
             send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
@@ -1796,25 +1807,30 @@ static int handle_request(PHTTP_REQUEST req)
             VmInstance *v = asb_vm_instance(vm);
             if (!v) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
             if (verb == HttpVerbPUT) {
-                BOOL enabled = FALSE,fullscreen=FALSE;
+                BOOL enabled = FALSE,fullscreen=FALSE,hdr=FALSE;
                 const wchar_t *body = request_body();
                 BOOL has_monitor=api_json_has_key(body,L"automaticallyDisableExtraDisplays");
                 BOOL has_fullscreen=api_json_has_key(body,L"fullscreen");
-                if (!asb_api_validate_body(body) || (!has_monitor && !has_fullscreen) ||
+                BOOL has_hdr=api_json_has_key(body,L"hdrEnabled");
+                const char *error = asb_api_validate_display_options(has_monitor,has_fullscreen,has_hdr);
+                if (error ||
+                    (has_hdr && !api_json_get_bool(body,L"hdrEnabled",&hdr)) ||
                     (has_monitor && !api_json_get_bool(body,L"automaticallyDisableExtraDisplays",&enabled)) ||
                     (has_fullscreen && !api_json_get_bool(body,L"fullscreen",&fullscreen))) {
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                             "provide fullscreen or automaticallyDisableExtraDisplays as booleans");
+                             error ? error : "display settings must be booleans");
                     return 0;
                 }
                 if (has_fullscreen && !display_is_open(v->unique_id)) {
                     send_err(req->RequestId,409,"Conflict","no_display","open the viewer before configuring fullscreen");
                     return 0;
                 }
-                HRESULT result = has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
+                HRESULT result = has_hdr ? asb_vm_set_display_hdr_enabled(vm, hdr) :
+                                 has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
                 if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
                     send_err(req->RequestId, 409, "Conflict", "not_supported",
-                             "the connected Windows guest does not support watcher controls");
+                             has_hdr ? "HDR control is unavailable for this guest display" :
+                                       "the connected Windows guest does not support watcher controls");
                 else if (FAILED(result))
                     send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
                 else if (has_fullscreen && !display_set_fullscreen(v->unique_id,fullscreen))
@@ -1822,7 +1838,7 @@ static int handle_request(PHTTP_REQUEST req)
                 else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
                 return 0;
             }
-            display_reap_stale(v->unique_id);   /* drop a self-closed (X) display first */
+            display_reap_stale(v->unique_id, 0);   /* drop a self-closed (X) display first */
             if (verb == HttpVerbPOST) {
                 DisplayEntry *e;
                 if (!host_can_show_window()) {
@@ -1831,9 +1847,9 @@ static int handle_request(PHTTP_REQUEST req)
                              "(the daemon is in a non-interactive/service session)");
                     return 0;
                 }
-                if (!v->running) {
+                if (!v->running || v->shutdown_requested) {
                     send_err(req->RequestId, 409, "Conflict", "not_running",
-                             "VM is not running; start it before opening the display");
+                             "VM is stopped or shutting down.");
                     return 0;
                 }
                 /* Gate on display readiness -- a passive read of agent-online + the
@@ -1852,6 +1868,10 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
+                if (e && !vm_display_idd_is_active(e->disp)) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is closing.");
+                    return 0;
+                }
                 if (e) {
                     vm_display_idd_focus(e->disp);            /* already open -> bring to front */
                 } else {
@@ -1876,7 +1896,10 @@ static int handle_request(PHTTP_REQUEST req)
             }
             if (verb == HttpVerbDELETE) {
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
-                else display_drop(display_find(v->unique_id));
+                else {
+                    DisplayEntry *entry = display_find(v->unique_id);
+                    if (entry) vm_display_idd_request_close(entry->disp);
+                }
                 send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
                 return 0;
             }
@@ -1889,9 +1912,11 @@ static int handle_request(PHTTP_REQUEST req)
                 BOOL open = display_is_open(v->unique_id);
                 BOOL ready = open || asb_vm_idd_ready(vm);
                 int monitor = asb_vm_display_monitor_state(vm);
-                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
+                int hdr = asb_vm_display_hdr_state(vm);
+                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"hdrEnabled\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
                           open ? "true" : "false", ready ? "true" : "false",
                           monitor < 0 ? "null" : monitor ? "true" : "false",
+                          hdr < 0 ? "null" : hdr ? "true" : "false",
                           asb_vm_sas_supported(vm) ? "true" : "false",display_is_fullscreen(v->unique_id)?"true":"false");
                 send_json(req->RequestId, 200, "OK", b);
                 return 0;

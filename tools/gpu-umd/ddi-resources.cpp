@@ -26,6 +26,7 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
         D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER |
         D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
         D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY |
+        D3D12DDI_RESOURCE_FLAG_0080_VIDEO_ENCODE_REFERENCE_ONLY |
         D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS |
         D3D12DDI_RESOURCE_FLAG_0041_ONLY_NON_RT_DS_TEXTURE_PLACEMENT |
         D3D12DDI_RESOURCE_FLAG_0041_ONLY_RT_DS_TEXTURE_PLACEMENT |
@@ -75,7 +76,10 @@ bool project(const D3D12DDIARG_CREATERESOURCE_0088 &input, TextureDescription &o
     }
     if (input.Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS)
         output.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-    if (input.Flags & D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY) {
+    constexpr UINT referenceFlags = D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY |
+        D3D12DDI_RESOURCE_FLAG_0080_VIDEO_ENCODE_REFERENCE_ONLY;
+    if (input.Flags & referenceFlags) {
+        if ((input.Flags & referenceFlags) == referenceFlags) return false;
         if (input.ResourceType != D3D12DDI_RT_TEXTURE2D || input.MipLevels != 1 || input.SampleDesc.Count != 1 ||
             (planarVideoPlanes(output.format) == 1 && hevcSurfaceChroma(output.format) == 1) ||
             (input.Flags & (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET | D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
@@ -181,7 +185,9 @@ HeapState::~HeapState()
     else if (identity)
         device->error(device->transport.release(identity));
     if(!nativeAllocation)deallocate();
+#if defined(_WIN32)
     if(systemMemory&&systemMemoryReleased)VirtualFree(systemMemory,0,MEM_RELEASE);
+#endif
 }
 
 Resource::~Resource()
@@ -206,7 +212,7 @@ namespace {
 HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D3D12DDI_HHEAP hh,
     D3D12DDI_HRTRESOURCE runtime, const TextureDescription &description, D3D12DDI_HRESOURCE rh)
 {
-    if (!standardSurface(description) ||
+    if (!standardSurface(description, device.transport.sharedVideoSupported()) ||
         (description.format == DXGI_FORMAT_A8_UNORM && !device.transport.sharedAlpha8Supported()) ||
         !runtime.handle || heap.CreationNodeMask > 1 || heap.VisibleNodeMask > 1 ||
         !device.callbacks.pfnAllocateCb ||
@@ -215,7 +221,7 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     auto state = std::make_shared<HeapState>(&device);
     state->kind = HeapKind::Presentation;
     auto &surface = state->surface;
-    auto status = describeStandardSurface(description, surface);
+    auto status = describeStandardSurface(description, surface, device.transport.sharedVideoSupported());
     if (FAILED(status)) return status;
     status = device.transport.reserveSurface(surface);
     if (FAILED(status)) return status;
@@ -346,6 +352,7 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     }
     surface={};
     if(!writeWatch)return device.transport.createMappedBuffer(state.bytes,state.mapped,true,externalHeap,writeCombine);
+#if defined(_WIN32)
     if(allocationBytes>SIZE_MAX)return E_OUTOFMEMORY;
     const DWORD protection=PAGE_READWRITE|(writeCombine?PAGE_WRITECOMBINE:0);
     state.systemMemory=VirtualAlloc2(GetCurrentProcess(),nullptr,static_cast<SIZE_T>(allocationBytes),
@@ -354,6 +361,9 @@ HRESULT createRuntimeMappedHeap(HeapState &state,D3D12DDI_HRTRESOURCE runtime,bo
     status=allocate(state.systemMemory);
     if(FAILED(status))return status;
     return device.transport.importRuntimeMappedBuffer(surface,state.bytes,state.systemMemory,state.mapped);
+#else
+    return DXGI_ERROR_UNSUPPORTED;
+#endif
 }
 
 bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &surface)
@@ -362,6 +372,9 @@ bool readOpenSurface(const D3D12DDIARG_OPENHEAP_0003 *args, AsbStandardSurface &
         !args->pOpenAllocationInfo[0].hAllocation || !args->pOpenAllocationInfo[0].pPrivateDriverData ||
         args->pOpenAllocationInfo[0].PrivateDriverDataSize != sizeof(surface)) return false;
     std::memcpy(&surface, args->pOpenAllocationInfo[0].pPrivateDriverData, sizeof(surface));
+#if !defined(_WIN32)
+    surface.flags &= ~ASB_SURFACE_RESERVED;
+#endif
     return true;
 }
 bool nativeHeapDescription(const AsbStandardSurface &surface,AsbNativeHeapDescription &description)
@@ -421,7 +434,8 @@ HRESULT APIENTRY openHeapAndResource(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENH
             ::new(hh.pDrvPrivate) Heap{std::move(state)};
             return S_OK;
         }
-        if(!rh.pDrvPrivate||!validSurface(surface))return E_INVALIDARG;
+        if(!rh.pDrvPrivate||!validSurface(surface)||
+            (asb_surface_video_format(surface.format)&&!device->transport.sharedVideoSupported()))return E_INVALIDARG;
         auto state = std::make_shared<HeapState>(device);
         state->kind = surface.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE?HeapKind::Committed:HeapKind::Presentation;
         state->surface = surface;
@@ -496,7 +510,7 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
         if (heapDescription && resourceDescription && runtimeResource.handle &&
             (heapDescription->Flags & D3D12DDI_HEAP_FLAG_PRIMARY ||
              (heapDescription->CPUPageProperty==D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
-              !tiledTexture && standardSurface(description) &&
+              !tiledTexture && standardSurface(description, device->transport.sharedVideoSupported()) &&
               (description.format!=DXGI_FORMAT_A8_UNORM || device->transport.sharedAlpha8Supported()) &&
               (description.format!=DXGI_FORMAT_R16G16B16A16_FLOAT ||
                (description.flags&D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)))))
@@ -793,7 +807,22 @@ void APIENTRY resourceAllocationInfo(D3D12DDI_HDEVICE handle,
     if(description.dimension!=D3D12DDI_RT_BUFFER&&description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
         traceDdi("CheckResourceAllocationInfo.rowMajor",input->pRowMajorLayout?input->pRowMajorLayout->RowPitch:0,
             input->pRowMajorLayout?input->pRowMajorLayout->SlicePitch:0);
-    const auto status=queryDdiAllocation(*device,description,alignmentRestriction,bytes,alignment,input->pRowMajorLayout);
+    HRESULT status;
+#ifndef _WIN32
+    if ((optimization & D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_DETERMINISTIC) &&
+        (description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+        standardSurface(description, device->transport.sharedVideoSupported()) &&
+        description.layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
+        description.width * asb_surface_format_bytes(description.format) <= UINT32_MAX) {
+        const auto pitch = (description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255);
+        bytes = (pitch * asb_surface_rows(description.format, description.height) + 65535) & ~UINT64_C(65535);
+        alignment = 65536;
+        status = bytes <= ASB_STANDARD_SURFACE_MAX_BYTES ? S_OK : E_OUTOFMEMORY;
+    } else
+#endif
+    {
+        status=queryDdiAllocation(*device,description,alignmentRestriction,bytes,alignment,input->pRowMajorLayout);
+    }
     if (SUCCEEDED(status)) {
         fillAllocation(*output, bytes, alignment, description.dimension);
         if(description.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)output->Layout=D3D12DDI_TL_ROW_MAJOR;
@@ -1159,6 +1188,10 @@ HRESULT changeResidency(Device &device, bool resident, UINT count, const D3D12DD
                 if (!pool->state || pool->state->device != &device) return E_INVALIDARG;
                 break; // The new recording storage is CPU-side.
             }
+            case D3D12DDI_HT_0080_VIDEO_ENCODER:
+            case D3D12DDI_HT_0080_VIDEO_ENCODER_HEAP:
+                if (!ownsEncoderPageable(device, object)) return E_INVALIDARG;
+                break;
             case D3D12DDI_HT_0020_VIDEO_DECODER:
             case D3D12DDI_HT_0032_VIDEO_DECODER_HEAP:
             case D3D12DDI_HT_0020_VIDEO_PROCESSOR:

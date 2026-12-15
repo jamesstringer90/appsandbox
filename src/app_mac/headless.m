@@ -323,18 +323,20 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
                                      NSString *disk_directory,BOOL is_template) {
     BOOL is_mac = [os.lowercaseString isEqualToString:@"macos"];
     BOOL is_win = [os.lowercaseString isEqualToString:@"windows"];
-    if (!is_mac && !is_win)
-        return @"Only macOS and Windows guests are supported on a macOS host.";
+    BOOL is_linux = [os.lowercaseString isEqualToString:@"linux"];
+    if (!is_mac && !is_win && !is_linux) return @"Unsupported guest operating system.";
 
     if (!name.length) return @"VM name is required.";
     if (is_win) {
         if (name.length > 15) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
     } else if (name.length > 63) {
-        return @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
+        return is_linux ? @"VM name cannot exceed 63 characters (Ubuntu hostname limit)."
+                        : @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
     }
     BOOL all_digits = YES;
     for (NSUInteger i = 0; i < name.length; i++) {
         unichar ch = [name characterAtIndex:i];
+        if (is_linux && ch >= 'A' && ch <= 'Z') return @"Ubuntu hostname must be lowercase.";
         BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                   (ch >= '0' && ch <= '9') || ch == '-';
         if (!ok) return @"VM name can only contain letters, digits, and hyphens.";
@@ -353,7 +355,7 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
     if (passwordError) return passwordError;
 
     const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
-    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,0);
+    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
     if (resource_error) return @(resource_error);
     if (cpu_cores != 0 && cpu_cores < 1) return @"CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return @"gpuMode must be 0 (None) or 1 (Default).";
@@ -783,13 +785,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
         else error=asb_api_parse_input(&json,actions,&count);
     }
     for (int i=0;i<count && !error;++i) {
-        if (!strcasecmp(target->os_type,"macOS")) {
-            if (actions[i].type==INPUT_UNICODE) { error=120;break; }
-            if (actions[i].type==INPUT_KEY_PHYSICAL) {
-                InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
-                    actions[i].extended?INPUT_KEY_EXTENDED:0};
-                if (asb_mac_key_code(&packet)<0) { error=120;break; }
-            }
+        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=120;break; }
+        if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
+            InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
+                actions[i].extended?INPUT_KEY_EXTENDED:0};
+            if (asb_mac_key_code(&packet)<0) { error=120;break; }
         }
         if (actions[i].type==ASB_API_TEXT) for (const wchar_t *p=actions[i].text;*p && !error;++p) {
             InputPacket packets[8];unsigned n;error=asb_mac_text_packets((uint32_t)*p,packets,&n);
@@ -1469,26 +1469,33 @@ static int handle_request(int fd, HttpReq *r) {
         if ([sub isEqualToString:@"display"]) {
             BOOL isDELETE = strcmp(r->method, "DELETE") == 0;
             if (strcmp(r->method, "PUT") == 0) {
-                id enabled = requestBody[@"automaticallyDisableExtraDisplays"];
-                id fullscreen=requestBody[@"fullscreen"];
-                if ((!enabled && !fullscreen) ||
-                    (enabled && (![enabled isKindOfClass:NSNumber.class] ||
-                    CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID())) ||
-                    (fullscreen && (![fullscreen isKindOfClass:NSNumber.class] ||
-                    CFGetTypeID((__bridge CFTypeRef)fullscreen) != CFBooleanGetTypeID()))) {
-                    send_err(fd, 400, "Bad Request", @"invalid_arg",
-                             @"provide fullscreen or automaticallyDisableExtraDisplays as booleans");
+                NSNumber *enabled = requestBody[@"automaticallyDisableExtraDisplays"];
+                NSNumber *fullscreen = requestBody[@"fullscreen"];
+                NSNumber *hdr = requestBody[@"hdrEnabled"];
+                const char *error = asb_api_validate_display_options(enabled != nil, fullscreen != nil, hdr != nil);
+                if (error) {
+                    send_err(fd, 400, "Bad Request", @"invalid_arg", @(error));
                     return 0;
                 }
-                __block int result = ASB_NOT_SUPPORTED;
-                __block BOOL viewerReady=YES;
+                __block int result = ASB_OK;
+                __block BOOL open = YES, viewerReady = YES;
                 on_main(^{
-                    result=enabled?asb_mac_vm_set_display_monitor_enabled(vm_id,[enabled boolValue]):ASB_OK;
-                    if (result==ASB_OK && fullscreen) viewerReady=asb_mac_set_display_fullscreen(vm_id,[fullscreen boolValue]);
+                    if (fullscreen) {
+                        AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
+                        open = v && v->display && !v->display.userClosed;
+                        if (!open) return;
+                    }
+                    if (hdr) result = asb_mac_vm_set_display_hdr_enabled(vm_id, hdr.boolValue);
+                    else if (enabled) result = asb_mac_vm_set_display_monitor_enabled(vm_id, enabled.boolValue);
+                    if (result == ASB_OK && fullscreen)
+                        viewerReady = asb_mac_set_display_fullscreen(vm_id, fullscreen.boolValue);
                 });
-                if (result == ASB_NOT_SUPPORTED)
+                if (!open)
+                    send_err(fd, 409, "Conflict", @"no_display", @"open the viewer before configuring fullscreen");
+                else if (result == ASB_NOT_SUPPORTED)
                     send_err(fd, 409, "Conflict", @"not_supported",
-                             @"the connected Windows guest does not support watcher controls");
+                             hdr ? @"HDR control is unavailable for this guest display" :
+                                   @"the connected Windows guest does not support watcher controls");
                 else if (result != ASB_OK)
                     send_err(fd, 409, "Conflict", @"busy", @"the guest agent is busy; retry shortly");
                 else if (!viewerReady)
@@ -1530,13 +1537,14 @@ static int handle_request(int fd, HttpReq *r) {
                    a Windows guest streams VDD frames over ivshmem and is ready only once its IDD
                    driver is up (idd_ready) -- matching the open precondition (asb_mac_open_display). */
                 __block BOOL open = NO, ready = NO;
-                __block int monitor = -1;
+                __block int monitor = -1, hdr = -1;
                 __block BOOL sas = NO,fullscreen=NO;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (!v) return;
                     BOOL is_win = (strcasecmp(v->os_type, "Windows") == 0);
                     monitor = asb_mac_vm_display_monitor_state(vm_id);
+                    hdr = asb_mac_vm_display_hdr_state(vm_id);
                     sas = asb_mac_vm_sas_supported(vm_id);
                     fullscreen=asb_mac_display_fullscreen(vm_id);
                     open  = (v->display != nil && !v->display.userClosed);
@@ -1546,11 +1554,12 @@ static int handle_request(int fd, HttpReq *r) {
                           json_str(@{ @"open": open ? @YES : @NO,
                                       @"ready": ready ? @YES : @NO,
                                       @"automaticallyDisableExtraDisplays": monitor < 0 ? NSNull.null : (monitor ? @YES : @NO),
+                                      @"hdrEnabled": hdr < 0 ? NSNull.null : (hdr ? @YES : @NO),
                                       @"sasSupported": @(sas), @"fullscreen":@(fullscreen) }));
                 return 0;
             }
             send_err(fd, 405, "Method Not Allowed", @"method",
-                     @"use GET to read state, PUT to configure the watcher, POST to open the display, DELETE to close it");
+                     @"use GET to read state, PUT to configure the display, POST to open it, DELETE to close it");
             return 0;
         }
 

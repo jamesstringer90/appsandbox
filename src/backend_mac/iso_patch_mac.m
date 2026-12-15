@@ -1,18 +1,18 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "iso_patch_mac.h"
+#include "linux_deps.h"
+#include "linux_provision.h"
 #import "vm_dir.h"               /* AppSandbox support root (sibling of VMs/) for the driver cache */
 #import "asb_network_mac.h"
 #import <Carbon/Carbon.h>
 #include <signal.h>
+#include <string.h>
 #include <unistd.h>
 #import "../../tools/provision/win_provision.h"  /* shared answer-file generator (same source the Windows backend uses) */
 
 
-static NSString *windows_input_locale(void) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (!source) return nil;
-    NSString *sourceID = [(__bridge NSString *)TISGetInputSourceProperty(source,
-                                                    kTISPropertyInputSourceID) copy];
-    CFRelease(source);
+static NSString *windows_input_locale_for_source(NSString *sourceID) {
+    if (!sourceID.length) return nil;
     NSDictionary<NSString *, NSString *> *layouts = @{
         @"com.apple.keylayout.ABC": @"0409:00000409",
         @"com.apple.keylayout.US": @"0409:00000409",
@@ -46,9 +46,81 @@ static NSString *windows_input_locale(void) {
     NSString *locale = sourceID ? layouts[sourceID] : nil;
     if (!locale && [sourceID hasPrefix:@"com.apple.inputmethod.Kotoeri."])
         locale = @"ja-JP";
+    return locale;
+}
+
+static NSString *windows_input_locale(void) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    if (!source) return nil;
+    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+    NSString *locale = windows_input_locale_for_source(sourceID);
     if (sourceID && !locale)
         NSLog(@"Windows keyboard: no input profile mapping for %@", sourceID);
+    CFRelease(source);
     return locale;
+}
+
+static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity) {
+    NSString *identifier = NSLocale.currentLocale.localeIdentifier;
+    const char *owner = getenv("SUDO_USER");
+    if (getuid() == 0 && owner && *owner) {
+        NSString *home = NSHomeDirectoryForUser(@(owner));
+        NSURL *preferences = home ? [NSURL fileURLWithPath:
+            [home stringByAppendingPathComponent:@"Library/Preferences/.GlobalPreferences.plist"]] : nil;
+        id locale = preferences ? [NSDictionary dictionaryWithContentsOfURL:preferences error:nil][@"AppleLocale"] : nil;
+        if ([locale isKindOfClass:NSString.class] && [locale length]) identifier = locale;
+    }
+    NSDictionary *parts = [NSLocale componentsFromLocaleIdentifier:identifier];
+    NSMutableArray<NSString *> *tag = [NSMutableArray array];
+    for (NSString *key in @[NSLocaleLanguageCode, NSLocaleScriptCode, NSLocaleCountryCode])
+        if ([parts[key] length]) [tag addObject:parts[key]];
+    asb_linux_locale_from_tag([tag componentsJoinedByString:@"-"].UTF8String, locale, capacity);
+    settings->locale = locale;
+
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    if (!source) return;
+    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+    NSString *profile = windows_input_locale_for_source(sourceID);
+    const char *idField = strchr(profile.UTF8String ?: "", ':');
+    uint32_t klid = 0;
+    if (idField && strlen(++idField) == 8) {
+        char *end = NULL;
+        unsigned long value = strtoul(idField, &end, 16);
+        if (*end == '\0') klid = (uint32_t)value;
+    }
+    const char *variant;
+    const char *layout = asb_linux_xkb_layout(klid, &variant);
+    const char *inputMethod = NULL;
+    NSArray<NSString *> *macLayouts = @[@"com.apple.keylayout.ABC", @"com.apple.keylayout.British",
+        @"com.apple.keylayout.French", @"com.apple.keylayout.German", @"com.apple.keylayout.Italian",
+        @"com.apple.keylayout.Portuguese", @"com.apple.keylayout.Russian"];
+    if (sourceID && [macLayouts containsObject:sourceID]) variant = "mac";
+    CFTypeRef type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType);
+    if (type && !CFEqual(type, kTISTypeKeyboardLayout)) {
+        NSArray<NSString *> *languages = (__bridge NSArray *)TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
+        NSDictionary *language = [NSLocale componentsFromLocaleIdentifier:languages.firstObject ?: @""];
+        NSString *code = language[NSLocaleLanguageCode];
+        if ([code isEqualToString:@"ja"]) {
+            layout = KBGetLayoutType(LMGetKbdType()) == kKeyboardJIS ? "jp" : "us";
+            variant = "";
+            inputMethod = "mozc-jp";
+        } else if ([code isEqualToString:@"ko"]) {
+            layout = "kr";
+            variant = "kr104";
+            inputMethod = "hangul";
+        } else if ([code isEqualToString:@"zh"]) {
+            NSString *region = language[NSLocaleCountryCode];
+            BOOL traditional = [language[NSLocaleScriptCode] isEqualToString:@"Hant"] ||
+                [@[@"TW", @"HK", @"MO"] containsObject:region ?: @""];
+            layout = "us";
+            variant = "";
+            inputMethod = traditional ? "chewing" : "libpinyin";
+        }
+    }
+    settings->keyboard = layout;
+    settings->keyboard_variant = *variant ? variant : NULL;
+    settings->input_method = inputMethod;
+    CFRelease(source);
 }
 
 @implementation IsoPatchMac
@@ -279,9 +351,9 @@ static BOOL s_workersStopping;
     return [self runWorkerArgs:args networkPort:nil progress:progressBlock completion:completion];
 }
 
-+ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb macGuest:(BOOL)macGuest
++ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb guestType:(NSString *)guestType
            completion:(IsoPatchCompletion)completion {
-    [self runWorkerArgs:@[@"grow-disk", diskURL.path, @(diskGb).stringValue, macGuest ? @"macos" : @"windows"]
+    [self runWorkerArgs:@[@"grow-disk", diskURL.path, @(diskGb).stringValue, guestType.lowercaseString]
                 progress:nil completion:completion];
 }
 
@@ -472,19 +544,13 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
 
 /* Mirror of ensure_ssh_msi_cached: download the OpenSSH ARM64 MSI once, cache it under
  * <Caches>/AppSandbox/, return the cached path (or nil). Blocking; the build flow runs off-main. */
-+ (NSString *)ensureOpenSSHMsiCached {
-    NSString *name = @"OpenSSH-ARM64-v10.0.0.0.msi";
-    NSString *urlStr = @"https://github.com/PowerShell/Win32-OpenSSH/releases/download/"
-                        "10.0.0.0p2-Preview/OpenSSH-ARM64-v10.0.0.0.msi";
-    /* Cache under the AppSandbox support dir (sibling of VMs/ + restore.ipsw), NOT ~/Library/Caches —
-     * VmDir's root is sudo-aware, so the daemon (root) and the GUI (user) share one cache. */
+static NSString *ensure_download_cached(NSString *name, NSString *urlStr, int timeout) {
     NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
     [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
                               withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *dst = [cacheDir stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;   /* cache hit */
 
-    /* Synchronous download (follows the GitHub->CDN redirect). */
     __block NSData *data = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSURLSessionDataTask *t = [[NSURLSession sharedSession]
@@ -495,8 +561,10 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
         dispatch_semaphore_signal(sem);
     }];
     [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)180 * NSEC_PER_SEC)) != 0)
-        [t cancel];   /* timeout: don't leak the in-flight task */
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout * NSEC_PER_SEC)) != 0) {
+        [t cancel];
+        return nil;
+    }
     if (data.length && [data writeToFile:dst atomically:YES]) return dst;
     return nil;
 }
@@ -510,64 +578,79 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
         }];
 }
 
-/* See iso_patch_mac.h. Cache the signed Windows release zip. Mirrors ensureOpenSSHMsiCached: a single
- * atomic write to a version-named file under the AppSandbox support dir (sibling of VMs/), shared by
- * the root daemon + GUI. build-windows extracts the needed members into its own per-build temp. */
-+ (nullable NSString *)ensureSignedWinPayloadZipCached {
-    /* Signed ARM64 release: EV-signed agent EXEs + MS-attestation-signed drivers (VDD/VAD/AppSandboxSHM/
-     * devcon). The release version is pinned in the cached filename, so a newer release auto-invalidates
-     * the cache. The URL must stay publicly fetchable by an unauthenticated client. */
-    NSString *name   = @"AppSandbox-0.1.15-win-arm64.zip";
-    NSString *urlStr = @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.15/AppSandbox-0.1.15-win-arm64.zip";
-    NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *dst = [cacheDir stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;   /* cache hit */
-
-    /* Synchronous download (follows the GitHub->CDN redirect). The atomic writeToFile makes concurrent
-     * creates race-safe (worst case: a redundant download), exactly like the OpenSSH MSI. */
-    __block NSData *data = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
-        dataTaskWithURL:[NSURL URLWithString:urlStr]
-      completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
-        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-        if (d.length && (code == 200 || code == 0) && !err) data = d;
-        dispatch_semaphore_signal(sem);
-    }];
-    [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)300 * NSEC_PER_SEC)) != 0)
-        [t cancel];   /* timeout: don't leak the in-flight task */
-    if (data.length && [data writeToFile:dst atomically:YES]) return dst;
-    return nil;
+static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
+    NSString *url = [NSString stringWithFormat:@"https://raw.githubusercontent.com/jamesstringer90/appsandbox/%@/vendor/virtio-win/%@", ref, name];
+    return ensure_download_cached(name, url, 180);
 }
 
-/* See iso_patch_mac.h. Cache the vendored NetKVM zip. Mirrors ensureSignedWinPayloadZipCached: a single
- * atomic write to a fixed-named file under the AppSandbox support dir (sibling of VMs/), shared by the
- * root daemon + GUI. Pulled from the public repo (raw.githubusercontent.com); the file never changes. */
-static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
-    NSString *urlStr = [NSString stringWithFormat:@"https://raw.githubusercontent.com/jamesstringer90/appsandbox/%@/vendor/virtio-win/%@", ref, name];
-    NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *dst = [cacheDir stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;   /* cache hit */
++ (NSString *)ensureOpenSSHMsiCached {
+    return ensure_download_cached(@"OpenSSH-ARM64-v10.0.0.0.msi",
+        @"https://github.com/PowerShell/Win32-OpenSSH/releases/download/"
+         "10.0.0.0p2-Preview/OpenSSH-ARM64-v10.0.0.0.msi", 180);
+}
 
-    __block NSData *data = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
-        dataTaskWithURL:[NSURL URLWithString:urlStr]
-      completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
-        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-        if (d.length && (code == 200 || code == 0) && !err) data = d;
-        dispatch_semaphore_signal(sem);
-    }];
-    [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)180 * NSEC_PER_SEC)) != 0)
-        [t cancel];
-    if (data.length && [data writeToFile:dst atomically:YES]) return dst;
-    return nil;
++ (nullable NSString *)ensureSignedWinPayloadZipCached {
+    return ensure_download_cached(@"AppSandbox-0.1.16-win-arm64.zip",
+        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.16/AppSandbox-0.1.16-win-arm64.zip", 300);
+}
+
++ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
+                       outDisk:(NSURL *)diskURL
+                        vmName:(NSString *)name
+                     adminUser:(NSString *)user
+                     adminPass:(NSString *)password
+                        diskGb:(int)diskGb
+                    sshEnabled:(BOOL)sshEnabled
+                      progress:(IsoPatchProgress)progress
+                    completion:(IsoPatchCompletion)completion {
+    char hash[110];
+    const char *plain = password.UTF8String;
+    if (!asb_linux_password_hash(plain, [password lengthOfBytesUsingEncoding:NSUTF8StringEncoding], hash, sizeof(hash))) {
+        completion([NSError errorWithDomain:@"IsoPatchMac" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"Could not hash the Ubuntu account password"}]);
+        return;
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"asb-linux-stage-XXXXXX"];
+    char *staging = strdup(path.fileSystemRepresentation);
+    if (!staging || !mkdtemp(staging)) {
+        int code = staging ? errno : ENOMEM;
+        free(staging);
+        memset_s(hash, sizeof(hash), 0, sizeof(hash));
+        completion([NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil]);
+        return;
+    }
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *directory = [files stringWithFileSystemRepresentation:staging length:strlen(staging)];
+    free(staging);
+    __attribute__((objc_precise_lifetime)) NSString *hostname = name.lowercaseString;
+    __attribute__((objc_precise_lifetime)) NSString *timezone = NSTimeZone.localTimeZone.name;
+    char locale[48];
+    AsbLinuxProvisioning settings = { .user = user.UTF8String, .password_hash = hash,
+        .hostname = hostname.UTF8String, .timezone = timezone.UTF8String, .ssh_enabled = sshEnabled };
+    read_linux_region(&settings, locale, sizeof(locale));
+    NSString *manifestPath = [directory stringByAppendingPathComponent:@"manifest.tsv"];
+    int staged = asb_linux_write_manifest(directory.fileSystemRepresentation,
+                                         manifestPath.fileSystemRepresentation, &settings);
+    memset_s(hash, sizeof(hash), 0, sizeof(hash));
+    if (staged != 0) {
+        [files removeItemAtPath:directory error:nil];
+        completion([NSError errorWithDomain:@"IsoPatchMac" code:1
+           userInfo:@{NSLocalizedDescriptionKey: @"Could not write the Ubuntu provisioning manifest"}]);
+        return;
+    }
+    NSString *cache = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
+    NSString *resources = NSBundle.mainBundle.resourcePath;
+    NSString *gpu = [resources stringByAppendingPathComponent:@"linux-gpu"];
+    NSMutableArray *arguments = [@[@"build-ubuntu", @"--iso", isoURL.path, @"--out", diskURL.path,
+        @"--stage", manifestPath, @"--cache-dir", cache,
+        @"--tag", @ASB_LINUX_CLIENT_TAG_A, @"--disk-gb", @(diskGb).stringValue] mutableCopy];
+    if ([files fileExistsAtPath:[gpu stringByAppendingPathComponent:@"driver/asb_umd12.so"]])
+        [arguments addObject:@"--gpu-runtime"];
+    [self runWorkerArgs:arguments
+        progress:progress completion:^(NSError *err) {
+            [files removeItemAtPath:directory error:nil];
+            completion(err);
+        }];
 }
 
 + (nullable NSString *)ensureNetkvmZipCached {

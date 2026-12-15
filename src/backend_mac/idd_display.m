@@ -387,9 +387,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)clipReaderLoop;
 /* ch4 audio: published fd (so teardown can shutdown() the blocking recv) + PCM jitter buffer. */
 - (void)pcmPush:(const uint8_t *)p len:(uint32_t)n;
-- (uint32_t)pcmPull:(uint8_t *)out len:(uint32_t)n;
-- (void)pcmReset;
-- (void)audioQueueStart:(const AudioHeader *)h;
+- (void)pcmPull:(uint8_t *)out len:(uint32_t)n;
+- (BOOL)audioQueueStart:(const AudioHeader *)h;
 /* ch5/ch6 clipboard: published fds for teardown + protocol helpers. */
 - (void)setClipWriterFd:(int)fd;
 - (void)setClipReaderFd:(int)fd;
@@ -441,6 +440,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
        advances, so the GPU never races the reader. */
     uint8_t          *_fb;          /* working buffer (reader thread) */
     uint32_t          _fbW, _fbH, _fbStride;
+    BOOL              _fbValid;
     volatile uint32_t _fbSeq;       /* bumped on each applied frame */
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
     pthread_mutex_t   _fbLock;
@@ -449,6 +449,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t          _guestRefresh;
     uint32_t          _guestSizeMode, _displayGeneration;
     uint64_t          _displaySession;
+    BOOL              _gpuPresentationPending;
     DisplayGpuPacket  _sizeRequest, _lastSizeRequest;
     NSSize            _normalMinSize, _normalMaxSize;
 
@@ -461,6 +462,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     id<MTLCommandQueue>        _mtlQ;
     id<MTLRenderPipelineState> _mtlPS;
     id<MTLRenderPipelineState> _mtlHdrPS;
+    id<MTLRenderPipelineState> _mtlPqPS;
+    BOOL _gpuColorPQ;
     id<MTLSamplerState>        _mtlSamp;
     CAMetalLayer              *_metalLayer;   /* == the view's backing layer */
     AsbViewerMetrics           _viewerMetrics;
@@ -471,6 +474,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbGpuDisplayFrame         *_gpuFrame;
     NSString                  *_gpuSocketPath;
     uint64_t                   _gpuDisplaySession;
+    BOOL                       _confirmGpuPresentation, _clearGpuFrame, _gpuOutputFP16;
+    uint64_t                   _gpuOutputRange;
     #define IDD_SURF_COUNT 3
     IOSurfaceRef               _surf[IDD_SURF_COUNT];
     id<MTLTexture>             _surfTex[IDD_SURF_COUNT];
@@ -491,9 +496,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL              _cursorKnown;
     BOOL              _guestCursorVisible;
 
-    /* Coalesced mouse-move state (main thread only). A retina trackpad fires far more move
-       events than the guest can inject, so we keep only the latest position and emit at most
-       one move per render tick; discrete events flush the pending move first to keep ordering. */
     int               _hasMove;
     double            _moveX, _moveY;
     uint32_t          _moveWidth, _moveHeight;
@@ -540,6 +542,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AudioQueueRef     _aq;
     uint8_t          *_pcm;          /* PCM_RING_SZ jitter buffer */
     volatile uint32_t _pcmHead, _pcmTail;
+    uint32_t          _pcmCapacity, _pcmFrameBytes;
+    uint8_t           _pcmSilence;
     pthread_mutex_t   _pcmLock;
     BOOL              _audioMuted;
 
@@ -764,6 +768,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self performSelector:@selector(flushDisplaySize) withObject:nil afterDelay:0.15];
 }
 
+- (BOOL)canToggleDisplayHdrWithState:(BOOL *)checked {
+    *checked = NO;
+    if (!_gpuFrame) return NO;
+    pthread_mutex_lock(&_inputLock);
+    BOOL current = !_stop && _displayFd >= 0 && _displaySession == _gpuDisplaySession && _hasDisplayFrame;
+    pthread_mutex_unlock(&_inputLock);
+    if (!current) return NO;
+    int state = asb_mac_vm_display_hdr_state(self.vmId);
+    MTLPixelFormat format = _gpuFrame.texture.pixelFormat;
+    state = display_hdr_frame_state(state, format == MTLPixelFormatRGBA16Float,
+                                    format == MTLPixelFormatRGB10A2Unorm && _gpuColorPQ, _gpuOutputRange);
+    *checked = state > 0;
+    return (_gpuColorPQ ? _mtlPqPS : _mtlHdrPS) && state >= 0;
+}
+
 - (void)populateViewerOptions:(NSMenu *)menu {
     NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
     mute.target = self;
@@ -786,6 +805,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
     match.target = self;
     match.state = _matchWindow ? NSControlStateValueOn : NSControlStateValueOff;
     match.enabled = [self canMatchWindowSize];
+    if (_gpuSocketPath.length) {
+        BOOL checked;
+        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
+        hdr.target = self;
+        hdr.enabled = [self canToggleDisplayHdrWithState:&checked];
+        hdr.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
     sas.target = self;
     sas.enabled = asb_mac_vm_sas_supported(self.vmId);
@@ -808,6 +834,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
     (void)sender;
     if (asb_mac_vm_send_sas(self.vmId) != ASB_OK)
         NSLog(@"IDD [%@]: Could not queue Ctrl+Alt+Del.", self.name);
+}
+
+- (void)toggleDisplayHdr:(NSMenuItem *)sender {
+    BOOL checked;
+    if (![self canToggleDisplayHdrWithState:&checked] || checked != (sender.state == NSControlStateValueOn)) return;
+    if (asb_mac_vm_set_display_hdr_enabled(self.vmId, !checked) != ASB_OK)
+        NSLog(@"IDD [%@]: Could not queue the HDR setting.", self.name);
 }
 
 - (void)toggleDisplayMonitor:(id)sender {
@@ -1154,6 +1187,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (captured && movement) {
         _relativeX += event.deltaX;
         _relativeY += event.deltaY;
+        if (_gpuDisplay) [self flushMove];
     }
     return YES;
 }
@@ -1192,6 +1226,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
         @"fragment float4 idd_fmain(VOut in [[stage_in]],\n"
         @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
         @"    return tex.sample(smp, in.uv);\n"
+        @"}\n"
+        @"fragment float4 idd_pq(VOut in [[stage_in]],\n"
+        @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
+        @"    float4 c = tex.sample(smp, in.uv);\n"
+        @"    float3 code = pow(clamp(c.rgb, 0.0, 1.0), 1.0/78.84375);\n"
+        @"    float3 linear = 125.0 * pow(max(code - 0.8359375, 0.0)/(18.8515625 - 18.6875*code), 1.0/0.1593017578125);\n"
+        @"    return float4(dot(linear,float3(1.660491,-0.587641,-0.072850)),\n"
+        @"                  dot(linear,float3(-0.124550,1.132900,-0.008349)),\n"
+        @"                  dot(linear,float3(-0.018151,-0.100579,1.118730)), c.a);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [_mtlDev newLibraryWithSource:src options:nil error:&err];
@@ -1206,6 +1249,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     _mtlHdrPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_mtlHdrPS) NSLog(@"IDD Metal: HDR pipeline unavailable: %@", err);
+    pd.fragmentFunction = [lib newFunctionWithName:@"idd_pq"];
+    _mtlPqPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter    = MTLSamplerMinMagFilterLinear;   /* bilinear, like the D3D11 sampler */
@@ -1291,6 +1336,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self updateKeyboardCapture];
 }
 
+- (BOOL)gpuFrameIsHDR {
+    int state = _gpuOutputFP16 && !_gpuColorPQ && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
+    return display_frame_is_hdr(state, _gpuOutputFP16, _gpuColorPQ, _gpuOutputRange);
+}
+
 /* Render-timer body (main thread): flush a coalesced move, mirror the guest HW cursor onto the
    macOS cursor, and copy a freshly reconstructed frame into the render buffer + redraw. */
 - (void)renderTick {
@@ -1300,6 +1350,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self flushMove];
     [self.view updateGuestCursor];
     if (!_gpuDisplay) [self renderMetal];
+    else if (_gpuFrame && _metalLayer.wantsExtendedDynamicRangeContent != [self gpuFrameIsHDR]) {
+        _needsRedraw = YES;
+        [self renderMetal];
+    }
 }
 
 #pragma mark - GPU render (Metal, main thread)
@@ -1322,10 +1376,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)stopGpuDisplay {
+    if (_gpuFrame) {
+        _metalLayer.displaySyncEnabled = NO;
+        _clearGpuFrame = YES;
+        if (!_stop) [self scheduleRender];
+    }
     [_gpuDisplay invalidate];
     _gpuDisplay = nil;
     _gpuFrame = nil;
     _gpuDisplaySession = 0;
+    _gpuColorPQ = NO;
+    _confirmGpuPresentation = NO;
     _needsRedraw = YES;
 }
 
@@ -1339,19 +1400,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     __weak IddDisplayWindow *weakSelf = self;
     uint64_t session = packet.session;
     _gpuDisplaySession = session;
+    _gpuColorPQ = packet.format == 24 && (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
+    _gpuOutputFP16 = _gpuColorPQ || packet.format == 10;
+    _gpuOutputRange = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
+    _confirmGpuPresentation = (packet.reserved & DISPLAY_GPU_CAP_PRESENTED) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
-        processId:packet.process_id ownerUID:[VmDir ownerUID]
+        source:packet ownerUID:[VmDir ownerUID]
         frameAvailable:^{ [weakSelf scheduleRender]; }
         disconnected:^{
             dispatch_async(dispatch_get_main_queue(), ^{
                 IddDisplayWindow *owner = weakSelf;
                 if (!owner || owner->_gpuDisplaySession != session || owner->_stop) return;
-                [owner stopGpuDisplay];
                 pthread_mutex_lock(&owner->_inputLock);
                 if (owner->_displayFd == fd && owner->_displaySession == session)
                     shutdown(fd, SHUT_RDWR);
                 pthread_mutex_unlock(&owner->_inputLock);
-                [owner scheduleRender];
             });
         }];
     [_gpuDisplay start];
@@ -1373,6 +1436,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbGpuDisplayFrame *incoming = [_gpuDisplay takeFrame];
     BOOL newGpuFrame = incoming != nil;
     if (incoming) {
+        if (!_gpuFrame) {
+            _frontValid = NO;
+            _metalLayer.displaySyncEnabled = YES;
+        }
         BOOL geometryChanged = !_gpuFrame || incoming.texture.width != _gpuFrame.texture.width ||
             incoming.texture.height != _gpuFrame.texture.height;
         _gpuFrame = incoming;
@@ -1396,13 +1463,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     pthread_mutex_lock(&_fbLock);
     uint32_t width = _fbW, height = _fbH;
-    BOOL newStreamFrame = !gpuFrame && _fbSeq != _renderSeq && _fb && width && height;
+    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && _gpuOutputFP16) &&
+        _fbValid && _fbSeq != _renderSeq && _fb && width && height;
     pthread_mutex_unlock(&_fbLock);
     if (!newGpuFrame && !newStreamFrame && !resized && !_needsRedraw) return;
 
     int surface = -1;
     id<MTLTexture> texture = gpuFrame.texture;
-    if (!gpuFrame) {
+    BOOL clear = _clearGpuFrame && !gpuFrame && !newStreamFrame;
+    if (!gpuFrame && !clear) {
         if (newStreamFrame) {
             if (_surfW != width || _surfH != height) {
                 for (unsigned i = 0; i < IDD_SURF_COUNT; ++i) if (_surfaceReads[i]) return;
@@ -1418,7 +1487,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             uint8_t *destination = IOSurfaceGetBaseAddress(_surf[surface]);
             size_t stride = IOSurfaceGetBytesPerRow(_surf[surface]);
             pthread_mutex_lock(&_fbLock);
-            if (_fbW != _surfW || _fbH != _surfH) {
+            if (!_fbValid || _fbW != _surfW || _fbH != _surfH) {
                 pthread_mutex_unlock(&_fbLock);
                 IOSurfaceUnlock(_surf[surface], 0, NULL);
                 return;
@@ -1438,20 +1507,26 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
         texture = _surfTex[surface];
     }
-    if (!texture) return;
-    BOOL hdr = texture.pixelFormat == MTLPixelFormatRGBA16Float;
-    MTLPixelFormat outputFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    id<MTLRenderPipelineState> pipeline = hdr ? _mtlHdrPS : _mtlPS;
+    if (!texture && !clear) return;
+    BOOL fp16 = clear ? _metalLayer.pixelFormat == MTLPixelFormatRGBA16Float : _gpuDisplay && _gpuOutputFP16;
+    BOOL hdr = gpuFrame && [self gpuFrameIsHDR];
+    MTLPixelFormat outputFormat = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pipeline = _gpuColorPQ ? _mtlPqPS : fp16 ? _mtlHdrPS : _mtlPS;
     if (!pipeline) return;
-    if (_metalLayer.pixelFormat != outputFormat) {
+    CGColorSpaceRef current = _metalLayer.colorspace;
+    CFStringRef name = current ? CGColorSpaceGetName(current) : NULL;
+    BOOL colorMismatch = fp16 ? !name || !CFEqual(name, kCGColorSpaceExtendedLinearSRGB) : current != NULL;
+    BOOL configure = !clear && (_metalLayer.pixelFormat != outputFormat || colorMismatch ||
+        _metalLayer.wantsExtendedDynamicRangeContent != hdr);
+    if (configure) {
         _needsRedraw = YES;
         if (_framesInFlight) return;
-        CGColorSpaceRef colorSpace = hdr ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+        CGColorSpaceRef colorSpace = fp16 ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+        if (fp16 && !colorSpace) return;
         _metalLayer.pixelFormat = outputFormat;
         _metalLayer.colorspace = colorSpace;
         _metalLayer.wantsExtendedDynamicRangeContent = hdr;
         if (colorSpace) CGColorSpaceRelease(colorSpace);
-        NSLog(@"IDD [%@]: %@ presentation", self.name, hdr ? @"FP16 scRGB HDR" : @"BGRA8 SDR");
     }
     uint64_t drawableTicks = _viewerMetrics.enabled ? mach_absolute_time() : 0;
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
@@ -1464,18 +1539,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pass.colorAttachments[0].texture = drawable.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.07, 1.0);
+    pass.colorAttachments[0].clearColor = clear ? MTLClearColorMake(0, 0, 0, 1) : MTLClearColorMake(0.05, 0.05, 0.07, 1.0);
     id<MTLCommandBuffer> command = [_mtlQ commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return;
-    CGRect fit = idd_letterbox(drawable.texture.width, drawable.texture.height,
-        texture.width, texture.height, NULL);
-    [encoder setViewport:(MTLViewport){fit.origin.x, fit.origin.y, fit.size.width, fit.size.height, 0, 1}];
-    [encoder setRenderPipelineState:pipeline];
-    [encoder setFragmentTexture:texture atIndex:0];
-    [encoder setFragmentSamplerState:_mtlSamp atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!clear) {
+        CGRect fit = idd_letterbox(drawable.texture.width, drawable.texture.height,
+            texture.width, texture.height, NULL);
+        [encoder setViewport:(MTLViewport){fit.origin.x, fit.origin.y, fit.size.width, fit.size.height, 0, 1}];
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentSamplerState:_mtlSamp atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
     [encoder endEncoding];
+    _clearGpuFrame = NO;
     ++_framesInFlight;
     if (surface >= 0) ++_surfaceReads[surface];
     _needsRedraw = NO;
@@ -1502,6 +1580,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         });
     }];
     if (newGpuFrame) {
+        uint64_t session = _gpuDisplaySession;
         uint32_t sourcePid = gpuFrame.packet.sourcePid;
         uint32_t frameWidth = (uint32_t)texture.width, frameHeight = (uint32_t)texture.height;
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
@@ -1511,6 +1590,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
             dispatch_async(dispatch_get_main_queue(), ^{
                 IddDisplayWindow *owner = weakSelf;
                 if (!owner || owner->_stop) return;
+                if (owner->_confirmGpuPresentation && owner->_gpuDisplaySession == session) {
+                    owner->_confirmGpuPresentation = NO;
+                    pthread_mutex_lock(&owner->_inputLock);
+                    if (owner->_displaySession == session && owner->_displayFd >= 0)
+                        owner->_gpuPresentationPending = YES;
+                    pthread_mutex_unlock(&owner->_inputLock);
+                }
                 AsbViewerMetrics *state = &owner->_viewerMetrics;
                 if (state->enabled) {
                     direct_timing(state, DirectReceiveToPresentedCallback, direct_milliseconds(receivedTicks, callbackTicks));
@@ -1567,8 +1653,14 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (uint32_t)frameWidth { return _gpuFrame ? (uint32_t)_gpuFrame.texture.width : (_frontValid ? _surfW : 0); }
 - (uint32_t)frameHeight { return _gpuFrame ? (uint32_t)_gpuFrame.texture.height : (_frontValid ? _surfH : 0); }
 
-- (AsbGpuDisplayFrame *)screenshotFrame {
+- (AsbGpuDisplayFrame *)screenshotFrameWaitingForSource:(BOOL *)waiting {
     dispatch_assert_queue(dispatch_get_main_queue());
+    *waiting = NO;
+    if (!_stop && _gpuSocketPath.length && !_gpuDisplay) {
+        pthread_mutex_lock(&_inputLock);
+        *waiting = _displayGeneration && !_hasDisplayFrame;
+        pthread_mutex_unlock(&_inputLock);
+    }
     return _stop ? nil : ([_gpuDisplay pendingFrame] ?: _gpuFrame);
 }
 
@@ -1620,6 +1712,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)enqueueInputLocked:(InputPacket)pkt {
+    if (pkt.type == INPUT_MOUSE_MOVE && _gpuDisplay && _inqHead != _inqTail) {
+        uint32_t last = (_inqTail + IDD_INQ_CAP - 1) % IDD_INQ_CAP;
+        if (_inq[last].type == INPUT_MOUSE_MOVE) {
+            _inq[last] = pkt;
+            return;
+        }
+    }
     uint32_t next = (_inqTail + 1) % IDD_INQ_CAP;
     if (next == _inqHead) _inqHead = (_inqHead + 1) % IDD_INQ_CAP;   /* full -> drop oldest */
     _inq[_inqTail] = pkt;
@@ -1631,6 +1730,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_mousePositionRequest) return;
     _moveX = x; _moveY = y; _hasMove = 1;
     _moveWidth = width; _moveHeight = height;
+    if (_gpuDisplay && !_relativeMouse) [self flushMove];
 }
 - (void)flushMove {
     if (_mousePositionRequest) return;
@@ -1669,10 +1769,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
         if (betweenPackets) {
             DisplayGpuPacket request = {0};
             pthread_mutex_lock(&_inputLock);
-            if (_displayFd == fd && _displaySession == session && _resizeSupported &&
-                _hasDisplayFrame && !_displaySizing && _sizeRequest.session == session) {
-                request = _sizeRequest;
-                memset(&_sizeRequest, 0, sizeof(_sizeRequest));
+            if (_displayFd == fd && _displaySession == session) {
+                if (_gpuPresentationPending) {
+                    request.magic = DISPLAY_GPU_MAGIC;
+                    request.type = DISPLAY_GPU_PRESENTED;
+                    request.version = DISPLAY_GPU_VERSION;
+                    request.session = session;
+                    _gpuPresentationPending = NO;
+                } else if (_resizeSupported && _hasDisplayFrame && !_displaySizing && _sizeRequest.session == session) {
+                    request = _sizeRequest;
+                    memset(&_sizeRequest, 0, sizeof(_sizeRequest));
+                }
             }
             pthread_mutex_unlock(&_inputLock);
             if (request.type && !idd_wr_full(fd, &request, sizeof(request))) return NO;
@@ -1714,6 +1821,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         _displayFd = fd;
         _displaySession = ((uint64_t)(uint32_t)getpid() << 32) | ++_displayGeneration;
         uint64_t session = _displaySession;
+        _gpuPresentationPending = NO;
         _resizeSupported = NO;
         _refreshSupported = NO;
         _hasDisplayFrame = NO;
@@ -1737,9 +1845,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES) &&
                 asb_gpu_primary_ready_epoch(poolPath.fileSystemRepresentation, header.bytes, 0) == header.epoch &&
                 asb_gpu_control_socket_ready(_gpuSocketPath.fileSystemRepresentation, [VmDir ownerUID])) {
-                query.reserved |= DISPLAY_GPU_CAP_REFRESH;
+                query.reserved |= DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_TEXTURE;
                 if (_mtlHdrPS && (header.features & ASB_SURFACE_POOL_FEATURE_FP16))
                     query.reserved |= DISPLAY_GPU_CAP_SCRGB;
+                if (_mtlPqPS && (header.features & ASB_SURFACE_POOL_FEATURE_RGB10A2))
+                    query.reserved |= DISPLAY_GPU_COLOR_PQ;
             }
         }
         if (!idd_wr_full(fd, &query, sizeof(query))) shutdown(fd, SHUT_RDWR);
@@ -1844,6 +1954,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 if (!nb) break;
                 pthread_mutex_lock(&_fbLock);
                 free(_fb); _fb = nb;
+                _fbValid = NO;
                 _fbW = fh.width; _fbH = fh.height; _fbStride = fh.stride;
                 memset(_fb, 0, (size_t)_fbStride * _fbH);
                 pthread_mutex_unlock(&_fbLock);
@@ -1862,11 +1973,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 if (![self readDisplay:fd bytes:scratch length:(int)data_size session:session idle:NO]) break;
                 pthread_mutex_lock(&_fbLock);
                 memcpy(_fb, scratch, data_size);
+                _fbValid = YES;
                 _fbSeq++;
                 pthread_mutex_unlock(&_fbLock);
             } else {
                 /* Dirty rects: rects[], data_size, then per-rect packed rows. */
-                if (fh.dirty_rect_count > VDD_MAX_DIRTY) break;
+                if (!_fbValid || fh.dirty_rect_count > VDD_MAX_DIRTY) break;
                 WireRect rects[VDD_MAX_DIRTY];
                 if (![self readDisplay:fd bytes:rects length:(int)(fh.dirty_rect_count * sizeof(WireRect)) session:session idle:NO]) break;
                 uint32_t data_size = 0;
@@ -1910,6 +2022,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
             });
         }
 
+        pthread_mutex_lock(&_fbLock);
+        _fbValid = NO;
+        pthread_mutex_unlock(&_fbLock);
         pthread_mutex_lock(&_curLock);
         _displayReady = NO;
         _cursorKnown = NO;
@@ -1925,6 +2040,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         dispatch_async(dispatch_get_main_queue(), ^{
             IddDisplayWindow *owner = weakSelf;
             if (!owner) return;
+            owner->_frontValid = NO;
             if (owner->_gpuDisplaySession == session) [owner stopGpuDisplay];
             [owner updateDisplaySize:NO];
         });
@@ -2080,24 +2196,33 @@ static __weak IddDisplayWindow *g_mouseOwner;
    Full => drop oldest so latency stays bounded. */
 - (void)pcmPush:(const uint8_t *)p len:(uint32_t)n {
     pthread_mutex_lock(&_pcmLock);
-    if (_audioMuted) { pthread_mutex_unlock(&_pcmLock); return; }
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t next = (_pcmTail + 1) % PCM_RING_SZ;
-        if (next == _pcmHead) _pcmHead = (_pcmHead + 1) % PCM_RING_SZ;   /* full -> drop oldest */
-        _pcm[_pcmTail] = p[i];
-        _pcmTail = next;
+    if (_audioMuted || !_pcmCapacity || n % _pcmFrameBytes) {
+        pthread_mutex_unlock(&_pcmLock); return;
     }
+    uint32_t limit = _pcmCapacity - _pcmFrameBytes;
+    if (n > limit) { p += n - limit; n = limit; }
+    uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
+    if (n > limit - used) _pcmHead = (_pcmHead + n - (limit - used)) % _pcmCapacity;
+    uint32_t first = MIN(n, _pcmCapacity - _pcmTail);
+    memcpy(_pcm + _pcmTail, p, first);
+    memcpy(_pcm, p + first, n - first);
+    _pcmTail = (_pcmTail + n) % _pcmCapacity;
     pthread_mutex_unlock(&_pcmLock);
 }
-- (uint32_t)pcmPull:(uint8_t *)out len:(uint32_t)n {
+- (void)pcmPull:(uint8_t *)out len:(uint32_t)n {
     pthread_mutex_lock(&_pcmLock);
-    if (_audioMuted) { pthread_mutex_unlock(&_pcmLock); return 0; }
     uint32_t got = 0;
-    while (got < n && _pcmHead != _pcmTail) { out[got++] = _pcm[_pcmHead]; _pcmHead = (_pcmHead + 1) % PCM_RING_SZ; }
+    if (!_audioMuted && _pcmCapacity) {
+        uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
+        got = MIN(n - n % _pcmFrameBytes, used);
+        uint32_t first = MIN(got, _pcmCapacity - _pcmHead);
+        memcpy(out, _pcm + _pcmHead, first);
+        memcpy(out + first, _pcm, got - first);
+        _pcmHead = (_pcmHead + got) % _pcmCapacity;
+    }
+    if (got < n) memset(out + got, _pcmSilence, n - got);
     pthread_mutex_unlock(&_pcmLock);
-    return got;
 }
-- (void)pcmReset { pthread_mutex_lock(&_pcmLock); _pcmHead = _pcmTail = 0; pthread_mutex_unlock(&_pcmLock); }
 
 /* Drain the guest's PCM stream off the ch4 fd into the jitter buffer and play it via an AudioQueue.
    Connect in a loop (like displayLoop): a fresh accept re-sends the AudioHeader. On EOF/error we
@@ -2106,22 +2231,28 @@ static __weak IddDisplayWindow *g_mouseOwner;
     while (!_stop) {
         int fd = [_transport connectChannel:ASB_CH_AUDIO timeoutMs:2000];
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
+        if (_stop) {
+            pthread_mutex_unlock(&_pcmLock);
+            close(fd);
+            break;
+        }
         _audioFd = fd;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
 
         AudioHeader h;
-        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC) {
-            [self pcmReset];
-            [self audioQueueStart:&h];
+        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
+            [self audioQueueStart:&h]) {
             for (;;) {
                 if (_stop) break;
                 AudioFrameHeader fh;
                 if (!idd_rd_full(fd, &fh, sizeof(fh))) break;
                 uint32_t remaining = fh.bytes;
+                if (!remaining || remaining > 4 * 1024 * 1024 || remaining % _pcmFrameBytes) break;
                 uint8_t tmp[16384];
                 while (remaining > 0) {
-                    uint32_t chunk = remaining > sizeof(tmp) ? (uint32_t)sizeof(tmp) : remaining;
+                    uint32_t chunk = MIN(remaining, (uint32_t)sizeof(tmp));
+                    chunk -= chunk % _pcmFrameBytes;
                     if (!idd_rd_full(fd, tmp, (int)chunk)) { remaining = 0; goto closed; }
                     [self pcmPush:tmp len:chunk];
                     remaining -= chunk;
@@ -2130,37 +2261,52 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
     closed:
         if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
         if (_audioFd == fd) _audioFd = -1;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
         close(fd);
         if (!_stop) usleep(100000);
     }
 }
 
 /* Build + start the AudioQueue for the guest's PCM format. */
-- (void)audioQueueStart:(const AudioHeader *)h {
+- (BOOL)audioQueueStart:(const AudioHeader *)h {
+    if (!_pcm || !h->sample_rate || h->sample_rate > 384000 || !h->channels || h->channels > 32 ||
+        (h->format_tag == 1 ? (h->bits_per_sample != 8 && h->bits_per_sample != 16 &&
+            h->bits_per_sample != 24 && h->bits_per_sample != 32) :
+            (h->format_tag != 3 || (h->bits_per_sample != 32 && h->bits_per_sample != 64))))
+        return NO;
+    uint32_t frameBytes = h->channels * h->bits_per_sample / 8;
+    if (h->block_align && h->block_align != frameBytes) return NO;
     AudioStreamBasicDescription asbd = {0};
     asbd.mSampleRate       = h->sample_rate;
     asbd.mFormatID         = kAudioFormatLinearPCM;
     asbd.mFormatFlags      = (h->format_tag == 3) ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
-                                                  : (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked);
+                                                  : (kAudioFormatFlagIsPacked |
+                                                     (h->bits_per_sample == 8 ? 0 : kAudioFormatFlagIsSignedInteger));
     asbd.mChannelsPerFrame = h->channels;
     asbd.mBitsPerChannel   = h->bits_per_sample;
-    asbd.mBytesPerFrame    = h->block_align ? h->block_align : (h->channels * h->bits_per_sample / 8);
+    asbd.mBytesPerFrame    = frameBytes;
     asbd.mFramesPerPacket  = 1;
     asbd.mBytesPerPacket   = asbd.mBytesPerFrame;
-    if (AudioQueueNewOutput(&asbd, idd_aq_cb, (__bridge void *)self, NULL, NULL, 0, &_aq) != noErr) { _aq = NULL; return; }
-    UInt32 bufBytes = (UInt32)(asbd.mSampleRate * 0.02) * asbd.mBytesPerFrame;   /* ~20 ms */
-    if (bufBytes < 1024) bufBytes = 4096;
-    for (int i = 0; i < 4; i++) {
+    if (AudioQueueNewOutput(&asbd, idd_aq_cb, (__bridge void *)self, NULL, NULL, 0, &_aq) != noErr) { _aq = NULL; return NO; }
+    pthread_mutex_lock(&_pcmLock);
+    _pcmHead = _pcmTail = 0;
+    _pcmFrameBytes = frameBytes;
+    _pcmSilence = h->format_tag == 1 && h->bits_per_sample == 8 ? 0x80 : 0;
+    uint32_t frames = (uint32_t)MIN((uint64_t)PCM_RING_SZ / frameBytes,
+                                   MAX(2ull, (uint64_t)h->sample_rate * 40 / 1000));
+    _pcmCapacity = frames * frameBytes;
+    pthread_mutex_unlock(&_pcmLock);
+    UInt32 bufBytes = MAX(1u, h->sample_rate / 100) * frameBytes;
+    for (int i = 0; i < 3; i++) {
         AudioQueueBufferRef b;
-        if (AudioQueueAllocateBuffer(_aq, bufBytes, &b) != noErr) continue;
-        memset(b->mAudioData, 0, bufBytes);
+        if (AudioQueueAllocateBuffer(_aq, bufBytes, &b) != noErr) return NO;
+        memset(b->mAudioData, _pcmSilence, bufBytes);
         b->mAudioDataByteSize = bufBytes;
-        AudioQueueEnqueueBuffer(_aq, b, 0, NULL);
+        if (AudioQueueEnqueueBuffer(_aq, b, 0, NULL) != noErr) return NO;
     }
-    AudioQueueStart(_aq, NULL);
+    return AudioQueueStart(_aq, NULL) == noErr;
 }
 
 #pragma mark - Clipboard fd publication (guarded by _inputLock)
@@ -2700,14 +2846,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _hasDisplayFrame = NO;
     _displaySizing = NO;
     memset(&_sizeRequest, 0, sizeof(_sizeRequest));
-    int afd = _audioFd; _audioFd = -1;
     int cwfd = _clipWriterFd; _clipWriterFd = -1;
     int crfd = _clipReaderFd; _clipReaderFd = -1;
     pthread_mutex_unlock(&_inputLock);
     if (dfd >= 0) shutdown(dfd, SHUT_RDWR);
     /* Audio + clipboard threads block in recv on their published fd; shutdown() forces EOF so the
        join below can't hang (same close-hang fix as display). */
-    if (afd >= 0) shutdown(afd, SHUT_RDWR);
+    pthread_mutex_lock(&_pcmLock);
+    if (_audioFd >= 0) shutdown(_audioFd, SHUT_RDWR);
+    pthread_mutex_unlock(&_pcmLock);
     if (cwfd >= 0) shutdown(cwfd, SHUT_RDWR);
     if (crfd >= 0) shutdown(crfd, SHUT_RDWR);
     if (_threadsStarted) {
@@ -2777,9 +2924,8 @@ void *idd_clip_reader_thread(void *arg)
 static void idd_aq_cb(void *u, AudioQueueRef aq, AudioQueueBufferRef buf)
 {
     IddDisplayWindow *o = (__bridge IddDisplayWindow *)u;
-    uint32_t cap = buf->mAudioDataBytesCapacity;
-    uint32_t got = [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
-    if (got < cap) memset((uint8_t *)buf->mAudioData + got, 0, cap - got);
+    uint32_t cap = buf->mAudioDataByteSize;
+    [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
     buf->mAudioDataByteSize = cap;
     AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
 }

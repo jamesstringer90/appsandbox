@@ -23,10 +23,17 @@ inline bool processDimensions(UINT width, UINT height)
     return width && height && width <= 8192 && height <= 8192 && !((width | height) & 1u);
 }
 
-inline bool processFormats(VideoFormat source, VideoFormat destination)
+inline bool processFormats(VideoFormat source, VideoFormat destination, bool yuv420 = false)
 {
-    if (source.Format != destination.Format || source.ColorSpace != destination.ColorSpace ||
-        (source.Format != DXGI_FORMAT_NV12 && source.Format != DXGI_FORMAT_P010)) return false;
+    if (source.ColorSpace != destination.ColorSpace ||
+        (destination.Format != DXGI_FORMAT_NV12 && destination.Format != DXGI_FORMAT_P010)) return false;
+    if (source.Format != destination.Format) {
+        if (!(yuv420)) return false;
+        if (destination.Format == DXGI_FORMAT_P010) {
+            if (source.Format != DXGI_FORMAT_Y210 && source.Format != DXGI_FORMAT_Y410) return false;
+        } else if (source.Format != DXGI_FORMAT_P010 && source.Format != DXGI_FORMAT_AYUV &&
+                   source.Format != DXGI_FORMAT_YUY2) return false;
+    }
     switch (source.ColorSpace) {
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
     case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
@@ -39,39 +46,39 @@ inline bool processFormats(VideoFormat source, VideoFormat destination)
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
     case DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
     case DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
-        return source.Format == DXGI_FORMAT_P010;
+        return destination.Format == DXGI_FORMAT_P010;
     default: return false;
     }
 }
 
-inline VideoRgbConversion processRgb(bool enabled, VideoFormat source, VideoFormat destination)
+inline VideoConversion processRgb(bool enabled, VideoFormat source, VideoFormat destination)
 {
-    if (!enabled) return VideoRgbConversion::None;
+    if (!enabled) return VideoConversion::None;
     const bool planar = source.Format == DXGI_FORMAT_NV12 || source.Format == DXGI_FORMAT_P010;
     if (planar && destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
         (destination.Format == DXGI_FORMAT_B8G8R8A8_UNORM || destination.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
             destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) {
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) return VideoRgbConversion::Bt709Limited;
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709) return VideoRgbConversion::Bt709Full;
+        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) return VideoConversion::Bt709Limited;
+        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709) return VideoConversion::Bt709Full;
     }
-    if (source.Format != DXGI_FORMAT_P010) return VideoRgbConversion::None;
+    if (source.Format != DXGI_FORMAT_P010) return VideoConversion::None;
     const bool left = source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
     if (!left && source.ColorSpace != DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020)
-        return VideoRgbConversion::None;
+        return VideoConversion::None;
     if (destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
         destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-        return left ? VideoRgbConversion::Pq2020Left : VideoRgbConversion::Pq2020TopLeft;
+        return left ? VideoConversion::Pq2020Left : VideoConversion::Pq2020TopLeft;
     if (destination.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-        return left ? VideoRgbConversion::PqScRgbLeft : VideoRgbConversion::PqScRgbTopLeft;
-    return VideoRgbConversion::None;
+        return left ? VideoConversion::PqScRgbLeft : VideoConversion::PqScRgbTopLeft;
+    return VideoConversion::None;
 }
 
-inline void recordRgb(CommandStream &stream, ObjectId source, ObjectId destination, UINT sourceSlice,
-    UINT destinationSlice, VideoRgbConversion conversion, bool preserveAlpha,
+inline void recordProcess(CommandStream &stream, ObjectId source, ObjectId destination, UINT sourceSlice,
+    UINT destinationSlice, VideoConversion conversion, bool preserveAlpha,
     const RECT &src, const RECT &dst, const RECT &target, const float (&background)[4])
 {
-    auto &packet = stream.reserveCommand<ProcessVideoRgbCommand>(CommandOpcode::ProcessVideoRgb);
+    auto &packet = stream.reserveCommand<ProcessVideoCommand>(CommandOpcode::ProcessVideo);
     packet.source = source;
     packet.destination = destination;
     packet.sourceSlice = sourceSlice;

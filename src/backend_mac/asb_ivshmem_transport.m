@@ -86,7 +86,7 @@ typedef struct {
     AsbRing *h2g; uint8_t *h2gData;   /* host  -> guest (we write) */
     uint32_t g2hCap;
     uint32_t h2gCap;
-    int      files;
+    int      bulk;
     int      internal_fd;             /* our end of the socketpair; caller holds the other */
     pthread_mutex_t *lock;            /* &transport->_lock: serializes the pump's terminal *state=FREE write against a concurrent connectChannel arm */
     volatile int    *closed;          /* &transport->_closed: skip the terminal write while -close tears down */
@@ -291,7 +291,7 @@ typedef struct {
     p->guest_hb = (volatile uint64_t *)(slot + ASB_SLOT_GUEST_HB_OFFSET);
     p->g2h = g2h; p->g2hData = g2hData; p->h2g = h2g; p->h2gData = h2gData;
     p->g2hCap = layout->g2h_cap; p->h2gCap = layout->h2g_cap;
-    p->files = channel == ASB_CH_FILES;
+    p->bulk = channel == ASB_CH_FILES || channel == ASB_CH_SCREENSHOT || channel == ASB_CH_9P;
     p->internal_fd = sp[1];
     p->lock = &_lock; p->closed = &_closed;
     p->my_owner_id = my_owner; p->my_host_token = tok;
@@ -364,7 +364,7 @@ void *asb_ivshmem_pump_main(void *arg)
      * So: internal_fd is non-blocking, we select() for read AND write readiness, and we carry any
      * partially-written guest->host chunk across iterations instead of blocking on it. */
     uint8_t small[2][16384];
-    uint8_t *large = p->files ? malloc(2 * 256 * 1024) : NULL;
+    uint8_t *large = p->bulk ? malloc(2 * 256 * 1024) : NULL;
     size_t capacity = large ? 256 * 1024 : sizeof(small[0]);
     uint8_t *g2hbuf = large ? large : small[0];
     int     g2hlen = 0, g2hoff = 0;   /* [g2hoff, g2hlen) still to be written to internal_fd */
@@ -385,7 +385,7 @@ void *asb_ivshmem_pump_main(void *arg)
            (__sync_synchronize(), *p->host_token == p->my_host_token)) {
         int did_work = 0;
         int peer_closed = *p->owner_id != p->my_owner_id;
-        if (peer_closed && !p->files) break;
+        if (peer_closed && !p->bulk) break;
 
         /* Guest liveness beacon staleness check (covers ALL channels + both directions + idle, unlike the
            write-only h2g stall below). Only enforced once the beacon has been seen to advance at least once. */
@@ -443,7 +443,7 @@ void *asb_ivshmem_pump_main(void *arg)
         if (want_read) FD_SET(p->internal_fd, &rfds);  /* else don't spin on a readable fd we can't yet drain */
         int want_write = (g2hoff < g2hlen);        /* still have guest->host bytes to flush */
         if (want_write) FD_SET(p->internal_fd, &wfds);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = p->files && idle < 8 ? 250 : 2000 };
+        struct timeval tv = { .tv_sec = 0, .tv_usec = p->bulk && idle < 8 ? 250 : 2000 };
         if (idle < 8) ++idle;
         int s = select(p->internal_fd + 1, want_read ? &rfds : NULL, want_write ? &wfds : NULL, NULL, &tv);
         if (s < 0) { if (errno == EINTR) continue; break; }

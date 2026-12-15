@@ -41,6 +41,6 @@
 - (void)setClipboardSyncEnabled:(BOOL)enabled;
 - (void)setClipboardSharingEnabled:(BOOL)enabled;
 - (BOOL)clipboardSharingEnabled;
-- (AsbGpuDisplayFrame *)screenshotFrame;
+- (AsbGpuDisplayFrame *)screenshotFrameWaitingForSource:(BOOL *)waiting;
 
 @end

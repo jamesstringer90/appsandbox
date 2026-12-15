@@ -1,5 +1,6 @@
 #include "texture-resources.h"
 #include "metal-core.h"
+#include "standard-surface.h"
 #import <objc/message.h>
 
 #define BOOL ASBWindowsBOOL
@@ -298,6 +299,7 @@ bool planarTextureDescription(const TextureDescription &source,std::uint32_t pla
     out.format=planarVideoPlaneFormat(source.format,plane);
     const auto subsample=planarVideoSubsample(source.format,plane);
     out.width>>=subsample>>4;out.height>>=subsample&15;
+    out.flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return true;
 }
 
@@ -589,6 +591,7 @@ static bool planarPlacement(id<MTLDevice> device,const TextureDescription &sourc
         if(!projectTexture(source,false,native))return false;
         if(formatRecord(DXGI_FORMAT_NV12).primaryPixelFormat!=formatRecord(DXGI_FORMAT_R8_UNORM).primaryPixelFormat)
             return false;
+        native.flags|=TextureUnorderedAccess;
         placement=placePlanarTexture(device,native,options);
         return placement.size&&placement.alignment&&placement.chromaOffset<placement.size;
     }
@@ -710,28 +713,51 @@ NativeTextureStorage newLinearTexture(id<MTLBuffer> buffer,NSUInteger offset,con
     storage.format=source.format;return storage;
 }
 
-id<MTLTexture> newSharedSurfaceTexture(id<MTLDevice> device, void *storage, NSUInteger length,
+NativeTextureStorage newSharedSurfaceStorage(id<MTLDevice> device, void *storage, NSUInteger length,
     std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
     std::shared_ptr<void> lease)
 {
     if (!device || !storage || !lease || !width || !height || !rowPitch || !length || (length & 65535) ||
-        (reinterpret_cast<std::uintptr_t>(storage) & 16383) || std::uint64_t(rowPitch) * height > length)
-        return nil;
+        (reinterpret_cast<std::uintptr_t>(storage) & 16383) || rowPitch * asb_surface_rows(format, height) > length)
+        return {};
     initializeTextureFormats(device);
     TextureDescription description{width, height, 3, format, 1, 1, 1, 0, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-    auto *descriptor = newTextureDescriptor(device, description,
-        MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked);
-    if (!descriptor) return nil;
-    const auto alignment = [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
-    if (!alignment || rowPitch % alignment) { [descriptor release]; return nil; }
     auto buffer = [device newBufferWithBytesNoCopy:storage length:length
         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked
         deallocator:^(void *, NSUInteger) { (void)lease; }];
-    if (!buffer) { [descriptor release]; return nil; }
-    auto texture = [buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:rowPitch];
-    [descriptor release];
+    if (!buffer) return {};
+    NativeTextureStorage texture;
+    if (asb_surface_video_format(format)) {
+        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        LinearTextureLayout layout{};
+        LinearSubresourceLayout luma{}, chroma{};
+        std::uint64_t bytes = 0;
+        if (linearTextureLayout(device, description, layout) &&
+            describeLinearTexture(description, layout, 0, luma, bytes) &&
+            describeLinearTexture(description, layout, 1, chroma, bytes) &&
+            luma.rowPitch == rowPitch && chroma.rowPitch == rowPitch &&
+            chroma.offset == std::uint64_t(rowPitch) * height)
+            texture = newLinearTexture(buffer, 0, description, layout);
+    } else {
+        auto *descriptor = newTextureDescriptor(device, description,
+            MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked);
+        if (descriptor) {
+            const auto alignment = [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
+            if (alignment && !(rowPitch % alignment))
+                texture = NativeTextureStorage([buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:rowPitch], format);
+            [descriptor release];
+        }
+    }
     [buffer release];
     return texture;
+}
+
+id<MTLTexture> newSharedSurfaceTexture(id<MTLDevice> device, void *storage, NSUInteger length,
+    std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
+    std::shared_ptr<void> lease)
+{
+    if (asb_surface_video_format(format)) return nil;
+    return newSharedSurfaceStorage(device, storage, length, width, height, format, rowPitch, std::move(lease)).primary;
 }
 
 bool resourceAllocation(id<MTLDevice> device, const TextureDescription &source,

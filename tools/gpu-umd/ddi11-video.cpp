@@ -571,7 +571,7 @@ void APIENTRY processorConversion(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR
     const video::VideoFormat src{out->InputFormat, static_cast<DXGI_COLOR_SPACE_TYPE>(out->InputColorSpace)},
         dst{out->OutputFormat, static_cast<DXGI_COLOR_SPACE_TYPE>(out->OutputColorSpace)};
     out->Supported = e && (video::processFormats(src, dst) ||
-        video::processRgb(e->rgb, src, dst) != VideoRgbConversion::None);
+        video::processRgb(e->rgb, src, dst) != VideoConversion::None);
 }
 
 SIZE_T APIENTRY processorSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEOPROCESSOR *)
@@ -742,7 +742,7 @@ try {
     };
     if (!within(sr, source) || !within(dr, destination) || !within(tr, destination)) return E_INVALIDARG;
     const auto rgb = video::processRgb(p->enumeration.rgb, sf, df);
-    if (rgb != VideoRgbConversion::None) {
+    if (rgb != VideoConversion::None) {
         if (p->yuvBackground) return DXGI_ERROR_UNSUPPORTED;
         auto status = d.keep(src->resource);
         if (SUCCEEDED(status)) status = d.keep(dst->resource);
@@ -750,7 +750,7 @@ try {
         float bg[4];
         std::memcpy(bg, p->background, sizeof(bg));
         if (p->alpha != D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_BACKGROUND) bg[3] = 1;
-        video::recordRgb(d.commands, src->resource->identity, dst->resource->identity, src->slice, dst->slice,
+        video::recordProcess(d.commands, src->resource->identity, dst->resource->identity, src->slice, dst->slice,
             rgb, p->alpha == D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_DESTINATION, sr, dr, tr, bg);
         return S_OK;
     }

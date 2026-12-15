@@ -211,6 +211,7 @@ public:
         return topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||
             !(extendedTransportFeatures_&ExtendedTransportFeatureTriangleAdjacencyProjection);
     }
+    bool sharedVideoSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
                     UINT count, std::uint64_t &completion);

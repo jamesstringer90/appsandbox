@@ -2262,7 +2262,7 @@ SubmissionInputs::~SubmissionInputs()
 constexpr std::uint32_t statisticsDrawsPerPhase=512;
 struct RecordingPreparationPolicy { bool serial=false,modern=false,boundedStatistics=false,segmented=false,parallel=true; };
 static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<RecordingRange> &recording,
-    const SubmissionInputs &inputs,bool viewer)
+    const SubmissionInputs &inputs,bool viewer,bool textureSource)
 {
     RecordingPreparationPolicy policy{false,true};bool nativeWork=false,tail=false;
     const NativeGraphicsPipeline *graphics=nullptr;
@@ -2289,7 +2289,7 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
             if(extent<sizeof(header)||(extent&7)||extent>remaining)return {true,false};
             const auto opcode=static_cast<CommandOpcode>(header>>56);
             switch(opcode){
-            case CommandOpcode::ProcessVideoRgb:case CommandOpcode::DecodeAvc:case CommandOpcode::DecodeHevc:case CommandOpcode::DecodeVp9:case CommandOpcode::DecodeAv1:
+            case CommandOpcode::EncodeFrame:case CommandOpcode::ProcessVideo:case CommandOpcode::DecodeAvc:case CommandOpcode::DecodeHevc:case CommandOpcode::DecodeVp9:case CommandOpcode::DecodeAv1:
                 policy.parallel=false;policy.modern=false;break;
             case CommandOpcode::DrawAuto:
                 accountStatisticsDraws(1);
@@ -2407,6 +2407,7 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
                 if(extent!=sizeof(command))return {true,false};
                 std::memcpy(&command,cursor,sizeof(command));
                 if(!inputs.buffers.count(command.source)||!inputs.buffers.count(command.destination))policy.modern=false;
+                if(textureSource&&inputs.textures.count(command.destination))policy.serial=true;
                 break;
             }
             case CommandOpcode::ResolveQueryData:{
@@ -2450,7 +2451,8 @@ SubmissionResult SubmissionQueue::submit(std::vector<RecordingRange> recording,s
     if(aborted_||preparationFailed_||!inputs)return {SubmissionStatus::MetalFailure,0};
     try {
         auto work=std::make_shared<PreparedRecording>();
-        const auto policy=recordingPreparationPolicy(recording,*inputs,viewer_!=nullptr);
+        const bool textureSource=viewer_&&viewer_->textureSource(viewerKey_);
+        const auto policy=recordingPreparationPolicy(recording,*inputs,viewer_!=nullptr,textureSource);
         work->serialPreparation=policy.serial;work->modernCandidate=policy.modern;
         work->segmentedCandidate=policy.segmented;
         work->boundedStatistics=policy.boundedStatistics;
@@ -2495,7 +2497,7 @@ SubmissionResult SubmissionQueue::submit(std::vector<RecordingRange> recording,s
                             const auto end=last==lists.size()?work->ranges.size():lists[last].first;
                             auto part=std::make_shared<PreparedRecording>();
                             part->ranges.assign(work->ranges.begin()+lists[first].first,work->ranges.begin()+end);
-                            const auto partPolicy=recordingPreparationPolicy(part->ranges,*work->inputs,viewer_!=nullptr);
+                            const auto partPolicy=recordingPreparationPolicy(part->ranges,*work->inputs,viewer_!=nullptr,textureSource);
                             if(partPolicy.serial||!partPolicy.parallel){valid=false;break;}
                             part->modernCandidate=partPolicy.modern;part->segmentedCandidate=partPolicy.segmented;
                             part->sequence=sequence;part->phase=i+1;part->inputs=work->inputs;
@@ -3875,7 +3877,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         else {modernWork=true;priorGPU=waitNext=true;}
         return true;
     };
-    auto isDecodeSurface = [&](const NativeTextureStorage &texture, ObjectId identity, std::uint32_t slice,
+    auto isVideoSurface = [&](const NativeTextureStorage &texture, ObjectId identity, std::uint32_t slice,
         const VideoCodecDescription &description) {
         const auto packed = packedVideoStorageFormat(description.format) != 0;
         return texture.primary && bool(texture.chroma) != packed && texture.format == description.format &&
@@ -3884,12 +3886,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             texture.primary.height >= description.height && slice < texture.primary.arrayLength &&
             !mappedTextures.count(identity) && !sparse.count(identity);
     };
-    auto recordVideoDecode = [&](const std::shared_ptr<VideoCodec> &codec, VideoCodecPacket packet,
+    auto validVideoBuffer = [](const BufferResource &buffer, std::uint64_t offset, std::uint64_t bytes) {
+        return buffer.native && buffer.descriptorType == UINT32_MAX && !buffer.transportAnchor && !buffer.queueCompletion &&
+            !buffer.sparseResidency && offset <= buffer.length && bytes <= buffer.length - offset &&
+            buffer.baseOffset <= buffer.native.length && buffer.length <= buffer.native.length - buffer.baseOffset;
+    };
+    auto recordVideo = [&](const std::shared_ptr<VideoCodec> &codec, VideoCodecPacket packet,
         BufferResource buffer, const NativeTextureStorage &texture, const std::shared_ptr<const NativeVideoFrame> &frame) {
-        if (!buffer.native || buffer.descriptorType != UINT32_MAX || buffer.transportAnchor || buffer.queueCompletion ||
-            buffer.sparseResidency || packet.offset > buffer.length || packet.bytes > buffer.length - packet.offset ||
-            buffer.baseOffset > buffer.native.length || buffer.length > buffer.native.length - buffer.baseOffset ||
-            !isDecodeSurface(texture, packet.texture, packet.slice, codec->description()))
+        if (!validVideoBuffer(buffer, packet.offset, packet.bytes) ||
+            !isVideoSurface(texture, packet.texture, packet.slice, codec->description()))
             return SubmissionStatus::InvalidResource;
         if (buffer.native.storageMode != MTLStorageModeShared || !buffer.native.contents) {
             const auto allocation = lifetime->transientStorage.allocate(queue_.device, packet.bytes, 16);
@@ -3909,7 +3914,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         if (!nativeVideo) nativeVideo = NativeVideoBatch::create(queue_.device);
         if (!nativeVideo || !nativeVideo->append(submission, codec, packet, buffer, texture, frame, condition))
             return SubmissionStatus::MetalFailure;
-        decodedInList = true;
+        decodedInList = codec->description().direction == VideoDirection::Decode;
         priorGPU = true;
         waitNext = false;
         return SubmissionStatus::Submitted;
@@ -4101,10 +4106,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 opcode!=CommandOpcode::CopyResource&&opcode!=CommandOpcode::ResourceBarrier&&directBlit.finish())
                 waitNext=true;
             switch (opcode) {
-            case CommandOpcode::ProcessVideoRgb: {
+            case CommandOpcode::ProcessVideo: {
                 if(modern)return fallbackModern();
-                if(extent!=sizeof(ProcessVideoRgbCommand))return {SubmissionStatus::InvalidRecording,0};
-                ProcessVideoRgbCommand command{};
+                if(extent!=sizeof(ProcessVideoCommand))return {SubmissionStatus::InvalidRecording,0};
+                ProcessVideoCommand command{};
                 std::memcpy(&command,cursor,sizeof(command));
                 const auto source=textures.find(command.source),destination=textures.find(command.destination);
                 if(source==textures.end()||destination==textures.end())
@@ -4114,6 +4119,44 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         lifetime->orderingFence,priorGPU||waitNext,capturedPredicate.buffer))
                     return {SubmissionStatus::MetalFailure,0};
                 priorGPU=true;waitNext=false;
+                break;
+            }
+            case CommandOpcode::EncodeFrame: {
+                if(modern)return fallbackModern();
+                if(extent!=sizeof(EncodeFrameCommand))return {SubmissionStatus::InvalidRecording,0};
+                EncodeFrameCommand command{};
+                std::memcpy(&command,cursor,sizeof(command));
+                if(!command.bytes||command.bytes>64u*1024*1024||command.keyFrame>1||command.ppsId>255||
+                    command.idrId>65535||command.frameBits<4||command.frameBits>16||
+                    (command.pocType!=2&&(command.pocType||command.pocBits<4||command.pocBits>16)))
+                    return {SubmissionStatus::InvalidRecording,0};
+                const auto codec=work.inputs->videoCodecs.find(command.encoder);
+                const auto input=textures.find(command.input);
+                const auto output=buffers.find(command.bitstream),metadata=buffers.find(command.metadata);
+                constexpr auto metadataBytes=sizeof(NativeEncodeMetadata);
+                if(codec==work.inputs->videoCodecs.end()||codec->second->mode()!=VideoPacketMode::NativeEncode||
+                    input==textures.end()||output==buffers.end()||metadata==buffers.end()||
+                    !validVideoBuffer(output->second,command.offset,command.bytes)||
+                    !validVideoBuffer(metadata->second,command.metadataOffset,metadataBytes))
+                    return {SubmissionStatus::InvalidResource,0};
+                const auto streamOffset=output->second.baseOffset+command.offset;
+                const auto infoOffset=metadata->second.baseOffset+command.metadataOffset;
+                if(output->second.native==metadata->second.native&&streamOffset<infoOffset+metadataBytes&&
+                    infoOffset<streamOffset+command.bytes)return {SubmissionStatus::InvalidResource,0};
+                const auto allocation=lifetime->transientStorage.allocate(queue_.device,metadataBytes+command.bytes,16);
+                if(!allocation.buffer)return {SubmissionStatus::MetalFailure,0};
+                const auto start=allocation.offset+metadataBytes;
+                if(!copyBytes(output->second.native,streamOffset,allocation.buffer,start,command.bytes))
+                    return {SubmissionStatus::MetalFailure,0};
+                const BufferResource staging{allocation.buffer,allocation.offset,metadataBytes+command.bytes};
+                const VideoCodecPacket packet{command.bitstream,metadataBytes,command.bytes,command.input,0,0,
+                    command.inputSlice,VideoAnnexB|(command.keyFrame?VideoForceKeyFrame:0u)};
+                const auto status=recordVideo(codec->second,packet,staging,input->second,
+                    std::make_shared<NativeVideoFrame>(command));
+                if(status!=SubmissionStatus::Submitted)return {status,0};
+                if(!copyBytes(allocation.buffer,start,output->second.native,streamOffset,command.bytes)||
+                    !copyBytes(allocation.buffer,allocation.offset,metadata->second.native,infoOffset,metadataBytes))
+                    return {SubmissionStatus::MetalFailure,0};
                 break;
             }
             case CommandOpcode::DecodeAvc: {
@@ -4162,7 +4205,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         return {SubmissionStatus::InvalidResource,0};
                 }
                 VideoCodecPacket packet{command.bitstream,command.offset,command.bytes,command.output,0,0,command.outputSlice,0};
-                const auto status=recordVideoDecode(codec->second,packet,source->second,texture,request);
+                const auto status=recordVideo(codec->second,packet,source->second,texture,request);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
                 break;
             }
@@ -4216,14 +4259,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto &reference=frame.references[i];
                     const auto found=textures.find(reference.texture);
                     if(found==textures.end()||(reference.texture==command.output&&reference.slice==command.outputSlice)||
-                        !isDecodeSurface(found->second,reference.texture,reference.slice,codec->second->description()))
+                        !isVideoSurface(found->second,reference.texture,reference.slice,codec->second->description()))
                         return {SubmissionStatus::InvalidResource,0};
                     for(std::size_t j=0;j<i;++j)
                         if(frame.references[j].poc==reference.poc||(frame.references[j].texture==reference.texture&&
                             frame.references[j].slice==reference.slice))return {SubmissionStatus::InvalidResource,0};
                 }
                 VideoCodecPacket packet{command.bitstream,command.offset,command.bytes,command.output,0,0,command.outputSlice,0};
-                const auto status=recordVideoDecode(codec->second,packet,source->second,destination->second,request);
+                const auto status=recordVideo(codec->second,packet,source->second,destination->second,request);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
                 break;
             }
@@ -4251,12 +4294,12 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!reference.texture)continue;
                     const auto found=textures.find(reference.texture);
                     if(found==textures.end()||(reference.texture==command.output&&reference.slice==command.outputSlice)||
-                        !isDecodeSurface(found->second,reference.texture,reference.slice,codec->second->description()))
+                        !isVideoSurface(found->second,reference.texture,reference.slice,codec->second->description()))
                         return {SubmissionStatus::InvalidResource,0};
                     frame.references[i]=reference;
                 }
                 VideoCodecPacket packet{command.bitstream,command.offset,command.bytes,command.output,0,0,command.outputSlice,0};
-                const auto status=recordVideoDecode(codec->second,packet,source->second,destination->second,request);
+                const auto status=recordVideo(codec->second,packet,source->second,destination->second,request);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
                 break;
             }
@@ -4285,7 +4328,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(command.grainOutput){
                     const auto found=textures.find(command.grainOutput);
                     if(found==textures.end()||(command.grainOutput==command.output&&command.grainSlice==command.outputSlice)||
-                        !isDecodeSurface(found->second,command.grainOutput,command.grainSlice,codec->second->description()))
+                        !isVideoSurface(found->second,command.grainOutput,command.grainSlice,codec->second->description()))
                         return {SubmissionStatus::InvalidResource,0};
                     auto *grain=new NativeTextureStorage(found->second);
                     grain->retain();
@@ -4302,12 +4345,12 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto found=textures.find(reference.texture);
                     if(found==textures.end()||(reference.texture==command.output&&reference.slice==command.outputSlice)||
                         (reference.texture==command.grainOutput&&reference.slice==command.grainSlice)||
-                        !isDecodeSurface(found->second,reference.texture,reference.slice,codec->second->description()))
+                        !isVideoSurface(found->second,reference.texture,reference.slice,codec->second->description()))
                         return {SubmissionStatus::InvalidResource,0};
                     frame.references[i]=reference;
                 }
                 VideoCodecPacket packet{command.bitstream,command.offset,command.bytes,command.output,0,0,command.outputSlice,0};
-                const auto status=recordVideoDecode(codec->second,packet,source->second,destination->second,request);
+                const auto status=recordVideo(codec->second,packet,source->second,destination->second,request);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
                 break;
             }
@@ -4860,6 +4903,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             }
                             return encodeWholeTextureCopy(submission,from,to,lifetime->orderingFence,wait,encoder);
                         };
+                        if(viewer_&&!modern&&!planar&&dt->second.poolBacking&&viewer_->textureSource(viewerKey_))
+                            viewer_->capture(viewerPid_,viewerKey_,submission,destination,lifetime->orderingFence,true);
                         const auto status=copyTexture(source,destination,waitNext);
                         if(status!=SubmissionStatus::Submitted)return {status,0};
                         if(planar){
@@ -4920,7 +4965,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     auto destination=buffers.find(command.destination.resource);
                     if(source!=textures.end()&&destination!=buffers.end()&&destination->second.native.storageMode==MTLStorageModeShared){
                         if(directBlit.finish())waitNext=true;
-                        if(viewer_->capture(viewerPid_,viewerKey_,submission,source->second.primary,lifetime->orderingFence))
+                        if(viewer_->capture(viewerPid_,viewerKey_,submission,source->second.primary,lifetime->orderingFence,false))
                             waitNext=true;
                     }
                 }

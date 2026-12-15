@@ -163,15 +163,20 @@ static NSMutableDictionary<NSNumber *,AsbFrameCapture *> *captures;
         } else copy_frame(source,copied);
     }});
 }
+- (void)pollNextFrame {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ [self poll]; });
+}
 - (void)poll {
     @synchronized(self) { if (self.completed) return;if (self.expired) { [self finish:ASB_TIMEOUT];return; } }
     AsbVmMac *vm=asb_mac_vm_find_by_id(self.identity);
     if (!vm || vm->run_id!=self.run || !vm->running || vm->shutting_down) { [self finish:ASB_NOT_READY];return; }
     if (self.gpuViewer) {
         id display=vm->display;
+        BOOL waiting=NO;
         AsbGpuDisplayFrame *frame=[display isKindOfClass:IddDisplayWindow.class] && ![display userClosed]
-            ? [(IddDisplayWindow *)display screenshotFrame] : nil;
+            ? [(IddDisplayWindow *)display screenshotFrameWaitingForSource:&waiting] : nil;
         if (frame) [self copyViewFrame:nil gpuFrame:frame];
+        else if (waiting) [self pollNextFrame];
         else [self finish:ASB_NOT_SUPPORTED];
         return;
     }
@@ -197,7 +202,7 @@ static NSMutableDictionary<NSNumber *,AsbFrameCapture *> *captures;
         if (!self.view.layer) self.view.wantsLayer=YES;
         if (self.offscreen) [self.view layoutSubtreeIfNeeded];
         AsbCaptureSource *source=frame_source(self.view.layer);
-        if (!source) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ [self poll]; });return; }
+        if (!source) { [self pollNextFrame];return; }
         [self copyViewFrame:source gpuFrame:nil];
     } @catch(NSException *exception) { NSLog(@"Native VZ frame acquisition: %@",exception);[self finish:ASB_NOT_READY]; }
 }

@@ -63,7 +63,7 @@ HRESULT queryMetaCommand(const D3D12DDIARG_GETCAPS &caps,bool supported)
 {
     if(!supported||caps.DataSize!=sizeof(D3D12DDICAPS_QUERY_META_COMMAND_CAPS_0061)||!caps.pData)return E_INVALIDARG;
     const auto &query=*static_cast<const D3D12DDICAPS_QUERY_META_COMMAND_CAPS_0061 *>(caps.pData);
-    if(!IsEqualGUID(query.CommandId,gdeflateId)||query.QueryInputDataSizeInBytes<sizeof(GDeflateQueryInput)||
+    if(!InlineIsEqualGUID(query.CommandId,gdeflateId)||query.QueryInputDataSizeInBytes<sizeof(GDeflateQueryInput)||
         query.QueryOutputDataSizeInBytes<sizeof(GDeflateQueryOutput)||!query.pQueryInputData||!query.pQueryOutputData)return E_INVALIDARG;
     GDeflateQueryInput input{};std::memcpy(&input,query.pQueryInputData,sizeof(input));
     if(input.version!=1||input.format!=1||input.flags||!input.streams)return DXGI_ERROR_UNSUPPORTED;
@@ -89,7 +89,7 @@ HRESULT APIENTRY enumerateMetaCommandParameters(D3D12DDI_HDEVICE h,GUID id,D3D12
     UINT *count,D3D12DDIARG_META_COMMAND_PARAMETER_DESC *descs)
 {
     auto *device=static_cast<Device *>(h.pDrvPrivate);
-    if(!device||!count||!device->transport.gdeflateSupported()||!IsEqualGUID(id,gdeflateId))return E_INVALIDARG;
+    if(!device||!count||!device->transport.gdeflateSupported()||!InlineIsEqualGUID(id,gdeflateId))return E_INVALIDARG;
     const D3D12DDIARG_META_COMMAND_PARAMETER_DESC *parameters=nullptr;
     UINT size=0;
     switch(stage){
@@ -108,7 +108,7 @@ HRESULT APIENTRY enumerateMetaCommandParameters(D3D12DDI_HDEVICE h,GUID id,D3D12
 SIZE_T APIENTRY metaCommandSize(D3D12DDI_HDEVICE h,GUID id,UINT,const void *,SIZE_T)
 {
     auto *device=static_cast<Device *>(h.pDrvPrivate);
-    return device&&device->transport.gdeflateSupported()&&IsEqualGUID(id,gdeflateId)?sizeof(MetaCommand):0;
+    return device&&device->transport.gdeflateSupported()&&InlineIsEqualGUID(id,gdeflateId)?sizeof(MetaCommand):0;
 }
 
 HRESULT APIENTRY createMetaCommand(D3D12DDI_HDEVICE h,GUID id,UINT node,const void *params,SIZE_T size,
@@ -116,7 +116,7 @@ HRESULT APIENTRY createMetaCommand(D3D12DDI_HDEVICE h,GUID id,UINT node,const vo
 {
     auto *device=static_cast<Device *>(h.pDrvPrivate);
     if(!device||!handle.pDrvPrivate||!params||size<sizeof(GDeflateCreation)||node>1)return E_INVALIDARG;
-    if(!device->transport.gdeflateSupported()||!IsEqualGUID(id,gdeflateId))return DXGI_ERROR_UNSUPPORTED;
+    if(!device->transport.gdeflateSupported()||!InlineIsEqualGUID(id,gdeflateId))return DXGI_ERROR_UNSUPPORTED;
     GDeflateCreation create{};std::memcpy(&create,params,sizeof(create));
     if(create.version!=1||create.format!=1||create.flags)return DXGI_ERROR_UNSUPPORTED;
     if(create.streams>UINT16_MAX)return E_INVALIDARG;

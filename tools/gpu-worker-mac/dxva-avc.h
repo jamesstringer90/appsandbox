@@ -11,6 +11,9 @@ struct AvcSequence {
 };
 
 bool parseAvcSequence(const std::uint8_t *, std::size_t, AvcSequence &) noexcept;
+bool encodeAvcSlice(const EncodeFrameCommand &, const std::uint8_t *sps, std::size_t spsSize,
+    const std::uint8_t *pps, std::size_t ppsSize, const std::uint8_t *slice, std::size_t size,
+    std::vector<std::uint8_t> &, std::uint64_t &headerBits, std::uint64_t &qp);
 bool avcOrderedSequence(const std::uint8_t *, std::size_t, const VideoCodecDescription &,
     std::uint32_t aspectWidth, std::uint32_t aspectHeight, std::vector<std::uint8_t> &);
 bool avcProbeConfiguration(const VideoCodecDescription &, std::vector<std::uint8_t> &);

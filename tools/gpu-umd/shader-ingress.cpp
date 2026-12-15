@@ -2,11 +2,23 @@
 #include "dxil-query-instrumentation.h"
 #include "ddi-trace.h"
 #include "shader-cache-identity.h"
+#if defined(_WIN32)
 #include "../../vendor/dxilconv/DxbcConverter.h"
-
-#include <cstring>
 #include <objbase.h>
 #include <bcrypt.h>
+#else
+struct IStream;
+using BSTR = WCHAR *;
+#undef __uuidof
+#define LLVM_SUPPORT_WIN_ADAPTER_H
+#define CROSS_PLATFORM_UUIDOF(interface, spec) struct __declspec(uuid(spec)) interface;
+#include <dxc/dxcapi.h>
+#undef CROSS_PLATFORM_UUIDOF
+#undef LLVM_SUPPORT_WIN_ADAPTER_H
+#include <dlfcn.h>
+#include <openssl/evp.h>
+#endif
+#include <cstring>
 #include <string>
 #include <algorithm>
 #include <iterator>
@@ -100,6 +112,7 @@ using CreateInstance = HRESULT (WINAPI *)(REFCLSID, REFIID, LPVOID *);
 
 // Windows supplies both native personalities of this compiler. Retain the
 // system module for the process lifetime, and serialize its compiler calls.
+#if defined(_WIN32)
 CreateInstance converterFactory()
 {
     static const auto factory = [] {
@@ -114,6 +127,7 @@ CreateInstance converterFactory()
     }();
     return factory;
 }
+#endif
 
 // The Windows DDI may supply the raw DXIL program rather than a full DXBC
 // container. The genuine Microsoft SDK assembler can recover the original
@@ -124,7 +138,9 @@ CreateInstance assemblerFactory()
 {
     static int moduleAnchor;
     static const auto factory=[] {
-        CreateInstance result=nullptr;HMODULE owner=nullptr;
+        CreateInstance result=nullptr;
+#if defined(_WIN32)
+        HMODULE owner=nullptr;
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&moduleAnchor),&owner))return result;
         std::wstring path(32768,L'\0');
@@ -141,6 +157,18 @@ CreateInstance assemblerFactory()
         HMODULE module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
         if(module){const auto address=GetProcAddress(module,"DxcCreateInstance");
             static_assert(sizeof(result)==sizeof(address));std::memcpy(&result,&address,sizeof(result));}
+#else
+        Dl_info info{};
+        if (!dladdr(&moduleAnchor, &info) || !info.dli_fname) return result;
+        std::string path(info.dli_fname);
+        const auto separator=path.find_last_of('/');
+        if(separator==std::string::npos)return result;
+        path.resize(separator+1);
+        path+="libdxcompiler.so";
+        auto module=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
+        if(module){const auto address=dlsym(module,"DxcCreateInstance");
+            static_assert(sizeof(result)==sizeof(address));std::memcpy(&result,&address,sizeof(result));}
+#endif
         return result;
     }();
     return factory;
@@ -149,9 +177,11 @@ CreateInstance assemblerFactory()
 template<class Interface> struct ReleaseCom {
     void operator()(Interface *object) const { if (object) object->Release(); }
 };
+#if defined(_WIN32)
 struct FreeTaskMemory {
     void operator()(void *memory) const { CoTaskMemFree(memory); }
 };
+#endif
 
 bool deterministicShaderRejection(HRESULT status)
 {
@@ -344,6 +374,7 @@ HRESULT convertLegacy(const D3D12DDIARG_CREATE_SHADER_0026 &description, ShaderS
                       bool container, std::uint32_t bytes, std::vector<std::uint8_t> &dxil,bool &reusable)
 {
     reusable=false;
+#if defined(_WIN32)
     const auto factory = converterFactory();
     if (!factory)
         return E_NOTIMPL;
@@ -375,6 +406,10 @@ HRESULT convertLegacy(const D3D12DDIARG_CREATE_SHADER_0026 &description, ShaderS
         return FAILED(status) ? status : E_INVALIDARG;
     return wrapBitcode(converted->GetBufferPointer(), static_cast<UINT>(converted->GetBufferSize()),
         description.pShaderCode[0] >> 16, dxil,reusable);
+#else
+    (void)description; (void)stage; (void)container; (void)bytes; (void)dxil;
+    return E_NOTIMPL;
+#endif
 }
 }
 
@@ -454,10 +489,19 @@ HRESULT shaderDisassemblyText(const std::vector<std::uint8_t> &dxil,std::wstring
     const auto length=utf8->GetStringLength();
     if(!length||length>INT_MAX)return E_FAIL;
     const auto chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8->GetStringPointer(),static_cast<int>(length),nullptr,0);
-    if(!chars)return HRESULT_FROM_WIN32(GetLastError());
+    if(!chars)
+#if defined(_WIN32)
+        return HRESULT_FROM_WIN32(GetLastError());
+#else
+        return E_INVALIDARG;
+#endif
     output.resize(chars);
     if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8->GetStringPointer(),static_cast<int>(length),output.data(),chars)!=chars)
+#if defined(_WIN32)
         return HRESULT_FROM_WIN32(GetLastError());
+#else
+        return E_INVALIDARG;
+#endif
     return S_OK;
 }
 
@@ -992,6 +1036,7 @@ namespace {
 using RuntimeShaderKey=std::array<std::uint8_t,32>;
 bool runtimeShaderDigest(std::initializer_list<std::pair<const void *,std::size_t>> parts,RuntimeShaderKey &key)
 {
+#if defined(_WIN32)
     struct Algorithm {
         BCRYPT_ALG_HANDLE handle=nullptr;
         Algorithm(){if(BCryptOpenAlgorithmProvider(&handle,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)handle=nullptr;}
@@ -1009,6 +1054,17 @@ bool runtimeShaderDigest(std::initializer_list<std::pair<const void *,std::size_
     if(status>=0)status=BCryptFinishHash(hash,key.data(),static_cast<ULONG>(key.size()),0);
     if(hash)BCryptDestroyHash(hash);
     return status>=0;
+#else
+    using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    Digest digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+        return false;
+    for (const auto &part : parts)
+        if (part.second && EVP_DigestUpdate(digest.get(), part.first, part.second) != 1)
+            return false;
+    unsigned length = 0;
+    return EVP_DigestFinal_ex(digest.get(), key.data(), &length) == 1 && length == key.size();
+#endif
 }
 bool runtimeShaderKey(std::string_view source,RuntimeShaderKey &key)
 {
@@ -1017,6 +1073,7 @@ bool runtimeShaderKey(std::string_view source,RuntimeShaderKey &key)
 }
 bool legacyConverterIdentity(RuntimeShaderKey &key)
 {
+#if defined(_WIN32)
     struct Identity {RuntimeShaderKey key{};bool valid=false;};
     static const auto identity=[]{
         Identity result;
@@ -1043,6 +1100,10 @@ bool legacyConverterIdentity(RuntimeShaderKey &key)
     }();
     if(!identity.valid)return false;
     key=identity.key;return true;
+#else
+    (void)key;
+    return false;
+#endif
 }
 struct RuntimeShaderValue {
     UINT version=4,flags=0,resultBits=0,bytes=0;
@@ -1094,6 +1155,7 @@ D3D12DDI_SHADERCACHE_HASH runtimeShaderHash(const RuntimeShaderKey &key)
     return hash;
 }
 
+#if defined(_WIN32)
 std::wstring shaderCacheDirectory()
 {
     static const auto directory=[]{
@@ -1157,6 +1219,8 @@ void pruneShaderCache()
     }
 }
 
+#endif
+
 bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey &key,std::vector<std::uint8_t> &value)
 {
     constexpr auto limit=sizeof(RuntimeShaderValue)+sizeof(RuntimeShaderKey)+sizeof(RuntimeShaderViewValue)+std::size_t(maxShaderBytes)*2;
@@ -1171,6 +1235,7 @@ bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey
             key.data(),key.size(),value.data(),&bytes);
         return status==S_OK&&bytes==value.size();
     }
+#if defined(_WIN32)
     const auto path=shaderCacheFile(key);
     if(path.empty())return false;
     const auto handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
@@ -1185,6 +1250,9 @@ bool readShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey
     }catch(...){CloseHandle(handle);throw;}
     CloseHandle(handle);
     return ok;
+#else
+    return false;
+#endif
 }
 
 HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShaderKey &key,const std::vector<std::uint8_t> &value)
@@ -1194,6 +1262,7 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
         return scope->callbacks.pfnShaderCacheStoreValueCb(scope->device,scope->pipeline,&hash,
             key.data(),key.size(),value.data(),value.size());
     }
+#if defined(_WIN32)
     const auto path=shaderCacheFile(key);
     if(path.empty())return E_FAIL;
     static std::atomic<std::uint64_t> sequence{0};
@@ -1209,6 +1278,9 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
     }
     pruneShaderCache();
     return S_OK;
+#else
+    return E_NOTIMPL;
+#endif
 }
 
 void storeRuntimeShader(const RuntimeShaderCacheScope *,const RuntimeShaderKey &,ModuleVariant,
@@ -1301,9 +1373,7 @@ struct ShaderVariantCache {
     std::size_t bytes=0;
     std::size_t budget=0;
     ShaderVariantCache(){
-        MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
-        if(GlobalMemoryStatusEx(&memory))
-            budget=static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
+        budget=shaderMemoryBudget();
     }
     void trim(){
         if(bytes<=budget)return;

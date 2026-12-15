@@ -2,7 +2,9 @@
 
 #include "gpupv-transport.h"
 #include "ddi-trace.h"
+#if defined(_WIN32)
 #include <winternl.h>
+#endif
 #pragma warning(push)
 #pragma warning(disable: 4201)
 #include <d3d12umddi.h>
@@ -24,13 +26,14 @@ namespace ddi {
 struct DescriptorHeap;
 struct PipelineTopologyState;
 struct Pipeline;
-struct VideoDecodeHeapState;
+struct VideoHeapState;
 
 struct RuntimeTables {
     std::mutex mutex;
     std::array<D3D12DDI_HRTTABLE, 2> commandLists{};
     D3D12DDI_HRTTABLE videoDecodeList{};
     D3D12DDI_HRTTABLE videoProcessList{};
+    D3D12DDI_HRTTABLE videoEncodeList{};
 };
 
 struct WorkGraphProgramDescription {
@@ -52,8 +55,16 @@ struct Device {
     UINT64 interfaceVersion=0;
     std::once_flag nativeVideoCapsOnce;
     UINT nativeVideoVersion=0;
+    std::atomic<UINT> enabledVideoVersion{0};
     UINT nativeVideoProfiles=0;
-    bool nativeVideoRgbProcessing=false, nativeHevcExtendedReferences=false;
+    std::once_flag nativeEncodeCapsOnce;
+    UINT nativeEncodeProfiles=0;
+    UINT encodeSpeedProfiles=0;
+    std::mutex encodeCapsMutex;
+    VideoCodecDescription supportedEncodeDescription{};
+    VideoEncoderConfiguration supportedEncodeOptions{};
+    std::uint64_t nativeVideoFeatures=0;
+    bool nativeHevcExtendedReferences=false;
     std::shared_mutex descriptorMutex;
     std::map<std::uintptr_t, DescriptorHeap *> descriptorHeaps;
     using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
@@ -130,7 +141,7 @@ struct CommandList {
     std::shared_ptr<const WorkGraphProgramDescription> graphProgram;
     std::shared_ptr<PipelineTopologyState> topologyPipeline;
     std::vector<std::shared_ptr<PipelineTopologyState>> topologyPipelines;
-    std::vector<std::shared_ptr<VideoDecodeHeapState>> videoHeaps;
+    std::vector<std::shared_ptr<VideoHeapState>> videoHeaps;
 
 
     // MSVC's C++17-compatible source-location builtins preserve the

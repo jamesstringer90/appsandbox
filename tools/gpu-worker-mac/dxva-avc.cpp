@@ -9,25 +9,10 @@ namespace {
 
 constexpr std::size_t maxSampleBytes = 64u * 1024 * 1024;
 
-struct AvcLevel { unsigned idc, macroblocksPerSecond, frame, dpb; };
-constexpr AvcLevel levels[] = {
-    {10, 1485, 99, 396}, {11, 3000, 396, 900}, {12, 6000, 396, 2376},
-    {13, 11880, 396, 2376}, {20, 11880, 396, 2376}, {21, 19800, 792, 4752},
-    {22, 20250, 1620, 8100}, {30, 40500, 1620, 8100}, {31, 108000, 3600, 18000},
-    {32, 216000, 5120, 20480}, {40, 245760, 8192, 32768}, {41, 245760, 8192, 32768},
-    {42, 522240, 8704, 34816}, {50, 589824, 22080, 110400},
-    {51, 983040, 36864, 184320}, {52, 2073600, 36864, 184320},
-    {60, 4177920, 139264, 696320}, {61, 8355840, 139264, 696320}, {62, 16711680, 139264, 696320},
-};
-
 unsigned level(const VideoCodecDescription &desc, const DxvaAvcPicture &picture) noexcept
 {
-    const auto width = std::uint64_t(picture.macroblockWidth), height = std::uint64_t(picture.macroblockHeight);
-    const auto blocks = width * height;
-    for (const auto &limit : levels) {
-        if (blocks <= limit.frame && width * width <= std::uint64_t(limit.frame) * 8 &&
-            height * height <= std::uint64_t(limit.frame) * 8 && blocks * picture.referenceFrames <= limit.dpb &&
-            blocks * desc.frameRateNumerator <= std::uint64_t(limit.macroblocksPerSecond) * desc.frameRateDenominator)
+    for (const auto &limit : avcLevels) {
+        if (limit.supports(desc, picture.macroblockWidth, picture.macroblockHeight, picture.referenceFrames))
             return limit.idc;
     }
     return 0;
@@ -61,7 +46,8 @@ bool skipHrd(RbspReader &bits) noexcept
 
 struct AvcVuiLayout {
     std::size_t vui = 0, aspect = 0, aspectEnd = 0, timing = 0, restrictions = 0, reorder = 0;
-    unsigned buffering = 0;
+    unsigned buffering = 0, frameBits = 0, pocBits = 0, references = 0;
+    bool progressive = false;
     bool hasVui = false, hasTiming = false, hasRestrictions = false;
 };
 
@@ -205,10 +191,14 @@ bool parseAvcSequenceLayout(const std::uint8_t *nal, std::size_t size, AvcSequen
                 if (bits.bits(1) && !skipScalingList(bits, i < 6 ? 16 : 64)) return false;
         }
     } else if (sequence.profile != 66 && sequence.profile != 77 && sequence.profile != 88) return false;
-    if (bits.ue() > 12) return false;
+    const auto frameBitsMinus4 = bits.ue();
+    if (frameBitsMinus4 > 12) return false;
+    if (layout) layout->frameBits = frameBitsMinus4 + 4;
     const auto orderType = bits.ue();
     if (orderType == 0) {
-        if (bits.ue() > 12) return false;
+        const auto pocBitsMinus4 = bits.ue();
+        if (pocBitsMinus4 > 12) return false;
+        if (layout) layout->pocBits = pocBitsMinus4 + 4;
     } else if (orderType == 1) {
         bits.bits(1); bits.ue(); bits.ue();
         const auto count = bits.ue();
@@ -217,6 +207,7 @@ bool parseAvcSequenceLayout(const std::uint8_t *nal, std::size_t size, AvcSequen
     } else if (orderType != 2) return false;
     const auto references = bits.ue();
     if (references > 16) return false;
+    if (layout) layout->references = references;
     bits.bits(1);
     const auto width = bits.ue(), height = bits.ue();
     if (width >= 512 || height >= 512) return false;
@@ -227,13 +218,14 @@ bool parseAvcSequenceLayout(const std::uint8_t *nal, std::size_t size, AvcSequen
     if (!bits.valid()) return false;
     const auto blocks = (width + 1) * (height + 1) * (frameOnly ? 1 : 2);
     const auto effectiveLevel = (levelId == 9 || (levelId == 11 && (constraints & 16u))) ? 10u : levelId;
-    const auto limit = std::find_if(std::begin(levels), std::end(levels), [effectiveLevel](const auto &l) {
+    const auto limit = std::find_if(std::begin(avcLevels), std::end(avcLevels), [effectiveLevel](const auto &l) {
         return l.idc == effectiveLevel;
     });
-    if (limit != std::end(levels))
+    if (limit != std::end(avcLevels))
         sequence.reorderDepth = std::min(16u, std::max(references, limit->dpb / blocks));
     if (layout) {
         layout->buffering = sequence.reorderDepth;
+        layout->progressive = frameOnly && orderType != 1;
         layout->vui = bits.position();
     }
     if (sequence.profile >= 100 && (constraints & 16u)) sequence.reorderDepth = 0;
@@ -250,6 +242,98 @@ bool parseAvcSequenceLayout(const std::uint8_t *nal, std::size_t size, AvcSequen
 bool parseAvcSequence(const std::uint8_t *nal, std::size_t size, AvcSequence &result) noexcept
 {
     return parseAvcSequenceLayout(nal, size, result, nullptr);
+}
+
+bool encodeAvcSlice(const EncodeFrameCommand &command, const std::uint8_t *sps, std::size_t spsSize,
+    const std::uint8_t *pps, std::size_t ppsSize, const std::uint8_t *slice, std::size_t size,
+    std::vector<std::uint8_t> &output, std::uint64_t &headerBits, std::uint64_t &qp)
+{
+    AvcSequence sequence{};
+    AvcVuiLayout layout{};
+    if (!parseAvcSequenceLayout(sps, spsSize, sequence, &layout) || !layout.progressive || layout.references != 1 ||
+        sequence.chroma != 1 || sequence.lumaDepth || sequence.chromaDepth ||
+        !pps || ppsSize < 2 || (pps[0] & 31u) != 8 || !slice || size < 2 || size > maxSampleBytes ||
+        (slice[0] & 0x9fu) != (command.keyFrame ? 5u : 1u)) return false;
+    const bool sourceReference = (slice[0] & 0x60u) != 0;
+    const bool reference = command.keyFrame || command.reconstruction;
+    if (reference && !sourceReference) return false;
+    RbspReader params(pps + 1, ppsSize - 1);
+    const auto sourceId = params.ue();
+    params.ue();
+    const bool cabac = params.bits(1);
+    if (cabac != bool(command.flags & EncodeAvcCabac) || params.bits(1) || params.ue() || params.ue() || params.ue() ||
+        params.bits(3) || params.ue() || params.ue() || params.ue() || params.bits(3) != 4) return false;
+    const bool transform8x8 = sequence.profile == 100 && params.bits(1);
+    if (!params.valid() || transform8x8 != bool(command.flags & EncodeAvcTransform8x8)) return false;
+
+    RbspReader source(slice + 1, size - 1);
+    if (source.ue()) return false;
+    const auto type = source.ue();
+    if (type > 9 || type % 5 != (command.keyFrame ? 2u : 0u) || source.ue() != sourceId) return false;
+    source.bits(layout.frameBits);
+    if (command.keyFrame) source.ue();
+    if (layout.pocBits) source.bits(layout.pocBits);
+    RbspWriter target;
+    target.ue(0);
+    target.ue(type);
+    target.ue(command.ppsId);
+    target.bits(command.frameNumber, command.frameBits);
+    if (command.keyFrame) target.ue(command.idrId);
+    if (!command.pocType) target.bits(command.pictureOrder, command.pocBits);
+    if (command.keyFrame) {
+        const auto marking = source.bits(2);
+        if (marking & 1u) return false;
+        target.bits(marking, 2);
+    } else {
+        if ((source.bits(1) && source.ue()) || source.bits(1) || (sourceReference && source.bits(1))) return false;
+        const bool overrideCount = command.flags & EncodeAvcOverrideReferenceCount;
+        target.flag(overrideCount);
+        if (overrideCount) target.ue(0);
+        target.flag(false);
+        if (reference) {
+            const bool retirePrevious = command.flags & EncodeAvcRetirePrevious;
+            target.flag(retirePrevious);
+            if (retirePrevious) {
+                target.ue(1);
+                target.ue(0);
+                target.ue(0);
+            }
+        }
+        if (cabac) {
+            const auto init = source.ue();
+            if (init > 2) return false;
+            target.ue(init);
+        }
+    }
+    const auto delta = source.ue();
+    if (delta > 52 || delta == 51 || source.ue() || source.ue() || source.ue() || !source.valid()) return false;
+    qp = delta & 1u ? 26u + ((delta + 1) >> 1) : 26u - (delta >> 1);
+    target.ue(delta);
+    target.bits(7, 3);
+    output.assign({0, 0, 0, 1, static_cast<std::uint8_t>(reference ? slice[0] : 1u)});
+    if (cabac) {
+        while (source.position() & 7u)
+            if (!source.bits(1)) return false;
+        const auto *payload = source.alignedTail();
+        if (!payload || payload >= slice + size) return false;
+        while (target.position() & 7u) target.flag(true);
+        target.appendEscaped(output);
+        headerBits = output.size() * 8;
+        output.insert(output.end(), payload, slice + size);
+    } else {
+        headerBits = output.size() * 8 + target.position();
+        unsigned trailing = 0;
+        while (source.alignedTail() != slice + size) {
+            const bool bit = source.bits(1);
+            if (!source.valid()) return false;
+            target.flag(bit);
+            trailing = bit ? 0 : trailing + 1;
+        }
+        if (trailing > 7) return false;
+        target.appendEscaped(output);
+        if (!output.back()) output.pop_back();
+    }
+    return true;
 }
 
 bool avcOrderedSequence(const std::uint8_t *nal, std::size_t bytes, const VideoCodecDescription &description,

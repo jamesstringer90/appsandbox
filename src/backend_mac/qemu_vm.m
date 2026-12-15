@@ -43,6 +43,7 @@ static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots
 @property (nonatomic, copy, nullable) NSString *metalPoolPath;
 @property (nonatomic, assign) uint64_t metalEpoch;
 @property (nonatomic, assign) BOOL testMode;
+@property (nonatomic, assign) BOOL linuxGuest;
 @property (nonatomic, assign, readwrite) QemuVmState state;
 @property (nonatomic, strong, readwrite) AsbIvshmemTransport *transport;
 @property (nonatomic, copy, readwrite, nullable) NSString *gpuPayloadDirectory;
@@ -61,6 +62,7 @@ static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots
                   macAddress:(NSString *)macAddress
            storageController:(QemuStorageController)storageController
               metalMemoryMb:(int)metalMemoryMb
+                  linuxGuest:(BOOL)linuxGuest
                     testMode:(BOOL)testMode {
     if ((self = [super init])) {
         _name = [name copy];
@@ -70,6 +72,7 @@ static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots
         _macAddress = [macAddress copy];
         _storageController = storageController;
         _metalMemoryMb = metalMemoryMb;
+        _linuxGuest = linuxGuest;
         _testMode = testMode;
         _state = QemuVmStateStopped;
     }
@@ -231,11 +234,19 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     BOOL gpuPv = self.metalMemoryMb > 0;
     if (!qemu) { done([self err:@"Bundled qemu-system-aarch64 not found or not executable"]); return; }
     NSString *launcher = gpuPv ? [self matchedGpuLauncherForQemu:qemu] : nil;
+    if (gpuPv && !launcher && self.linuxGuest) {
+        done([self err:@"App Sandbox Metal GPU is unavailable for Ubuntu"]);
+        return;
+    }
     if (gpuPv && !launcher) {
         [self logFmt:@"[%@] App Sandbox Metal GPU is unavailable; starting with Software (WARP).", self.name];
     }
     if (!launcher) {
         [self launchQemu:qemu metalLauncher:nil completion:done];
+        return;
+    }
+    if (self.linuxGuest) {
+        [self launchQemu:qemu metalLauncher:launcher completion:done];
         return;
     }
     char temporary[] = "/private/tmp/asb-windows-gpu.XXXXXXXX";
@@ -401,7 +412,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
              * SetDisplayConfig topology code). Dropping it leaves the VDD as the sole adapter, mirroring
              * the Hyper-V case where the desktop lands on the VDD with no topology setup. */
             @"-device", @"qemu-xhci,id=usb", @"-device", @"usb-kbd", @"-device", @"usb-tablet",
-            @"-device", self.storageController == QemuStorageVirtioScsi
+            @"-device", self.linuxGuest ? @"virtio-blk-pci,drive=hdd,bootindex=0"
+                : self.storageController == QemuStorageVirtioScsi
                 ? @"virtio-scsi-pci,id=scsi0,iothread=diskio"
                 : @"nvme,drive=hdd,serial=asb-nvme,bootindex=0",
             @"-drive", [NSString stringWithFormat:@"if=none,id=hdd,format=raw,file=%@",
@@ -411,12 +423,13 @@ static uint64_t gpuPoolEpoch(NSString *path) {
             @"-chardev", @"socket,id=netctrl,fd=0,server=off",
             @"-object", [NSString stringWithFormat:@"memory-backend-shm,id=networkram,size=%dM,share=on", self.ramMb],
             @"-display", @"none",
-            @"-rtc", @"base=localtime",
+            @"-rtc", self.linuxGuest ? @"base=utc" : @"base=localtime",
             @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
         ] mutableCopy];
+        if (gpuPv || self.deferNetworkUntilAgent) [launchArgs addObject:@"-S"];
         if (gpuPv) {
             HostGpuIdentity identity;
-            BOOL vpci = [HostInfo metalGpuIdentity:&identity];
+            BOOL vpci = !self.linuxGuest && [HostInfo metalGpuIdentity:&identity];
             NSString *gpuMachine = @"x-asb-vmbus-probe=on,x-asb-hyperv-probe=on,x-asb-hyperv-arm64-init-probe=on,x-asb-hyperv-synic-probe=on,x-asb-hyperv-native-hal-probe=on,x-asb-gpupv-channels=on";
             if (vpci) {
                 gpuMachine = [gpuMachine stringByAppendingString:@",x-asb-gpupv-vpci=on"];
@@ -424,7 +437,6 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 [launchArgs addObjectsFromArray:@[@"-device", @"asb-vrd-probe,id=gpupv"]];
             }
             [launchArgs addObjectsFromArray:@[
-                @"-S",
                 @"-machine", gpuMachine,
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-file=%@",
                     [gpuSurfacePath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
@@ -432,10 +444,14 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                     (unsigned long long)gpuPoolBytes],
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-pool-slots=%u", gpuPoolSlots],
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-dedicated-memory-size=%llu",
-                    (unsigned long long)((uint64_t)self.metalMemoryMb << 20)],
-                @"-global", @"asb-gpupv-adapter.x-driver-package=on",
-                @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-umd-file=%@",
+                    (unsigned long long)self.metalMemoryMb << 20],
+                @"-global", @"asb-gpupv-adapter.x-driver-package=on"]];
+            if (self.linuxGuest) {
+                [launchArgs addObjectsFromArray:@[@"-global", @"asb-gpupv.x-linux-guest=on"]];
+            } else {
+                [launchArgs addObjectsFromArray:@[@"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-umd-file=%@",
                     [self.gpuPayloadDirectory stringByAppendingPathComponent:@"gpu/asb_umd12.dll"]]]];
+            }
             if (vpci) {
                 [launchArgs addObjectsFromArray:@[
                     @"-global", [NSString stringWithFormat:@"asb-gpupv-adapter.x-physical-vendor-id=%u", identity.vendorId],
@@ -448,7 +464,13 @@ static uint64_t gpuPoolEpoch(NSString *path) {
             }
         }
 
-        if (self.storageController == QemuStorageVirtioScsi) {
+        if (self.linuxGuest) {
+            [launchArgs addObjectsFromArray:@[@"-device", @"virtio-serial-pci,id=serial0",
+                @"-chardev", [NSString stringWithFormat:@"file,id=vc,path=%@",
+                    [[self.vmDir URLByAppendingPathComponent:@"ubuntu-console.log"].path stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
+                @"-device", @"virtconsole,chardev=vc"]];
+        }
+        if (!self.linuxGuest && self.storageController == QemuStorageVirtioScsi) {
             [launchArgs addObjectsFromArray:@[
                 @"-object", @"iothread,id=diskio",
                 @"-device", @"scsi-hd,bus=scsi0.0,drive=hdd,serial=asb-scsi,bootindex=0",
@@ -490,14 +512,14 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 s.task = nil;
                 s->_exitedCleanly = t.terminationStatus == 0;
                 [s logFmt:@"[%@] QEMU exited (status %d)", s.name, t.terminationStatus];
-                if (launcher && s.state == QemuVmStateStarting) {
+                if (launcher && s.state == QemuVmStateStarting && !s.linuxGuest) {
                     [s discardGpuPayload];
                     [s logFmt:@"[%@] App Sandbox Metal GPU did not initialize; starting with Software (WARP).", s.name];
                     [s launchQemu:qemu metalLauncher:nil completion:completion];
                     return;
                 }
                 [s setStateOnMain:QemuVmStateStopped];
-                if (launcher && !startupComplete) completion([s err:@"VM start cancelled"]);
+                if (!startupComplete) completion([s err:s.linuxGuest ? @"App Sandbox Metal GPU did not initialize" : @"VM start cancelled"]);
             });
         };
         __weak AsbNatPort *weakPort = port;
@@ -513,7 +535,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
             self.task = nil;
             [port stop];
             self.networkPort = nil;
-            if (launcher) {
+            if (launcher && !self.linuxGuest) {
                 [self discardGpuPayload];
                 [self logFmt:@"[%@] Could not launch GPU worker: %@; starting with Software (WARP).",
                     self.name, launchErr.localizedDescription ?: @"unknown error"];
@@ -531,8 +553,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
         self.transport = [[AsbIvshmemTransport alloc] initWithBackingPath:ivsPath];
         if (!self.transport) { [self logFmt:@"[%@] WARN: transport map failed", self.name]; }
 
-        if (launcher) {
-            [self awaitGpuStartup:task pool:gpuSurfacePath previousEpoch:priorGpuEpoch bytes:gpuPoolBytes
+        if (launcher || self.deferNetworkUntilAgent) {
+            [self awaitStartup:task pool:gpuSurfacePath previousEpoch:priorGpuEpoch bytes:gpuPoolBytes
                          deadline:NSProcessInfo.processInfo.systemUptime + 40.0 ready:^{
                 startupComplete = YES;
                 [self setStateOnMain:QemuVmStateRunning];
@@ -554,25 +576,30 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) == self.metalEpoch;
 }
 
-- (void)awaitGpuStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
+- (void)awaitStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
                deadline:(NSTimeInterval)deadline ready:(dispatch_block_t)ready {
     if (self.task != task || !task.isRunning || self.state != QemuVmStateStarting) return;
-    uint64_t readyEpoch = asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20);
-    if (readyEpoch && readyEpoch != epoch && [self sendMonitor:@"cont"]) {
-        self.metalPoolPath = pool;
-        self.metalEpoch = readyEpoch;
-        [self logFmt:@"[%@] App Sandbox Metal GPU accepted by QEMU with %d MiB dedicated capacity.",
-            self.name, self.metalMemoryMb];
+    uint64_t readyEpoch = bytes ? asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) : 0;
+    NSString *command = self.deferNetworkUntilAgent ? @"set_link net0 off\ncont" : @"cont";
+    if ((!bytes || (readyEpoch && readyEpoch != epoch)) && [self sendMonitor:command]) {
+        if (self.deferNetworkUntilAgent)
+            [self logFmt:@"[%@] Network link down until the Windows agent connects.", self.name];
+        if (bytes) {
+            self.metalPoolPath = pool;
+            self.metalEpoch = readyEpoch;
+            [self logFmt:@"[%@] App Sandbox Metal GPU accepted by QEMU with %d MiB dedicated capacity.",
+                self.name, self.metalMemoryMb];
+        }
         ready();
         return;
     }
     if (NSProcessInfo.processInfo.systemUptime >= deadline) {
-        [self logFmt:@"[%@] App Sandbox Metal GPU initialization timed out.", self.name];
+        [self logFmt:@"[%@] QEMU startup timed out.", self.name];
         @try { [task terminate]; } @catch (__unused NSException *e) {}
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        [self awaitGpuStartup:task pool:pool previousEpoch:epoch bytes:bytes deadline:deadline ready:ready];
+        [self awaitStartup:task pool:pool previousEpoch:epoch bytes:bytes deadline:deadline ready:ready];
     });
 }
 
@@ -610,6 +637,18 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     BOOL ok = send(s, c, strlen(c), 0) == (ssize_t)strlen(c);
     close(s);
     return ok;
+}
+
+- (void)connectDeferredNetwork {
+    if (!self.deferNetworkUntilAgent || self.state != QemuVmStateRunning || !self.task.isRunning) return;
+    if ([self sendMonitor:@"set_link net0 on"]) {
+        self.deferNetworkUntilAgent = NO;
+        [self logFmt:@"[%@] Windows agent online, network link up.", self.name];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self connectDeferredNetwork];
+    });
 }
 
 - (void)requestStop {

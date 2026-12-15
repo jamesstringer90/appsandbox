@@ -10,7 +10,7 @@
     <VCProjectVersion>17.0</VCProjectVersion>
     <ProjectGuid>{DF409253-8CDB-4637-95D8-05342B68C616}</ProjectGuid>
     <RootNamespace>asb_umd12</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
@@ -53,6 +53,7 @@
   <ItemGroup>
     <ClCompile Include="backend.cpp" />
     <ClInclude Include="backend.h" />
+    <ClInclude Include="platform.h" />
     <ClInclude Include="umd-timing.h" />
     <ClCompile Include="..\transport\command-stream.cpp" />
     <ClInclude Include="..\transport\command-stream.h" />
@@ -87,6 +88,7 @@
     <ClInclude Include="video-decode-av1.h" />
     <ClInclude Include="video-decode-profiles.h" />
     <ClInclude Include="video-process.h" />
+    <ClCompile Include="ddi-video-encode.cpp" />
     <ClInclude Include="ddi-video.h" />
     <ClCompile Include="ddi-indirect.cpp" />
     <ClInclude Include="ddi-indirect.h" />
@@ -107,10 +109,10 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="CompileGDeflateShader" BeforeTargets="ClCompile"
-          Inputs="$(MSBuildThisFileFullPath);$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl;$(AsbRepoRoot)vendor\microsoft-gdeflate\tilestream.hlsl;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe"
+          Inputs="$(MSBuildThisFileFullPath);$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl;$(AsbRepoRoot)vendor\microsoft-gdeflate\tilestream.hlsl;$(WindowsSdkDir)bin\$(TargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe"
           Outputs="$(IntDir)gdeflate-shader.h">
     <MakeDir Directories="$(IntDir)" />
-    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe&quot; -T cs_6_0 -E CSMain -O3 -WX -DUSE_WAVE_INTRINSICS -DSIMD_WIDTH=32 -Fh &quot;$(IntDir)gdeflate-shader.h&quot; -Vn asbGDeflateShader -Fo &quot;$(IntDir)gdeflate.dxil&quot; &quot;$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl&quot;" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(TargetPlatformVersion)\$(AsbDxcArchitecture)\dxc.exe&quot; -T cs_6_0 -E CSMain -O3 -WX -DUSE_WAVE_INTRINSICS -DSIMD_WIDTH=32 -Fh &quot;$(IntDir)gdeflate-shader.h&quot; -Vn asbGDeflateShader -Fo &quot;$(IntDir)gdeflate.dxil&quot; &quot;$(AsbRepoRoot)vendor\microsoft-gdeflate\GDeflate.hlsl&quot;" />
   </Target>
   <Target Name="StageGpuPayload" AfterTargets="Build" Condition="'$(Platform)'=='ARM64EC' And '$(BuildAsX)'=='true'">
     <Copy SourceFiles="$(AsbDxcBinRoot)\arm64\dxcompiler.dll;$(AsbDxcBinRoot)\x64\dxcompiler.dll"

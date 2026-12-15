@@ -5,7 +5,7 @@
 
 namespace asb {
 
-inline bool standardSurface(const TextureDescription &d)
+inline bool standardSurface(const TextureDescription &d, bool sharedVideo = false)
 {
     const bool color = d.format == DXGI_FORMAT_R8G8B8A8_UNORM || d.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
         d.format == DXGI_FORMAT_B8G8R8X8_UNORM || d.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
@@ -13,9 +13,14 @@ inline bool standardSurface(const TextureDescription &d)
     const bool rg = (d.format == DXGI_FORMAT_R8_UNORM || d.format == DXGI_FORMAT_R8G8_UNORM ||
         d.format == DXGI_FORMAT_A8_UNORM) &&
         (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    const bool video = sharedVideo && asb_surface_video_format(d.format) &&
+        !((d.width | d.height) & 1) && d.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+        !d.castableCount && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+        !(d.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    const bool renderTarget = (color || rg) && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     return d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.width && d.width <= 16384 &&
-        d.height && d.height <= 16384 && (color || rg) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
-        d.sampleCount == 1 && !d.sampleQuality && (d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+        d.height && d.height <= 16384 && (renderTarget || video) && d.depthOrArraySize == 1 && d.mipLevels == 1 &&
+        d.sampleCount == 1 && !d.sampleQuality &&
         !(d.flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
@@ -47,16 +52,19 @@ inline bool validSurface(const AsbStandardSurface &s)
         return false;
     const auto pitch = (std::uint64_t(s.width) * texel + 255) & ~UINT64_C(255);
     const auto align = s.kind == 2 ? 4096u : 65536u;
-    const auto bytes = (pitch * s.height + align - 1) & ~(std::uint64_t(align) - 1);
+    if (asb_surface_video_format(s.format) &&
+        (s.kind != 1 || s.flags != ASB_SURFACE_SIMULTANEOUS_ACCESS || ((s.width | s.height) & 1)))
+        return false;
+    const auto bytes = (pitch * asb_surface_rows(s.format, s.height) + align - 1) & ~(std::uint64_t(align) - 1);
     return s.magic == ASB_STANDARD_SURFACE_MAGIC && s.version == ASB_STANDARD_SURFACE_VERSION &&
         s.row_pitch == pitch && s.bytes == bytes && s.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES &&
         s.resource_key && s.resource_key <= UINT32_MAX && s.epoch &&
         asb_surface_pool_layout(s.slot + 1, nullptr, nullptr);
 }
 
-inline HRESULT describeStandardSurface(const TextureDescription &description, AsbStandardSurface &surface)
+inline HRESULT describeStandardSurface(const TextureDescription &description, AsbStandardSurface &surface, bool sharedVideo = false)
 {
-    if (!standardSurface(description)) return DXGI_ERROR_UNSUPPORTED;
+    if (!standardSurface(description, sharedVideo)) return DXGI_ERROR_UNSUPPORTED;
     surface.magic = ASB_STANDARD_SURFACE_MAGIC;
     surface.version = ASB_STANDARD_SURFACE_VERSION;
     surface.kind = 1;
@@ -64,7 +72,7 @@ inline HRESULT describeStandardSurface(const TextureDescription &description, As
     surface.height = description.height;
     surface.format = description.format;
     surface.row_pitch = static_cast<UINT>((description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255));
-    surface.bytes = (std::uint64_t(surface.row_pitch) * surface.height + 65535) & ~UINT64_C(65535);
+    surface.bytes = (std::uint64_t(surface.row_pitch) * asb_surface_rows(surface.format, surface.height) + 65535) & ~UINT64_C(65535);
     surface.flags = description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? ASB_SURFACE_SIMULTANEOUS_ACCESS : 0;
     return surface.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES ? S_OK : E_OUTOFMEMORY;
 }

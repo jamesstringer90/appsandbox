@@ -1183,17 +1183,16 @@ DeviceReply DeviceService::importSurface(std::uint64_t device, void *storage, NS
 {
     if (!device_ || device != deviceId_ || !storage || !storageLease || !width || !height ||
         !rowPitch || !length || (length & 65535) || (reinterpret_cast<std::uintptr_t>(storage) & 16383) ||
-        std::uint64_t(rowPitch) * height > length)
+        rowPitch * asb_surface_rows(format, height) > length)
         return failure(invalidArgument);
-    auto texture = newSharedSurfaceTexture(device_->native(), storage, length, width, height, format, rowPitch,
+    auto texture = newSharedSurfaceStorage(device_->native(), storage, length, width, height, format, rowPitch,
         std::move(storageLease));
-    if (!texture) return failure(notImplemented);
+    if (!texture.primary) return failure(notImplemented);
     const auto identity = allocateObjectId();
-    NativeTextureStorage shared(texture,format);
-    shared.poolBacking = true;
-    try { textures_.emplace(identity, shared); }
-    catch (...) { [texture release]; throw; }
-    updateResidency(texture.buffer, true);
+    texture.poolBacking = true;
+    try { textures_.emplace(identity, texture); }
+    catch (...) { texture.release(); throw; }
+    updateResidency(texture.primary.buffer, true);
     invalidateSubmissionInputs(SubmissionChange::Textures);
     DeviceReply reply{};
     reply.values[0] = identity;
@@ -1921,24 +1920,31 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         case DeviceOperation::OpenVideoCodec: {
             const bool query = operation == DeviceOperation::QueryVideoCodec;
             const auto mode = static_cast<VideoPacketMode>(args[1]);
-            if (!device_ || args[0] != deviceId_ || args[1] > (query ? 0u : static_cast<std::uint64_t>(VideoPacketMode::DxvaAv1)) ||
+            if (!device_ || args[0] != deviceId_ || args[1] > static_cast<std::uint64_t>(VideoPacketMode::NativeEncode) ||
+                (query && mode != VideoPacketMode::Sample && mode != VideoPacketMode::NativeEncode) ||
                 args[2] > (query ? 1u : VideoDecodeRealtimeSpecified | VideoDecodeRealtime) || std::any_of(args + 3, args + 8, [](auto value){ return value != 0; }) ||
                 inputBytes < sizeof(VideoCodecDescription) ||
                 inputBytes > sizeof(VideoCodecDescription) + 65536) return failure(invalidArgument);
             VideoCodecDescription description{};
             std::memcpy(&description, input, sizeof(description));
+            const bool nativeEncode = mode == VideoPacketMode::NativeEncode;
+            if (nativeEncode && ((!query && args[2]) || inputBytes == sizeof(description) || description.direction != VideoDirection::Encode ||
+                description.codec != videoFourcc('a', 'v', 'c', '1') || description.format != DXGI_FORMAT_NV12))
+                return failure(invalidArgument);
             if (query) {
                 const auto bytes = inputBytes - sizeof(VideoCodecDescription);
-                if (args[2]) {
+                if (args[2] && !nativeEncode) {
                     reply.values[0] = VideoCodec::codecProperties(description,
                         static_cast<const std::byte *>(input) + sizeof(description), bytes, reply.values[2]);
                 } else {
                     reply.values[0] = bytes ? VideoCodec::supportsConfiguration(description,
-                        static_cast<const std::byte *>(input) + sizeof(description), bytes) : VideoCodec::supports(description);
+                        static_cast<const std::byte *>(input) + sizeof(description), bytes, nativeEncode,
+                        args[2] ? &reply.values[2] : nullptr) : VideoCodec::supports(description);
                 }
                 reply.values[1] = VideoCodecNativeDecodeStatistics | VideoCodecNativeVp9 | VideoCodecRgbProcessing |
                     VideoCodecPresentationOrder | VideoCodecMftEncode | VideoCodecAvcPresentationOrder | VideoCodecConfigurationQuery |
-                    VideoCodecMftEncodeConfiguration | VideoCodecMftProperties;
+                    VideoCodecMftEncodeConfiguration | VideoCodecMftProperties | VideoCodecYuv420Processing;
+                if (nativeEncode && reply.values[0]) reply.values[1] |= VideoCodecNativeEncode;
                 if (reply.values[0] && description.direction == VideoDirection::Decode &&
                     description.codec == videoFourcc('a', 'v', '0', '1'))
                     reply.values[1] |= VideoCodecNativeAv1;

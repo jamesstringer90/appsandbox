@@ -222,7 +222,10 @@ private:
         const bool validKind = texture
             ? (textureSurfaceKind(surface.kind) && texel && surface.width && surface.height &&
                surface.row_pitch >= std::uint64_t(surface.width) * texel && !(surface.row_pitch & 255) &&
-               std::uint64_t(surface.row_pitch) * surface.height <= surface.bytes &&
+               surface.row_pitch * asb_surface_rows(surface.format, surface.height) <= surface.bytes &&
+               (!asb_surface_video_format(surface.format) ||
+                (surface.kind == 1 && surface.flags == ASB_SURFACE_SIMULTANEOUS_ACCESS &&
+                 !((surface.width | surface.height) & 1))) &&
                (staging ? surface.format == 88 && !surface.flags :
                    !(surface.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS))))
             : (surface.kind == ASB_SURFACE_KIND_BUFFER && !(surface.flags & ~ASB_SURFACE_CPU_WRITE_COMBINE) && !surface.width && !surface.height &&
@@ -1021,6 +1024,8 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                                     if(header.features&ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE)
                                         reply.values[5]|=ExtendedTransportFeatureNativeTexture;
                                 }
+                                if (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO)
+                                    reply.values[5] |= ExtendedTransportFeatureSharedVideo;
                                 reply.values[1] |= TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
                                 if ((header.features & ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP) &&
                                     MACH_PORT_VALID(heapInbox_) && found->second.device->supportsExternalHeap(reply.values[0]))

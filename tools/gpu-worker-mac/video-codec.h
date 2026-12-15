@@ -21,10 +21,11 @@ public:
     explicit VideoProcessingPipelines(id<MTLDevice> device) : device_(device) {}
     ~VideoProcessingPipelines();
     bool encode(id<MTLCommandBuffer>, const NativeTextureStorage &, const NativeTextureStorage &,
-        const ProcessVideoRgbCommand &, id<MTLFence>, bool wait, id<MTLBuffer> predicate);
+        const ProcessVideoCommand &, id<MTLFence>, bool wait, id<MTLBuffer> predicate);
 private:
     id<MTLDevice> device_;
     id<MTLLibrary> library_ = nil;
+    id<MTLComputePipelineState> yuv420_ = nil;
     std::map<std::tuple<MTLPixelFormat, bool, bool>, id<MTLRenderPipelineState>> pipelines_;
 };
 
@@ -69,12 +70,18 @@ struct NativeAv1Frame {
     std::shared_ptr<const NativeTextureStorage> grainTexture;
     std::uint32_t grainSlice = 0;
 };
-using NativeVideoFrame = std::variant<NativeAvcFrame, NativeVp9Frame, NativeHevcFrame, NativeAv1Frame>;
+using NativeVideoFrame = std::variant<NativeAvcFrame, NativeVp9Frame, NativeHevcFrame, NativeAv1Frame, EncodeFrameCommand>;
+
+struct NativeEncodeMetadata {
+    std::uint64_t errors, averageQp, intraUnits, interUnits, skippedUnits, motionX, motionY;
+    std::uint64_t bytes, subregions, sliceBytes, paddingBytes, headerBits;
+};
+static_assert(sizeof(NativeEncodeMetadata) == 96);
 
 class VideoCodec : public std::enable_shared_from_this<VideoCodec> {
 public:
     static bool supports(const VideoCodecDescription &description, bool probeSession = true);
-    static bool supportsConfiguration(const VideoCodecDescription &, const void *, std::size_t);
+    static bool supportsConfiguration(const VideoCodecDescription &, const void *, std::size_t, bool nativeEncode, std::uint64_t *heapBytes);
     static bool codecProperties(const VideoCodecDescription &, const void *, std::size_t, std::uint64_t &);
     static std::shared_ptr<VideoCodec> open(const std::shared_ptr<MetalDevice> &owner, const VideoCodecDescription &description,
         const void *configuration, std::size_t configurationBytes, OSStatus &status, VideoPacketMode mode, std::uint64_t decodeOptions);
@@ -92,7 +99,8 @@ private:
     explicit VideoCodec(const std::shared_ptr<MetalDevice> &owner, const VideoCodecDescription &desc, VideoPacketMode mode)
         : owner_(owner), description_(desc), mode_(mode) {}
     static OSStatus createDecoder(const VideoCodecDescription &, CMVideoFormatDescriptionRef, VTDecompressionSessionRef *, std::uint64_t decodeOptions = 0);
-    static OSStatus createEncoder(const VideoCodecDescription &, VTCompressionSessionRef *, const VideoEncoderConfiguration & = {});
+    static OSStatus createEncoder(const VideoCodecDescription &, VTCompressionSessionRef *, const VideoEncoderConfiguration & = {},
+        bool native = false);
     OSStatus setNativeConfiguration(std::vector<std::uint8_t> &&, bool randomAccess);
     bool beginAvcFrame(const NativeAvcFrame &, bool idr);
     void endAvcFrame(const NativeAvcFrame &, bool success);
@@ -128,7 +136,10 @@ private:
     Av1AccessUnit av1Pending_;
     CMVideoFormatDescriptionRef compressed_ = nullptr;
     VTCompressionSessionRef encoder_ = nullptr;
-    int fixedQp_ = -1;
+    std::int64_t encodeTime_ = 0;
+    std::uint64_t encodeReference_ = 0;
+    std::uint32_t encodeReferenceSlice_ = 0;
+    int fixedQp_ = -1, predictedQp_ = -1;
     std::uint32_t aspectWidth_ = 1, aspectHeight_ = 1;
     std::uint64_t decodeOptions_ = 0;
     VTDecompressionSessionRef decoder_ = nullptr;

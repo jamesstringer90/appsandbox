@@ -3,7 +3,11 @@
 #include "gpu-control.h"
 #include "gpu-rpc.h"
 #include "../transport/device-protocol.h"
+#if defined(_WIN32)
 #include <bcrypt.h>
+#else
+#include <sys/random.h>
+#endif
 #include <vector>
 #include <cstdio>
 #include <new>
@@ -12,17 +16,35 @@
 #include <bitset>
 #include <algorithm>
 #include <cwchar>
+#if defined(_WIN32)
 #include <intrin.h>
 #include <winternl.h>
+#endif
 #include "umd-timing.h"
 #pragma warning(push)
 #pragma warning(disable : 4201)
 #include <d3dkmthk.h>
 #pragma warning(pop)
 
+#if defined(__linux__)
+static_assert(sizeof(D3DKMT_QUERYADAPTERINFO) == 24 && sizeof(D3DKMT_UMDFILENAMEINFO) == 1044);
+extern "C" {
+NTSTATUS APIENTRY D3DKMTCloseAdapter(const D3DKMT_CLOSEADAPTER *);
+NTSTATUS APIENTRY D3DKMTCreateAllocation2(D3DKMT_CREATEALLOCATION *);
+NTSTATUS APIENTRY D3DKMTCreateDevice(D3DKMT_CREATEDEVICE *);
+NTSTATUS APIENTRY D3DKMTDestroyAllocation2(const D3DKMT_DESTROYALLOCATION2 *);
+NTSTATUS APIENTRY D3DKMTDestroyDevice(const D3DKMT_DESTROYDEVICE *);
+NTSTATUS APIENTRY D3DKMTEnumAdapters2(const D3DKMT_ENUMADAPTERS2 *);
+NTSTATUS APIENTRY D3DKMTEscape(const D3DKMT_ESCAPE *);
+NTSTATUS APIENTRY D3DKMTLock2(D3DKMT_LOCK2 *);
+NTSTATUS APIENTRY D3DKMTQueryAdapterInfo(const D3DKMT_QUERYADAPTERINFO *);
+NTSTATUS APIENTRY D3DKMTUnlock2(const D3DKMT_UNLOCK2 *);
+}
+#else
 TRACELOGGING_DEFINE_PROVIDER(umdDiagnostics, "AppSandbox.GpuPv.Umd",
                              (0x4c3eb3b7, 0x6903, 0x4ec7, 0x9f, 0x86, 0x8f, 0xb2, 0xde, 0xba, 0x6c,
                               0x36));
+#endif
 
 namespace
 {
@@ -41,6 +63,41 @@ class MetadataScope
   private:
     SRWLOCK &lock_;
 };
+bool random_client(uint64_t *client)
+{
+#if defined(_WIN32)
+    return BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(client), sizeof(*client),
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+#else
+    auto *destination = reinterpret_cast<uint8_t *>(client);
+    size_t remaining = sizeof(*client);
+    while (remaining) {
+        auto count = getrandom(destination, remaining, 0);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+        destination += count;
+        remaining -= count;
+    }
+    return true;
+#endif
+}
+
+bool is_asb_umd(const WCHAR *path)
+{
+    const auto *basename = wcsrchr(path, L'\\');
+    const auto *slash = wcsrchr(path, L'/');
+    if (slash && (!basename || slash > basename))
+        basename = slash;
+    basename = basename ? basename + 1 : path;
+#if defined(_WIN32)
+    return _wcsicmp(basename, L"asb_umd12.dll") == 0;
+#else
+    return wcscasecmp(basename, L"asb_umd12.so") == 0;
+#endif
+}
+
 } // namespace
 
 /* Private CPU-visible GPU buffers use the existing GPU aperture. A separate
@@ -108,9 +165,7 @@ struct AsbD3DPoolClient {
             query.pPrivateDriverData = &name;
             query.PrivateDriverDataSize = sizeof(name);
             if (D3DKMTQueryAdapterInfo(&query) >= 0 &&
-                _wcsicmp(wcsrchr(name.UmdFileName, L'\\') ?
-                    wcsrchr(name.UmdFileName, L'\\') + 1 : name.UmdFileName,
-                    L"asb_umd12.dll") == 0) {
+                is_asb_umd(name.UmdFileName)) {
                 ++matches;
                 if (!adapter) {
                     adapter = adapters[i].hAdapter;
@@ -308,11 +363,16 @@ struct AsbD3DPoolClient {
             return timing.finish(hr);
         }
         out->cpu = lock.pData;
+#if defined(_WIN32)
         MEMORY_BASIC_INFORMATION mapping = {};
         SIZE_T mapped = out->cpu ? VirtualQuery(out->cpu, &mapping, sizeof(mapping)) : 0;
         if (!out->cpu || mapped != sizeof(mapping) ||
             (mapping.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_NOCACHE)) ||
             bool(mapping.Protect & PAGE_WRITECOMBINE) != writeCombine) {
+#else
+        const auto address = reinterpret_cast<uintptr_t>(out->cpu);
+        if (!address || !out->surface.bytes || out->surface.bytes > UINTPTR_MAX - address) {
+#endif
             release(out);
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -385,11 +445,15 @@ struct AsbD3DPoolClient {
                 }
             if (claimed || !pendingType[type])
                 break;
+#if defined(_WIN32)
             if (!SleepConditionVariableSRW(&arenaChanged, &arenaLock, INFINITE, 0)) {
                 const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
                 ReleaseSRWLockExclusive(&arenaLock);
                 return timing.finish(hr);
             }
+#else
+            arenaChanged.wait(arenaLock);
+#endif
         }
         if (!claimed) {
             if (!rpcOnly && large) {
@@ -420,7 +484,11 @@ struct AsbD3DPoolClient {
             }
             AcquireSRWLockExclusive(&arenaLock);
             pendingType[type] = false;
+#if defined(_WIN32)
             WakeAllConditionVariable(&arenaChanged);
+#else
+            arenaChanged.notify_all();
+#endif
             if (SUCCEEDED(hr) && claim(candidate.get(), static_cast<uint32_t>(bytes), out)) {
                 candidate->next = arenas[type];
                 arenas[type] = candidate.release();
@@ -1001,9 +1069,7 @@ HRESULT AsbD3DBackend::open()
     if (rpcTransport_)
         return poisoned_ ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
     close();
-    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&client_), sizeof(client_),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ||
-        !client_)
+    if (!random_client(&client_) || !client_)
         return E_FAIL;
     uint64_t epoch = 0;
     uint32_t features = 0;
@@ -1087,10 +1153,12 @@ HRESULT AsbD3DBackend::retire_lost_client()
         retired = E_OUTOFMEMORY;
     }
     cleanup.close(); // Do not recursively retire the temporary endpoint.
+#if defined(_WIN32)
     TraceLoggingWrite(umdDiagnostics, "ClientRetirement", TraceLoggingLevel(4),
                       TraceLoggingUInt64(client_, "Client"), TraceLoggingUInt64(epoch_, "Epoch"),
                       TraceLoggingBool(true, "ReplacementChannel"),
                       TraceLoggingHexUInt32(static_cast<uint32_t>(retired), "Status"));
+#endif
     return retired;
 }
 void AsbD3DBackend::device_loss(HRESULT status)
