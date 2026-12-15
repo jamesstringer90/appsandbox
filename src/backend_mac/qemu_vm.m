@@ -426,6 +426,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
             @"-rtc", self.linuxGuest ? @"base=utc" : @"base=localtime",
             @"-monitor", [NSString stringWithFormat:@"tcp:127.0.0.1:%d,server,nowait", self.monitorPort],
         ] mutableCopy];
+        if (gpuPv || self.deferNetworkUntilAgent) [launchArgs addObject:@"-S"];
         if (gpuPv) {
             HostGpuIdentity identity;
             BOOL vpci = !self.linuxGuest && [HostInfo metalGpuIdentity:&identity];
@@ -436,7 +437,6 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 [launchArgs addObjectsFromArray:@[@"-device", @"asb-vrd-probe,id=gpupv"]];
             }
             [launchArgs addObjectsFromArray:@[
-                @"-S",
                 @"-machine", gpuMachine,
                 @"-global", [NSString stringWithFormat:@"asb-gpupv-global.x-surface-file=%@",
                     [gpuSurfacePath stringByReplacingOccurrencesOfString:@"," withString:@",,"]],
@@ -519,7 +519,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                     return;
                 }
                 [s setStateOnMain:QemuVmStateStopped];
-                if (launcher && !startupComplete) completion([s err:s.linuxGuest ? @"App Sandbox Metal GPU did not initialize" : @"VM start cancelled"]);
+                if (!startupComplete) completion([s err:s.linuxGuest ? @"App Sandbox Metal GPU did not initialize" : @"VM start cancelled"]);
             });
         };
         __weak AsbNatPort *weakPort = port;
@@ -553,8 +553,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
         self.transport = [[AsbIvshmemTransport alloc] initWithBackingPath:ivsPath];
         if (!self.transport) { [self logFmt:@"[%@] WARN: transport map failed", self.name]; }
 
-        if (launcher) {
-            [self awaitGpuStartup:task pool:gpuSurfacePath previousEpoch:priorGpuEpoch bytes:gpuPoolBytes
+        if (launcher || self.deferNetworkUntilAgent) {
+            [self awaitStartup:task pool:gpuSurfacePath previousEpoch:priorGpuEpoch bytes:gpuPoolBytes
                          deadline:NSProcessInfo.processInfo.systemUptime + 40.0 ready:^{
                 startupComplete = YES;
                 [self setStateOnMain:QemuVmStateRunning];
@@ -576,25 +576,30 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     return asb_gpu_primary_ready_epoch(self.metalPoolPath.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) == self.metalEpoch;
 }
 
-- (void)awaitGpuStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
+- (void)awaitStartup:(NSTask *)task pool:(NSString *)pool previousEpoch:(uint64_t)epoch bytes:(uint64_t)bytes
                deadline:(NSTimeInterval)deadline ready:(dispatch_block_t)ready {
     if (self.task != task || !task.isRunning || self.state != QemuVmStateStarting) return;
-    uint64_t readyEpoch = asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20);
-    if (readyEpoch && readyEpoch != epoch && [self sendMonitor:@"cont"]) {
-        self.metalPoolPath = pool;
-        self.metalEpoch = readyEpoch;
-        [self logFmt:@"[%@] App Sandbox Metal GPU accepted by QEMU with %d MiB dedicated capacity.",
-            self.name, self.metalMemoryMb];
+    uint64_t readyEpoch = bytes ? asb_gpu_primary_ready_epoch(pool.fileSystemRepresentation, bytes, (uint64_t)self.metalMemoryMb << 20) : 0;
+    NSString *command = self.deferNetworkUntilAgent ? @"set_link net0 off\ncont" : @"cont";
+    if ((!bytes || (readyEpoch && readyEpoch != epoch)) && [self sendMonitor:command]) {
+        if (self.deferNetworkUntilAgent)
+            [self logFmt:@"[%@] Network link down until the Windows agent connects.", self.name];
+        if (bytes) {
+            self.metalPoolPath = pool;
+            self.metalEpoch = readyEpoch;
+            [self logFmt:@"[%@] App Sandbox Metal GPU accepted by QEMU with %d MiB dedicated capacity.",
+                self.name, self.metalMemoryMb];
+        }
         ready();
         return;
     }
     if (NSProcessInfo.processInfo.systemUptime >= deadline) {
-        [self logFmt:@"[%@] App Sandbox Metal GPU initialization timed out.", self.name];
+        [self logFmt:@"[%@] QEMU startup timed out.", self.name];
         @try { [task terminate]; } @catch (__unused NSException *e) {}
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        [self awaitGpuStartup:task pool:pool previousEpoch:epoch bytes:bytes deadline:deadline ready:ready];
+        [self awaitStartup:task pool:pool previousEpoch:epoch bytes:bytes deadline:deadline ready:ready];
     });
 }
 
@@ -632,6 +637,18 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     BOOL ok = send(s, c, strlen(c), 0) == (ssize_t)strlen(c);
     close(s);
     return ok;
+}
+
+- (void)connectDeferredNetwork {
+    if (!self.deferNetworkUntilAgent || self.state != QemuVmStateRunning || !self.task.isRunning) return;
+    if ([self sendMonitor:@"set_link net0 on"]) {
+        self.deferNetworkUntilAgent = NO;
+        [self logFmt:@"[%@] Windows agent online, network link up.", self.name];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self connectDeferredNetwork];
+    });
 }
 
 - (void)requestStop {

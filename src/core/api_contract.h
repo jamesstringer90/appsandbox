@@ -53,6 +53,15 @@ static inline const char *asb_api_validate_hdd_gb(int hdd_gb,int linux_guest)
     return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least 64 GB.":NULL;
 }
 
+static inline const char *asb_api_validate_display_options(int has_monitor,int has_fullscreen,int has_hdr)
+{
+    if (!has_monitor && !has_fullscreen && !has_hdr)
+        return "provide fullscreen, hdrEnabled or automaticallyDisableExtraDisplays as booleans";
+    if (has_monitor && has_hdr)
+        return "send hdrEnabled and automaticallyDisableExtraDisplays in separate requests";
+    return NULL;
+}
+
 typedef struct {
     const wchar_t *id,*backend,*name;
     const char *backend_utf8;

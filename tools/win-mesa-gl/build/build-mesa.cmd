@@ -67,11 +67,11 @@ REM ---- MSVC environment for the target arch (vcvarsall located via vswhere) --
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" set "VSWHERE=%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe"
 set "VSROOT="
-for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VSROOT=%%i"
+for /f "usebackq delims=" %%i in (`call "%VSWHERE%" -latest -version "[17.0,18.0)" -products * -property installationPath`) do set "VSROOT=%%i"
 set "VCVARS=%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat"
 if not exist "%VCVARS%" ( echo [build-mesa] ERROR: vcvarsall.bat not found ^(install VS 2022 Build Tools^) & exit /b 1 )
 echo [build-mesa] using %VCVARS% %VCARG%
-call "%VCVARS%" %VCARG% || exit /b 1
+call "%VCVARS%" %VCARG% 10.0.26100.0 || exit /b 1
 
 REM ---- win_flex/win_bison: the WinGet "Links" entries are symlinks, and
 REM      win_bison resolves its data\m4sugar\ relative to argv[0] -- so when

@@ -82,6 +82,7 @@ static uint64_t root_now_ms(void)
 #define INGEST_QUEUE_CAP_BYTES   (512ULL * 1024 * 1024)
 #define DECOMPRESS_WORKERS_MAX   32
 #define WORK_QUEUE_CAP           64
+#define LARGE_FILE_BYTES         (128ULL * 1024 * 1024)
 
 typedef struct slot {
     char        *path;
@@ -127,6 +128,7 @@ typedef struct {
     /* Set by the orchestrator before workers start, used by the consumer
        to emit a real-fraction progress percentage. */
     uint32_t           total_entries;
+    int                small_files;
 
     work_queue_t       wq;
     ubuntu_progress_t  progress;
@@ -283,7 +285,10 @@ static int producer_cb(const sqfs_entry_t *e, void *user)
 
     if (e->path[0] == 0) return 0;
 
-    if (e->type == SQFS_REG_TYPE || e->type == SQFS_EREG_TYPE) {
+    int regular = e->type == SQFS_REG_TYPE || e->type == SQFS_EREG_TYPE;
+    if ((regular && e->size < LARGE_FILE_BYTES) != p->small_files) return 0;
+
+    if (regular) {
         work_item_t *w = (work_item_t *)calloc(1, sizeof(*w));
         if (!w) { record_error(p); return 0; }
         w->entry_copy = *e;
@@ -421,6 +426,10 @@ int ubuntu_ingest_rootfs(ext4_writer_t *writer, sqfs_ctx_t *rootfs, ubuntu_progr
     }
     int has_consumer = started == wanted && root_start_thread(&consumer, consumer_thread, &pipeline) == 0;
     int walk = has_consumer ? sqfs_walk(rootfs, producer_cb, &pipeline) : -1;
+    if (walk == 0) {
+        pipeline.small_files = 1;
+        walk = sqfs_walk(rootfs, producer_cb, &pipeline);
+    }
     ROOT_LOCK(&pipeline.wq.cs);
     pipeline.wq.stop = 1;
     ROOT_BROADCAST(&pipeline.wq.cv_worker);

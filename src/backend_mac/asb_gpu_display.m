@@ -131,7 +131,7 @@
 @implementation AsbGpuDisplay {
     NSString *_path;
     id<MTLDevice> _device;
-    uint32_t _processId;
+    DisplayGpuPacket _source;
     uid_t _ownerUID;
     NSLock *_lock;
     BOOL _stopped, _started;
@@ -141,13 +141,13 @@
 }
 - (nullable instancetype)initWithSocketPath:(NSString *)path
                                      device:(id<MTLDevice>)device
-                                  processId:(uint32_t)processId
+                                     source:(DisplayGpuPacket)source
                                    ownerUID:(uid_t)ownerUID
                              frameAvailable:(dispatch_block_t)frameAvailable
                                disconnected:(dispatch_block_t)disconnected
 {
     struct stat st;
-    if (!processId || path.length == 0 ||
+    if (!source.process_id || path.length == 0 ||
         strlen(path.fileSystemRepresentation) >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
         lstat(path.fileSystemRepresentation, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != ownerUID)
         return nil;
@@ -155,7 +155,7 @@
         return nil;
     _path = [path copy];
     _device = device;
-    _processId = processId;
+    _source = source;
     _ownerUID = ownerUID;
     _lock = [NSLock new];
     _frameAvailable = [frameAvailable copy];
@@ -238,8 +238,12 @@
             AsbDirectFrame hello = {0};
             hello.magic = ASB_DIRECT_DISPLAY_MAGIC;
             hello.type = ASB_DIRECT_HELLO;
-            hello.sourcePid = _processId;
+            hello.sourcePid = _source.process_id;
+            hello.width = _source.width;
+            hello.height = _source.height;
+            hello.format = _source.format;
             hello.sequence = ASB_DIRECT_SOURCE_EVENTS;
+            hello.reserved = _source.reserved & DISPLAY_GPU_CAP_TEXTURE;
             if ([connection sendPacket:hello])
                 [self receiveFromConnection:connection];
         }
@@ -255,7 +259,8 @@
 - (void)receiveFromConnection:(AsbGpuDisplayConnection *)connection
 {
     uint64_t sequence = 0, generation = 0;
-    id<MTLBuffer> storage = nil;
+    id<MTLBuffer> buffers[ASB_DIRECT_SLOTS] = {};
+    uint64_t offsets[ASB_DIRECT_SLOTS] = {};
     NSString *storagePath = nil;
     for (;;) {
         @autoreleasepool {
@@ -263,11 +268,16 @@
             if (![self readPacket:&packet connection:connection])
                 return;
             if (packet.magic == ASB_DIRECT_DISPLAY_MAGIC && packet.type == ASB_DIRECT_SOURCE_LOST &&
-                !packet.reserved && packet.sourcePid == _processId)
+                !packet.reserved && packet.sourcePid == _source.process_id)
                 return;
             uint64_t extent = (uint64_t)packet.rowPitch * packet.height;
+            BOOL pooled = packet.reserved == DISPLAY_GPU_CAP_TEXTURE;
+            if (pooled && (!(_source.reserved & DISPLAY_GPU_CAP_TEXTURE) ||
+                (packet.offset & 65535) || packet.bytes != ((extent + 65535) & ~UINT64_C(65535)))) return;
+            uint64_t fileOffset = pooled ? packet.offset : 0;
+            if (pooled) packet.offset = 0;
             if (packet.magic != ASB_DIRECT_DISPLAY_MAGIC || packet.type != ASB_DIRECT_FRAME ||
-                packet.reserved || packet.sourcePid != _processId ||
+                (packet.reserved && !pooled) || packet.sourcePid != _source.process_id ||
                 packet.slot >= ASB_DIRECT_SLOTS || !packet.sequence ||
                 packet.sequence <= sequence || !packet.generation ||
                 packet.generation < generation || !packet.width || !packet.height ||
@@ -278,19 +288,31 @@
                 extent > packet.bytes - packet.offset ||
                 packet.bytes > ASB_DIRECT_MAX_STORAGE_BYTES)
                 return;
+            sequence = packet.sequence;
+            if (packet.width != _source.width || packet.height != _source.height || packet.format != _source.format) {
+                [connection acknowledge:packet];
+                continue;
+            }
             NSString *path = [NSString stringWithUTF8String:packet.path];
             if (!path.isAbsolutePath ||
                 ![path.stringByDeletingLastPathComponent
                     isEqualToString:_path.stringByDeletingLastPathComponent])
                 return;
-            if (packet.generation != generation || !storage) {
+            if (pooled && ![path.lastPathComponent isEqualToString:@"gpupv-primary-surfaces.bin"]) return;
+            if (packet.generation != generation) {
+                for (unsigned i = 0; i < ASB_DIRECT_SLOTS; ++i) buffers[i] = nil;
+                storagePath = path;
+            } else if (![storagePath isEqualToString:path]) return;
+            unsigned index = pooled ? packet.slot : 0;
+            id<MTLBuffer> storage = buffers[index];
+            if (!storage || offsets[index] != fileOffset) {
                 int fd = open(packet.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
                 struct stat st = {0};
                 void *mapping = MAP_FAILED;
                 if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == _ownerUID &&
-                    (uint64_t)st.st_size == packet.bytes)
-                    mapping =
-                        mmap(NULL, (size_t)packet.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    st.st_size > 0 && fileOffset <= (uint64_t)st.st_size &&
+                    (pooled ? packet.bytes <= (uint64_t)st.st_size - fileOffset : (uint64_t)st.st_size == packet.bytes))
+                    mapping = mmap(NULL, (size_t)packet.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)fileOffset);
                 if (fd >= 0)
                     close(fd);
                 if (mapping == MAP_FAILED)
@@ -305,10 +327,10 @@
                     munmap(mapping, (size_t)packet.bytes);
                     return;
                 }
-                storagePath = path;
-            } else if (storage.length != packet.bytes || ![storagePath isEqualToString:path])
+                buffers[index] = storage;
+                offsets[index] = fileOffset;
+            } else if (storage.length != packet.bytes)
                 return;
-            sequence = packet.sequence;
             generation = packet.generation;
             AsbGpuDisplayFrame *frame = [[AsbGpuDisplayFrame alloc] initWithPacket:packet
                                                                             buffer:storage

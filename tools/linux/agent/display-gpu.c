@@ -419,54 +419,53 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
         packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
         packet.handle = refresh;
     }
-    if (direct) {
-        if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0) return -1;
-        *out_width = gpu->width = width;
-        *out_height = gpu->height = height;
-        gpu->format = format;
-        gpu->pq = pq;
-        gpu->direct = true;
-        gpu->direct_hdr = hdr;
-        gpu->connected = true;
-        return 1;
-    }
-    if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0 ||
-        gpu_transfer(socket_fd, &packet, sizeof(packet), false) < 0) return -1;
-    if (packet.magic != DISPLAY_GPU_MAGIC || packet.version != DISPLAY_GPU_VERSION ||
-        packet.session != query->session || packet.type != DISPLAY_GPU_OFFER ||
-        packet.format != format) return -1;
-    if (packet.status) return 0;
-    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT,
-        .CreationNodeMask = 1, .VisibleNodeMask = 1};
-    D3D12_RESOURCE_DESC desc = {
-        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
-        .DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
-        .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    };
-    for (unsigned i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
-        struct display_gpu_slot *slot = &gpu->slots[i];
-        if (FAILED(ID3D12Device_CreateCommittedResource(gpu->device, &heap, D3D12_HEAP_FLAG_SHARED,
-                &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&slot->texture)) ||
-            FAILED(ID3D12Device_CreateFence(gpu->device, 0, D3D12_FENCE_FLAG_SHARED,
-                &IID_ID3D12Fence, (void **)&slot->fence))) goto fail;
-    }
-    for (unsigned i = 0; i < DISPLAY_GPU_FENCE_SLOTS; ++i) {
-        ID3D12DeviceChild *object = i < DISPLAY_GPU_SLOTS
-            ? (ID3D12DeviceChild *)gpu->slots[i].texture
-            : (ID3D12DeviceChild *)gpu->slots[i - DISPLAY_GPU_SLOTS].fence;
-        packet = (DisplayGpuPacket){
-            .magic = DISPLAY_GPU_MAGIC, .version = DISPLAY_GPU_VERSION, .type = DISPLAY_GPU_OFFER,
-            .session = query->session, .slot = i, .width = width, .height = height,
-            .format = format,
-        };
-        if (gpu_export(gpu, object, &packet.handle) < 0 ||
-            gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0 ||
-            gpu_transfer(socket_fd, &packet, sizeof(packet), false) < 0) goto fail;
+    bool texture = direct && (query->reserved & DISPLAY_GPU_CAP_TEXTURE);
+    if (texture) packet.reserved |= DISPLAY_GPU_CAP_TEXTURE;
+    if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0) return -1;
+    if (!direct) {
+        if (gpu_transfer(socket_fd, &packet, sizeof(packet), false) < 0) return -1;
         if (packet.magic != DISPLAY_GPU_MAGIC || packet.version != DISPLAY_GPU_VERSION ||
-            packet.session != query->session || packet.type != DISPLAY_GPU_READY ||
-            packet.slot != i || packet.status) goto fail;
+            packet.session != query->session || packet.type != DISPLAY_GPU_OFFER ||
+            packet.format != format) return -1;
+        if (packet.status) return 0;
     }
+    if (!direct || texture) {
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT,
+            .CreationNodeMask = 1, .VisibleNodeMask = 1};
+        D3D12_RESOURCE_DESC desc = {
+            .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
+            .DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
+            .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        };
+        for (unsigned i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
+            struct display_gpu_slot *slot = &gpu->slots[i];
+            if (FAILED(ID3D12Device_CreateCommittedResource(gpu->device, &heap, D3D12_HEAP_FLAG_SHARED,
+                    &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&slot->texture))) goto fail;
+            if (!direct && FAILED(ID3D12Device_CreateFence(gpu->device, 0, D3D12_FENCE_FLAG_SHARED,
+                    &IID_ID3D12Fence, (void **)&slot->fence))) goto fail;
+        }
+    }
+    if (!direct) {
+        for (unsigned i = 0; i < DISPLAY_GPU_FENCE_SLOTS; ++i) {
+            ID3D12DeviceChild *object = i < DISPLAY_GPU_SLOTS
+                ? (ID3D12DeviceChild *)gpu->slots[i].texture
+                : (ID3D12DeviceChild *)gpu->slots[i - DISPLAY_GPU_SLOTS].fence;
+            packet = (DisplayGpuPacket){
+                .magic = DISPLAY_GPU_MAGIC, .version = DISPLAY_GPU_VERSION, .type = DISPLAY_GPU_OFFER,
+                .session = query->session, .slot = i, .width = width, .height = height,
+                .format = format,
+            };
+            if (gpu_export(gpu, object, &packet.handle) < 0 ||
+                gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0 ||
+                gpu_transfer(socket_fd, &packet, sizeof(packet), false) < 0) goto fail;
+            if (packet.magic != DISPLAY_GPU_MAGIC || packet.version != DISPLAY_GPU_VERSION ||
+                packet.session != query->session || packet.type != DISPLAY_GPU_READY ||
+                packet.slot != i || packet.status) goto fail;
+        }
+    }
+    gpu->direct = direct;
+    gpu->direct_hdr = direct && hdr;
     *out_width = gpu->width = width;
     *out_height = gpu->height = height;
     gpu->format = format;
@@ -544,6 +543,7 @@ static int gpu_copy(struct display_gpu *gpu, struct display_gpu_slot *slot,
     capture_changing(gpu->capture);
     if ((targets&GPU_COPY_READBACK) &&
         gpu_prepare_readback(gpu,frame->width,frame->height,gpu_frame_format(frame))<0) return -1;
+    struct display_gpu_slot *target = slot;
     bool reuse = false;
     if (gpu->direct) {
         for (unsigned i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
@@ -565,8 +565,8 @@ static int gpu_copy(struct display_gpu *gpu, struct display_gpu_slot *slot,
         frame->fd = -1;
     }
     if (targets&GPU_COPY_VIEWER) {
-        if (FAILED(ID3D12CommandQueue_Wait(gpu->queue, slot->fence, slot->free_value))) return -1;
-        ID3D12GraphicsCommandList_CopyResource(slot->commands, slot->texture, slot->source);
+        if (slot->fence && FAILED(ID3D12CommandQueue_Wait(gpu->queue, slot->fence, slot->free_value))) return -1;
+        ID3D12GraphicsCommandList_CopyResource(slot->commands, target->texture, slot->source);
     }
     if (targets&GPU_COPY_READBACK) {
         gpu->readback_pq = (frame->flags & ASB_DRM_GPU_SCANOUT_PQ) != 0;
@@ -581,10 +581,11 @@ static int gpu_copy(struct display_gpu *gpu, struct display_gpu_slot *slot,
     ID3D12CommandQueue_ExecuteCommandLists(gpu->queue, 1, commands);
     slot->copy_value = gpu->copied;
     if (FAILED(ID3D12CommandQueue_Signal(gpu->queue, gpu->complete, gpu->copied))) return -1;
-    if (targets&GPU_COPY_VIEWER) {
+    if ((targets&GPU_COPY_VIEWER) && slot->fence) {
         if (FAILED(ID3D12CommandQueue_Signal(gpu->queue, slot->fence, slot->free_value + 1))) return -1;
         slot->free_value += 2;
     }
+    if (targets&GPU_COPY_VIEWER) gpu->next=(gpu->next+1)%DISPLAY_GPU_SLOTS;
     gpu->sequence = frame->sequence;
     return 0;
 }
@@ -604,10 +605,9 @@ int display_gpu_frame(struct display_gpu *gpu)
     if (frame.width != gpu->width || frame.height != gpu->height ||
         gpu_frame_format(&frame) != gpu->format ||
         ((frame.flags & ASB_DRM_GPU_SCANOUT_PQ) != 0) != gpu->pq) result=-2;
-    else result=gpu_copy(gpu,slot,&frame,gpu->direct ? GPU_COPY_READBACK : GPU_COPY_VIEWER)<0?-1:1;
+    else result=gpu_copy(gpu,slot,&frame,slot->texture ? GPU_COPY_VIEWER : GPU_COPY_READBACK)<0?-1:1;
     if (frame.fd >= 0) close(frame.fd);
     if (result<0) ID3D12CommandQueue_Signal(gpu->queue,gpu->complete,gpu->copied);
-    if (result>0 && !gpu->direct) gpu->next=(gpu->next+1)%DISPLAY_GPU_SLOTS;
     return result;
 }
 
@@ -788,7 +788,7 @@ void display_gpu_capture_offer(struct display_gpu *gpu,struct display_gpu_captur
     while (read(capture->event,&notification,sizeof(notification))>0) {}
     if (!capture->offered) {
         capture->offered_generation=__atomic_load_n(&capture->generation,__ATOMIC_ACQUIRE);
-        capture->direct=shared>0 && gpu && gpu->direct;
+        capture->direct=shared>0 && gpu && gpu->direct && !gpu->slots[0].texture;
         capture->shared=shared>0 && !capture->direct;
         if (gpu && gpu->device && gpu->registered && display_gpu_active(gpu)) {
             capture->headless=shared<0;
