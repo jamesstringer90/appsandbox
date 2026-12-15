@@ -135,6 +135,7 @@ typedef struct AudioFrameHeader {
 #define WM_IDD_CLIPBOARD_READY  (WM_USER + 106)
 #define WM_IDD_FULLSCREEN       (WM_USER + 107)
 #define WM_IDD_VIEWER_OPTIONS   (WM_USER + 108)
+#define WM_IDD_RESIZE_LOG       (WM_USER + 109)
 
 /* Timer for Present cadence when no frames arrive */
 #define IDT_PRESENT     2001
@@ -2331,8 +2332,8 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
         d->rtv = NULL;
     }
 
-    idd_log(d, L"Resize: render_hwnd client=%dx%d, frame=%ux%u",
-            rc.right, rc.bottom, d->frame_width, d->frame_height);
+    PostMessageW(d->hwnd, WM_IDD_RESIZE_LOG, MAKEWPARAM(rc.right, rc.bottom),
+                 MAKELPARAM(d->frame_width, d->frame_height));
     if (rc.right == 0 || rc.bottom == 0) {
         d->render_pending = FALSE;
         if (d->shared_front >= 0) {
@@ -3883,6 +3884,11 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             idd_update_relative_mouse(d);
         }
         break;
+
+    case WM_IDD_RESIZE_LOG:
+        idd_log(d, L"Resize: render_hwnd client=%ux%u, frame=%ux%u",
+                LOWORD(wp), HIWORD(wp), LOWORD(lp), HIWORD(lp));
+        return 0;
 
     case WM_IDD_DISPLAY_SIZE:
         if (d && lp) d->size_mode = DISPLAY_SIZE_GUEST;
