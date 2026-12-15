@@ -9,6 +9,7 @@
 
 #import "asb_core_mac.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "../core/file_transfer.h"
 #import <CoreGraphics/CoreGraphics.h>   /* CGSessionCopyCurrentDictionary (A-gate) */
 #import <Security/AuthSession.h>
@@ -988,6 +989,7 @@ static void start_agent_for(int idx) {
             vm->disk_resize_supported = NO;
             vm->agent_last_heartbeat_ms = 0;
             if (install_finished) {
+                if (vm_is_windows_idx(i)) [g_qemu_refs[i] connectDeferredNetwork];
                 vm->install_complete = YES;
                 vm->mac_provisioning_pending = NO;
                 clear_admin_password(vm);
@@ -2033,6 +2035,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
                                      metalMemoryMb:metalMemoryMb
                                          linuxGuest:vm_is_linux_idx(idx)
                                           testMode:g_vms[idx].test_mode];
+        qvm.deferNetworkUntilAgent = vm_is_windows_idx(idx) && !g_vms[idx].install_complete && !g_vms[idx].is_template;
         g_qemu_refs[idx] = qvm;
         g_vms[idx].starting = YES;
         post_list_changed();
@@ -2200,6 +2203,22 @@ int asb_mac_vm_set_display_monitor_enabled(AsbVmId vm_id, BOOL enabled) {
     if (idx < 0 || asb_mac_vm_display_monitor_state(vm_id) < 0) return ASB_NOT_SUPPORTED;
     VmAgentMac *agent = g_agent_refs[idx];
     return [[agent sendCommand:enabled ? @"display_monitor:1" : @"display_monitor:0"
+                        timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
+}
+
+int asb_mac_vm_display_hdr_state(AsbVmId vm_id) {
+    int idx = vm_index_of(vm_id);
+    if (!vm_uses_qemu(idx) || !g_vms[idx].agent_online ||
+        !g_vms[idx].idd_ready || g_vms[idx].gpu_mode != 1) return -1;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return agent ? (int)agent.displayHdrState : -1;
+}
+
+int asb_mac_vm_set_display_hdr_enabled(AsbVmId vm_id, BOOL enabled) {
+    int idx = vm_index_of(vm_id);
+    if (idx < 0 || asb_mac_vm_display_hdr_state(vm_id) < 0) return ASB_NOT_SUPPORTED;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return [[agent sendCommand:enabled ? @DISPLAY_HDR_ENABLE : @DISPLAY_HDR_DISABLE
                         timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
 }
 

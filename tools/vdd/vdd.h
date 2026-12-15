@@ -215,6 +215,7 @@ typedef struct _VDD_SWAP_PROC {
     UINT                height;
     UINT                stride;
     DXGI_FORMAT         format;
+    UINT                outputRange;
     IDDCX_SWAPCHAIN     hSwapChain;
     HANDLE              hAvailableEvent;    /* from pInArgs->hNextSurfaceAvailable */
     HANDLE              hTerminateEvent;
@@ -250,9 +251,11 @@ typedef struct _VDD_SWAP_PROC {
     BOOL                bGpuPoolReady;
     BOOL                bGpuPoolFailed;
     BOOL                bGpuCapsSent;
+    BOOL                bGpuPresented;
     BOOL                bGpuHasFrame;
     BOOL                bGpuSourceKnown;
     BOOL                bGpuSourceCompatible;
+    BOOL                gpuTextureSupported;
     BOOL                gpuResizeSupported;
     BOOL                gpuScreenshotSupported;
     BOOL                gpuModeNotified;
@@ -333,6 +336,7 @@ struct MonitorContextWrapper
     UINT modeCount;
     BOOL matchWindow;
     BOOL hdr;
+    volatile LONG outputRange;
     BOOL directRefresh;
 };
 

@@ -291,7 +291,7 @@ typedef struct {
     p->guest_hb = (volatile uint64_t *)(slot + ASB_SLOT_GUEST_HB_OFFSET);
     p->g2h = g2h; p->g2hData = g2hData; p->h2g = h2g; p->h2gData = h2gData;
     p->g2hCap = layout->g2h_cap; p->h2gCap = layout->h2g_cap;
-    p->bulk = channel == ASB_CH_FILES || channel == ASB_CH_SCREENSHOT;
+    p->bulk = channel == ASB_CH_FILES || channel == ASB_CH_SCREENSHOT || channel == ASB_CH_9P;
     p->internal_fd = sp[1];
     p->lock = &_lock; p->closed = &_closed;
     p->my_owner_id = my_owner; p->my_host_token = tok;

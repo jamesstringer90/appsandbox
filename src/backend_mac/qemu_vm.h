@@ -61,6 +61,7 @@ typedef NS_ENUM(int, QemuStorageController) {
 @property (nonatomic, copy, readonly, nullable) NSString *gpuPayloadDirectory;
 @property (nonatomic, assign, readonly) int metalMemoryMb;
 @property (nonatomic, readonly) BOOL metalWorkerReady;
+@property (nonatomic, assign) BOOL deferNetworkUntilAgent;
 
 + (int)maximumMetalMemoryMb;
 
@@ -74,6 +75,7 @@ typedef NS_ENUM(int, QemuStorageController) {
 /* Graceful: QMP system_powerdown (ACPI). The core prefers the agent `shutdown` command first and
  * uses this as the fallback, mirroring asb_mac_vm_stop. */
 - (void)requestStop;
+- (void)connectDeferredNetwork;
 
 /* Force: QMP quit, then terminate the child if it lingers. */
 - (void)stop;

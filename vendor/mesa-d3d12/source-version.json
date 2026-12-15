@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-mesa.git",
-  "tag": "2026-12-12",
+  "tag": "2026-12-14",
   "upstreamTag": "mesa-26.2.6",
-  "revision": "c71d1f4421d0238c3a58dff63ae71bd916428f50",
+  "revision": "1db4aeb78aec059b988dbfa0d35ed18d6aa12000",
   "target": "ubuntu-26.04-amd64",
   "archive": "prebuilt/ubuntu-26.04-amd64/wsl-mesa.tar.zst",
-  "archiveSha256": "5d2da661c992a2f3e71183b18c38ddb23870a92da3cffda180cb6f6e37abca1f",
+  "archiveSha256": "a0a4dd6520c33c2f94cafc64c7c723967a66845494b491152e11e18ec376ea30",
   "asbDrmInterfaceVersion": 2
 }

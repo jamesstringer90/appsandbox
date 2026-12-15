@@ -2,6 +2,7 @@
 #define ASB_PROTOCOL_H
 
 #include <stdint.h>
+#include <string.h>
 
 #define INPUT_MAGIC           0x4E495341u /* ASIN, little-endian */
 #define INPUT_READY_MAGIC     0x59445249u /* IRDY */
@@ -53,6 +54,31 @@ typedef struct {
 } InputPacket;
 #pragma pack(pop)
 
+#define DISPLAY_HDR_DISABLE "display_hdr:0"
+#define DISPLAY_HDR_ENABLE  "display_hdr:1"
+
+static inline int display_hdr_request(const char *command, int *enabled)
+{
+    if (!strcmp(command, DISPLAY_HDR_ENABLE)) *enabled = 1;
+    else if (!strcmp(command, DISPLAY_HDR_DISABLE)) *enabled = 0;
+    else return 0;
+    return 1;
+}
+
+static inline const char *display_hdr_report(int state)
+{
+    return state < 0 ? "display_hdr:unsupported" :
+           state ? "display_hdr:enabled" : "display_hdr:disabled";
+}
+
+static inline int display_hdr_parse(const char *line, int *state)
+{
+    if (strncmp(line, "display_hdr:", sizeof("display_hdr:") - 1)) return 0;
+    *state = !strcmp(line, display_hdr_report(1)) ? 1 :
+             !strcmp(line, display_hdr_report(0)) ? 0 : -1;
+    return 1;
+}
+
 #define DISPLAY_GPU_MAGIC     0x50475341u
 #define DISPLAY_GPU_VERSION   3
 #define DISPLAY_GPU_QUERY     1
@@ -62,6 +88,7 @@ typedef struct {
 #define DISPLAY_GPU_RESIZE    5
 #define DISPLAY_GPU_RESIZED   6
 #define DISPLAY_GPU_SNAPSHOT  7
+#define DISPLAY_GPU_PRESENTED 8
 #define DISPLAY_GPU_SLOTS     3
 #define DISPLAY_GPU_CAP_RESIZE 1u
 #define DISPLAY_GPU_CAP_IVSHMEM 2u
@@ -70,6 +97,10 @@ typedef struct {
 #define DISPLAY_GPU_CAP_SNAPSHOT 16u
 #define DISPLAY_GPU_COLOR_PQ 32u
 #define DISPLAY_GPU_CAP_SCRGB 64u
+#define DISPLAY_GPU_CAP_PRESENTED 128u
+#define DISPLAY_GPU_OUTPUT_SDR 256u
+#define DISPLAY_GPU_OUTPUT_HDR 512u
+#define DISPLAY_GPU_CAP_TEXTURE 1024u
 #define DISPLAY_GPU_FENCE_SLOTS (DISPLAY_GPU_SLOTS * 2)
 #define DISPLAY_SIZE_GUEST    0u
 #define DISPLAY_SIZE_WINDOW   1u
@@ -79,6 +110,18 @@ typedef struct {
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
+
+static inline int display_frame_is_hdr(int state, int fp16, int pq, uint64_t flags)
+{
+    uint64_t range = flags & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
+    return pq || (fp16 && (range == DISPLAY_GPU_OUTPUT_HDR || (!range && state > 0)));
+}
+
+static inline int display_hdr_frame_state(int state, int fp16, int pq, uint64_t flags)
+{
+    int hdr = display_frame_is_hdr(state, fp16, pq, flags);
+    return state == hdr ? state : -1;
+}
 
 #pragma pack(push, 1)
 typedef struct {
