@@ -21,7 +21,7 @@ static int release(AsbInputRouter *r)
         if (r->vk[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP) && ok;
     for (uint32_t k=0;k<256;++k)
         if (r->legacy[k]) ok=emit(r,INPUT_KEY,k,0,INPUT_KEY_UP) && ok;
-    for (uint32_t b=0;b<3;++b)
+    for (uint32_t b=0;b<=INPUT_BTN_X2;++b)
         if (r->buttons&(1u<<b)) ok=emit(r,INPUT_MOUSE_BUTTON,b,0,0) && ok;
     memset(r->scan,0,sizeof(r->scan));
     memset(r->vk,0,sizeof(r->vk));
@@ -102,7 +102,7 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
 
 void asb_input_router_observe(AsbInputRouter *r,int agent,const InputPacket *p)
 {
-    if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
+    if (p->type==INPUT_MOUSE_BUTTON && p->param1<=INPUT_BTN_X2) {
         if (p->param2) r->buttons|=1u<<p->param1;
         else r->buttons&=~(1u<<p->param1);
     } else if (p->type==INPUT_KEY_PHYSICAL) {

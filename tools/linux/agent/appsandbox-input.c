@@ -229,6 +229,8 @@ static int uinput_open(void)
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE);
+    ioctl(fd, UI_SET_KEYBIT, BTN_SIDE);
+    ioctl(fd, UI_SET_KEYBIT, BTN_EXTRA);
     ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);   /* hint to libinput: absolute pointer */
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
@@ -299,6 +301,8 @@ static int uinput_open_relative(void)
         ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) < 0 ||
         ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT) < 0 ||
         ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE) < 0 ||
+        ioctl(fd, UI_SET_KEYBIT, BTN_SIDE) < 0 ||
+        ioctl(fd, UI_SET_KEYBIT, BTN_EXTRA) < 0 ||
         ioctl(fd, UI_DEV_SETUP, &setup) < 0 ||
         ioctl(fd, UI_DEV_CREATE) < 0) {
         close(fd);
@@ -349,6 +353,8 @@ static void do_mouse_button(int ui_fd, uint32_t btn_id, uint32_t down)
     case INPUT_BTN_LEFT:   code = BTN_LEFT;   break;
     case INPUT_BTN_RIGHT:  code = BTN_RIGHT;  break;
     case INPUT_BTN_MIDDLE: code = BTN_MIDDLE; break;
+    case INPUT_BTN_X1:     code = BTN_SIDE;   break;
+    case INPUT_BTN_X2:     code = BTN_EXTRA;  break;
     default: return;
     }
     emit(ui_fd, EV_KEY, code, down ? 1 : 0);

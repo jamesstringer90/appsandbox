@@ -148,7 +148,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
 - (void)releaseNativeInput:(id)token {
     if (token && token!=_nativeInputToken) return;
     for (unsigned key=0;key<128;++key) if (_nativeKeys[key]) [self nativeKey:key down:NO];
-    for (unsigned button=0;button<3;++button) if (_nativeButtons&(1u<<button)) [self nativeButton:button down:NO];
+    for (unsigned button=0;button<=INPUT_BTN_X2;++button) if (_nativeButtons&(1u<<button)) [self nativeButton:button down:NO];
     _nativeInputToken=nil;
 }
 
@@ -185,7 +185,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
         else if (type==NSEventTypeOtherMouseDragged) [self.vmView otherMouseDragged:event];
         else [self.vmView mouseMoved:event];return YES;
     }
-    if (packet.type==INPUT_MOUSE_BUTTON && packet.param1<3 && packet.param2<=1) {
+    if (packet.type==INPUT_MOUSE_BUTTON && packet.param1<=INPUT_BTN_X2 && packet.param2<=1) {
         return [self nativeButton:packet.param1 down:packet.param2!=0];
     }
     if (packet.type==INPUT_MOUSE_WHEEL) {
