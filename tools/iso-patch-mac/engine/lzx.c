@@ -48,33 +48,31 @@ static int lzx_read_lens(bitstream_t *bs, uint8_t *lens, unsigned num_lens) {
         } else { /* 19: run of a delta-coded length */
             unsigned run = 4 + bs_read(bs, 1);
             unsigned ps2 = huff_decode(bs, &pc);
-            if (ps2 > 17) { huff_free(&pc); return -1; }
+            if (ps2 > 17) return -1;
             int v = (int)lens[i] - (int)ps2; if (v < 0) v += 17;
             while (run-- && i < num_lens) lens[i++] = (uint8_t)v;
         }
     }
-    huff_free(&pc);
     return 0;
 }
 
 static void lzx_e8_postprocess(uint8_t *data, size_t size) {
     if (size <= 10) return;
     size_t i = 0, end = size - 10;
-    do {
-        if (data[i] == 0xE8) {
-            int32_t abs_val = (int32_t)((uint32_t)data[i+1] | ((uint32_t)data[i+2] << 8) |
-                                        ((uint32_t)data[i+3] << 16) | ((uint32_t)data[i+4] << 24));
-            int32_t pos = (int32_t)i, rel;
-            int do_it = 0;
-            if (abs_val >= 0 && abs_val < LZX_WIM_E8_FILESIZE) { rel = abs_val - pos; do_it = 1; }
-            else if (abs_val < 0 && abs_val >= -pos)           { rel = abs_val + LZX_WIM_E8_FILESIZE; do_it = 1; }
-            if (do_it) {
-                data[i+1] = (uint8_t)rel;       data[i+2] = (uint8_t)(rel >> 8);
-                data[i+3] = (uint8_t)(rel >> 16); data[i+4] = (uint8_t)(rel >> 24);
-            }
-            i += 5;
-        } else i++;
-    } while (i < end);
+    while (i < end) {
+        const uint8_t *hit = memchr(data + i, 0xE8, end - i);
+        if (!hit) break;
+        i = (size_t)(hit - data);
+        int32_t abs_val = (int32_t)((uint32_t)data[i+1] | ((uint32_t)data[i+2] << 8) |
+                                    ((uint32_t)data[i+3] << 16) | ((uint32_t)data[i+4] << 24));
+        int32_t pos = (int32_t)i;
+        if (abs_val >= -pos && abs_val < LZX_WIM_E8_FILESIZE) {
+            uint32_t rel = (uint32_t)(abs_val >= 0 ? abs_val - pos : abs_val + LZX_WIM_E8_FILESIZE);
+            data[i+1] = (uint8_t)rel;       data[i+2] = (uint8_t)(rel >> 8);
+            data[i+3] = (uint8_t)(rel >> 16); data[i+4] = (uint8_t)(rel >> 24);
+        }
+        i += 5;
+    }
 }
 
 int lzx_decompress(const void *cin, size_t in_size, void *cout, size_t out_size) {
@@ -122,13 +120,10 @@ int lzx_decompress(const void *cin, size_t in_size, void *cout, size_t out_size)
 
         huff_t mainc, lenc, alignedc;
         if (huff_build(&mainc, maincode_lens, LZX_NUM_MAIN_SYMS, 16) != 0) return -1;
-        if (huff_build(&lenc, lencode_lens, LZX_NUM_LEN_SYMS, 16) != 0) { huff_free(&mainc); return -1; }
+        if (huff_build(&lenc, lencode_lens, LZX_NUM_LEN_SYMS, 16) != 0) return -1;
         int is_aligned = (btype == 2);
-        if (is_aligned && huff_build(&alignedc, aligned_lens, LZX_NUM_ALIGNED, 7) != 0) {
-            huff_free(&mainc); huff_free(&lenc); return -1;
-        }
+        if (is_aligned && huff_build(&alignedc, aligned_lens, LZX_NUM_ALIGNED, 7) != 0) return -1;
 
-        int rc = 0;
         while (pos < block_end) {
             unsigned sym = huff_decode(&bs, &mainc);
             if (sym < 256) { out[pos++] = (uint8_t)sym; continue; }
@@ -152,13 +147,10 @@ int lzx_decompress(const void *cin, size_t in_size, void *cout, size_t out_size)
                 recent[2] = recent[1]; recent[1] = recent[0];
             }
             recent[0] = offset;
-            if (offset == 0 || offset > pos || pos + length > out_size) { rc = -1; break; }
+            if (offset == 0 || offset > pos || pos + length > out_size) return -1;
             lz_copy(out + pos, offset, length);
             pos += length;
         }
-        huff_free(&mainc); huff_free(&lenc);
-        if (is_aligned) huff_free(&alignedc);
-        if (rc != 0) return -1;
     }
 
     if (may_have_e8) lzx_e8_postprocess(out, out_size);

@@ -300,12 +300,14 @@ class Client:
         return self._req("POST", (self._vm_path(name,vm_id=vm_id) + "/display"))
     def close_display(self, name=None, *, vm_id=None): return self._req("DELETE", (self._vm_path(name,vm_id=vm_id) + "/display"))
     def send_sas(self, name=None, *, vm_id=None): return self._req("POST", self._vm_path(name,vm_id=vm_id) + "/sas")
-    def configure_display(self, name=None, *, vm_id=None, automatically_disable_extra_displays=None, fullscreen=None):
+    def configure_display(self, name=None, *, vm_id=None, automatically_disable_extra_displays=None, fullscreen=None, hdr_enabled=None):
         body = {}
         if automatically_disable_extra_displays is not None:
             body['automaticallyDisableExtraDisplays'] = automatically_disable_extra_displays
         if fullscreen is not None:
             body['fullscreen'] = fullscreen
+        if hdr_enabled is not None:
+            body['hdrEnabled'] = hdr_enabled
         return self._req('PUT', self._vm_path(name,vm_id=vm_id) + '/display', body)
     def display_status(self, name=None, *, vm_id=None):
         """{'open': bool, 'ready': bool}. 'ready' is the agent's own report that the

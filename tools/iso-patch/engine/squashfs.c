@@ -1,11 +1,18 @@
 /* squashfs.c - squashfs reader: superblock + metadata block decompressor. */
 #include "squashfs.h"
 #include "log.h"
-#include "xz/xz.h"
+#include "xz/xz_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* Forward decls (definition order is reader-friendly, not call-graph order).
  * sqfs_stream_t is defined further below alongside struct sqfs_ctx. */
@@ -36,8 +43,26 @@ struct sqfs_stream {
     uint64_t  base;     /* absolute file offset of block 0 */
 };
 
+#define SQFS_FRAGMENT_SLOTS 64
+
+typedef struct {
+#ifdef _WIN32
+    SRWLOCK lock;
+#else
+    pthread_mutex_t lock;
+#endif
+    uint32_t index;
+    size_t size;
+    uint8_t *data;
+} sqfs_fragment_slot_t;
+
 struct sqfs_ctx {
+#ifdef _WIN32
     HANDLE              file;
+#else
+    int                 file;
+#endif
+    uint64_t            file_size;
     sqfs_superblock_t   sb;
     sqfs_stream_t       inode_stream;
     sqfs_stream_t       dir_stream;
@@ -45,6 +70,8 @@ struct sqfs_ctx {
     size_t              id_count;
     uint64_t           *fragment_index; /* fragment_entry[] flattened */
     size_t              fragment_count;
+    sqfs_fragment_slot_t fragments[SQFS_FRAGMENT_SLOTS];
+    unsigned            fragment_slots;
 };
 
 const char *sqfs_compressor_name(uint16_t id)
@@ -60,16 +87,30 @@ const char *sqfs_compressor_name(uint16_t id)
     }
 }
 
-sqfs_ctx_t *sqfs_open(const wchar_t *path)
+static void init_xz_checksums(void)
 {
+    xz_crc32_init();
+    xz_crc64_init();
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK init_xz_once(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    init_xz_checksums();
+    return TRUE;
+}
+#endif
+
+sqfs_ctx_t *sqfs_open(const sqfs_path_char *path)
+{
+    uint64_t file_size;
+#ifdef _WIN32
+    static INIT_ONCE xz_once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&xz_once, init_xz_once, NULL, NULL)) return NULL;
     LOG_I("sqfs_open: %ls", path);
-
-    /* Build the xz CRC32 table (idempotent - first caller wins).
-     * Without this, xz_crc32 returns garbage and stream-flags CRC check
-     * inside dec_stream_header fails with XZ_DATA_ERROR at in_pos=12. */
-    static int crc_inited = 0;
-    if (!crc_inited) { xz_crc32_init(); crc_inited = 1; }
-
     HANDLE h = CreateFileW(path, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING,
@@ -80,23 +121,45 @@ sqfs_ctx_t *sqfs_open(const wchar_t *path)
     }
 
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz)) {
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
         LOG_WIN32("GetFileSizeEx", GetLastError());
         CloseHandle(h);
         return NULL;
     }
-    LOG_I("  file size: %lld bytes (%.2f MiB)",
-          sz.QuadPart, (double)sz.QuadPart / (1024.0 * 1024.0));
+    file_size = (uint64_t)sz.QuadPart;
+#else
+    static pthread_once_t xz_once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&xz_once, init_xz_checksums) != 0) return NULL;
+    LOG_I("sqfs_open: %s", path);
+    int h = open(path, O_RDONLY | O_CLOEXEC);
+    if (h < 0) {
+        LOG_E("open(squashfs): %s", strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(h, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        LOG_E("could not size SquashFS file");
+        close(h);
+        return NULL;
+    }
+    file_size = (uint64_t)st.st_size;
+#endif
+    LOG_I("  file size: %llu bytes (%.2f MiB)",
+          (unsigned long long)file_size, (double)file_size / (1024.0 * 1024.0));
 
     sqfs_ctx_t *ctx = (sqfs_ctx_t *)calloc(1, sizeof(*ctx));
-    if (!ctx) { CloseHandle(h); return NULL; }
+    if (!ctx) {
+#ifdef _WIN32
+        CloseHandle(h);
+#else
+        close(h);
+#endif
+        return NULL;
+    }
     ctx->file = h;
+    ctx->file_size = file_size;
 
-    /* Read + parse superblock. */
-    DWORD br = 0;
-    if (!ReadFile(h, &ctx->sb, sizeof(ctx->sb), &br, NULL) ||
-        br != sizeof(ctx->sb)) {
-        LOG_WIN32("ReadFile(superblock)", GetLastError());
+    if (sqfs_read_raw(ctx, 0, &ctx->sb, sizeof(ctx->sb)) != 0) {
         sqfs_close(ctx);
         return NULL;
     }
@@ -112,8 +175,7 @@ sqfs_ctx_t *sqfs_open(const wchar_t *path)
     LOG_I("    magic            0x%08x (OK)", ctx->sb.magic);
     LOG_I("    inode_count      %u", ctx->sb.inode_count);
     LOG_I("    block_size       %u (%u KiB)", ctx->sb.block_size, ctx->sb.block_size / 1024);
-    LOG_I("    block_log        %u  (1 << %u = %u)",
-          ctx->sb.block_log, ctx->sb.block_log, 1u << ctx->sb.block_log);
+    LOG_I("    block_log        %u", ctx->sb.block_log);
     LOG_I("    fragments        %u", ctx->sb.fragment_entry_count);
     LOG_I("    compressor       %u (%s)",
           ctx->sb.compression_id, sqfs_compressor_name(ctx->sb.compression_id));
@@ -182,6 +244,19 @@ sqfs_ctx_t *sqfs_open(const wchar_t *path)
         LOG_E("  dir table load failed"); sqfs_close(ctx); return NULL;
     }
 
+    while (ctx->fragment_slots < SQFS_FRAGMENT_SLOTS &&
+           ctx->fragment_slots < ctx->fragment_count) {
+        sqfs_fragment_slot_t *slot = &ctx->fragments[ctx->fragment_slots];
+#ifdef _WIN32
+        InitializeSRWLock(&slot->lock);
+#else
+        if (pthread_mutex_init(&slot->lock, NULL) != 0) {
+            sqfs_close(ctx);
+            return NULL;
+        }
+#endif
+        ctx->fragment_slots++;
+    }
     return ctx;
 }
 
@@ -195,10 +270,20 @@ static void stream_free(sqfs_stream_t *s)
 void sqfs_close(sqfs_ctx_t *ctx)
 {
     if (!ctx) return;
-    if (ctx->file != INVALID_HANDLE_VALUE) CloseHandle(ctx->file);
+#ifdef _WIN32
+    CloseHandle(ctx->file);
+#else
+    close(ctx->file);
+#endif
     stream_free(&ctx->inode_stream);
     stream_free(&ctx->dir_stream);
     free(ctx->id_table);
+    for (unsigned i = 0; i < ctx->fragment_slots; i++) {
+#ifndef _WIN32
+        pthread_mutex_destroy(&ctx->fragments[i].lock);
+#endif
+        free(ctx->fragments[i].data);
+    }
     free(ctx->fragment_index);
     free(ctx);
 }
@@ -207,6 +292,12 @@ const sqfs_superblock_t *sqfs_sb(const sqfs_ctx_t *ctx) { return &ctx->sb; }
 
 int sqfs_read_raw(sqfs_ctx_t *ctx, uint64_t off, void *buf, size_t len)
 {
+    if (off > ctx->file_size || len > ctx->file_size - off) {
+        LOG_E("SquashFS read is outside the file");
+        return -1;
+    }
+#ifdef _WIN32
+    if (len > MAXDWORD) return -1;
     /* Use OVERLAPPED with Offset to skip SetFilePointerEx. This makes the
      * call THREAD-SAFE: the file pointer isn't shared/mutated; the offset
      * is per-call. Even on a non-FILE_FLAG_OVERLAPPED handle this works -
@@ -221,6 +312,20 @@ int sqfs_read_raw(sqfs_ctx_t *ctx, uint64_t off, void *buf, size_t len)
         LOG_WIN32("ReadFile(raw)", err);
         return -1;
     }
+#else
+    uint8_t *dest = buf;
+    while (len != 0) {
+        ssize_t n = pread(ctx->file, dest, len, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            LOG_E("pread(squashfs): %s", n < 0 ? strerror(errno) : "unexpected EOF");
+            return -1;
+        }
+        dest += n;
+        off += (size_t)n;
+        len -= (size_t)n;
+    }
+#endif
     return 0;
 }
 
@@ -931,7 +1036,11 @@ int sqfs_walk(sqfs_ctx_t *ctx, sqfs_walk_cb_t cb, void *user)
  * TLS: with the multi-threaded decompress pipeline each worker gets its
  * own instance (xz_dec is not thread-safe; one shared instance would
  * corrupt across concurrent decompresses). */
+#ifdef _WIN32
 static __declspec(thread) struct xz_dec *g_data_dec = NULL;
+#else
+static _Thread_local struct xz_dec *g_data_dec = NULL;
+#endif
 
 static int data_decompress(const uint8_t *cbuf, size_t in_size,
                            uint8_t *out, size_t out_cap, size_t *out_len)
@@ -958,6 +1067,58 @@ static int data_decompress(const uint8_t *cbuf, size_t in_size,
     }
     *out_len = b.out_pos;
     return 0;
+}
+
+static int read_compressed_block(sqfs_ctx_t *ctx, uint64_t offset, size_t length,
+                                 uint8_t *out, size_t capacity, size_t *decoded)
+{
+    uint8_t *buf = (uint8_t *)malloc(length);
+    if (!buf) return -1;
+    int rc = sqfs_read_raw(ctx, offset, buf, length);
+    if (!rc) rc = data_decompress(buf, length, out, capacity, decoded);
+    free(buf);
+    return rc;
+}
+
+static int read_fragment(sqfs_ctx_t *ctx, uint32_t index, size_t offset,
+                         uint8_t *out, size_t length)
+{
+    if (index >= ctx->fragment_count) return -1;
+    sqfs_fragment_slot_t *slot = &ctx->fragments[index % SQFS_FRAGMENT_SLOTS];
+    int rc = -1;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&slot->lock);
+#else
+    pthread_mutex_lock(&slot->lock);
+#endif
+    if (!slot->size || slot->index != index) {
+        sqfs_fragment_entry_t fe;
+        memcpy(&fe, (const uint8_t *)ctx->fragment_index + index * sizeof(fe), sizeof(fe));
+        size_t bytes = fe.size & 0x00ffffffu;
+        size_t size = ctx->sb.block_size;
+        if (!bytes || bytes > size) goto done;
+        if (!slot->data) slot->data = (uint8_t *)malloc(size);
+        if (!slot->data) goto done;
+        slot->size = 0;
+        if (fe.size & 0x01000000) {
+            if (sqfs_read_raw(ctx, fe.start, slot->data, bytes) != 0) goto done;
+            size = bytes;
+        } else if (read_compressed_block(ctx, fe.start, bytes, slot->data, size, &size) != 0) {
+            goto done;
+        }
+        slot->index = index;
+        slot->size = size;
+    }
+    if (offset > slot->size || length > slot->size - offset) goto done;
+    memcpy(out, slot->data + offset, length);
+    rc = 0;
+done:
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&slot->lock);
+#else
+    pthread_mutex_unlock(&slot->lock);
+#endif
+    return rc;
 }
 
 /* ---- File content read ----
@@ -1085,24 +1246,16 @@ int sqfs_read_file(sqfs_ctx_t *ctx, const sqfs_entry_t *entry,
         } else {
             /* Compressed data block. Reuse the cached XZ decoder via
              * data_decompress (xz_dec_reset is cheap, init is not). */
-            uint8_t *cbuf = (uint8_t *)malloc(on_disk);
-            if (!cbuf) { free(out); return -1; }
-            if (sqfs_read_raw(ctx, disk, cbuf, on_disk) != 0) {
-                free(cbuf); free(out); return -1;
-            }
             size_t got = 0;
-            /* Output cap is the true remaining logical block length, not the
-             * full block_size: the tail block has only `tail` bytes left. */
-            if (data_decompress(cbuf, on_disk, out + written, this_block_logical, &got) != 0) {
+            if (read_compressed_block(ctx, disk, on_disk, out + written, this_block_logical, &got) != 0) {
                 LOG_E("data block decompress at 0x%llx", (unsigned long long)disk);
-                free(cbuf); free(out); return -1;
+                free(out); return -1;
             }
             if (got != this_block_logical) {
                 LOG_E("sqfs_read_file: %s: block %zu decompressed %zu != %zu",
                       entry->path, i, got, this_block_logical);
-                free(cbuf); free(out); return -1;
+                free(out); return -1;
             }
-            free(cbuf);
             written += got;
         }
         disk += on_disk;
@@ -1110,42 +1263,11 @@ int sqfs_read_file(sqfs_ctx_t *ctx, const sqfs_entry_t *entry,
 
     /* Fragment tail. */
     if (has_frag && tail > 0) {
-        if ((size_t)frag_idx >= ctx->fragment_count) {
-            LOG_E("%s: fragment_idx %u out of range", entry->path, frag_idx);
+        if (read_fragment(ctx, frag_idx, frag_off, out + written, tail) != 0) {
+            LOG_E("%s: could not read fragment %u", entry->path, frag_idx);
             free(out); return -1;
         }
-        sqfs_fragment_entry_t fe;
-        memcpy(&fe,
-               (const uint8_t *)ctx->fragment_index + frag_idx * sizeof(fe),
-               sizeof(fe));
-
-        int uncompressed = (fe.size & 0x01000000) ? 1 : 0;
-        size_t on_disk = fe.size & 0x00ffffffu;
-        uint8_t *fragbuf = (uint8_t *)malloc(on_disk);
-        if (!fragbuf) { free(out); return -1; }
-        if (sqfs_read_raw(ctx, fe.start, fragbuf, on_disk) != 0) {
-            free(fragbuf); free(out); return -1;
-        }
-        uint8_t *fragdec = fragbuf;
-        size_t fragdec_size = on_disk;
-        uint8_t *fragdec_alloc = NULL;
-        if (!uncompressed) {
-            fragdec_alloc = (uint8_t *)malloc(block_size);
-            if (!fragdec_alloc) { free(fragbuf); free(out); return -1; }
-            size_t got = 0;
-            if (data_decompress(fragbuf, on_disk, fragdec_alloc, block_size, &got) != 0) {
-                free(fragdec_alloc); free(fragbuf); free(out); return -1;
-            }
-            fragdec = fragdec_alloc;
-            fragdec_size = got;
-        }
-        if (frag_off + tail > fragdec_size) {
-            LOG_E("%s: fragment slice out of range", entry->path);
-            free(fragdec_alloc); free(fragbuf); free(out); return -1;
-        }
-        memcpy(out + written, fragdec + frag_off, tail);
         written += tail;
-        free(fragdec_alloc); free(fragbuf);
     }
 
     if (written != file_size) {

@@ -1,8 +1,11 @@
 #import "vm_agent_mac.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
+#import "vm_plan9_mac.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/time.h>
@@ -20,12 +23,14 @@
     NSString                   *_cmdPending;
     NSString                   *_cmdResponse;
     BOOL                        _cmdReady;
+    VmPlan9Mac                 *_gpuServer;
 }
 @property (nonatomic, strong) VZVirtioSocketDevice *socketDevice;
 @property (nonatomic, strong) AsbIvshmemTransport *ivshmemTransport;   /* set => Windows/ivshmem path */
 @property (nonatomic, copy)   NSString *vmName;
 @property (nonatomic, assign) BOOL online;
 @property (atomic, assign) NSInteger displayMonitorState;
+@property (atomic, assign) NSInteger displayHdrState;
 @property (atomic, assign) BOOL sasSupported;
 @property (nonatomic, assign) uint64_t lastHeartbeatMs;
 @property (nonatomic, assign) BOOL stopRequested;
@@ -45,6 +50,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -59,6 +65,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -79,6 +86,7 @@
 - (void)stop {
     self.stopRequested = YES;
     [self closeSocket];
+    [self stopGpuServer];
     [_cmdCond lock];
     _cmdReady = YES;
     [_cmdCond broadcast];
@@ -202,6 +210,7 @@
 
         [self logFmt:@"Agent offline for \"%@\".", self.vmName];
         [self closeSocket];
+        [self stopGpuServer];
         [self setOnlineOnMain:NO];
         [self deliverResponse:nil];
     }
@@ -256,6 +265,141 @@
 }
 
 #pragma mark - Protocol
+
+- (void)stopGpuServer {
+    VmPlan9Mac *server;
+    @synchronized (self) {
+        server = _gpuServer;
+        _gpuServer = nil;
+    }
+    [server stop];
+}
+
+- (void)sendGpuShares {
+    int fd, original;
+    @synchronized (self) {
+        original = _sock;
+        fd = original >= 0 ? dup(original) : -1;
+    }
+    if (fd < 0) return;
+    @try {
+        NSString *directory = self.gpuPayloadDirectory;
+        if (!directory.length || !self.ivshmemTransport) {
+            [self sendLine:fd string:@"gpu_none"];
+            return;
+        }
+
+        NSDictionary *shares;
+        NSDictionary *expected;
+        NSCharacterSet *invalidHash = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+        NSMutableArray<NSString *> *descriptors = [NSMutableArray array];
+        if (self.linuxGuest) {
+            NSString *driver = [directory stringByAppendingPathComponent:@"driver"];
+            NSData *manifestData = [NSData dataWithContentsOfFile:[driver stringByAppendingPathComponent:@"source-version.json"]];
+            id manifest = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil] : nil;
+            NSDictionary *binaries = [manifest isKindOfClass:NSDictionary.class] ? manifest[@"binaries"] : nil;
+            NSArray<NSString *> *files = @[@"asb_umd12.so", @"libdxcompiler.so", @"libdxcore.so"];
+            NSMutableDictionary *hashes = [NSMutableDictionary dictionary];
+            for (NSString *name in files) {
+                id hash = [binaries isKindOfClass:NSDictionary.class] ? binaries[name] : nil;
+                if (![hash isKindOfClass:NSString.class] || [hash length] != 64 ||
+                    [hash rangeOfCharacterFromSet:invalidHash].location != NSNotFound) {
+                    [self logFmt:@"[%@] Current Ubuntu GPU payload manifest is missing or invalid.", self.vmName];
+                    shutdown(fd, SHUT_RDWR);
+                    return;
+                }
+                hashes[name] = hash;
+            }
+            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(manifestData.bytes, (CC_LONG)manifestData.length, digest);
+            NSMutableString *manifestHash = [NSMutableString string];
+            for (unsigned i = 0; i < sizeof(digest); ++i)
+                [manifestHash appendFormat:@"%02x", digest[i]];
+            hashes[@"source-version.json"] = manifestHash;
+            shares = @{@"AppSandbox.Drv.Metal": driver};
+            expected = @{@"AppSandbox.Drv.Metal": hashes};
+            [descriptors addObject:[NSString stringWithFormat:
+                @"AppSandbox.Drv.Metal|/usr/lib/wsl/drivers/asbmetal.inf_arm64_development|%@",
+                [[files arrayByAddingObject:@"source-version.json"] componentsJoinedByString:@";"]]];
+        } else {
+            NSString *driver = [directory stringByAppendingPathComponent:@"gpu"];
+            NSString *layers = [directory stringByAppendingPathComponent:@"win-mesa-gl"];
+            NSData *manifestData = [NSData dataWithContentsOfFile:[driver stringByAppendingPathComponent:@"sha256.json"]];
+            id manifest = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil] : nil;
+            NSMutableDictionary *driverHashes = [NSMutableDictionary dictionary];
+            NSMutableDictionary *layerHashes = [NSMutableDictionary dictionary];
+            NSDictionary *groups = @{@"gpu": driverHashes, @"win-mesa-gl": layerHashes};
+            BOOL valid = [manifest isKindOfClass:NSDictionary.class];
+            for (id entry in valid ? manifest : @{}) {
+                NSArray<NSString *> *parts = [entry isKindOfClass:NSString.class]
+                    ? [entry componentsSeparatedByString:@"/"] : nil;
+                id hash = manifest[entry];
+                NSMutableDictionary *hashes = parts.count == 2 ? groups[parts.firstObject] : nil;
+                if (!hashes || !parts.lastObject.length || ![hash isKindOfClass:NSString.class] ||
+                    [hash length] != 64 || [hash rangeOfCharacterFromSet:invalidHash].location != NSNotFound) {
+                    valid = NO;
+                    break;
+                }
+                hashes[parts.lastObject] = hash;
+            }
+            NSString *codecHash = driverHashes[@"asb_video_decoder.dll"];
+            [driverHashes removeObjectForKey:@"asb_video_decoder.dll"];
+            if (!valid || !codecHash || !driverHashes.count || !layerHashes.count) {
+                [self logFmt:@"[%@] Current GPU payload manifest is missing or invalid.", self.vmName];
+                shutdown(fd, SHUT_RDWR);
+                return;
+            }
+            shares = @{@"AppSandbox.Drv.Metal": driver, @"AppSandbox.GlLayers": layers,
+                       @"AppSandbox.VideoCodecs": driver};
+            expected = @{@"AppSandbox.Drv.Metal": driverHashes, @"AppSandbox.GlLayers": layerHashes,
+                         @"AppSandbox.VideoCodecs": @{@"asb_video_decoder.dll": codecHash}};
+            NSArray *driverFiles = [driverHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            NSArray *runtimeFiles = [layerHashes.allKeys sortedArrayUsingSelector:@selector(compare:)];
+
+            [descriptors addObject:[NSString stringWithFormat:
+                @"AppSandbox.Drv.Metal|C:\\Windows\\System32\\HostDriverStore\\FileRepository\\asbmetal.inf_arm64_development|%@",
+                [driverFiles componentsJoinedByString:@";"]]];
+            [descriptors addObject:[NSString stringWithFormat:
+                @"AppSandbox.GlLayers|C:\\Windows\\AppSandbox\\d3dlayers|%@",
+                [runtimeFiles componentsJoinedByString:@";"]]];
+            [descriptors addObject:@"AppSandbox.VideoCodecs|C:\\Windows\\AppSandbox\\video|asb_video_decoder.dll"];
+        }
+
+        [self stopGpuServer];
+        VmPlan9Mac *server = [[VmPlan9Mac alloc] initWithTransport:self.ivshmemTransport shares:shares];
+        server.expectedHashes = expected;
+        NSError *error = nil;
+        if (![server start:&error]) {
+            [self logFmt:@"[%@] Cannot share current GPU payload: %@", self.vmName, error.localizedDescription];
+            shutdown(fd, SHUT_RDWR);
+            return;
+        }
+        BOOL registered = NO;
+        @synchronized (self) {
+            if (!self.stopRequested && _sock == original) {
+                _gpuServer = server;
+                registered = YES;
+            }
+        }
+        if (!registered) {
+            [server stop];
+            return;
+        }
+        if ([self sendLine:fd string:[NSString stringWithFormat:@"gpu_query_response:%lu", (unsigned long)descriptors.count]] <= 0) {
+            shutdown(fd, SHUT_RDWR);
+            return;
+        }
+        for (NSString *descriptor in descriptors) {
+            if ([self sendLine:fd string:descriptor] <= 0) {
+                shutdown(fd, SHUT_RDWR);
+                return;
+            }
+        }
+        [self logFmt:@"[%@] Shared current GPU driver and runtimes over 9P.", self.vmName];
+    } @finally {
+        close(fd);
+    }
+}
 
 - (NSString *)readTaggedResponse:(int)fd prefix:(NSString *)prefix {
     const char *pfx = prefix.UTF8String;
@@ -312,6 +456,17 @@
         if (version && cb) dispatch_async(dispatch_get_main_queue(), ^{ cb(version); });
         return;
     }
+    if (strcmp(line, "gpu_query") == 0) {
+        [self sendGpuShares];
+        return;
+    }
+    if (strncmp(line, "gpu_copy_", 9) == 0 || strncmp(line, "gpu_device_", 11) == 0) {
+        if (self.linuxGuest && (strncmp(line, "gpu_copy_done:", 14) == 0 ||
+                                strncmp(line, "gpu_copy_error:", 15) == 0))
+            [self stopGpuServer];
+        [self logFmt:@"[%@] %s", self.vmName, line];
+        return;
+    }
     if (strcmp(line, "disk_resize:supported") == 0) {
         dispatch_block_t cb = self.onDiskResizeSupported;
         if (cb) dispatch_async(dispatch_get_main_queue(), cb);
@@ -324,6 +479,11 @@
     }
     if (!strncmp(line, "sas:", 4)) {
         self.sasSupported = !strcmp(line + 4, "supported");
+        return;
+    }
+    int hdr;
+    if (display_hdr_parse(line, &hdr)) {
+        self.displayHdrState = hdr;
         return;
     }
     if (strncmp(line, "display_monitor:", 16) == 0) {
@@ -386,6 +546,10 @@
     if (!self.online) return nil;
 
     [_cmdCond lock];
+    if (timeoutSec == 0 && _cmdPending) {
+        [_cmdCond unlock];
+        return nil;
+    }
     _cmdPending = [cmd copy];
     _cmdResponse = nil;
     _cmdReady = NO;
@@ -416,10 +580,19 @@
 
 - (int)sendLine:(int)fd string:(NSString *)s {
     const char *c = s.UTF8String;
-    size_t len = strlen(c);
-    ssize_t n = send(fd, c, len, 0);
-    if (n <= 0) return (int)n;
-    return (int)send(fd, "\n", 1, 0);
+    if (!c) return -1;
+    for (int part = 0; part < 2; part++) {
+        const char *bytes = part ? "\n" : c;
+        size_t remaining = part ? 1 : strlen(c);
+        while (remaining) {
+            ssize_t n = send(fd, bytes, remaining, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -1;
+            bytes += n;
+            remaining -= (size_t)n;
+        }
+    }
+    return 1;
 }
 
 - (int)recvLine:(int)fd into:(char *)buf size:(int)size {
@@ -445,6 +618,7 @@
 
 - (void)setOnlineOnMain:(BOOL)online {
     if (!online) self.displayMonitorState = -1;
+    if (!online) self.displayHdrState = -1;
     if (!online) self.sasSupported = NO;
     if (self.online == online) return;
     self.online = online;

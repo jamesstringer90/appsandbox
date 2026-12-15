@@ -17,6 +17,7 @@
  * then rect_cnt RECT(int32 ltrb), then u32 data_size, then BGRA bytes).
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,23 +95,7 @@ static void agent_log(const char *fmt, ...)
 
 static int vsock_listen(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { agent_log("socket: %s", strerror(errno)); return -1; }
-
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, port==ASB_CH_SCREENSHOT?8:1) < 0) {
-        agent_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 static ssize_t send_all(int fd, const void *buf, size_t len)
@@ -133,7 +118,6 @@ static ssize_t send_all(int fd, const void *buf, size_t len)
 
 struct capture_ctx {
     int fd;
-    uint32_t fb_id_last;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
@@ -149,7 +133,6 @@ static void drm_release_fb(struct capture_ctx *c)
         c->mem = NULL; c->mem_size = 0;
     }
     if (c->dma_fd >= 0) { close(c->dma_fd); c->dma_fd = -1; }
-    c->fb_id_last = 0;
     c->width = c->height = c->stride = 0;
 }
 
@@ -169,8 +152,6 @@ static void drm_free_fb(int fd, drmModeFB2 *fb)
     drmModeFreeFB2(fb);
 }
 
-/* Find the active primary-plane framebuffer and map it for read.
- * Re-maps only when the fb_id changes (compositor flipped to a new buffer). */
 static int drm_acquire_fb(struct capture_ctx *c)
 {
     int rc = -1;
@@ -209,15 +190,7 @@ static int drm_acquire_fb(struct capture_ctx *c)
             }
         }
 
-        /* Same fb as last frame? Reuse the existing mapping. */
-        if (p->fb_id == c->fb_id_last && c->mem) {
-            drmModeFreePlane(p);
-            rc = 0;
-            goto out;
-        }
-
-        uint32_t fb_id = p->fb_id;
-        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, fb_id);
+        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, p->fb_id);
         drmModeFreePlane(p);
         if (!fb2) continue;
 
@@ -243,6 +216,14 @@ static int drm_acquire_fb(struct capture_ctx *c)
             continue;
         }
         drm_free_fb(c->fd, fb2);
+        struct stat current, previous;
+        if (c->mem && c->width == width && c->height == height && c->stride == pitch &&
+            fstat(dma_fd, &current) == 0 && fstat(c->dma_fd, &previous) == 0 &&
+            current.st_dev == previous.st_dev && current.st_ino == previous.st_ino) {
+            close(dma_fd);
+            rc = 0;
+            goto out;
+        }
         size_t size = (size_t)pitch * height;
         void *m = mmap(NULL, size, PROT_READ, MAP_SHARED, dma_fd, 0);
         if (m == MAP_FAILED) {
@@ -251,7 +232,6 @@ static int drm_acquire_fb(struct capture_ctx *c)
         }
 
         drm_release_fb(c);
-        c->fb_id_last = fb_id;
         c->width  = width;
         c->height = height;
         c->stride = pitch;
@@ -1008,6 +988,11 @@ static int display_session(int argc, char **argv)
         unsetenv("GALLIUM_DRIVER");
         unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
         unsetenv("VK_DRIVER_FILES");
+        const char *va_driver = getenv("LIBVA_DRIVER_NAME");
+        if (va_driver && strcmp(va_driver, "d3d12") == 0) {
+            unsetenv("LIBVA_DRIVER_NAME");
+            unsetenv("LIBVA_DRIVERS_PATH");
+        }
         setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     }
     agent_log("starting compositor with %s rendering", accelerated ? "GPU" : "software");
@@ -1098,15 +1083,13 @@ int main(int argc, char **argv)
         struct pollfd pending[]={{.fd=srv,.events=POLLIN},
             {.fd=display_gpu_capture_event(capture.gpu),.events=POLLIN}};
         if (poll(pending,2,1000)<=0 || !(pending[0].revents&POLLIN)) continue;
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
+        int c = accept(srv, NULL, NULL);
         if (c < 0) {
             if (errno == EINTR) continue;
             agent_log("accept: %s", strerror(errno));
             break;
         }
-        agent_log("client connected (cid=%u)", peer.svm_cid);
+        agent_log("client connected");
         struct timeval timeout = {.tv_sec = 2};
         setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         capture_loop(c, drm_fd, &gpu, &config,&capture);

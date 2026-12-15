@@ -2908,7 +2908,9 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--prefetch-repo requires --tag, --mesa-tag, --dxgkrnl-tag, and --out-dir");
             return 1;
         }
-        return do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir);
+        int rc = do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir);
+        if (rc == 0) log_done(out_dir);
+        return rc;
     }
 
     if (_wcsicmp(argv[1], L"--prefetch-wsl-deps") == 0) {
@@ -2921,12 +2923,14 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--prefetch-wsl-deps requires --out-dir");
             return 1;
         }
-        return do_prefetch_wsl_deps(out_dir);
+        int rc = do_prefetch_wsl_deps(out_dir);
+        if (rc == 0) log_done(out_dir);
+        return rc;
     }
 
     if (_wcsicmp(argv[1], L"--prefetch-build-deps") == 0) {
         const wchar_t *codename = NULL, *kver = NULL;
-        const wchar_t *out_dir = NULL, *mirror = NULL, *iso_root = NULL;
+        const wchar_t *out_dir = NULL, *mirror = NULL, *iso_root = NULL, *iso = NULL;
         for (int i = 2; i < argc; i++) {
             if (_wcsicmp(argv[i], L"--codename") == 0 && i + 1 < argc) {
                 codename = argv[++i];
@@ -2938,19 +2942,29 @@ int wmain(int argc, wchar_t *argv[])
                 mirror = argv[++i];
             } else if (_wcsicmp(argv[i], L"--iso-root") == 0 && i + 1 < argc) {
                 iso_root = argv[++i];
+            } else if (_wcsicmp(argv[i], L"--iso") == 0 && i + 1 < argc) {
+                iso = argv[++i];
             }
+        }
+        if (iso) {
+            if (!out_dir || codename || kver || iso_root) {
+                log_err(L"--prefetch-build-deps --iso requires --out-dir and discovers media metadata itself");
+                return 1;
+            }
+            return prefetch_ubuntu_iso_build_deps(iso, out_dir, mirror);
         }
         if (!codename || !kver || !out_dir || !iso_root) {
             log_err(L"--prefetch-build-deps requires --codename, --kernel, --out-dir, --iso-root");
             return 1;
         }
-        return do_prefetch_build_deps(codename, kver, out_dir, mirror, iso_root);
+        return do_prefetch_build_deps(codename, kver, out_dir, mirror, iso_root, NULL);
     }
 
     if (_wcsicmp(argv[1], L"--ubuntu-to-vhdx") == 0) {
         const wchar_t *iso = NULL;
         const wchar_t *output = NULL;
         const wchar_t *manifest = NULL;
+        const wchar_t *extras = NULL;
         int size_gb = 16;
         for (int i = 2; i < argc; i++) {
             if (_wcsicmp(argv[i], L"--output") == 0) {
@@ -2959,6 +2973,9 @@ int wmain(int argc, wchar_t *argv[])
             } else if (_wcsicmp(argv[i], L"--stage") == 0) {
                 if (i + 1 < argc) { manifest = argv[++i]; }
                 else { log_err(L"--stage requires a manifest file"); return 1; }
+            } else if (_wcsicmp(argv[i], L"--extras") == 0) {
+                if (i + 1 < argc) extras = argv[++i];
+                else { log_err(L"--extras requires a staging directory"); return 1; }
             } else if (_wcsicmp(argv[i], L"--size-gb") == 0) {
                 if (i + 1 < argc) { size_gb = _wtoi(argv[++i]); }
                 else { log_err(L"--size-gb requires a number"); return 1; }
@@ -2970,7 +2987,7 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--ubuntu-to-vhdx requires <ubuntu.iso> and --output <vhdx>");
             return 1;
         }
-        return do_ubuntu_to_vhdx(iso, output, size_gb, manifest);
+        return do_ubuntu_to_vhdx(iso, output, size_gb, manifest, extras);
     }
 
     if (_wcsicmp(argv[1], L"--to-vhdx") == 0) {

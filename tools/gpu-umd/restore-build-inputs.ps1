@@ -1,0 +1,106 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$CacheRoot,
+    [switch]$Headers,
+    [switch]$Dxc
+)
+$ErrorActionPreference = 'Stop'
+$CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
+New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$inputs = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'build-inputs.json') -Raw | ConvertFrom-Json
+$headerPackages = @($inputs.headerPackages)
+$dxcPackages = @($inputs.dxcPackages)
+
+function Get-Package($package) {
+    $name = "$($package.Id).$($package.Version).nupkg"
+    $path = Join-Path $CacheRoot $name
+    if ((Test-Path -LiteralPath $path -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $package.Hash) {
+        return $path
+    }
+    $partial = "$path.$([Guid]::NewGuid().ToString('N')).partial"
+    $url = "https://api.nuget.org/v3-flatcontainer/$($package.Id)/$($package.Version)/$name"
+    try {
+        Write-Host "Downloading $name from Microsoft NuGet feed"
+        & curl.exe --fail --location --retry 2 --silent --show-error --proto '=https' --proto-redir '=https' --output $partial $url
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download $name" }
+        if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $package.Hash) {
+            throw "SHA256 mismatch for $name"
+        }
+        Move-Item -LiteralPath $partial -Destination $path -Force
+        return $path
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+    }
+}
+
+function Remove-CacheDirectory([string]$path) {
+    if (!(Test-Path -LiteralPath $path)) { return }
+    $resolved = (Resolve-Path -LiteralPath $path).Path
+    if (![IO.Path]::GetFullPath($resolved).StartsWith($CacheRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove a directory outside the GPU input cache: $resolved"
+    }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
+
+function Restore-Group([string]$name, $packages, [string[]]$required) {
+    $destination = Join-Path $CacheRoot $name
+    $identity = ($packages | ForEach-Object { "$($_.Hash)|$($_.Prefix)|$($_.Pattern)" }) -join "`n"
+    $marker = Join-Path $destination '.packages'
+    if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+        ([IO.File]::ReadAllText($marker) -eq $identity) -and
+        !($required | Where-Object { !(Test-Path -LiteralPath (Join-Path $destination $_) -PathType Leaf) })) {
+        return
+    }
+    $temporary = Join-Path $CacheRoot "$name.$([Guid]::NewGuid().ToString('N')).partial"
+    New-Item -ItemType Directory -Path $temporary | Out-Null
+    try {
+        Write-Host "Restoring GPU build inputs: $name"
+        foreach ($package in $packages) {
+            $archive = [IO.Compression.ZipFile]::OpenRead((Get-Package $package))
+            try {
+                foreach ($entry in $archive.Entries) {
+                    if (!$entry.Name -or !$entry.FullName.StartsWith($package.Prefix, [StringComparison]::Ordinal)) { continue }
+                    $relative = $entry.FullName.Substring($package.Prefix.Length)
+                    if ($relative -notmatch $package.Pattern) { continue }
+                    $target = [IO.Path]::GetFullPath((Join-Path $temporary $relative))
+                    if (!$target.StartsWith($temporary + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Invalid package entry: $($entry.FullName)"
+                    }
+                    if (Test-Path -LiteralPath $target) { throw "Duplicate package entry: $($entry.FullName)" }
+                    New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($target)) -Force | Out-Null
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+                }
+            } finally {
+                $archive.Dispose()
+            }
+        }
+        foreach ($file in $required) {
+            if (!(Test-Path -LiteralPath (Join-Path $temporary $file) -PathType Leaf)) { throw "Missing GPU build input: $file" }
+        }
+        [IO.File]::WriteAllText((Join-Path $temporary '.packages'), $identity)
+        Remove-CacheDirectory $destination
+        [IO.Directory]::Move($temporary, $destination)
+    } finally {
+        Remove-CacheDirectory $temporary
+    }
+}
+
+$deadline = [DateTime]::UtcNow.AddMinutes(5)
+$lock = $null
+while (!$lock) {
+    try {
+        $lock = [IO.File]::Open((Join-Path $CacheRoot '.restore.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch [IO.IOException] {
+        if ([DateTime]::UtcNow -ge $deadline) { throw }
+        Start-Sleep -Milliseconds 250
+    }
+}
+try {
+    if ($Headers) { Restore-Group 'headers' $headerPackages @('um\d3d12umddi.h', 'um\d3d12.h', 'shared\d3dkmthk.h') }
+    if ($Dxc) { Restore-Group 'compiler' $dxcPackages @('arm64\dxcompiler.dll', 'x64\dxcompiler.dll') }
+} finally {
+    $lock.Dispose()
+}

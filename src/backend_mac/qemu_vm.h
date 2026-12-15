@@ -47,6 +47,8 @@ typedef NS_ENUM(int, QemuStorageController) {
                     cpuCores:(int)cpuCores
                   macAddress:(NSString *)macAddress
            storageController:(QemuStorageController)storageController
+              metalMemoryMb:(int)metalMemoryMb
+                  linuxGuest:(BOOL)linuxGuest
                     testMode:(BOOL)testMode;
 
 @property (nonatomic, copy, readonly)   NSString *name;
@@ -56,6 +58,12 @@ typedef NS_ENUM(int, QemuStorageController) {
 /* The shared-memory transport, available once the VM is Running. The core hands this to
  * VmAgentMac / VmSshProxyMac / VmClipboardMac (the ivshmem path). nil before start / after stop. */
 @property (nonatomic, strong, readonly, nullable) AsbIvshmemTransport *transport;
+@property (nonatomic, copy, readonly, nullable) NSString *gpuPayloadDirectory;
+@property (nonatomic, assign, readonly) int metalMemoryMb;
+@property (nonatomic, readonly) BOOL metalWorkerReady;
+@property (nonatomic, assign) BOOL deferNetworkUntilAgent;
+
++ (int)maximumMetalMemoryMb;
 
 @property (nonatomic, copy, nullable) QemuVmStateChange onStateChange;   /* fires on main queue */
 @property (nonatomic, copy, nullable) QemuVmLog onLog;
@@ -67,6 +75,7 @@ typedef NS_ENUM(int, QemuStorageController) {
 /* Graceful: QMP system_powerdown (ACPI). The core prefers the agent `shutdown` command first and
  * uses this as the fallback, mirroring asb_mac_vm_stop. */
 - (void)requestStop;
+- (void)connectDeferredNetwork;
 
 /* Force: QMP quit, then terminate the child if it lingers. */
 - (void)stop;

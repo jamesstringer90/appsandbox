@@ -6,6 +6,15 @@
 #include <string.h>
 #include <wchar.h>
 
+enum {
+    ASB_DISPLAY_STOP,
+    ASB_DISPLAY_HDR_OFF,
+    ASB_DISPLAY_HDR_ON,
+    ASB_DISPLAY_HDR_DISABLE,
+    ASB_DISPLAY_HDR_ENABLE,
+    ASB_DISPLAY_EVENT_COUNT
+};
+
 static __inline BOOL asb_display_settings_path(wchar_t *path, UINT capacity)
 {
     static const wchar_t suffix[] = L"\\AppSandbox\\display_settings.cfg";

@@ -35,6 +35,7 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, readonly)     NSString *vmName;
 @property (nonatomic, assign, readonly)   BOOL online;
 @property (atomic, assign, readonly)      NSInteger displayMonitorState;
+@property (atomic, assign, readonly)      NSInteger displayHdrState;
 @property (atomic, assign, readonly)      BOOL sasSupported;
 @property (nonatomic, assign, readonly)   uint64_t lastHeartbeatMs;
 
@@ -67,6 +68,9 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, nullable)     VmAgentVersionChange onVersionChange;
 @property (nonatomic, copy, nullable)     dispatch_block_t onDiskResizeSupported;
 @property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
+
+@property (nonatomic, copy, nullable) NSString *gpuPayloadDirectory;
+@property (nonatomic, assign) BOOL linuxGuest;
 
 /* VZ path (macOS guest): reach the agent over a VZVirtioSocketDevice. */
 - (instancetype)initWithName:(NSString *)vmName

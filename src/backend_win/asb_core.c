@@ -1,3 +1,5 @@
+#include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -133,7 +135,10 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
 static void prepare_gl_layers_share(GpuDriverShareList *shares)
 {
     static const wchar_t *const mesa_trio[] = {
-        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll"
+        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll",
+#if defined(_M_ARM64)
+        L"appsandbox-mesa-opengl32.dll",
+#endif
     };
     wchar_t dir[MAX_PATH], exe[MAX_PATH], res[MAX_PATH];
     wchar_t src[MAX_PATH], dst[MAX_PATH], *slash;
@@ -1965,92 +1970,6 @@ done:
     return 0;
 }
 
-/* ---- Generate staging manifest for the Ubuntu direct-ISO->VHDX flow.
- *
- * 1. Calls stage_linux_agent_and_extras to populate <staging>/extras/
- *    with the full set of agent ELFs, kernel modules, DKMS source trees,
- *    systemd units, modprobe.d/modules-load.d, wsl-mesa, wsl-deps.
- *
- * 2. Walks <staging>/extras/ recursively and writes one tab-separated
- *    line per file to the manifest:
- *
- *        <host absolute path>\t/opt/appsandbox/<relative path>
- *
- *    iso-patch's stage_manifest_into_rootfs reads this and writes each
- *    file into the ext4 rootfs via ext4_writer_add_file.
- *
- *    Forward slashes used in the rootfs destination (Linux convention).
- *    Parent directories handled by iso-patch's ext4_mkdir_p.
- *
- * Returns the count of files staged, or -1 on error. */
-static int write_manifest_walk_dir(FILE *f,
-                                   const wchar_t *abs_dir,
-                                   const char *rootfs_rel_prefix)
-{
-    WIN32_FIND_DATAW fd;
-    wchar_t pattern[MAX_PATH];
-    int count = 0;
-    swprintf_s(pattern, MAX_PATH, L"%s\\*", abs_dir);
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' ||
-            (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) continue;
-        wchar_t abs_path[MAX_PATH];
-        swprintf_s(abs_path, MAX_PATH, L"%s\\%s", abs_dir, fd.cFileName);
-        /* Convert wide filename -> utf8 for the rootfs-side path. */
-        char fn_utf8[260];
-        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1,
-                            fn_utf8, sizeof(fn_utf8), NULL, NULL);
-        char rootfs_rel[1024];
-        snprintf(rootfs_rel, sizeof(rootfs_rel), "%s/%s",
-                 rootfs_rel_prefix, fn_utf8);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            count += write_manifest_walk_dir(f, abs_path, rootfs_rel);
-        } else {
-            /* manifest line: <host path>\t<rootfs path>\n */
-            fwprintf(f, L"%s\t", abs_path);
-            /* Write rootfs path as wide for utf-8-bom-safe round-trip. */
-            wchar_t rootfs_wide[1024];
-            MultiByteToWideChar(CP_UTF8, 0, rootfs_rel, -1,
-                                rootfs_wide, 1024);
-            fwprintf(f, L"%s\n", rootfs_wide);
-            count++;
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return count;
-}
-
-/* Write a small utf-8 file at <staging>\<basename>, and append a manifest
-   line mapping it into the rootfs at <rootfs_path>. Returns 1 on success,
-   0 on failure (and logs). Content is written WITHOUT a trailing newline
-   so the firstboot script can read it back unchanged. */
-static int stage_marker_file(FILE *manifest_f, const wchar_t *staging,
-                             const wchar_t *basename,
-                             const char *content, size_t content_len,
-                             const wchar_t *rootfs_path)
-{
-    wchar_t host[MAX_PATH];
-    swprintf_s(host, MAX_PATH, L"%s\\%s", staging, basename);
-    HANDLE h = CreateFileW(host, GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        asb_log(L"WARN: could not create marker on host: %s", basename);
-        return 0;
-    }
-    if (content_len > 0) {
-        DWORD wr = 0;
-        if (!WriteFile(h, content, (DWORD)content_len, &wr, NULL) || wr != content_len) {
-            CloseHandle(h);
-            asb_log(L"Error: could not write marker on host: %s", basename);
-            return 0;
-        }
-    }
-    CloseHandle(h);
-    return fwprintf(manifest_f, L"%s\t%s\n", host, rootfs_path) >= 0;
-}
-
 /* ====================================================================
  * Host locale / keyboard / timezone detection + Windows->Linux mapping
  *
@@ -2066,131 +1985,16 @@ static int stage_marker_file(FILE *manifest_f, const wchar_t *staging,
  * the squashfs offline, so they always match the host.
  * ==================================================================== */
 
-/* Map a BCP-47 tag (e.g. "en-GB", "zh-Hans-CN", "ja-JP") to a Linux
- * locale string ("en_GB.UTF-8"). Returns the en_US.UTF-8 fallback when
- * the primary language subtag is not one of the 8 preinstalled langs. */
-static void win_locale_to_linux(const wchar_t *bcp47, char *out, size_t out_sz)
-{
-    static const wchar_t *supported[] = {
-        L"de", L"en", L"es", L"fr", L"it", L"pt", L"ru", L"zh"
-    };
-    /* Default region per language when the host tag carries no region. */
-    static const struct { const wchar_t *lang; const char *loc; } defloc[] = {
-        { L"de", "de_DE" }, { L"en", "en_US" }, { L"es", "es_ES" },
-        { L"fr", "fr_FR" }, { L"it", "it_IT" }, { L"pt", "pt_PT" },
-        { L"ru", "ru_RU" }, { L"zh", "zh_CN" },
-    };
-
-    strcpy_s(out, out_sz, "en_US.UTF-8");
-    if (!bcp47 || !bcp47[0]) return;
-
-    /* Split into up to 4 subtags. */
-    wchar_t buf[64];
-    wcsncpy_s(buf, 64, bcp47, _TRUNCATE);
-    wchar_t lang[16] = L"", script[16] = L"", region[16] = L"";
-    {
-        wchar_t *ctx = NULL;
-        wchar_t *tok = wcstok_s(buf, L"-", &ctx);
-        if (tok) { wcsncpy_s(lang, 16, tok, _TRUNCATE); _wcslwr_s(lang, 16); }
-        while ((tok = wcstok_s(NULL, L"-", &ctx)) != NULL) {
-            size_t l = wcslen(tok);
-            if (l == 4) { wcsncpy_s(script, 16, tok, _TRUNCATE); }       /* script */
-            else if (l == 2 || l == 3) { wcsncpy_s(region, 16, tok, _TRUNCATE);
-                                         _wcsupr_s(region, 16); }        /* region */
-        }
-    }
-    if (!lang[0]) return;
-
-    /* Gate on the 8 supported languages. */
-    int ok = 0;
-    for (int i = 0; i < (int)(sizeof(supported)/sizeof(supported[0])); i++)
-        if (_wcsicmp(lang, supported[i]) == 0) { ok = 1; break; }
-    if (!ok) return;  /* keep en_US.UTF-8 fallback */
-
-    /* Chinese needs script->region resolution (zh_CN vs zh_TW etc.). */
-    if (_wcsicmp(lang, L"zh") == 0) {
-        const char *loc = "zh_CN";
-        if (region[0]) {
-            if      (!_wcsicmp(region, L"TW")) loc = "zh_TW";
-            else if (!_wcsicmp(region, L"HK")) loc = "zh_HK";
-            else if (!_wcsicmp(region, L"SG")) loc = "zh_SG";
-            else                               loc = "zh_CN";
-        } else if (script[0]) {
-            loc = (!_wcsicmp(script, L"Hant")) ? "zh_TW" : "zh_CN";
-        }
-        strcpy_s(out, out_sz, loc);
-        strcat_s(out, out_sz, ".UTF-8");
-        return;
-    }
-
-    if (region[0]) {
-        char lang_a[16], region_a[16];
-        WideCharToMultiByte(CP_UTF8, 0, lang, -1, lang_a, sizeof(lang_a), NULL, NULL);
-        WideCharToMultiByte(CP_UTF8, 0, region, -1, region_a, sizeof(region_a), NULL, NULL);
-        snprintf(out, out_sz, "%s_%s.UTF-8", lang_a, region_a);
-    } else {
-        for (int i = 0; i < (int)(sizeof(defloc)/sizeof(defloc[0])); i++)
-            if (_wcsicmp(lang, defloc[i].lang) == 0) {
-                snprintf(out, out_sz, "%s.UTF-8", defloc[i].loc);
-                break;
-            }
-    }
-}
-
-/* Map a Windows keyboard input-language id (LOWORD of an HKL) to an XKB
- * layout. Never gated — all layouts ship in xkb-data. Fallback "us". */
-static void langid_to_xkb(WORD langid, char *out, size_t out_sz)
-{
-    static const struct { WORD id; const char *xkb; } map[] = {
-        { 0x0409, "us" }, { 0x0809, "gb" }, { 0x0c09, "us" }, /* en-AU->us */
-        { 0x0407, "de" }, { 0x0c07, "at" }, { 0x0807, "ch" },
-        { 0x040c, "fr" }, { 0x0c0c, "ca" }, { 0x080c, "be" }, { 0x100c, "ch" },
-        { 0x0410, "it" }, { 0x0810, "ch" },
-        { 0x040a, "es" }, { 0x080a, "latam" }, { 0x0c0a, "es" },
-        { 0x0416, "br" }, { 0x0816, "pt" },
-        { 0x0411, "jp" }, { 0x0412, "kr" },
-        { 0x0804, "cn" }, { 0x0404, "tw" }, { 0x0c04, "cn" }, { 0x1404, "cn" },
-        { 0x0419, "ru" }, { 0x0415, "pl" },
-        { 0x0413, "nl" }, { 0x0813, "be" },
-        { 0x041d, "se" }, { 0x0414, "no" }, { 0x0406, "dk" }, { 0x040b, "fi" },
-        { 0x0405, "cz" }, { 0x040e, "hu" }, { 0x041f, "tr" },
-        { 0x0401, "ara" }, { 0x040d, "il" }, { 0x041e, "th" },
-        { 0x0422, "ua" }, { 0x0418, "ro" }, { 0x0408, "gr" },
-        { 0x0402, "bg" }, { 0x041a, "hr" }, { 0x041b, "sk" }, { 0x0424, "si" },
-        { 0x0425, "ee" }, { 0x0426, "lv" }, { 0x0427, "lt" },
-    };
-    strcpy_s(out, out_sz, "us");
-    for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++)
-        if (map[i].id == langid) { strcpy_s(out, out_sz, map[i].xkb); return; }
-    /* Fall back on the primary language id (low 10 bits) for unlisted
-     * sublang variants. */
-    WORD prim = (WORD)(langid & 0x3ff);
-    for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++)
-        if ((WORD)(map[i].id & 0x3ff) == prim) { strcpy_s(out, out_sz, map[i].xkb); return; }
-}
-
 static void host_keyboard_to_linux(DWORD klid, WORD language,
                                    char *layout, size_t layout_sz,
                                    char *variant, size_t variant_sz,
                                    char *input_method, size_t input_method_sz)
 {
-    static const struct { DWORD klid; const char *layout, *variant; } variants[] = {
-        { 0x00010409, "us", "dvorak" }, { 0x00020409, "us", "intl" },
-        { 0x00000452, "gb", "extd" }, { 0x0000100c, "ch", "fr" },
-        { 0x00001009, "ca", "" }, { 0x00000c0c, "ca", "fr-legacy" },
-        { 0x00011009, "ca", "multix" }, { 0x0001041f, "tr", "f" },
-        { 0x00010419, "ru", "typewriter" }, { 0x00010405, "cz", "qwerty" },
-        { 0x00010415, "pl", "qwertz" }, { 0x00010410, "it", "ibm" },
-    };
-    langid_to_xkb((WORD)klid, layout, layout_sz);
-    variant[0] = input_method[0] = '\0';
-    for (int i = 0; i < ARRAYSIZE(variants); i++) {
-        if (variants[i].klid == klid) {
-            strcpy_s(layout, layout_sz, variants[i].layout);
-            strcpy_s(variant, variant_sz, variants[i].variant);
-            break;
-        }
-    }
+    const char *xkb_variant;
+    const char *xkb_layout = asb_linux_xkb_layout(klid, &xkb_variant);
+    strcpy_s(layout, layout_sz, xkb_layout);
+    strcpy_s(variant, variant_sz, xkb_variant);
+    input_method[0] = '\0';
     switch (PRIMARYLANGID(language)) {
     case LANG_CHINESE:
         strcpy_s(layout, layout_sz, "us");
@@ -2290,10 +2094,10 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
     /* Locale (gated). */
     {
         wchar_t name[LOCALE_NAME_MAX_LENGTH] = L"";
+        char tag[LOCALE_NAME_MAX_LENGTH] = "";
         if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0)
-            win_locale_to_linux(name, locale, locale_sz);
-        else
-            strcpy_s(locale, locale_sz, "en_US.UTF-8");
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, tag, sizeof(tag), NULL, NULL);
+        asb_linux_locale_from_tag(tag, locale, locale_sz);
         asb_log(L"Host locale: %s -> %hs", name[0] ? name : L"(none)", locale);
     }
     /* Keyboard (not gated). */
@@ -2319,334 +2123,6 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
     }
 }
 
-static int generate_vhdx_manifest_ubuntu(const wchar_t *manifest_path,
-                                         const wchar_t *staging,
-                                         const wchar_t *res_dir,
-                                         BOOL ssh_enabled,
-                                         const wchar_t *admin_user,
-                                         const char *admin_pw_hash,
-                                         const char *host_locale,
-                                         const char *host_xkb,
-                                         const char *host_variant,
-                                         const char *host_input_method,
-                                         const char *host_tz,
-                                         const wchar_t *vm_name)
-{
-    wchar_t extras[MAX_PATH];
-    if (!admin_user || !admin_user[0] || !admin_pw_hash || !admin_pw_hash[0]) {
-        asb_log(L"Error: Linux username and password hash are required.");
-        return -1;
-    }
-    CreateDirectoryW(staging, NULL);
-    /* Populate staging\extras\ with the full agent + module + units tree. */
-    stage_linux_agent_and_extras(staging, res_dir, ssh_enabled);
-
-    swprintf_s(extras, MAX_PATH, L"%s\\extras", staging);
-    if (GetFileAttributesW(extras) == INVALID_FILE_ATTRIBUTES) {
-        asb_log(L"Linux extras dir was not created: %s", extras);
-        return -1;
-    }
-
-    FILE *f = NULL;
-    if (_wfopen_s(&f, manifest_path, L"w, ccs=UTF-8") != 0 || !f) {
-        asb_log(L"Failed to open Linux manifest for write: %s", manifest_path);
-        return -1;
-    }
-    /* Walk extras\ -> /opt/appsandbox/ */
-    int n = write_manifest_walk_dir(f, extras, "/opt/appsandbox");
-
-    /* Both account markers are required; do not build a guest that would use
-       firstboot's placeholder credentials because either marker is missing. */
-    {
-        char user_utf8[128];
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, admin_user, -1,
-                                 user_utf8, sizeof(user_utf8), NULL, NULL) ||
-            !stage_marker_file(f, staging, L"admin-user.marker",
-                                user_utf8, strlen(user_utf8),
-                                L"/etc/appsandbox-admin-user") ||
-            !stage_marker_file(f, staging, L"admin-hash.marker",
-                                admin_pw_hash, strlen(admin_pw_hash),
-                                L"/etc/appsandbox-admin-hash")) {
-            asb_log(L"Error: failed to stage Linux account credentials.");
-            fclose(f);
-            return -1;
-        }
-        n += 2;
-        asb_log(L"Linux admin: staged user=%s + $6$ hash marker", admin_user);
-    }
-
-    if (ssh_enabled) {
-        /* Zero-byte marker the firstboot keys on to install + enable
-         * openssh-server. */
-        n += stage_marker_file(f, staging, L"ssh-enabled.marker",
-                               NULL, 0, L"/etc/appsandbox-ssh-enabled");
-        asb_log(L"ssh_enabled: staged /etc/appsandbox-ssh-enabled marker");
-    }
-
-    /* Host-derived locale / keyboard / timezone. firstboot STEP 3 + 4
-     * read these; absent markers fall back to en_US.UTF-8 / us / Etc/UTC. */
-    if (host_locale && host_locale[0])
-        n += stage_marker_file(f, staging, L"locale.marker",
-                               host_locale, strlen(host_locale),
-                               L"/etc/appsandbox-locale");
-    if (host_xkb && host_xkb[0])
-        n += stage_marker_file(f, staging, L"keyboard.marker",
-                               host_xkb, strlen(host_xkb),
-                               L"/etc/appsandbox-keyboard");
-    if (host_variant && host_variant[0])
-        n += stage_marker_file(f, staging, L"keyboard-variant.marker",
-                               host_variant, strlen(host_variant),
-                               L"/etc/appsandbox-keyboard-variant");
-    if (host_input_method && host_input_method[0])
-        n += stage_marker_file(f, staging, L"input-method.marker",
-                               host_input_method, strlen(host_input_method),
-                               L"/etc/appsandbox-input-method");
-    if (host_tz && host_tz[0])
-        n += stage_marker_file(f, staging, L"timezone.marker",
-                               host_tz, strlen(host_tz),
-                               L"/etc/appsandbox-timezone");
-    asb_log(L"Host regional markers staged: locale=%hs keyboard=%hs tz=%hs",
-            host_locale ? host_locale : "(none)",
-            host_xkb ? host_xkb : "(none)",
-            host_tz ? host_tz : "(none)");
-
-    /* Hostname from the AppSandbox VM name (mirrors the Windows
-     * ComputerName path). The web UI already validates the name to a
-     * legal lowercase RFC-1123 hostname, so we write it verbatim;
-     * firstboot STEP 2 reads it and falls back to "ubuntu" if absent. */
-    if (vm_name && vm_name[0]) {
-        char host_utf8[256];
-        WideCharToMultiByte(CP_UTF8, 0, vm_name, -1,
-                            host_utf8, sizeof(host_utf8), NULL, NULL);
-        n += stage_marker_file(f, staging, L"hostname.marker",
-                               host_utf8, strlen(host_utf8),
-                               L"/etc/appsandbox-hostname");
-        asb_log(L"Linux hostname: staged /etc/appsandbox-hostname = %s", vm_name);
-    }
-
-    {
-        BOOL written = !ferror(f);
-        if (fclose(f) != 0) written = FALSE;
-        if (!written) return -1;
-    }
-    asb_log(L"Linux staging manifest written: %s (%d file(s))", manifest_path, n);
-    return n;
-}
-
-/* ---- Detect the Ubuntu release codename + kernel version from an ISO.
- *
- * Mounts the ISO read-only via VirtDisk, reads:
- *   - the only subdir under <iso>:\dists\        -> codename (e.g. "resolute")
- *   - <iso>:\pool\main\l\linux\linux-image-*-generic_*.deb
- *     -> kernel version (e.g. "7.0.0-14-generic") parsed from filename
- *
- * Returns 0 on success and fills the two output buffers; non-zero on
- * any error (caller logs + skips the build-deps prefetch).
- *
- * Output buffers should be at least 64 wchars each. */
-static int detect_iso_kernel(const wchar_t *iso_path,
-                             wchar_t *codename_out, size_t codename_cap,
-                             wchar_t *kver_out, size_t kver_cap,
-                             HANDLE *iso_out, wchar_t *drive_out)
-{
-    HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    DWORD cdrom_before, cdrom_after, newly;
-    wchar_t iso_drive = 0;
-    int rc = -1;
-
-    codename_out[0] = 0;
-    kver_out[0]     = 0;
-    *iso_out = INVALID_HANDLE_VALUE;
-    *drive_out = 0;
-
-    /* Snapshot current CD-ROM drive letters before mount. */
-    cdrom_before = 0;
-    for (int i = 0; i < 26; i++) {
-        wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", (wchar_t)(L'A' + i));
-        if (GetDriveTypeW(root) == DRIVE_CDROM) cdrom_before |= (1u << i);
-    }
-
-    /* Mount the ISO via VirtDisk. */
-    {
-        VIRTUAL_STORAGE_TYPE st;
-        OPEN_VIRTUAL_DISK_PARAMETERS op;
-        ZeroMemory(&st, sizeof(st));
-        st.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO;
-        ZeroMemory(&op, sizeof(op));
-        op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-
-        if (OpenVirtualDisk(&st, iso_path,
-                            VIRTUAL_DISK_ACCESS_READ,
-                            OPEN_VIRTUAL_DISK_FLAG_NONE,
-                            &op, &iso_handle) != ERROR_SUCCESS) {
-            asb_log(L"detect_iso_kernel: OpenVirtualDisk failed (%lu)",
-                    GetLastError());
-            return -1;
-        }
-        if (AttachVirtualDisk(iso_handle, NULL,
-                              ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                              0, NULL, NULL) != ERROR_SUCCESS) {
-            asb_log(L"detect_iso_kernel: AttachVirtualDisk failed (%lu)",
-                    GetLastError());
-            CloseHandle(iso_handle);
-            return -1;
-        }
-    }
-
-    /* Wait for the drive letter (≤10 s). */
-    for (int i = 0; i < 20; i++) {
-        cdrom_after = 0;
-        for (int b = 0; b < 26; b++) {
-            wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", (wchar_t)(L'A' + b));
-            if (GetDriveTypeW(root) == DRIVE_CDROM) cdrom_after |= (1u << b);
-        }
-        newly = cdrom_after & ~cdrom_before;
-        if (newly) {
-            for (int b = 0; b < 26; b++) {
-                if (newly & (1u << b)) { iso_drive = (wchar_t)(L'A' + b); break; }
-            }
-            break;
-        }
-        Sleep(500);
-    }
-    if (!iso_drive) {
-        asb_log(L"detect_iso_kernel: ISO mounted but no drive letter");
-        goto cleanup;
-    }
-
-    /* Wait for the filesystem to become accessible (the drive letter
-     * appears before the volume's FS is ready to serve directory
-     * enumeration — without this wait, FindFirstFileW on <drive>:\dists\
-     * returns ERROR_PATH_NOT_FOUND even though the path exists). Same
-     * pattern as ubuntu_vhdx.c's iso mount: poll GetVolumeInformationW
-     * until it succeeds. Up to ~15 s. */
-    {
-        wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", iso_drive);
-        wchar_t vol_label[64];
-        int ready = 0;
-        for (int i = 0; i < 30; i++) {
-            if (GetVolumeInformationW(root, vol_label, 64, NULL, NULL, NULL, NULL, 0)) {
-                ready = 1; break;
-            }
-            Sleep(500);
-        }
-        if (!ready) {
-            asb_log(L"detect_iso_kernel: %c:\\ never became accessible", iso_drive);
-            goto cleanup;
-        }
-    }
-
-    /* 1. Codename: first non-dotfile subdir under <iso>:\dists\ */
-    {
-        wchar_t spec[MAX_PATH];
-        swprintf_s(spec, MAX_PATH, L"%c:\\dists\\*", iso_drive);
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW(spec, &fd);
-        if (fh == INVALID_HANDLE_VALUE) {
-            asb_log(L"detect_iso_kernel: %c:\\dists\\ not found", iso_drive);
-            goto cleanup;
-        }
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            if (fd.cFileName[0] == L'.') continue;
-            wcsncpy_s(codename_out, codename_cap, fd.cFileName, _TRUNCATE);
-            break;
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-        if (!codename_out[0]) {
-            asb_log(L"detect_iso_kernel: no release subdir under dists/");
-            goto cleanup;
-        }
-    }
-
-    /* 2. Kernel version from linux-headers-<X.Y.Z-generic>_*_amd64.deb
-     *    in pool/main/l/linux/. We use linux-headers- not linux-image-
-     *    because the image .deb lives under pool/main/l/linux-signed/
-     *    on signed-kernel Ubuntu releases, but the headers (which we
-     *    need anyway for DKMS builds) are in pool/main/l/linux/ on all
-     *    release flavors. The kver substring is identical.
-     *
-     *    Filename pattern (literal example):
-     *      linux-headers-7.0.0-14-generic_7.0.0-14.14_amd64.deb
-     *
-     *    FindFirstFileW doesn't reliably handle multi-`*` patterns on
-     *    ISO 9660; glob with single wildcard and filter for "-generic_". */
-    {
-        wchar_t spec[MAX_PATH];
-        swprintf_s(spec, MAX_PATH,
-            L"%c:\\pool\\main\\l\\linux\\linux-headers-*.deb", iso_drive);
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW(spec, &fd);
-        if (fh == INVALID_HANDLE_VALUE) {
-            asb_log(L"detect_iso_kernel: no linux-headers-*.deb in pool/main/l/linux");
-            goto cleanup;
-        }
-        int found = 0;
-        do {
-            /* Skip the meta-package "linux-headers-X.Y.Z_<ver>_all.deb"
-             * (no "-generic_"). We want the per-flavor headers. */
-            if (!wcsstr(fd.cFileName, L"-generic_")) continue;
-            const wchar_t *p = wcsstr(fd.cFileName, L"linux-headers-");
-            if (!p) continue;
-            p += wcslen(L"linux-headers-");
-            const wchar_t *u = wcschr(p, L'_');
-            if (!u) continue;
-            size_t n = (size_t)(u - p);
-            if (n == 0 || n >= kver_cap) continue;
-            wcsncpy_s(kver_out, kver_cap, p, n);
-            kver_out[n] = 0;
-            found = 1;
-            break;
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-        if (!found) {
-            asb_log(L"detect_iso_kernel: no linux-headers-*-generic_*.deb found");
-            goto cleanup;
-        }
-    }
-
-    asb_log(L"detect_iso_kernel: codename=%s kver=%s", codename_out, kver_out);
-    *iso_out = iso_handle;
-    *drive_out = iso_drive;
-    iso_handle = INVALID_HANDLE_VALUE;
-    rc = 0;
-
-cleanup:
-    if (iso_handle != INVALID_HANDLE_VALUE) {
-        DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-        CloseHandle(iso_handle);
-    }
-    return rc;
-}
-
-static int spawn_iso_patch_prefetch(const wchar_t *args)
-{
-    wchar_t exe_dir[MAX_PATH];
-    GetModuleFileNameW(g_dll_module, exe_dir, MAX_PATH);
-    { wchar_t *s = wcsrchr(exe_dir, L'\\'); if (s) *s = L'\0'; }
-
-    wchar_t cmdline[2048];
-    swprintf_s(cmdline, 2048,
-        L"\"%s\\iso-patch.exe\" %s", exe_dir, args);
-
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = { 0 };
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        asb_log(L"prefetch: CreateProcess failed (%lu) for: %s",
-                GetLastError(), cmdline);
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD ec = 1;
-    GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return ec == 0 ? 0 : -1;
-}
-
 /* ---- Run iso-patch.exe --ubuntu-to-vhdx and stream its progress. ----
  *
  * Parallel helper for the Linux flow. Spawns iso-patch.exe, parses
@@ -2654,12 +2130,9 @@ static int spawn_iso_patch_prefetch(const wchar_t *args)
  * progress callback. Same shape as the iso-patch invocation block
  * inside vhdx_create_thread, but for the Ubuntu mode (no LANG: handling).
  */
-static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
-                                     const wchar_t *vhdx_path,
-                                     ULONG hdd_gb,
-                                     const wchar_t *manifest_path,
-                                     UINT64 vm_unique_id,
-                                     wchar_t *error_msg, size_t error_msg_cap)
+static HRESULT run_iso_patch_ubuntu(const wchar_t *arguments,
+                                    AsbVmId vm_unique_id,
+                                    wchar_t *error_msg, size_t error_msg_cap)
 {
     wchar_t exe_dir[MAX_PATH], cmdline[2048];
     wchar_t *slash;
@@ -2674,16 +2147,8 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
 
     GetModuleFileNameW(g_dll_module, exe_dir, MAX_PATH);
     slash = wcsrchr(exe_dir, L'\\'); if (slash) *slash = L'\0';
-
-    if (manifest_path && manifest_path[0]) {
-        swprintf_s(cmdline, 2048,
-            L"\"%s\\iso-patch.exe\" --ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\"",
-            exe_dir, iso_path, vhdx_path, hdd_gb, manifest_path);
-    } else {
-        swprintf_s(cmdline, 2048,
-            L"\"%s\\iso-patch.exe\" --ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu",
-            exe_dir, iso_path, vhdx_path, hdd_gb);
-    }
+    if (swprintf_s(cmdline, ARRAYSIZE(cmdline), L"\"%s\\iso-patch.exe\" %s", exe_dir, arguments) < 0)
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
 
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
@@ -2724,6 +2189,9 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
                     cbuf[ci] = '\0';
                     if (ci > start) {
                         char *line = cbuf + start;
+                        if (strncmp(line, "STATUS:prefetch:", 16) == 0 ||
+                            strncmp(line, "ERROR:prefetch:", 15) == 0)
+                            asb_log(L"iso-patch: %hs", line);
                         if (strncmp(line, "PROGRESS:", 9) == 0) {
                             int pct = atoi(line + 9);
                             /* Match the Windows path exactly: staging flag
@@ -2765,7 +2233,7 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
-    if (exit_code != 0 && result != S_OK) {
+    if (exit_code != 0) {
         if (error_msg && error_msg[0] == L'\0')
             swprintf_s(error_msg, error_msg_cap, L"iso-patch.exe exited with code %lu", exit_code);
         result = E_FAIL;
@@ -2807,7 +2275,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     LinuxCreateArgs *args = (LinuxCreateArgs *)param;
     HRESULT hr;
     wchar_t exe_dir[MAX_PATH], res_dir[MAX_PATH];
-    wchar_t staging[MAX_PATH], manifest[MAX_PATH];
+    wchar_t staging[MAX_PATH], manifest[MAX_PATH], extras[MAX_PATH], args_buf[2048];
     wchar_t *slash;
 
     /* ---- 1. Build the VHDX directly from the Ubuntu ISO via iso-patch.
@@ -2816,7 +2284,6 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
        configuration. ---- */
     asb_log(L"Building Linux VHDX from %s (size=%lu GB)...",
             args->config.image_path, args->config.hdd_gb);
-    DeleteFileW(args->config.vhdx_path);
     /* resources_iso_path is unused for the direct-ISO flow but the field
        still exists in the config; clear it so hcs_vm doesn't try to attach. */
     args->config.resources_iso_path[0] = L'\0';
@@ -2829,7 +2296,6 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     swprintf_s(manifest, MAX_PATH, L"%s\\manifest.txt", staging);
 
     {
-        wchar_t extras[MAX_PATH], args_buf[2048];
         swprintf_s(extras, MAX_PATH, L"%s\\extras", staging);
         CreateDirectoryW(extras, NULL);
 
@@ -2843,7 +2309,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
             L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"",
             extras);
-        if (spawn_iso_patch_prefetch(args_buf) != 0) {
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0))) {
             args->result = E_FAIL;
             wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
                       L"Failed to download the pinned Linux guest dependencies.");
@@ -2851,36 +2317,17 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             goto done;
         }
 
-        /* Prefetch 2: apt build-deps closure from archive.ubuntu.com.
-           Needs (codename, kernel) detected from the ISO. */
-        asb_log(L"Prefetch 2/3: apt build-deps closure...");
-        wchar_t codename[64] = L"", kver[64] = L"";
-        HANDLE iso_handle = INVALID_HANDLE_VALUE;
-        wchar_t iso_drive = 0;
-        if (detect_iso_kernel(args->config.image_path,
-                              codename, ARRAYSIZE(codename),
-                              kver,     ARRAYSIZE(kver),
-                              &iso_handle, &iso_drive) == 0) {
-            wchar_t apt_out[MAX_PATH];
-            swprintf_s(apt_out, MAX_PATH, L"%s\\local-apt-extras", extras);
-            swprintf_s(args_buf, 2048,
-                L"--prefetch-build-deps --codename \"%s\" --kernel \"%s\" "
-                L"--out-dir \"%s\" --iso-root \"%c:\"",
-                codename, kver, apt_out, iso_drive);
-            int prefetch_result = spawn_iso_patch_prefetch(args_buf);
-            DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-            CloseHandle(iso_handle);
-            if (prefetch_result != 0) {
-                args->result = E_FAIL;
+        asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
+        swprintf_s(args_buf, ARRAYSIZE(args_buf),
+            L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
+            args->config.image_path, extras);
+        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                                  args->error_msg, ARRAYSIZE(args->error_msg));
+        if (FAILED(hr)) {
+            args->result = hr;
+            if (!args->error_msg[0])
                 wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                          L"Failed to download the Linux guest build packages.");
-                SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
-                goto done;
-            }
-        } else {
-            args->result = E_FAIL;
-            wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                      L"Failed to identify the Ubuntu release and kernel for guest dependencies.");
+                          L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
             SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
             goto done;
         }
@@ -2891,7 +2338,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         swprintf_s(wsl_out, MAX_PATH, L"%s\\wsl-deps", extras);
         swprintf_s(args_buf, 2048,
             L"--prefetch-wsl-deps --out-dir \"%s\"", wsl_out);
-        if (spawn_iso_patch_prefetch(args_buf) != 0)
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0)))
             asb_log(L"WARN: prefetch-wsl-deps failed");
     }
 
@@ -2917,25 +2364,33 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     }
     SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
 
-    int n_staged = generate_vhdx_manifest_ubuntu(manifest, staging, res_dir,
-                                                  args->config.ssh_enabled,
-                                                  args->config.admin_user,
-                                                  admin_pw_hash,
-                                                  args->host_locale, args->host_xkb,
-                                                  args->host_variant, args->host_input_method,
-                                                  args->host_tz,
-                                                  args->config.name);
+    char user_utf8[128], hostname[256];
+    AsbLinuxProvisioning settings = { .user = user_utf8, .password_hash = admin_pw_hash,
+        .hostname = hostname, .timezone = args->host_tz, .locale = args->host_locale,
+        .keyboard = args->host_xkb, .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
+        .input_method = args->host_input_method[0] ? args->host_input_method : NULL,
+        .ssh_enabled = args->config.ssh_enabled };
+    stage_linux_agent_and_extras(staging, res_dir, args->config.ssh_enabled);
+    int staged = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.admin_user, -1,
+                                     user_utf8, sizeof(user_utf8), NULL, NULL) &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.name, -1,
+                            hostname, sizeof(hostname), NULL, NULL) &&
+        asb_linux_write_manifest(staging, manifest, &settings) == 0;
     SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
-    if (n_staged < 0) {
+    if (!staged) {
         args->result = E_FAIL;
-        swprintf_s(args->error_msg, 512, L"Failed to generate Linux staging manifest");
+        wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg), L"Failed to generate Linux staging manifest");
         goto done;
     }
 
-    hr = run_iso_patch_ubuntu(args->config.image_path, args->config.vhdx_path,
-                              args->config.hdd_gb,
-                              n_staged > 0 ? manifest : NULL,
-                              args->vm_unique_id, args->error_msg, 512);
+    if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
+               L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
+               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
+        args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+        goto done;
+    }
+    hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                              args->error_msg, ARRAYSIZE(args->error_msg));
     if (FAILED(hr)) {
         args->result = hr;
         if (args->error_msg[0] == L'\0')
@@ -3368,38 +2823,7 @@ ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,
             return L"Username contains invalid Unicode.";
         }
     }
-    if (is_linux) {
-        /* Canonical Subiquity 26.04 reserved-usernames. */
-        static const wchar_t *reserved[] = {
-            L"root", L"daemon", L"bin", L"sys", L"sync", L"games", L"man", L"lp",
-            L"mail", L"news", L"uucp", L"proxy", L"www-data", L"backup", L"list",
-            L"irc", L"gnats", L"nobody", L"adm", L"tty", L"disk", L"kmem", L"dialout",
-            L"fax", L"voice", L"cdrom", L"floppy", L"tape", L"sudo", L"audio", L"dip",
-            L"operator", L"src", L"shadow", L"utmp", L"video", L"sasl", L"plugdev",
-            L"staff", L"users", L"nogroup", L"netplan", L"ftn", L"mysql", L"tac-plus",
-            L"alias", L"qmail", L"qmaild", L"qmails", L"qmailr", L"qmailq", L"qmaill",
-            L"qmailp", L"asterisk", L"vpopmail", L"vchkpw", L"slurm", L"hacluster",
-            L"haclient", L"grsec-tpe", L"grsec-sock-all", L"grsec-sock-clt",
-            L"grsec-sock-srv", L"grsec-proc", L"ceph", L"opensrf", L"libvirt-qemu",
-            L"admin", L"Debian-exim", L"bind", L"crontab", L"cupsys", L"dcc", L"dhcp",
-            L"dictd", L"dnsmasq", L"dovecot", L"fetchmail", L"firebird", L"ftp", L"fuse",
-            L"gdm", L"haldaemon", L"hplilp", L"identd", L"input", L"jwhois", L"klog",
-            L"kvm", L"lpadmin", L"maas", L"messagebus", L"mythtv", L"netdev", L"powerdev",
-            L"radvd", L"render", L"saned", L"sbuild", L"scanner", L"sgx", L"slocate",
-            L"ssh", L"sshd", L"ssl-cert", L"sslwrap", L"statd", L"syslog", L"telnetd", L"tftpd"
-        };
-        if (length > 32) return L"Username cannot exceed 32 characters (Linux limit).";
-        for (i = 0; i < length; i++) {
-            wchar_t ch = username[i];
-            if (!((ch >= L'a' && ch <= L'z') || ch == L'_' ||
-                  (i && ((ch >= L'0' && ch <= L'9') || ch == L'-'))))
-                return L"Linux username: lowercase letters, digits, _ and - only; start with a letter or _.";
-        }
-        for (i = 0; i < ARRAYSIZE(reserved); i++)
-            if (wcslen(reserved[i]) == length && wcsncmp(username, reserved[i], length) == 0)
-                return L"Username is a reserved name.";
-        return NULL;
-    }
+    if (is_linux) return asb_linux_validate_username(username, length);
     if (length > 20) return L"Username cannot exceed 20 characters.";
     for (i = 0; i < length; i++) {
         wchar_t ch = username[i];
@@ -4417,6 +3841,20 @@ ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled)
 {
     if (asb_vm_display_monitor_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     return vm_agent_send(vm_inst(vm), enabled ? "display_monitor:1" : "display_monitor:0",
+                         NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
+ASB_API int asb_vm_display_hdr_state(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !inst->agent_online || !inst->idd_ready || inst->gpu_mode != GPU_DEFAULT) return -1;
+    return InterlockedCompareExchange(&inst->display_hdr_state, 0, 0) - 1;
+}
+
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled)
+{
+    if (asb_vm_display_hdr_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), enabled ? DISPLAY_HDR_ENABLE : DISPLAY_HDR_DISABLE,
                          NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
 }
 

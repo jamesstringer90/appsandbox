@@ -1,4 +1,4 @@
-# App Sandbox (atrobp fork)
+
 
 A fork of [jamesstringer90/appsandbox](https://github.com/jamesstringer90/appsandbox), a
 virtual machine app for Windows and macOS. See the upstream project for what App Sandbox

@@ -17,6 +17,8 @@
  * Run as:   systemd system service (root).
  */
 
+#include "asb_transport.h"
+#include "protocol.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -41,12 +43,13 @@
 #include <sys/wait.h>
 
 #include <linux/vm_sockets.h>
+#include <systemd/sd-bus.h>
 #include "asb_files.h"
 #include "asb_files_posix.h"
 
 /* ---- Constants ---- */
 
-#define ASB_AGENT_VERSION       "0.1.15"
+#define ASB_AGENT_VERSION       "0.1.16"
 #define AGENT_PORT              1
 #define HEARTBEAT_INTERVAL_SEC  5
 #define LINE_BUF_MAX            4096
@@ -56,6 +59,7 @@
 
 static volatile sig_atomic_t g_stop      = 0;
 static volatile int          g_client_fd = -1;
+static volatile int          g_listener_fd = -1;
 static pthread_mutex_t       g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- Logging (timestamped, goes to stderr → systemd journal) ---- */
@@ -172,23 +176,7 @@ static volatile int    g_clipboard_monitor_running = 0;
 
 static int vsock_bind_listen_privileged(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) return -1;
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("clipboard: bind vsock :%u failed: %s",
-                  port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        agent_log("clipboard: listen vsock :%u failed: %s",
-                  port, strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 /* Find the active user's Mutter-XWayland auth cookie. Sets *out to a
@@ -449,11 +437,130 @@ static void send_reply(int fd, const char *tag, const char *msg)
     }
 }
 
+#define MUTTER_DISPLAY "org.gnome.Mutter.DisplayConfig"
+#define MUTTER_PATH "/org/gnome/Mutter/DisplayConfig"
+#define MUTTER_BT2100 1u
+
+struct display_session {
+    pthread_mutex_t lock;
+    sd_bus *bus;
+    uid_t uid;
+    int hdr;
+};
+
+struct display_properties {
+    int current, hdr_supported;
+    uint32_t color_mode, rgb_range, layout;
+};
+
+static int read_display_properties(sd_bus_message *m, struct display_properties *props)
+{
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") <= 0) return -1;
+    while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+        const char *key;
+        if (sd_bus_message_read(m, "s", &key) <= 0) return -1;
+        if (!strcmp(key, "supported-color-modes")) {
+            const uint32_t *modes;
+            size_t bytes;
+            if (sd_bus_message_enter_container(m, 'v', "au") <= 0 ||
+                sd_bus_message_read_array(m, 'u', (const void **)&modes, &bytes) <= 0 ||
+                sd_bus_message_exit_container(m) < 0) return -1;
+            for (size_t i = 0; i < bytes / sizeof(*modes); i++)
+                if (modes[i] == MUTTER_BT2100) props->hdr_supported = 1;
+        } else if (!strcmp(key, "is-current")) {
+            if (sd_bus_message_read(m, "v", "b", &props->current) <= 0) return -1;
+        } else if (!strcmp(key, "color-mode") || !strcmp(key, "rgb-range") || !strcmp(key, "layout-mode")) {
+            uint32_t *value = !strcmp(key, "color-mode") ? &props->color_mode :
+                              !strcmp(key, "rgb-range") ? &props->rgb_range : &props->layout;
+            if (sd_bus_message_read(m, "v", "u", value) <= 0) return -1;
+        } else if (sd_bus_message_skip(m, "v") < 0) return -1;
+        if (sd_bus_message_exit_container(m) < 0) return -1;
+    }
+    return sd_bus_message_exit_container(m);
+}
+
+static int display_hdr_state(sd_bus *bus, sd_bus_message *m, int requested)
+{
+    uint32_t serial, transform;
+    const char *connector, *vendor, *product, *logical, *mode = NULL;
+    int32_t x, y;
+    double scale;
+    int primary;
+    struct display_properties props = {.color_mode = UINT32_MAX};
+    if (sd_bus_message_read(m, "u", &serial) <= 0 ||
+        sd_bus_message_enter_container(m, 'a', "((ssss)a(siiddada{sv})a{sv})") <= 0 ||
+        sd_bus_message_enter_container(m, 'r', "(ssss)a(siiddada{sv})a{sv}") <= 0 ||
+        sd_bus_message_read(m, "(ssss)", &connector, &vendor, &product, NULL) <= 0 ||
+        strcmp(vendor, "ASB") || strcmp(product, "AppSandbox") ||
+        sd_bus_message_enter_container(m, 'a', "(siiddada{sv})") <= 0) return -1;
+    while (sd_bus_message_enter_container(m, 'r', "siiddada{sv}") > 0) {
+        const char *name;
+        props.current = 0;
+        if (sd_bus_message_read(m, "s", &name) <= 0 ||
+            sd_bus_message_skip(m, "iiddad") < 0 ||
+            read_display_properties(m, &props) < 0 ||
+            sd_bus_message_exit_container(m) < 0) return -1;
+        if (props.current) mode = name;
+    }
+    if (!mode || sd_bus_message_exit_container(m) < 0 ||
+        read_display_properties(m, &props) < 0 ||
+        sd_bus_message_exit_container(m) < 0 || sd_bus_message_exit_container(m) < 0 ||
+        !props.hdr_supported || props.color_mode == UINT32_MAX ||
+        sd_bus_message_read(m, "a(iiduba(ssss)a{sv})", 1, &x, &y, &scale, &transform, &primary,
+                            1, &logical, NULL, NULL, NULL, 0) <= 0 ||
+        strcmp(connector, logical) || read_display_properties(m, &props) < 0) return -1;
+
+    int active = props.color_mode == MUTTER_BT2100;
+    if (requested < 0 || requested == active) return active;
+    if (!props.layout || !props.rgb_range) return -1;
+    int rc = sd_bus_call_method(bus, MUTTER_DISPLAY, MUTTER_PATH, MUTTER_DISPLAY,
+        "ApplyMonitorsConfig", NULL, NULL, "uua(iiduba(ssa{sv}))a{sv}",
+        serial, 1u, 1, x, y, scale, transform, primary, 1, connector, mode,
+        2, "color-mode", "u", requested ? MUTTER_BT2100 : 0u,
+        "rgb-range", "u", props.rgb_range, 1, "layout-mode", "u", props.layout);
+    if (rc < 0) agent_log("HDR change failed: %s", strerror(-rc));
+    return rc < 0 ? -1 : active;
+}
+
+static int update_display_hdr(struct display_session *session, int fd, uid_t uid, int requested)
+{
+    pthread_mutex_lock(&session->lock);
+    if (session->uid != uid) {
+        session->bus = sd_bus_close_unref(session->bus);
+        session->uid = uid;
+    }
+    if (uid && !session->bus && access("/dev/dxg", F_OK) == 0) {
+        char target[32];
+        snprintf(target, sizeof(target), "%u@.host", (unsigned)uid);
+        if (sd_bus_open_user_machine(&session->bus, target) >= 0)
+            sd_bus_set_method_call_timeout(session->bus, 1000000);
+    }
+    int state = -1;
+    while (session->bus) {
+        sd_bus_message *m = NULL;
+        if (sd_bus_call_method(session->bus, MUTTER_DISPLAY, MUTTER_PATH, MUTTER_DISPLAY,
+                               "GetCurrentState", NULL, &m, "") < 0) {
+            session->bus = sd_bus_close_unref(session->bus);
+            break;
+        }
+        state = display_hdr_state(session->bus, m, requested);
+        sd_bus_message_unref(m);
+        if (requested < 0 || state < 0 || state == requested) break;
+        requested = -1;
+    }
+    if (state != session->hdr) {
+        send_line(fd, display_hdr_report(state));
+        session->hdr = state;
+    }
+    pthread_mutex_unlock(&session->lock);
+    return state;
+}
+
 /* ---- Heartbeat thread ---- */
 
 static void *heartbeat_thread(void *arg)
 {
-    (void)arg;
+    struct display_session *display = arg;
     int idd_last = 0;   /* last reported display-driver readiness (so we only send on change) */
     while (!g_stop) {
         /* Sleep first so the very first heartbeat is at +5s, after hello. */
@@ -479,6 +586,7 @@ static void *heartbeat_thread(void *arg)
                 send_line(fd, ready ? "idd_status:ok" : "idd_status:not_found");
                 idd_last = ready;
             }
+            update_display_hdr(display, fd, ready ? uid : 0, -1);
         }
     }
     return NULL;
@@ -682,27 +790,8 @@ static void *ssh_proxy_proc(void *arg)
 {
     (void)arg;
 
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) {
-        agent_log("ssh proxy: socket(AF_VSOCK) failed: %s", strerror(errno));
-        return NULL;
-    }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = SSH_VSOCK_PORT;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("ssh proxy: bind vsock :%u failed: %s",
-                  SSH_VSOCK_PORT, strerror(errno));
-        close(s);
-        return NULL;
-    }
-    if (listen(s, 4) < 0) {
-        agent_log("ssh proxy: listen failed: %s", strerror(errno));
-        close(s);
-        return NULL;
-    }
-    agent_log("ssh proxy: listening on AF_VSOCK :%u", SSH_VSOCK_PORT);
+    int s = asb_posix_listen(SSH_VSOCK_PORT);
+    if (s < 0) return NULL;
 
     while (g_ssh_proxy_running) {
         struct pollfd pfd = { .fd = s, .events = POLLIN };
@@ -909,11 +998,11 @@ static int derive_mount_target(const char *share_name,
          * Tolerate either backslash or forward slash separators. */
         const char *bs = strrchr(wpath, '\\');
         const char *fs = strrchr(wpath, '/');
-        const char *leaf = bs > fs ? bs : fs;
+        const char *leaf = bs && (!fs || bs > fs) ? bs : fs;
         leaf = leaf ? leaf + 1 : wpath;
-        if (!*leaf) return -1;
-        snprintf(out, outsz, "%s/%s", WSL_DRV_BASE, leaf);
-        return 0;
+        if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -1;
+        int length = snprintf(out, outsz, "%s/%s", WSL_DRV_BASE, leaf);
+        return length < 0 || (size_t)length >= outsz ? -1 : 0;
     }
     return -1;
 }
@@ -938,19 +1027,28 @@ static int mount_plan9_share(const char *share_name, const char *target)
     if (umount2(target, MNT_DETACH) == 0)
         agent_log("gpu_mount: lazy-unmounted stale %s", target);
 
-    v = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (v < 0) {
-        agent_log("gpu_mount: socket(AF_VSOCK): %s", strerror(errno));
-        return -1;
-    }
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_HOST;   /* 2 = host parent partition */
-    sa.svm_port   = VSOCK_PLAN9_PORT;
-    if (connect(v, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("gpu_mount: vsock connect (2,%u): %s",
-                  VSOCK_PLAN9_PORT, strerror(errno));
-        close(v);
-        return -1;
+    if (asb_transport_is_ivshmem()) {
+        int listener = asb_posix_listen(ASB_CH_9P);
+        if (listener < 0) return -1;
+        struct pollfd pending = {.fd = listener, .events = POLLIN};
+        v = poll(&pending, 1, 10000) > 0 ? accept4(listener, NULL, NULL, SOCK_CLOEXEC) : -1;
+        close(listener);
+        if (v < 0) return -1;
+    } else {
+        v = socket(AF_VSOCK, SOCK_STREAM, 0);
+        if (v < 0) {
+            agent_log("gpu_mount: socket(AF_VSOCK): %s", strerror(errno));
+            return -1;
+        }
+        sa.svm_family = AF_VSOCK;
+        sa.svm_cid    = VMADDR_CID_HOST;
+        sa.svm_port   = VSOCK_PLAN9_PORT;
+        if (connect(v, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+            agent_log("gpu_mount: vsock connect (2,%u): %s",
+                      VSOCK_PLAN9_PORT, strerror(errno));
+            close(v);
+            return -1;
+        }
     }
 
     snprintf(opts, sizeof(opts),
@@ -1001,6 +1099,57 @@ static void gpu_runtime_ready(void)
     if (ready >= 0) close(ready);
 }
 
+static int copy_metal_driver(const char *share, const char *target, char *filter)
+{
+    if (!filter || !*filter || strcmp(target, WSL_DRV_BASE "/asbmetal.inf_arm64_development"))
+        return -1;
+    int manifest = 0, libraries = 0;
+    for (char *name = filter; name;) {
+        char *end = strchr(name, ';');
+        if (end) *end = '\0';
+        size_t len = strlen(name);
+        if (!strcmp(name, "source-version.json")) {
+            ++manifest;
+        } else if (len > 3 && name[0] != '.' && !strcmp(name + len - 3, ".so") &&
+                   strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == len) {
+            ++libraries;
+        } else {
+            return -1;
+        }
+        if (end) *end = ' ';
+        name = end ? end + 1 : NULL;
+    }
+    if (manifest != 1 || !libraries) return -1;
+
+    char mount_dir[] = "/run/appsandbox/metal-gpu-XXXXXX";
+    if (mkpath_p("/run/appsandbox") < 0 || !mkdtemp(mount_dir)) return -1;
+    int rc = -1;
+    if (mount_plan9_share(share, mount_dir) == 0) {
+        char cmd[LINE_BUF_MAX + 2048];
+        int len = snprintf(cmd, sizeof(cmd),
+            "set -eu; src=%s; dst=%s; set -- %s; "
+            "trusted_dir() { [ -n \"$(find \"$1\" -maxdepth 0 -type d -uid 0 ! -perm /022 -print)\" ]; }; "
+            "for dir in /usr /usr/lib /usr/lib/wsl; do trusted_dir \"$dir\"; done; "
+            "mkdir -p \"${dst%%/*}\"; trusted_dir \"${dst%%/*}\"; "
+            "if [ -e \"$dst\" ] || [ -L \"$dst\" ]; then trusted_dir \"$dst\"; fi; "
+            "same=1; for file; do "
+            "[ -f \"$src/$file\" ] && [ ! -L \"$src/$file\" ] && [ -s \"$src/$file\" ] || exit 1; "
+            "if [ \"$same\" = 1 ]; then "
+            "[ -f \"$dst/$file\" ] && [ ! -L \"$dst/$file\" ] && cmp -s \"$src/$file\" \"$dst/$file\" || same=0; fi; done; "
+            "if [ \"$same\" = 1 ]; then exit 0; fi; "
+            "tmp=$(mktemp -d \"${dst%%/*}/.metal-update-XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; "
+            "for file; do install -m 755 \"$src/$file\" \"$tmp/\"; done; "
+            "chmod 644 \"$tmp/source-version.json\"; chmod 755 \"$tmp\"; "
+            "if [ -d \"$dst\" ]; then mv --exchange --no-copy -T \"$tmp\" \"$dst\"; "
+            "else mv --no-copy -T \"$tmp\" \"$dst\"; fi; ldconfig", mount_dir, target, filter);
+        if (len > 0 && (size_t)len < sizeof(cmd)) rc = run_sync(cmd);
+        umount2(mount_dir, MNT_DETACH);
+    }
+    rmdir(mount_dir);
+    agent_log("gpu_copy: Ubuntu Metal driver update %s", rc == 0 ? "complete" : "failed");
+    return rc;
+}
+
 static void handle_gpu_query_response(int fd, int n_shares)
 {
     if (n_shares <= 0 || n_shares > 64) {
@@ -1030,11 +1179,17 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
         const char *share = line;        /* before first '|' */
         const char *wpath = p1;          /* between '|'s */
-        (void)p2;                        /* filter — unused on Linux */
 
         char target[1024];
         if (derive_mount_target(share, wpath, target, sizeof(target)) < 0) {
             agent_log("gpu_query: unknown share name '%s', skipping", share);
+            continue;
+        }
+
+        if (asb_transport_is_ivshmem()) {
+            if (!strcmp(share, "AppSandbox.Drv.Metal") &&
+                copy_metal_driver(share, target, p2) == 0)
+                n_mounted++;
             continue;
         }
 
@@ -1051,6 +1206,11 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
     if (n_ldpaths > 0)
         refresh_ldconfig_for_mounts(ldpaths, n_ldpaths);
+    if (asb_transport_is_ivshmem() && n_mounted != n_shares) {
+        send_line(fd, "gpu_copy_error:Ubuntu Metal driver update failed");
+        shutdown(fd, SHUT_RDWR);
+        return;
+    }
     gpu_runtime_ready();
 
     /* Status reply to host. vm_agent.c just logs it; we send anyway so
@@ -1066,6 +1226,7 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
 static void handle_client(int fd)
 {
+    struct display_session display = {.lock = PTHREAD_MUTEX_INITIALIZER, .hdr = -1};
     pthread_t hb;
     int       hb_started = 0;
     char      line[LINE_BUF_MAX];
@@ -1081,7 +1242,9 @@ static void handle_client(int fd)
         goto out;
     }
 
-    if (pthread_create(&hb, NULL, heartbeat_thread, NULL) != 0) {
+    if (asb_transport_is_ivshmem() && send_line(fd, "gpu_query") < 0) goto out;
+
+    if (pthread_create(&hb, NULL, heartbeat_thread, &display) != 0) {
         agent_log("heartbeat: pthread_create failed: %s", strerror(errno));
     } else {
         hb_started = 1;
@@ -1091,6 +1254,7 @@ static void handle_client(int fd)
         int   n;
         char  tag[32] = "";
         const char *cmd;
+        int hdr_requested;
         char *colon;
 
         n = recv_line(fd, line, sizeof(line));
@@ -1136,6 +1300,10 @@ static void handle_client(int fd)
         else if (strncmp(cmd, "ssh_deploy_key ", 15) == 0) {
             send_reply(fd, tag, deploy_ssh_key(cmd + 15) ? "ssh_key_deployed" : "ssh_key_failed");
         }
+        else if (display_hdr_request(cmd, &hdr_requested)) {
+            int state = update_display_hdr(&display, fd, find_graphical_session_uid(), hdr_requested);
+            send_reply(fd, tag, state < 0 ? "error:display_hdr:unsupported" : "ok");
+        }
         else if (strcmp(cmd, "idd_connect") == 0) {
             /* Mirror Windows handle_idd_connect (tools/agent/agent.c:1485):
              * kill+respawn the helper so a fresh CLDY handshake happens
@@ -1153,9 +1321,7 @@ static void handle_client(int fd)
             gpu_runtime_ready();
         }
         else if (strcmp(cmd, "gpu_copy") == 0) {
-            /* Host asks us to re-trigger the share enumeration.
-             * Not implemented in v1. */
-            send_reply(fd, tag, "error:not_implemented");
+            send_reply(fd, tag, "gpu_query");
         }
         else {
             send_reply(fd, tag, "error:unknown");
@@ -1169,37 +1335,15 @@ out:
         /* heartbeat thread checks g_client_fd and exits on its own */
         pthread_join(hb, NULL);
     }
+    sd_bus_close_unref(display.bus);
+    pthread_mutex_destroy(&display.lock);
 }
 
 /* ---- Listener setup ---- */
 
 static int listen_vsock(void)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    struct sockaddr_vm addr;
-
-    if (s < 0) {
-        agent_log("socket(AF_VSOCK) failed: %s", strerror(errno));
-        return -1;
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.svm_family = AF_VSOCK;
-    addr.svm_cid    = VMADDR_CID_ANY;
-    addr.svm_port   = AGENT_PORT;
-
-    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        agent_log("bind(vsock:%d) failed: %s", AGENT_PORT, strerror(errno));
-        close(s);
-        return -1;
-    }
-    if (listen(s, 1) < 0) {
-        agent_log("listen failed: %s", strerror(errno));
-        close(s);
-        return -1;
-    }
-    agent_log("listening on AF_VSOCK port %d", AGENT_PORT);
-    return s;
+    return asb_posix_listen(AGENT_PORT);
 }
 
 /* ---- Signal handling ---- */
@@ -1215,7 +1359,9 @@ static void on_term(int sig)
         static const char msg[] = "service_stopping\n";
         ssize_t w = write(fd, msg, sizeof(msg) - 1);
         (void)w;
+        shutdown(fd, SHUT_RD);
     }
+    if (g_listener_fd >= 0) shutdown(g_listener_fd, SHUT_RDWR);
 }
 
 /* ---- Main ---- */
@@ -1228,8 +1374,7 @@ int main(int argc, char **argv)
     if (argc==2 && !strcmp(argv[1],"--file-transfer-service")) {
         char home[ASB_FILES_PATH_MAX];uid_t uid;gid_t gid;
         if (geteuid()!=0 || !find_primary_user(home,sizeof(home),&uid,&gid)) return 1;
-        int listener=vsock_bind_listen_privileged(ASB_CH_FILES);
-        return listener<0?1:asb_files_posix_run(listener,home,uid,gid);
+        return asb_files_posix_run(STDERR_FILENO+1,home,uid,gid);
     }
 
     memset(&sa, 0, sizeof(sa));
@@ -1242,6 +1387,7 @@ int main(int argc, char **argv)
 
     ls = listen_vsock();
     if (ls < 0) return 1;
+    g_listener_fd = ls;
     asb_files_posix_start("/proc/self/exe");
 
     /* Start the clipboard monitor thread BEFORE accepting any control
@@ -1266,6 +1412,7 @@ int main(int argc, char **argv)
         close(c);
     }
 
+    g_listener_fd = -1;
     close(ls);
     asb_files_posix_stop();
     agent_log("agent stopped");
