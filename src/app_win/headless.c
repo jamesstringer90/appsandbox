@@ -1742,12 +1742,19 @@ static int handle_request(PHTTP_REQUEST req)
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop") || !wcscmp(sub, L"delete"))) {
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop"))) {
+            DisplayEntry *entry = display_find(vm_id);
+            if (entry) vm_display_idd_request_close(entry->disp);
+            if (!wcscmp(sub, L"shutdown")) send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm));
+            else send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm));
+            return 0;
+        }
+        if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
                covers the whole build including its staging phase. */
             VmInstance *dv = asb_vm_instance(vm);
-            if (dv && dv->building_vhdx && !wcscmp(sub, L"delete")) {
+            if (dv && dv->building_vhdx) {
                 send_err(req->RequestId, 409, "Conflict", "vm_building",
                          "cannot delete a VM while it is building/staging; "
                          "wait for the build to finish, then delete");
@@ -1757,14 +1764,12 @@ static int handle_request(PHTTP_REQUEST req)
             else {
                 DisplayEntry *entry = display_find(vm_id);
                 if (entry) vm_display_idd_request_close(entry->disp);
-                if (!display_reap_stale(vm_id, 2000) && wcscmp(sub, L"stop")) {
+                if (!display_reap_stale(vm_id, 2000)) {
                     send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is still closing.");
                     return 0;
                 }
             }
-            if (!wcscmp(sub, L"shutdown")) send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm));
-            else if (!wcscmp(sub, L"stop")) send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm));
-            else send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
+            send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
 

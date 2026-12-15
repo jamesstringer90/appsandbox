@@ -56,6 +56,7 @@ typedef struct AgentConn {
     /* Command synchronization */
     SRWLOCK        cmd_lock;
     volatile LONG  cmd_pending;
+    volatile LONG  shutdown_pending;
     HANDLE         cmd_done;     /* Event: signaled when response is ready */
     char           cmd[64];
     char           rsp[256];
@@ -511,31 +512,16 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
 
             /* Check for pending command first */
             if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
-                char tagged[512];
-                conn->cmd_seq++;
-                sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, conn->cmd);
-                if (send_line(s, tagged, FALSE) <= 0) break;
-                /* Read lines until we get our tagged response */
-                for (;;) {
-                    n = recv_line(s, conn->rsp, sizeof(conn->rsp));
-                    if (n <= 0) goto disconnected;
-                    /* Check for our sequence tag */
-                    {
-                        char prefix[32];
-                        int pfx_len;
-                        sprintf_s(prefix, sizeof(prefix), "%u:", conn->cmd_seq);
-                        pfx_len = (int)strlen(prefix);
-                        if (strncmp(conn->rsp, prefix, pfx_len) == 0) {
-                            /* Tagged response - strip prefix */
-                            memmove(conn->rsp, conn->rsp + pfx_len, strlen(conn->rsp + pfx_len) + 1);
-                            break;
-                        }
-                    }
-                    /* Untagged = async message, process inline */
-                    process_async_message(conn, vm, s, conn->rsp);
-                }
+                if (send_tagged_cmd(s, conn, vm, conn->cmd, conn->rsp, sizeof(conn->rsp)) <= 0)
+                    goto disconnected;
                 SetEvent(conn->cmd_done);
                 InterlockedExchange(&conn->cmd_pending, FALSE);
+                continue;
+            }
+            if (InterlockedCompareExchange(&conn->shutdown_pending, FALSE, FALSE)) {
+                if (send_tagged_cmd(s, conn, vm, "shutdown", buf, sizeof(buf)) <= 0)
+                    goto disconnected;
+                InterlockedExchange(&conn->shutdown_pending, FALSE);
                 continue;
             }
 
@@ -560,6 +546,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         disconnected:
         /* Connection lost */
         vm->agent_online = FALSE;
+        InterlockedExchange(&conn->shutdown_pending, FALSE);
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->display_hdr_state, 0);
@@ -657,8 +644,13 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
         return FALSE;
     }
 
+    if (!timeout_ms && !strcmp(command, "shutdown")) {
+        InterlockedExchange(&conn->shutdown_pending, TRUE);
+        return TRUE;
+    }
     if (!TryAcquireSRWLockExclusive(&conn->cmd_lock)) return FALSE;
-    if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
+    if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE) ||
+        InterlockedCompareExchange(&conn->shutdown_pending, FALSE, FALSE)) {
         ReleaseSRWLockExclusive(&conn->cmd_lock);
         return FALSE;
     }

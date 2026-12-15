@@ -1057,7 +1057,6 @@ static void tray_show_menu(HWND hwnd)
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         if (!vm) return;
-        ui_display_close(vm->unique_id);
         asb_vm_shutdown((AsbVm)vm);
         send_vm_list();
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
