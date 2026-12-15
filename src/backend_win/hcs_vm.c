@@ -977,6 +977,28 @@ static BOOL hcs_ensure_state_file(PCWSTR path, HRESULT (WINAPI *create_file)(PCW
     return SUCCEEDED(hr);
 }
 
+/* "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX" (hex digits) */
+static BOOL smbios_uuid_ok(const wchar_t *s)
+{
+    int i;
+    if (!s || wcslen(s) != 36) return FALSE;
+    for (i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != L'-') return FALSE; }
+        else if (!iswxdigit(s[i])) return FALSE;
+    }
+    return TRUE;
+}
+
+/* 1-63 of A-Z a-z 0-9 - _ . (nothing that needs JSON escaping) */
+static BOOL smbios_serial_ok(const wchar_t *s)
+{
+    size_t i, n = s ? wcslen(s) : 0;
+    if (n == 0 || n > 63) return FALSE;
+    for (i = 0; i < n; i++)
+        if (!(iswalnum(s[i]) || s[i] == L'-' || s[i] == L'_' || s[i] == L'.')) return FALSE;
+    return TRUE;
+}
+
 BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                        wchar_t *json_out, size_t json_out_chars)
 {
@@ -987,6 +1009,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t res_section[512];
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
+    wchar_t smbios_section[768];
     wchar_t nested_section[128];
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
@@ -1190,6 +1213,36 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
        WSL2. Probed once via HcsGetServiceProperties (ProcessorCapabilities ->
        "NestedVirt"); emitted only when the host supports it so VM creation never
        fails on hardware that can't nest. */
+    /* Fixed hardware identity. The compute system is re-created on every
+       start, and without these members Hyper-V generates a new SMBIOS UUID
+       and serial numbers each time - guest software that ties itself to the
+       machine (licence activation, trusted-device registration) then sees a
+       new PC after every restart. Values come from vms.cfg (SmbiosUuid= /
+       SmbiosSerial=) and are only emitted when well-formed. */
+    smbios_section[0] = L'\0';
+    if (smbios_uuid_ok(config->smbios_uuid)) {
+        wchar_t serials[512];
+        serials[0] = L'\0';
+        if (smbios_serial_ok(config->smbios_serial))
+            swprintf_s(serials, ARRAYSIZE(serials),
+                L",\"BiosSerialNumber\":\"%s\",\"BaseBoardSerialNumber\":\"%s\","
+                L"\"ChassisSerialNumber\":\"%s\",\"ChassisAssetTag\":\"%s\"",
+                config->smbios_serial, config->smbios_serial,
+                config->smbios_serial, config->smbios_serial);
+        swprintf_s(smbios_section, ARRAYSIZE(smbios_section),
+            L",\"SystemInformation\":{"
+                L"\"Manufacturer\":\"Microsoft Corporation\","
+                L"\"ProductName\":\"Virtual Machine\","
+                L"\"UUID\":\"%s\"%s%s%s"
+            L"},"
+            L"\"BiosGUID\":\"%s\"%s",
+            config->smbios_uuid,
+            smbios_serial_ok(config->smbios_serial) ? L",\"SerialNumber\":\"" : L"",
+            smbios_serial_ok(config->smbios_serial) ? config->smbios_serial : L"",
+            smbios_serial_ok(config->smbios_serial) ? L"\"" : L"",
+            config->smbios_uuid, serials);
+    }
+
     nested_section[0] = L'\0';
     if (hcs_nested_virt_supported())
         wcscpy_s(nested_section, 128, L",\"ExposeVirtualizationExtensions\":true");
@@ -1205,6 +1258,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"Console\":\"Default\""
                     L"%s"
                 L"}"
+                L"%s"
             L"},"
             L"\"ComputeTopology\":{"
                 L"\"Memory\":{"
@@ -1243,6 +1297,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         L"}",
         config->name,
         secureboot_section,
+        smbios_section,
         config->ram_mb,
         config->cpu_cores,
         nested_section,
