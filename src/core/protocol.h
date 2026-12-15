@@ -100,6 +100,7 @@ static inline int display_hdr_parse(const char *line, int *state)
 #define DISPLAY_GPU_CAP_PRESENTED 128u
 #define DISPLAY_GPU_OUTPUT_SDR 256u
 #define DISPLAY_GPU_OUTPUT_HDR 512u
+#define DISPLAY_GPU_CAP_TEXTURE 1024u
 #define DISPLAY_GPU_FENCE_SLOTS (DISPLAY_GPU_SLOTS * 2)
 #define DISPLAY_SIZE_GUEST    0u
 #define DISPLAY_SIZE_WINDOW   1u

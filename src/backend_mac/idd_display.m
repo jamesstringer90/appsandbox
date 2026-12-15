@@ -1845,7 +1845,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES) &&
                 asb_gpu_primary_ready_epoch(poolPath.fileSystemRepresentation, header.bytes, 0) == header.epoch &&
                 asb_gpu_control_socket_ready(_gpuSocketPath.fileSystemRepresentation, [VmDir ownerUID])) {
-                query.reserved |= DISPLAY_GPU_CAP_REFRESH;
+                query.reserved |= DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_TEXTURE;
                 if (_mtlHdrPS && (header.features & ASB_SURFACE_POOL_FEATURE_FP16))
                     query.reserved |= DISPLAY_GPU_CAP_SCRGB;
                 if (_mtlPqPS && (header.features & ASB_SURFACE_POOL_FEATURE_RGB10A2))

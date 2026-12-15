@@ -492,7 +492,7 @@ static HRESULT VddCreateStagingTexture(VDD_SWAP_PROC* proc, UINT width, UINT hei
     desc.ArraySize          = 1;
     desc.Format             = proc->format;
     desc.SampleDesc.Count   = 1;
-    BOOL readback = proc->format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    BOOL readback = proc->format == DXGI_FORMAT_B8G8R8A8_UNORM || asb_transport_is_ivshmem();
     desc.Usage              = readback ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
     desc.CPUAccessFlags     = readback ? D3D11_CPU_ACCESS_READ : 0;
 
@@ -682,6 +682,7 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
             ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
         if (asb_transport_is_ivshmem()) {
             packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM | DISPLAY_GPU_CAP_PRESENTED;
+            if (proc->gpuTextureSupported) packet.reserved |= DISPLAY_GPU_CAP_TEXTURE;
         } else {
             IDXGIDevice* device = NULL;
             IDXGIAdapter* adapter = NULL;
@@ -711,8 +712,10 @@ static BOOL VddReleaseGpuTexture(VDD_SWAP_PROC* proc, BOOL preserve)
     proc->gpuModeNotified = FALSE;
     BOOL captured = FALSE;
     VDD_GPU_SLOT* last = &proc->gpuSlots[proc->gpuLastSlot];
-    if (preserve && proc->bGpuPendingFrame && proc->pGpuPendingTex && proc->pStagingTex) {
-        proc->pDeviceContext->CopyResource(proc->pStagingTex, proc->pGpuPendingTex);
+    ID3D11Texture2D* cached = proc->bGpuPendingFrame ? proc->pGpuPendingTex :
+        (proc->bGpuHasFrame && !last->pMutex ? last->pTexture : NULL);
+    if (preserve && cached && proc->pStagingTex) {
+        proc->pDeviceContext->CopyResource(proc->pStagingTex, cached);
         proc->pDeviceContext->Flush();
         captured = proc->pDevice->GetDeviceRemovedReason() == S_OK;
     }
@@ -791,6 +794,7 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
             if (memory) {
                 VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+                proc->gpuTextureSupported = (packet.reserved & DISPLAY_GPU_CAP_TEXTURE) != 0;
                 LONG hdr = (packet.reserved & DISPLAY_GPU_CAP_SCRGB) != 0;
                 LONG refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                 BOOL changed = InterlockedExchange(&ctx->directHdrSupported, hdr) != hdr;
@@ -800,7 +804,7 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             }
         } else if (memory && packet.type == DISPLAY_GPU_PRESENTED && proc->bGpuCapsSent &&
                    proc->gpuSession && packet.session == proc->gpuSession &&
-                   proc->bGpuSourceCompatible && proc->format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                   proc->bGpuSourceCompatible && (proc->gpuTextureSupported || proc->format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
             proc->bGpuPresented = TRUE;
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
             if (!VddHandleResize(proc, proc->hClientConn, packet)) {
@@ -866,7 +870,8 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
 
 static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
 {
-    if (!proc->bGpuPoolReady) return FALSE;
+    BOOL direct = proc->gpuTextureSupported && proc->bGpuPresented && proc->hClientConn;
+    if (!proc->bGpuPoolReady && !direct) return FALSE;
     if (proc->bStopNetwork || WaitForSingleObject(proc->hTerminateEvent, 0) == WAIT_OBJECT_0)
         return TRUE;
     HRESULT hr = E_INVALIDARG;
@@ -875,12 +880,26 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
         do {
             UINT index = proc->gpuNextSlot;
             VDD_GPU_SLOT* slot = &proc->gpuSlots[index];
-            hr = slot->pMutex->AcquireSync(0, 0);
+            if (direct && !slot->pTexture) {
+                D3D11_TEXTURE2D_DESC desc = {};
+                source->GetDesc(&desc);
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+                hr = proc->pDevice->CreateTexture2D(&desc, NULL, &slot->pTexture);
+                if (FAILED(hr)) {
+                    VddLog("GPU: shared texture creation failed 0x%08X", hr);
+                    proc->gpuTextureSupported = FALSE;
+                    return FALSE;
+                }
+            }
+            hr = direct ? S_OK : slot->pMutex->AcquireSync(0, 0);
             failedSlot = index;
             if (hr != S_OK) break;
             proc->pDeviceContext->CopyResource(slot->pTexture, source);
             proc->pDeviceContext->Flush();
-            hr = slot->pMutex->ReleaseSync(1);
+            hr = direct ? proc->pDevice->GetDeviceRemovedReason() : slot->pMutex->ReleaseSync(1);
             if (hr != S_OK) break;
             proc->gpuLastSlot = index;
             slot->sequence = proc->desktopFrameSeq;
@@ -889,7 +908,7 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
             ++proc->frameSeq;
             proc->bGpuHasFrame = TRUE;
             proc->bGpuPendingFrame = FALSE;
-            if (!proc->gpuModeNotified) {
+            if (!direct && !proc->gpuModeNotified) {
                 proc->gpuModeNotified = TRUE;
                 VddNotifyGpuMode(proc, TRUE);
             }
@@ -1074,7 +1093,7 @@ static void VddSendCursorUpdate(VDD_SWAP_PROC* proc)
 static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rectCount)
 {
     AsbConn* s = proc->hClientConn;
-    if (!s || !proc->pStagingTex) return FALSE;
+    if (!s || !proc->pStagingTex || proc->format != DXGI_FORMAT_B8G8R8A8_UNORM) return FALSE;
 
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     ULONGLONG deadline = GetTickCount64() + 100;
@@ -1236,6 +1255,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 asb_set_timeout(pending, 1000, 1000);
                 proc->frameSeq = 0;
                 proc->gpuSession = 0;
+                proc->gpuTextureSupported = FALSE;
                 proc->gpuResizeSupported = FALSE;
                 proc->gpuScreenshotSupported = FALSE;
                 proc->bGpuCapsSent = FALSE;
@@ -1278,7 +1298,8 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 
         if (waitForSurface || proc->bGpuPendingFrame) {
             VDD_GPU_SLOT* cached = &proc->gpuSlots[proc->gpuLastSlot];
-            asb_vdd_screenshot_poll(&proc->screenshot, proc->pStagingTex,
+            asb_vdd_screenshot_poll(&proc->screenshot,
+                proc->bGpuHasFrame && !proc->bGpuPoolReady ? cached->pTexture : proc->pStagingTex,
                 proc->bGpuPendingFrame ? proc->pGpuPendingTex : NULL,
                 proc->bGpuHasFrame ? cached->pMutex : NULL,
                 proc->bGpuHasFrame ? cached->pTexture : NULL,

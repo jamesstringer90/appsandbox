@@ -243,6 +243,7 @@
             hello.height = _source.height;
             hello.format = _source.format;
             hello.sequence = ASB_DIRECT_SOURCE_EVENTS;
+            hello.reserved = _source.reserved & DISPLAY_GPU_CAP_TEXTURE;
             if ([connection sendPacket:hello])
                 [self receiveFromConnection:connection];
         }
@@ -258,7 +259,8 @@
 - (void)receiveFromConnection:(AsbGpuDisplayConnection *)connection
 {
     uint64_t sequence = 0, generation = 0;
-    id<MTLBuffer> storage = nil;
+    id<MTLBuffer> buffers[ASB_DIRECT_SLOTS] = {};
+    uint64_t offsets[ASB_DIRECT_SLOTS] = {};
     NSString *storagePath = nil;
     for (;;) {
         @autoreleasepool {
@@ -269,8 +271,13 @@
                 !packet.reserved && packet.sourcePid == _source.process_id)
                 return;
             uint64_t extent = (uint64_t)packet.rowPitch * packet.height;
+            BOOL pooled = packet.reserved == DISPLAY_GPU_CAP_TEXTURE;
+            if (pooled && (!(_source.reserved & DISPLAY_GPU_CAP_TEXTURE) ||
+                (packet.offset & 65535) || packet.bytes != ((extent + 65535) & ~UINT64_C(65535)))) return;
+            uint64_t fileOffset = pooled ? packet.offset : 0;
+            if (pooled) packet.offset = 0;
             if (packet.magic != ASB_DIRECT_DISPLAY_MAGIC || packet.type != ASB_DIRECT_FRAME ||
-                packet.reserved || packet.sourcePid != _source.process_id ||
+                (packet.reserved && !pooled) || packet.sourcePid != _source.process_id ||
                 packet.slot >= ASB_DIRECT_SLOTS || !packet.sequence ||
                 packet.sequence <= sequence || !packet.generation ||
                 packet.generation < generation || !packet.width || !packet.height ||
@@ -291,14 +298,21 @@
                 ![path.stringByDeletingLastPathComponent
                     isEqualToString:_path.stringByDeletingLastPathComponent])
                 return;
-            if (packet.generation != generation || !storage) {
+            if (pooled && ![path.lastPathComponent isEqualToString:@"gpupv-primary-surfaces.bin"]) return;
+            if (packet.generation != generation) {
+                for (unsigned i = 0; i < ASB_DIRECT_SLOTS; ++i) buffers[i] = nil;
+                storagePath = path;
+            } else if (![storagePath isEqualToString:path]) return;
+            unsigned index = pooled ? packet.slot : 0;
+            id<MTLBuffer> storage = buffers[index];
+            if (!storage || offsets[index] != fileOffset) {
                 int fd = open(packet.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
                 struct stat st = {0};
                 void *mapping = MAP_FAILED;
                 if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == _ownerUID &&
-                    (uint64_t)st.st_size == packet.bytes)
-                    mapping =
-                        mmap(NULL, (size_t)packet.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    st.st_size > 0 && fileOffset <= (uint64_t)st.st_size &&
+                    (pooled ? packet.bytes <= (uint64_t)st.st_size - fileOffset : (uint64_t)st.st_size == packet.bytes))
+                    mapping = mmap(NULL, (size_t)packet.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)fileOffset);
                 if (fd >= 0)
                     close(fd);
                 if (mapping == MAP_FAILED)
@@ -313,8 +327,9 @@
                     munmap(mapping, (size_t)packet.bytes);
                     return;
                 }
-                storagePath = path;
-            } else if (storage.length != packet.bytes || ![storagePath isEqualToString:path])
+                buffers[index] = storage;
+                offsets[index] = fileOffset;
+            } else if (storage.length != packet.bytes)
                 return;
             generation = packet.generation;
             AsbGpuDisplayFrame *frame = [[AsbGpuDisplayFrame alloc] initWithPacket:packet

@@ -367,7 +367,7 @@ int main(int argc, char **argv)
         }
         auto channel = std::make_shared<ControlChannel>(fd);
         auto viewer=std::make_shared<asb::ViewerBridge>();
-        if(!viewer->open(argv[1],secondary)){
+        if(!viewer->open(argv[1],secondary,pool,poolBytes)){
             std::fprintf(stderr,"Cannot open the native direct-viewer endpoint\n");
             viewer.reset();
         }

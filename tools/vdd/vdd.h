@@ -255,6 +255,7 @@ typedef struct _VDD_SWAP_PROC {
     BOOL                bGpuHasFrame;
     BOOL                bGpuSourceKnown;
     BOOL                bGpuSourceCompatible;
+    BOOL                gpuTextureSupported;
     BOOL                gpuResizeSupported;
     BOOL                gpuScreenshotSupported;
     BOOL                gpuModeNotified;

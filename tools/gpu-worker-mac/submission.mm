@@ -2185,7 +2185,7 @@ SubmissionInputs::~SubmissionInputs()
 constexpr std::uint32_t statisticsDrawsPerPhase=512;
 struct RecordingPreparationPolicy { bool serial=false,modern=false,boundedStatistics=false,segmented=false,parallel=true; };
 static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<RecordingRange> &recording,
-    const SubmissionInputs &inputs,bool viewer)
+    const SubmissionInputs &inputs,bool viewer,bool textureSource)
 {
     RecordingPreparationPolicy policy{false,true};bool nativeWork=false,tail=false;
     const NativeGraphicsPipeline *graphics=nullptr;
@@ -2321,6 +2321,7 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
                 if(extent!=sizeof(command))return {true,false};
                 std::memcpy(&command,cursor,sizeof(command));
                 if(!inputs.buffers.count(command.source)||!inputs.buffers.count(command.destination))policy.modern=false;
+                if(textureSource&&inputs.textures.count(command.destination))policy.serial=true;
                 break;
             }
             case CommandOpcode::ResolveQueryData:{
@@ -2364,7 +2365,8 @@ SubmissionResult SubmissionQueue::submit(std::vector<RecordingRange> recording,s
     if(aborted_||preparationFailed_||!inputs)return {SubmissionStatus::MetalFailure,0};
     try {
         auto work=std::make_shared<PreparedRecording>();
-        const auto policy=recordingPreparationPolicy(recording,*inputs,viewer_!=nullptr);
+        const bool textureSource=viewer_&&viewer_->textureSource(viewerKey_);
+        const auto policy=recordingPreparationPolicy(recording,*inputs,viewer_!=nullptr,textureSource);
         work->serialPreparation=policy.serial;work->modernCandidate=policy.modern;
         work->segmentedCandidate=policy.segmented;
         work->boundedStatistics=policy.boundedStatistics;
@@ -2409,7 +2411,7 @@ SubmissionResult SubmissionQueue::submit(std::vector<RecordingRange> recording,s
                             const auto end=last==lists.size()?work->ranges.size():lists[last].first;
                             auto part=std::make_shared<PreparedRecording>();
                             part->ranges.assign(work->ranges.begin()+lists[first].first,work->ranges.begin()+end);
-                            const auto partPolicy=recordingPreparationPolicy(part->ranges,*work->inputs,viewer_!=nullptr);
+                            const auto partPolicy=recordingPreparationPolicy(part->ranges,*work->inputs,viewer_!=nullptr,textureSource);
                             if(partPolicy.serial||!partPolicy.parallel){valid=false;break;}
                             part->modernCandidate=partPolicy.modern;part->segmentedCandidate=partPolicy.segmented;
                             part->sequence=sequence;part->phase=i+1;part->inputs=work->inputs;
@@ -4815,6 +4817,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             }
                             return encodeWholeTextureCopy(submission,from,to,lifetime->orderingFence,wait,encoder);
                         };
+                        if(viewer_&&!modern&&!planar&&dt->second.poolBacking&&viewer_->textureSource(viewerKey_))
+                            viewer_->capture(viewerPid_,viewerKey_,submission,destination,lifetime->orderingFence,true);
                         const auto status=copyTexture(source,destination,waitNext);
                         if(status!=SubmissionStatus::Submitted)return {status,0};
                         if(planar){
@@ -4873,7 +4877,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     auto destination=buffers.find(command.destination.resource);
                     if(source!=textures.end()&&destination!=buffers.end()&&destination->second.native.storageMode==MTLStorageModeShared){
                         if(directBlit.finish())waitNext=true;
-                        if(viewer_->capture(viewerPid_,viewerKey_,submission,source->second.primary,lifetime->orderingFence))
+                        if(viewer_->capture(viewerPid_,viewerKey_,submission,source->second.primary,lifetime->orderingFence,false))
                             waitNext=true;
                     }
                 }
