@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
-  "branch": "viewer-input-hdr",
+  "branch": "asb-ivshmem-11.1.3-r5",
   "upstreamTag": "v11.1.3",
   "revision": "4b16ed1cd22612d9a314cb6031f3f0af7f22fc9e",
   "dependencies": {
@@ -8,5 +8,5 @@
     "gettext": "1.0",
     "pcre2": "10.49"
   },
-  "tag": "local-keyed-mutex-4b16ed1cd2"
+  "tag": "2026-12-14"
 }
