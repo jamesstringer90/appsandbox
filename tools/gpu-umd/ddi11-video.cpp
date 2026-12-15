@@ -1,6 +1,9 @@
+#if defined(_WIN32)
 #include "ddi11-video.h"
 #include "video-decode-av1.h"
-#include "video-decode-profiles.h"
+#include "video-decode-avc.h"
+#include "video-decode-hevc.h"
+#include "video-decode-vp9.h"
 #include "video-process.h"
 #pragma warning(push)
 #pragma warning(disable : 4201)
@@ -14,22 +17,16 @@
 namespace asb::ddi11 {
 namespace {
 
-struct VideoSurface {
-    Resource resource;
-    UINT slice = 0;
-    GUID profile{};
-};
-
-const DecodeProfile *av1Profile(const GUID &guid)
+const DecodeProfile *decodeProfile(const GUID &guid)
 {
     for (const auto &profile : profiles)
-        if (profile.mode == VideoPacketMode::DxvaAv1 && profile.guid == guid) return &profile;
+        if (nativeDecodeProfile(profile) && profile.guid == guid) return &profile;
     return nullptr;
 }
 
 bool supported(Device &device, const D3D11_1DDI_VIDEO_DECODER_DESC &desc)
 {
-    const auto *profile = av1Profile(desc.Guid);
+    const auto *profile = decodeProfile(desc.Guid);
     return profile && desc.SampleWidth && desc.SampleHeight &&
         supports(device.transport, *profile, desc.SampleWidth, desc.SampleHeight, {30, 1}, 0, 0, desc.OutputFormat);
 }
@@ -44,16 +41,21 @@ bool validSurface(const VideoSurface &surface, const VideoCodecDescription &desc
         d.sampleCount == 1 && surface.slice < d.depthOrArraySize;
 }
 
-D3D11_1DDI_VIDEO_DECODER_CONFIG configuration()
+D3D11_1DDI_VIDEO_DECODER_CONFIG configuration(const DecodeProfile &profile)
 {
     D3D11_1DDI_VIDEO_DECODER_CONFIG config{};
     config.guidConfigBitstreamEncryption = noEncryption;
     config.guidConfigMBcontrolEncryption = noEncryption;
     config.guidConfigResidDiffEncryption = noEncryption;
-    config.ConfigBitstreamRaw = 1;
-    config.ConfigMinRenderTargetBuffCount = 9;
+    config.ConfigBitstreamRaw = profile.mode == VideoPacketMode::DxvaAvc ? 2 : 1;
+    config.ConfigMinRenderTargetBuffCount = static_cast<USHORT>(profile.maxPictures);
     config.ConfigDecoderSpecific = 1u << 14;
     return config;
+}
+
+bool usesMatrix(VideoPacketMode mode)
+{
+    return mode == VideoPacketMode::DxvaHevc || mode == VideoPacketMode::DxvaAvc;
 }
 
 unsigned bufferIndex(D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE type)
@@ -62,7 +64,8 @@ unsigned bufferIndex(D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE type)
     case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: return 0;
     case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL: return 1;
     case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: return 2;
-    default: return 3;
+    case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: return 3;
+    default: return 4;
     }
 }
 
@@ -72,18 +75,25 @@ struct FrameBuffer {
     std::vector<std::byte> data;
 };
 
+struct DecodeStatus {
+    DXVA_Status_AV1 av1{};
+    DXVA_Status_HEVC hevc{};
+    DXVA_Status_H264 avc{};
+    DXVA_Status_VPx vp9{};
+};
+
 struct PendingStatus {
     Resource buffer;
     UINT64 completion = 0;
-    DXVA_Status_AV1 status{};
+    DecodeStatus status{};
 };
 
-class Av1Decoder {
+class VideoDecoder {
 public:
-    Av1Decoder(Device &owner, const D3D11_1DDI_VIDEO_DECODER_DESC &desc)
-        : device(owner), description(codecDescription(*av1Profile(desc.Guid), desc.OutputFormat,
-            desc.SampleWidth, desc.SampleHeight, {30, 1}, 0)), profile(desc.Guid) {}
-    ~Av1Decoder()
+    VideoDecoder(Device &owner, const D3D11_1DDI_VIDEO_DECODER_DESC &desc)
+        : device(owner), profile(*decodeProfile(desc.Guid)), description(codecDescription(profile, desc.OutputFormat,
+            desc.SampleWidth, desc.SampleHeight, {30, 1}, 0)) {}
+    ~VideoDecoder()
     {
         if (session) device.transport.release(session);
         if (query) device.transport.release(query);
@@ -91,14 +101,16 @@ public:
 
     HRESULT initialize()
     {
-        auto status = device.transport.openVideoCodec(description, nullptr, 0, session, nullptr, VideoPacketMode::DxvaAv1);
+        extendedReferences = profile.mode == VideoPacketMode::DxvaHevc &&
+            supports(device.transport, profile, description.width, description.height, {30, 1}, 0, VideoCodecNativeHevcExtendedReferences);
+        auto status = device.transport.openVideoCodec(description, nullptr, 0, session, nullptr, profile.mode);
         if (SUCCEEDED(status)) status = device.transport.createQueryHeap(VideoDecodeStatisticsHeap, 1, query);
         return status;
     }
 
     HRESULT begin(const VideoSurface &surface)
     {
-        if (output.resource || !validSurface(surface, description) || surface.profile != profile ||
+        if (output.resource || !validSurface(surface, description) || surface.profile != profile.guid ||
             &surface.resource->device != &device) return E_INVALIDARG;
         auto status = collect();
         if (FAILED(status)) return status;
@@ -109,11 +121,12 @@ public:
     HRESULT submit(UINT count, const D3DWDDM2_4DDI_VIDEO_DECODER_BUFFER_DESC *args)
     try {
         if (!output.resource || !count || !args) return E_INVALIDARG;
-        std::array<FrameBuffer, 3> additions{};
+        decltype(buffers) additions{};
         for (UINT i = 0; i != count; ++i) {
             const auto &arg = args[i];
             const auto index = bufferIndex(arg.BufferType);
-            if (index >= additions.size() || buffers[index].resource || additions[index].resource ||
+            if (index >= additions.size() || (index == 3 && !usesMatrix(profile.mode)) ||
+                buffers[index].resource || additions[index].resource ||
                 arg.pIV || arg.IVSize || arg.SubSampleMappingCount || arg.cBlocksStripeEncrypted ||
                 arg.cBlocksStripeClear) return E_INVALIDARG;
             auto res = resource(device, arg.hResource);
@@ -145,23 +158,39 @@ public:
 
     HRESULT getStatus(void *data, UINT bytes)
     {
-        if (!data || !bytes || bytes % sizeof(DXVA_Status_AV1)) return E_INVALIDARG;
+        switch (profile.mode) {
+        case VideoPacketMode::DxvaAvc: return readStatus(data, bytes, &DecodeStatus::avc);
+        case VideoPacketMode::DxvaVp9: return readStatus(data, bytes, &DecodeStatus::vp9);
+        case VideoPacketMode::DxvaHevc: return readStatus(data, bytes, &DecodeStatus::hevc);
+        case VideoPacketMode::DxvaAv1: return readStatus(data, bytes, &DecodeStatus::av1);
+        default: return E_INVALIDARG;
+        }
+    }
+
+    template<class T>
+    HRESULT readStatus(void *data, UINT bytes, T DecodeStatus::*member)
+    {
+        constexpr auto stride = sizeof(T);
+        if (!data || !bytes || bytes % stride) return E_INVALIDARG;
         const auto result = collect();
         if (FAILED(result)) return result;
         std::memset(data, 0, bytes);
         auto *dst = static_cast<std::byte *>(data);
-        for (UINT i = 0; i != bytes / sizeof(DXVA_Status_AV1) && !completed.empty(); ++i) {
-            std::memcpy(dst + i * sizeof(DXVA_Status_AV1), &completed.front(), sizeof(DXVA_Status_AV1));
+        for (UINT i = 0; i != bytes / stride && !completed.empty(); ++i) {
+            const auto &status = completed.front();
+            std::memcpy(dst + i * stride, &(status.*member), stride);
             completed.pop_front();
         }
         return S_OK;
     }
 
     Device &device;
+    const DecodeProfile &profile;
     const VideoCodecDescription description;
-    const GUID profile;
 
 private:
+    static constexpr std::size_t dxvaStatusCapacity = 512;
+
     HRESULT collect()
     try {
         if (pending.empty()) return S_OK;
@@ -172,10 +201,24 @@ private:
             auto &entry = pending.front();
             VideoDecodeStatistics stats{};
             std::memcpy(&stats, entry.buffer->mapped.allocation.cpu, sizeof(stats));
-            entry.status.Status = static_cast<UCHAR>(stats.status);
-            entry.status.NumMbsAffected = static_cast<USHORT>(std::min<std::uint64_t>(stats.macroblocksAffected, UINT16_MAX));
-            entry.status.BufType = entry.status.Status ? DXVA_BITSTREAM_DATA_BUFFER : 0xff;
+            const auto status = static_cast<UCHAR>(stats.status);
+            const auto affected = static_cast<USHORT>(std::min<std::uint64_t>(stats.macroblocksAffected, UINT16_MAX));
+            const auto type = static_cast<UCHAR>(status ? DXVA_BITSTREAM_DATA_BUFFER : 0xff);
+            const auto fill = [&](auto &result) {
+                result.bStatus = status;
+                result.wNumMbsAffected = affected;
+                result.bBufType = type;
+            };
+            if (profile.mode == VideoPacketMode::DxvaHevc) fill(entry.status.hevc);
+            else if (profile.mode == VideoPacketMode::DxvaAvc) fill(entry.status.avc);
+            else if (profile.mode == VideoPacketMode::DxvaVp9) fill(entry.status.vp9);
+            else {
+                entry.status.av1.Status = status;
+                entry.status.av1.NumMbsAffected = affected;
+                entry.status.av1.BufType = type;
+            }
             completed.push_back(entry.status);
+            if (completed.size() > dxvaStatusCapacity) completed.pop_front();
             freeStatusBuffers.push_back(std::move(entry.buffer));
             pending.pop_front();
         }
@@ -186,57 +229,108 @@ private:
     try {
         if (!output.resource || !buffers[0].resource || !buffers[1].resource || !buffers[2].resource ||
             buffers[2].bytes > maxBitstreamBytes) return E_INVALIDARG;
-        Av1DecodeFrame frame;
-        auto status = frame.prepare(description, buffers[0].data.data(), buffers[0].bytes,
-            buffers[1].data.data(), buffers[1].bytes, buffers[2].bytes);
-        if (FAILED(status)) return status;
-        if (frame.currentPicture == 255) return E_INVALIDARG;
+        CommandStream recording;
+        PendingStatus receipt{};
         VideoSurface referenceOutput = output;
-        if (frame.applyGrain) {
-            referenceOutput = {};
-            referenceOutput.profile = profile;
-            referenceOutput.resource = std::make_shared<ResourceStorage>(device);
-            auto &resource = *referenceOutput.resource;
-            resource.description = output.resource->description;
-            resource.description.depthOrArraySize = 1;
-            resource.description.flags = D3D12_RESOURCE_FLAG_NONE;
-            status = device.transport.createTexture(resource.description, resource.identity);
-            if (FAILED(status)) return status;
-        }
-        std::array<DxvaVp9Reference, 8> refs{};
         std::array<bool, 255> retained{};
-        for (unsigned slot = 0; slot != refs.size(); ++slot) {
-            const auto index = frame.referenceIndices[slot];
-            if (index == 255) continue;
-            if (index == frame.currentPicture || !validSurface(references[index], description)) return E_INVALIDARG;
-            const auto &ref = references[index];
-            if ((ref.resource == referenceOutput.resource && ref.slice == referenceOutput.slice) ||
-                (ref.resource == output.resource && ref.slice == output.slice)) return E_INVALIDARG;
-            retained[index] = true;
-            refs[slot] = {ref.resource->identity, ref.slice, 0};
+        UINT currentPicture = 0;
+        HRESULT status;
+        const auto resolveReferences = [&](auto &frame, UINT count) {
+            currentPicture = frame.currentPicture;
+            if (currentPicture >= 0x7f) return false;
+            for (UINT slot = 0; slot < count; ++slot) {
+                const auto index = frame.referenceIndices[slot];
+                if (index == 0xff) continue;
+                if (index >= 0x7f || index == currentPicture || !validSurface(references[index], description))
+                    return false;
+                const auto &ref = references[index];
+                if (ref.resource == output.resource && ref.slice == output.slice) return false;
+                retained[index] = true;
+                frame.references[slot].texture = ref.resource->identity;
+                frame.references[slot].slice = ref.slice;
+            }
+            return true;
+        };
+        if (profile.mode == VideoPacketMode::DxvaAvc) {
+            AvcDecodeFrame frame;
+            status = frame.prepare(description, profile.maxPictures, buffers[0].data.data(), buffers[0].bytes,
+                buffers[3].data.data(), buffers[3].bytes, buffers[1].data.data(), buffers[1].bytes, buffers[2].bytes);
+            if (FAILED(status)) return status;
+            if (!resolveReferences(frame, frame.referenceCount)) return E_INVALIDARG;
+            receipt.status.avc.StatusReportFeedbackNumber = frame.feedbackNumber;
+            receipt.status.avc.CurrPic.bPicEntry = static_cast<UCHAR>(currentPicture);
+            receipt.status.avc.bDXVA_Func = DXVA_PICTURE_DECODING_FUNCTION;
+            frame.record(recording, session, buffers[2].resource->identity, buffers[2].offset, buffers[2].bytes,
+                output.resource->identity, output.slice);
+        } else if (profile.mode == VideoPacketMode::DxvaVp9) {
+            Vp9DecodeFrame frame;
+            status = frame.prepare(description, buffers[0].data.data(), buffers[0].bytes,
+                buffers[1].data.data(), buffers[1].bytes, buffers[2].bytes);
+            if (FAILED(status)) return status;
+            if (!resolveReferences(frame, static_cast<UINT>(frame.references.size()))) return E_INVALIDARG;
+            receipt.status.vp9.StatusReportFeedbackNumber = frame.feedbackNumber;
+            receipt.status.vp9.CurrPic.bPicEntry = static_cast<UCHAR>(currentPicture);
+            frame.record(recording, session, buffers[2].resource->identity, buffers[2].offset,
+                output.resource->identity, output.slice);
+        } else if (profile.mode == VideoPacketMode::DxvaHevc) {
+            HevcDecodeFrame frame;
+            status = frame.prepare(description, profile.maxPictures, extendedReferences,
+                buffers[0].data.data(), buffers[0].bytes, buffers[3].bytes ? buffers[3].data.data() : nullptr, buffers[3].bytes,
+                buffers[1].data.data(), buffers[1].bytes, buffers[2].bytes);
+            if (FAILED(status)) return status;
+            if (!resolveReferences(frame, frame.referenceCount)) return E_INVALIDARG;
+            receipt.status.hevc.StatusReportFeedbackNumber = static_cast<USHORT>(frame.feedbackNumber);
+            receipt.status.hevc.CurrPic.bPicEntry = static_cast<UCHAR>(currentPicture);
+            frame.record(recording, session, buffers[2].resource->identity, buffers[2].offset, buffers[2].bytes,
+                output.resource->identity, output.slice);
+        } else {
+            Av1DecodeFrame frame;
+            status = frame.prepare(description, buffers[0].data.data(), buffers[0].bytes,
+                buffers[1].data.data(), buffers[1].bytes, buffers[2].bytes);
+            if (FAILED(status)) return status;
+            currentPicture = frame.currentPicture;
+            if (currentPicture >= references.size()) return E_INVALIDARG;
+            if (frame.applyGrain) {
+                referenceOutput = {};
+                referenceOutput.profile = profile.guid;
+                referenceOutput.resource = std::make_shared<ResourceStorage>(device);
+                auto &resource = *referenceOutput.resource;
+                resource.description = output.resource->description;
+                resource.description.depthOrArraySize = 1;
+                resource.description.flags = D3D12_RESOURCE_FLAG_NONE;
+                status = device.transport.createTexture(resource.description, resource.identity);
+                if (FAILED(status)) return status;
+            }
+            std::array<DxvaVp9Reference, 8> refs{};
+            for (unsigned slot = 0; slot != refs.size(); ++slot) {
+                const auto index = frame.referenceIndices[slot];
+                if (index == 255) continue;
+                if (index == frame.currentPicture || !validSurface(references[index], description)) return E_INVALIDARG;
+                const auto &ref = references[index];
+                if ((ref.resource == referenceOutput.resource && ref.slice == referenceOutput.slice) ||
+                    (ref.resource == output.resource && ref.slice == output.slice)) return E_INVALIDARG;
+                retained[index] = true;
+                refs[slot] = {ref.resource->identity, ref.slice, 0};
+            }
+            DXVA_PicParams_AV1 params{};
+            std::memcpy(&params, buffers[0].data.data(), sizeof(params));
+            receipt.status.av1.StatusReportFeedbackNumber = params.StatusReportFeedbackNumber;
+            receipt.status.av1.CurrPic.Index = frame.currentPicture;
+            receipt.status.av1.CurrPic.width = params.width;
+            receipt.status.av1.CurrPic.height = params.height;
+            frame.record(recording, session, buffers[2].resource->identity, buffers[2].offset, buffers[2].bytes,
+                referenceOutput.resource->identity, referenceOutput.slice,
+                frame.applyGrain ? output.resource->identity : 0, frame.applyGrain ? output.slice : 0, refs);
         }
         Resource statsBuffer;
         if (!freeStatusBuffers.empty()) {
             statsBuffer = std::move(freeStatusBuffers.back());
             freeStatusBuffers.pop_back();
         } else {
-            statsBuffer = std::make_shared<ResourceStorage>(device);
-            status = device.transport.createMappedBuffer(sizeof(VideoDecodeStatistics), statsBuffer->mapped);
+            status = makeQueryBuffer(device, sizeof(VideoDecodeStatistics), statsBuffer);
             if (FAILED(status)) return status;
-            statsBuffer->identity = statsBuffer->mapped.object;
         }
-        PendingStatus receipt{};
         receipt.buffer = statsBuffer;
-        DXVA_PicParams_AV1 params{};
-        std::memcpy(&params, buffers[0].data.data(), sizeof(params));
-        receipt.status.StatusReportFeedbackNumber = params.StatusReportFeedbackNumber;
-        receipt.status.CurrPic.Index = frame.currentPicture;
-        receipt.status.CurrPic.width = params.width;
-        receipt.status.CurrPic.height = params.height;
-        CommandStream recording;
-        frame.record(recording, session, buffers[2].resource->identity, buffers[2].offset, buffers[2].bytes,
-            referenceOutput.resource->identity, referenceOutput.slice,
-            frame.applyGrain ? output.resource->identity : 0, frame.applyGrain ? output.slice : 0, refs);
         auto &queryPacket = recording.reserveCommand<QueryCommand>(CommandOpcode::EndQuery);
         queryPacket.heap = query;
         queryPacket.type = VideoDecodeStatisticsQuery;
@@ -261,16 +355,17 @@ private:
         pending.back().completion = device.lastSubmitted();
         for (unsigned i = 0; i != retained.size(); ++i)
             if (!retained[i]) references[i] = {};
-        references[frame.currentPicture] = std::move(referenceOutput);
+        references[currentPicture] = std::move(referenceOutput);
         return S_OK;
     } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
     ObjectId session = 0, query = 0;
     VideoSurface output;
     std::array<VideoSurface, 255> references{};
-    std::array<FrameBuffer, 3> buffers{};
+    std::array<FrameBuffer, 4> buffers{};
+    bool extendedReferences = false;
     std::deque<PendingStatus> pending;
-    std::deque<DXVA_Status_AV1> completed;
+    std::deque<DecodeStatus> completed;
     std::vector<Resource> freeStatusBuffers;
 };
 
@@ -279,9 +374,9 @@ Device &getDevice(D3D10DDI_HDEVICE h)
     return *static_cast<Device *>(h.pDrvPrivate);
 }
 
-Av1Decoder *getDecoder(Device &device, D3D11_1DDI_HDECODE h)
+VideoDecoder *getDecoder(Device &device, D3D11_1DDI_HDECODE h)
 {
-    auto *decoder = static_cast<Av1Decoder *>(h.pDrvPrivate);
+    auto *decoder = static_cast<VideoDecoder *>(h.pDrvPrivate);
     return decoder && &decoder->device == &device ? decoder : nullptr;
 }
 
@@ -290,7 +385,7 @@ void APIENTRY profileCount(D3D10DDI_HDEVICE handle, UINT *count)
     auto &device = getDevice(handle);
     *count = 0;
     for (const auto &profile : profiles)
-        if (profile.mode == VideoPacketMode::DxvaAv1 && supports(device.transport, profile, 1920, 1080, {30, 1}, 0))
+        if (nativeDecodeProfile(profile) && supports(device.transport, profile, 1920, 1080, {30, 1}, 0))
             ++*count;
 }
 
@@ -299,7 +394,7 @@ void APIENTRY profile(D3D10DDI_HDEVICE handle, UINT index, GUID *guid)
     auto &device = getDevice(handle);
     *guid = {};
     for (const auto &candidate : profiles) {
-        if (candidate.mode != VideoPacketMode::DxvaAv1 || !supports(device.transport, candidate, 1920, 1080, {30, 1}, 0))
+        if (!nativeDecodeProfile(candidate) || !supports(device.transport, candidate, 1920, 1080, {30, 1}, 0))
             continue;
         if (!index--) { *guid = candidate.guid; return; }
     }
@@ -323,12 +418,13 @@ void APIENTRY config(D3D10DDI_HDEVICE handle, const D3D11_1DDI_VIDEO_DECODER_DES
     *out = {};
     auto &device = getDevice(handle);
     if (index || !desc || !supported(device, *desc)) return device.error(E_INVALIDARG);
-    *out = configuration();
+    *out = configuration(*decodeProfile(desc->Guid));
 }
 
 void APIENTRY bufferCount(D3D10DDI_HDEVICE handle, const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT *count)
 {
-    *count = desc && supported(getDevice(handle), *desc) ? 3u : 0u;
+    *count = desc && supported(getDevice(handle), *desc) ?
+        (usesMatrix(decodeProfile(desc->Guid)->mode) ? 4u : 3u) : 0u;
 }
 
 void APIENTRY bufferInfo(D3D10DDI_HDEVICE handle, const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT index,
@@ -336,18 +432,43 @@ void APIENTRY bufferInfo(D3D10DDI_HDEVICE handle, const D3D11_1DDI_VIDEO_DECODER
 {
     auto &device = getDevice(handle);
     *info = {};
-    if (!desc || index >= 3 || !supported(device, *desc)) return device.error(E_INVALIDARG);
-    constexpr D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO buffers[]{
-        {D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, sizeof(DXVA_PicParams_AV1), D3D10_DDI_USAGE_DYNAMIC},
-        {D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL, 64u * 64u * sizeof(DXVA_Tile_AV1), D3D10_DDI_USAGE_DYNAMIC},
+    if (!desc || !supported(device, *desc)) return device.error(E_INVALIDARG);
+    const auto mode = decodeProfile(desc->Guid)->mode;
+    UINT pictureBytes, sliceBytes, matrixBytes = 0;
+    switch (mode) {
+    case VideoPacketMode::DxvaAvc:
+        pictureBytes = sizeof(DXVA_PicParams_H264);
+        matrixBytes = sizeof(DXVA_Qmatrix_H264);
+        sliceBytes = ((desc->SampleWidth + 15) / 16) * ((desc->SampleHeight + 15) / 16) * static_cast<UINT>(sizeof(DXVA_Slice_H264_Short));
+        break;
+    case VideoPacketMode::DxvaVp9:
+        pictureBytes = sizeof(DXVA_PicParams_VP9);
+        sliceBytes = sizeof(DXVA_Slice_VPx_Short);
+        break;
+    case VideoPacketMode::DxvaHevc:
+        pictureBytes = sizeof(DXVA_PicParams_HEVC);
+        matrixBytes = sizeof(DXVA_Qmatrix_HEVC);
+        sliceBytes = 1024 * sizeof(DXVA_Slice_HEVC_Short);
+        break;
+    case VideoPacketMode::DxvaAv1:
+        pictureBytes = sizeof(DXVA_PicParams_AV1);
+        sliceBytes = 64u * 64u * sizeof(DXVA_Tile_AV1);
+        break;
+    default: return device.error(E_INVALIDARG);
+    }
+    const D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO buffers[]{
+        {D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pictureBytes, D3D10_DDI_USAGE_DYNAMIC},
+        {D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, matrixBytes, D3D10_DDI_USAGE_DYNAMIC},
+        {D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL, sliceBytes, D3D10_DDI_USAGE_DYNAMIC},
         {D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM, maxBitstreamBytes, D3D10_DDI_USAGE_DYNAMIC},
     };
-    *info = buffers[index];
+    if (index >= (matrixBytes ? 4u : 3u)) return device.error(E_INVALIDARG);
+    *info = buffers[index + (index && !matrixBytes)];
 }
 
 SIZE_T APIENTRY decoderSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEODECODER *)
 {
-    return sizeof(Av1Decoder);
+    return sizeof(VideoDecoder);
 }
 
 HRESULT APIENTRY createDecoder(D3D10DDI_HDEVICE handle, const D3D11_1DDIARG_CREATEVIDEODECODER *args,
@@ -356,14 +477,14 @@ try {
     auto &device = getDevice(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     if (!args || !h.pDrvPrivate || !supported(device, args->Desc)) return E_INVALIDARG;
-    const auto expected = configuration();
+    const auto expected = configuration(*decodeProfile(args->Desc.Guid));
     if (args->Config.guidConfigBitstreamEncryption != expected.guidConfigBitstreamEncryption ||
         args->Config.guidConfigMBcontrolEncryption != expected.guidConfigMBcontrolEncryption ||
         args->Config.guidConfigResidDiffEncryption != expected.guidConfigResidDiffEncryption ||
         args->Config.ConfigBitstreamRaw != expected.ConfigBitstreamRaw) return DXGI_ERROR_UNSUPPORTED;
-    auto *decoder = ::new (h.pDrvPrivate) Av1Decoder(device, args->Desc);
+    auto *decoder = ::new (h.pDrvPrivate) VideoDecoder(device, args->Desc);
     const auto result = decoder->initialize();
-    if (FAILED(result)) decoder->~Av1Decoder();
+    if (FAILED(result)) decoder->~VideoDecoder();
     return result;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
@@ -371,7 +492,7 @@ void APIENTRY destroyDecoder(D3D10DDI_HDEVICE handle, D3D11_1DDI_HDECODE h)
 {
     auto &device = getDevice(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
-    if (auto *decoder = getDecoder(device, h)) decoder->~Av1Decoder();
+    if (auto *decoder = getDecoder(device, h)) decoder->~VideoDecoder();
 }
 
 SIZE_T APIENTRY viewSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *)
@@ -383,11 +504,11 @@ HRESULT APIENTRY createView(D3D10DDI_HDEVICE handle, const D3D11_1DDIARG_CREATEV
     D3D11_1DDI_HVIDEODECODEROUTPUTVIEW h, D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW)
 {
     auto &device = getDevice(handle);
-    if (!args || !h.pDrvPrivate || args->MipSlice || args->ArraySize != 1 || !av1Profile(args->DecodeProfile))
+    if (!args || !h.pDrvPrivate || args->MipSlice || args->ArraySize != 1 || !decodeProfile(args->DecodeProfile))
         return E_INVALIDARG;
     auto res = resource(device, args->hDrvResource);
     if (!res || args->FirstArraySlice >= res->description.depthOrArraySize ||
-        !profileFormat(*av1Profile(args->DecodeProfile), static_cast<DXGI_FORMAT>(res->description.format)))
+        !profileFormat(*decodeProfile(args->DecodeProfile), static_cast<DXGI_FORMAT>(res->description.format)))
         return E_INVALIDARG;
     ::new(h.pDrvPrivate) VideoSurface{std::move(res), args->FirstArraySlice, args->DecodeProfile};
     return S_OK;
@@ -624,6 +745,101 @@ template<class H> void APIENTRY destroyProcessorView(D3D10DDI_HDEVICE, H handle)
     if (handle.pDrvPrivate) static_cast<VideoSurface *>(handle.pDrvPrivate)->~VideoSurface();
 }
 
+void checkProcessorState(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, bool supported)
+{
+    auto &d = getDevice(h);
+    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+    if (stream || !processor(d, value)) return d.error(E_INVALIDARG);
+    if (!supported) d.error(DXGI_ERROR_UNSUPPORTED);
+}
+
+void APIENTRY outputConstriction(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, BOOL enable, SIZE)
+{
+    checkProcessorState(h, value, 0, !enable);
+}
+
+void APIENTRY outputStereo(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, BOOL enable)
+{
+    checkProcessorState(h, value, 0, !enable);
+}
+
+void APIENTRY streamMetadata(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    D3DDDI_HDR_METADATA_TYPE type, UINT size, const void *data)
+{
+    if ((type == D3DDDI_HDR_METADATA_TYPE_NONE && (size || data)) ||
+        (type == D3DDDI_HDR_METADATA_TYPE_HDR10 && (size != sizeof(D3DDDI_HDR_METADATA_HDR10) || !data)))
+        return getDevice(h).error(E_INVALIDARG);
+    checkProcessorState(h, value, stream, type == D3DDDI_HDR_METADATA_TYPE_NONE || type == D3DDDI_HDR_METADATA_TYPE_HDR10);
+}
+
+void APIENTRY outputMetadata(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value,
+    D3DDDI_HDR_METADATA_TYPE type, UINT size, const void *data)
+{
+    streamMetadata(h, value, 0, type, size, data);
+}
+
+void APIENTRY streamFrameFormat(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    D3D11_1DDI_VIDEO_FRAME_FORMAT format)
+{
+    checkProcessorState(h, value, stream, format == D3D11_1DDI_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+}
+
+void APIENTRY streamOutputRate(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    D3D11_1DDI_VIDEO_PROCESSOR_OUTPUT_RATE rate, BOOL, const DXGI_RATIONAL *)
+{
+    checkProcessorState(h, value, stream, rate == D3D11_1DDI_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL);
+}
+
+void APIENTRY streamAlpha(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, BOOL enable, FLOAT alpha)
+{
+    checkProcessorState(h, value, stream, !enable || alpha == 1.0f);
+}
+
+void APIENTRY streamPalette(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, UINT count, const UINT *)
+{
+    checkProcessorState(h, value, stream, !count);
+}
+
+void APIENTRY streamAspectRatio(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    BOOL enable, const DXGI_RATIONAL *source, const DXGI_RATIONAL *destination)
+{
+    checkProcessorState(h, value, stream, !enable || (source && destination && video::sameRate(*source, *destination)));
+}
+
+void APIENTRY streamLumaKey(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, BOOL enable, FLOAT, FLOAT)
+{
+    checkProcessorState(h, value, stream, !enable);
+}
+
+void APIENTRY streamStereo(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, BOOL enable,
+    D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FORMAT, BOOL, BOOL, D3D11_1DDI_VIDEO_PROCESSOR_STEREO_FLIP_MODE, int)
+{
+    checkProcessorState(h, value, stream, !enable);
+}
+
+void APIENTRY streamRotation(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, BOOL enable,
+    D3D11_1DDI_VIDEO_PROCESSOR_ROTATION rotation)
+{
+    checkProcessorState(h, value, stream, !enable || rotation == D3D11_1DDI_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+}
+
+void APIENTRY streamMirror(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    BOOL enable, BOOL horizontal, BOOL vertical)
+{
+    checkProcessorState(h, value, stream, !enable || (!horizontal && !vertical));
+}
+
+void APIENTRY streamAutoProcessing(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream, BOOL)
+{
+    checkProcessorState(h, value, stream, true);
+}
+
+void APIENTRY streamFilter(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, UINT stream,
+    D3D11_1DDI_VIDEO_PROCESSOR_FILTER, BOOL enable, int)
+{
+    checkProcessorState(h, value, stream, !enable);
+}
+
 void APIENTRY targetRect(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSOR value, BOOL enable, const RECT *rect)
 {
     auto &d = getDevice(h);
@@ -736,11 +952,7 @@ try {
     RECT sr = p->sourceEnabled ? p->source : RECT{0, 0, LONG(source.width), LONG(source.height)};
     RECT dr = p->destinationEnabled ? p->destination : RECT{0, 0, LONG(destination.width), LONG(destination.height)};
     RECT tr = p->targetEnabled ? p->target : RECT{0, 0, LONG(destination.width), LONG(destination.height)};
-    const auto within = [](const RECT &r, const TextureDescription &t) {
-        return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top &&
-            UINT64(r.right) <= t.width && UINT(r.bottom) <= t.height;
-    };
-    if (!within(sr, source) || !within(dr, destination) || !within(tr, destination)) return E_INVALIDARG;
+    if (!video::validProcessRects(source, destination, sr, dr, tr)) return E_INVALIDARG;
     const auto rgb = video::processRgb(p->enumeration.rgb, sf, df);
     if (rgb != VideoConversion::None) {
         if (p->yuvBackground) return DXGI_ERROR_UNSUPPORTED;
@@ -755,8 +967,7 @@ try {
         return S_OK;
     }
     if (!video::processFormats(sf, df) || p->alpha != D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE ||
-        (dr.left != tr.left || dr.top != tr.top || dr.right != tr.right || dr.bottom != tr.bottom) || sr.right - sr.left != dr.right - dr.left ||
-        sr.bottom - sr.top != dr.bottom - dr.top) return DXGI_ERROR_UNSUPPORTED;
+        !video::processCopyFits(sr, dr, tr)) return DXGI_ERROR_UNSUPPORTED;
     const D3D10_DDI_BOX box{sr.left, sr.top, 0, sr.right, sr.bottom, 1};
     return recordCopy(d, dst->resource, dst->slice, dr.left, dr.top, 0, src->resource, src->slice, &box);
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
@@ -777,7 +988,7 @@ void APIENTRY videoCapabilities(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILI
     case D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY_DECODER_CAPS: {
         if (size != sizeof(D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS)) break;
         auto &a = *static_cast<D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *>(data);
-        const auto *profile = av1Profile(a.DecodeProfile);
+        const auto *profile = decodeProfile(a.DecodeProfile);
         a.Caps = profile && (!a.pCryptoType || *a.pCryptoType == noEncryption) &&
             supports(d.transport, *profile, a.SampleWidth, a.SampleHeight, a.FrameRate, a.BitRate) ?
             0 : D3DWDDM2_0DDI_VIDEO_DECODER_CAP_UNSUPPORTED;
@@ -833,6 +1044,21 @@ void fillVideoDecoderFunctions(D3DWDDM2_4DDI_VIDEODEVICEFUNCS &table)
     table.pfnVideoProcessorSetStreamDestRect = streamRect<false>;
     table.pfnVideoProcessorSetOutputBackgroundColor = backgroundColor;
     table.pfnVideoProcessorSetOutputAlphaFillMode = outputAlpha;
+    table.pfnVideoProcessorSetOutputConstriction = outputConstriction;
+    table.pfnVideoProcessorSetOutputStereoMode = outputStereo;
+    table.pfnVideoProcessorSetOutputHDRMetaData = outputMetadata;
+    table.pfnVideoProcessorSetStreamHDRMetaData = streamMetadata;
+    table.pfnVideoProcessorSetStreamFrameFormat = streamFrameFormat;
+    table.pfnVideoProcessorSetStreamOutputRate = streamOutputRate;
+    table.pfnVideoProcessorSetStreamAlpha = streamAlpha;
+    table.pfnVideoProcessorSetStreamPalette = streamPalette;
+    table.pfnVideoProcessorSetStreamPixelAspectRatio = streamAspectRatio;
+    table.pfnVideoProcessorSetStreamLumaKey = streamLumaKey;
+    table.pfnVideoProcessorSetStreamStereoFormat = streamStereo;
+    table.pfnVideoProcessorSetStreamRotation = streamRotation;
+    table.pfnVideoProcessorSetStreamMirror = streamMirror;
+    table.pfnVideoProcessorSetStreamAutoProcessingMode = streamAutoProcessing;
+    table.pfnVideoProcessorSetStreamFilter = streamFilter;
     table.pfnVideoProcessorSetOutputColorSpace = outputColor;
     table.pfnVideoProcessorSetStreamColorSpace = streamColor;
     table.pfnVideoProcessorSetOutputColorSpace1 = outputColor1;
@@ -861,3 +1087,4 @@ void fillVideoDecoderFunctions(D3DWDDM2_4DDI_VIDEODEVICEFUNCS &table)
 }
 
 }
+#endif

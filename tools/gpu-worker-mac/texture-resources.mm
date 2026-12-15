@@ -214,21 +214,28 @@ void initializeTextureFormats(id<MTLDevice> device)
     });
 }
 
+bool palettizedVideoFormat(std::uint32_t format)
+{
+    return format>=DXGI_FORMAT_AI44&&format<=DXGI_FORMAT_A8P8;
+}
+
 std::uint32_t packedVideoStorageFormat(std::uint32_t format)
 {
+    if(palettizedVideoFormat(format))return format==DXGI_FORMAT_A8P8?DXGI_FORMAT_R8G8_UINT:DXGI_FORMAT_R8_UINT;
     switch(format){
     case DXGI_FORMAT_AYUV:
     case DXGI_FORMAT_YUY2:return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_Y410:return DXGI_FORMAT_R10G10B10A2_UNORM;
     case DXGI_FORMAT_Y416:
-    case DXGI_FORMAT_Y210:return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case DXGI_FORMAT_Y210:
+    case DXGI_FORMAT_Y216:return DXGI_FORMAT_R16G16B16A16_UNORM;
     default:return DXGI_FORMAT_UNKNOWN;
     }
 }
 
 unsigned videoPixelsPerTexel(std::uint32_t format)
 {
-    return format == DXGI_FORMAT_YUY2 || format == DXGI_FORMAT_Y210 ? 2u : 1u;
+    return format == DXGI_FORMAT_YUY2 || format == DXGI_FORMAT_Y210 || format == DXGI_FORMAT_Y216 ? 2u : 1u;
 }
 
 bool nativePacked4444(const TextureDescription &source)
@@ -263,7 +270,8 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
     if(const auto packed=packedVideoStorageFormat(format)){
         const auto &physical=formatRecord(static_cast<DXGI_FORMAT>(packed));
         result.pixelFormat=physical.primaryPixelFormat;
-        result.properties=0x800u|(format==DXGI_FORMAT_AYUV?(physical.flags&0x3000u):0u);
+        if(!palettizedVideoFormat(format))
+            result.properties=0x800u|(format==DXGI_FORMAT_AYUV?(physical.flags&0x3000u):0u);
         result.sampleCounts=1u<<1;
         return result;
     }

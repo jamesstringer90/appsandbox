@@ -351,6 +351,7 @@ void MetalDevice::returnCommandPair(NativeMetal4CommandPair pair) const noexcept
 
 MetalDevice::~MetalDevice()
 {
+    while(transientCount_)[transientBuffers_[--transientCount_] release];
     commandPairs_.clear();
     presentCommandPairs_.clear();
     flushEventCommandPairs_.clear();
@@ -460,6 +461,15 @@ id<MTL4Compiler> MetalDevice::modernCompiler() const
 
 NativeTransientStorage::~NativeTransientStorage()
 {
+    if(owner_&&!blocks_.empty()){
+        std::lock_guard<std::mutex> lock(owner_->transientMutex_);
+        for(auto &block:blocks_){
+            if(owner_->transientCount_==owner_->transientBuffers_.size())break;
+            if(block.storage!=MTLStorageModeShared||block.capacity!=BlockSize)continue;
+            owner_->transientBuffers_[owner_->transientCount_++]=block.buffer;
+            block.buffer=nil;
+        }
+    }
     for(const auto &block:blocks_)[block.buffer release];
 }
 
@@ -472,21 +482,28 @@ NativeTransientStorage::Allocation NativeTransientStorage::allocate(id<MTLDevice
     const auto maximum=std::numeric_limits<NSUInteger>::max();
     if(!length||length>maximum-15)return {};
     const auto rounded=(length+15)&~NSUInteger(15);
-    for(auto &block:blocks_){
+    for(auto it=blocks_.rbegin();it!=blocks_.rend();++it){
+        auto &block=*it;
         if(block.storage!=storage)continue;
         const auto remainder=block.used%alignment;
         const auto padding=remainder?alignment-remainder:0;
-        const auto capacity=block.buffer.length;
-        if(block.used>capacity||padding>capacity-block.used||rounded>capacity-block.used-padding)continue;
+        if(padding>block.capacity-block.used||rounded>block.capacity-block.used-padding)continue;
         const auto offset=block.used+padding;
         if(cpuVisible)std::memset(static_cast<std::byte *>(block.buffer.contents)+offset,0,rounded);
         block.used=offset+rounded;
         return {block.buffer,offset};
     }
-    const auto buffer=[device newBufferWithLength:std::max<NSUInteger>(0x4000,rounded)
+    const auto capacity=std::max<NSUInteger>(BlockSize,rounded);
+    id<MTLBuffer> buffer=nil;
+    if(cpuVisible&&capacity==BlockSize&&owner_){
+        if(owner_->native()!=device)return {};
+        std::lock_guard<std::mutex> lock(owner_->transientMutex_);
+        if(owner_->transientCount_)buffer=owner_->transientBuffers_[--owner_->transientCount_];
+    }
+    if(!buffer)buffer=[device newBufferWithLength:capacity
         options:cpuVisible?(MTLResourceStorageModeShared|MTLResourceCPUCacheModeWriteCombined):MTLResourceStorageModePrivate];
     if(!buffer||(cpuVisible&&!buffer.contents)){[buffer release];return {};}
-    try{blocks_.push_back({buffer,rounded,storage});}
+    try{blocks_.push_back({buffer,rounded,capacity,storage});}
     catch(const std::bad_alloc &){[buffer release];return {};}
     if(cpuVisible)std::memset(buffer.contents,0,rounded);
     return {buffer,0};

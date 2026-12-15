@@ -1,3 +1,4 @@
+#include "platform.h"
 #include "video-decode-av1.h"
 
 #pragma warning(push)
@@ -48,7 +49,8 @@ try {
     p.loop.flags &= 15u; p.loop.reserved = 0;
     std::memcpy(&p.quantization, &dxvaPicture.quantization, sizeof(p.quantization));
     p.quantization.flags &= 7u; p.quantization.reserved = 0;
-    p.cdef = dxvaPicture.cdef.ControlFlags & 15u;
+    std::memcpy(&p.cdef, &dxvaPicture.cdef, sizeof(p.cdef));
+    p.cdef &= 15u;
     std::memcpy(p.cdefY, dxvaPicture.cdef.y_strengths, sizeof(p.cdefY));
     std::memcpy(p.cdefUV, dxvaPicture.cdef.uv_strengths, sizeof(p.cdefUV));
     std::memcpy(&p.segmentation, &dxvaPicture.segmentation, sizeof(p.segmentation));
@@ -71,7 +73,7 @@ try {
     this->picture = p;
     std::memcpy(referenceIndices.data(), dxvaPicture.RefFrameMapTextureIndex, referenceIndices.size());
     currentPicture = dxvaPicture.CurrPicTextureIndex;
-    applyGrain = dxvaPicture.film_grain.apply_grain != 0;
+    applyGrain = (p.grain.flags & 1u) != 0;
     tiles = std::move(ranges);
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }

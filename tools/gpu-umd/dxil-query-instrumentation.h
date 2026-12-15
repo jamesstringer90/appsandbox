@@ -66,6 +66,7 @@ struct MipDescriptorRange {
     std::uint32_t unclampedViewSpace=UINT32_MAX;
     bool structuredTriple=false;
     bool sparse=false,root=false,local=false;
+    bool nativeSampling=false;
 };
 struct FeedbackStaticSampler {
     std::uint64_t binding;

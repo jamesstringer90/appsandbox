@@ -11,7 +11,12 @@ class NodeShaderDescriptor;
 namespace asb {
 
 IRCompatibilityFlags nativeCompilerCompatibility(id<MTLDevice> device);
-bool shaderUsesUav(const std::vector<std::uint8_t> &);
+struct ShaderBindings {
+    struct Range { std::uint32_t type,space,first,last; };
+    std::vector<Range> ranges;
+    bool complete=false,usesUav=false;
+};
+ShaderBindings shaderBindings(const std::vector<std::uint8_t> &);
 bool shaderUsesInlineRaytracing(const std::vector<std::uint8_t> &);
 
 struct ShaderCompileSettings {

@@ -2,6 +2,7 @@
 
 #include "compute-pipeline.h"
 #include <metal_irconverter_runtime/metal_irconverter_runtime.h>
+#include <dispatch/dispatch.h>
 #include <map>
 #include <mutex>
 #include <functional>
@@ -21,6 +22,11 @@ struct StreamOutputCaptureSources {
 enum class GraphicsCompanion : std::uint8_t { Strip, Statistics, StreamStatistics, CutDisabled, Cut16, Cut32, FixedDepthBias, LogicalVisibility, StreamStatisticsVisibility };
 struct NativeGraphicsPipeline {
     std::shared_ptr<NativeRootSignature> root,applicationRoot;
+    struct DescriptorUsage {
+        std::uint32_t count=0;
+        std::uint64_t mask=0;
+    };
+    std::vector<DescriptorUsage> descriptorUsage;
     std::shared_ptr<NativeGraphicsPipeline> guardBand;
     std::shared_ptr<NativeGraphicsPipeline> compactStreamOutput,conservativeReplay;
     std::shared_ptr<NativeGraphicsPipeline> streamOutputCapture,streamOutputCaptureStatistics;
@@ -67,6 +73,7 @@ struct NativeGraphicsPipeline {
     id<MTLBuffer> tessellatorTables=nil;
     MTLSize objectThreads{1,1,1}, meshThreads{1,1,1};
     id<MTLRenderPipelineState> state = nil;
+    dispatch_group_t compilation = nullptr;
     std::array<id<MTLDepthStencilState>,16> depthStencilStates{};
     id<MTLDepthStencilState> depthStencilForView(std::uint32_t format,std::uint32_t flags,std::uint32_t access) const;
     MTLRenderPipelineDescriptor *vertexDescriptor=nil;
@@ -85,6 +92,7 @@ struct NativeGraphicsPipeline {
     MTLWinding winding = MTLWindingClockwise;
     MTLDepthClipMode depthClip = MTLDepthClipModeClip;
     ~NativeGraphicsPipeline() {
+        if(compilation)dispatch_release(compilation);
         for(const auto &variant:attachmentVariants)[variant.second release];
         for(const auto &variant:modernVariants)[variant.second release];
         for(auto depthStencil:depthStencilStates)[depthStencil release];

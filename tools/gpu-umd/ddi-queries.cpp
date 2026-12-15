@@ -1,7 +1,6 @@
 #include "ddi-queries.h"
 #include "ddi-resources.h"
 #include "ddi-video.h"
-#include "ddi11-device.h"
 #include <algorithm>
 
 namespace asb::ddi {
@@ -103,10 +102,10 @@ static_assert(std::is_same_v<decltype(&endQuery), PFND3D12DDI_BEGIN_END_QUERY_00
 static_assert(std::is_same_v<decltype(&resolveQuery), PFND3D12DDI_RESOLVE_QUERY_DATA>);
 } // namespace asb::ddi
 
-namespace asb::ddi11 {
-namespace {
+#if defined(_WIN32)
+#include "ddi11-device.h"
 
-using Query = std::shared_ptr<NativeQuery>;
+namespace asb::ddi11 {
 
 HRESULT makeQueryBuffer(Device &device, UINT bytes, Resource &result)
 try {
@@ -123,6 +122,9 @@ try {
     result = std::move(storage);
     return S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+namespace {
+using Query = std::shared_ptr<NativeQuery>;
 
 UINT queryCount(D3D10DDI_QUERY type)
 {
@@ -262,13 +264,48 @@ NativeQuerySegment::~NativeQuerySegment()
     if (heap) device.transport.release(heap);
 }
 
+void Device::retireQuerySegments(NativeQuery &query)
+{
+    for (auto &segment : query.segments) {
+        if (retiredQueryCount_ == retiredQueries_.size()) break;
+        retiredQueries_[retiredQueryCount_++] = std::move(segment);
+    }
+    query.segments.clear();
+}
+
 HRESULT Device::beginQuerySegment(NativeQuery &query, bool begin)
 try {
-    auto segment = std::make_shared<NativeQuerySegment>(*this);
+    std::shared_ptr<NativeQuerySegment> segment;
+    if (retiredQueryCount_ || (!query.active && !query.segments.empty())) {
+        UINT64 completed = 0;
+        const auto status = completedValue(completed);
+        if (FAILED(status)) return status;
+        const auto available = [&](const std::shared_ptr<NativeQuerySegment> &candidate) {
+            return candidate->type == query.type && candidate->completion && candidate->result.use_count() == 1 &&
+                completed >= std::max(candidate->completion, candidate->result->lastUse);
+        };
+        if (!query.active) {
+            if (!query.segments.empty() && available(query.segments.back())) {
+                segment = std::move(query.segments.back());
+                query.segments.pop_back();
+            }
+            retireQuerySegments(query);
+        }
+        for (auto i = retiredQueryCount_; !segment && i; --i) {
+            auto &candidate = retiredQueries_[i - 1];
+            if (!available(candidate)) continue;
+            segment = std::move(candidate);
+            candidate.swap(retiredQueries_[--retiredQueryCount_]);
+        }
+        if (segment) segment->completion = 0;
+    }
     const auto count = queryCount(query.type);
-    auto status = transport.createQueryHeap(query.heapType, count, segment->heap);
-    if (SUCCEEDED(status)) status = makeQueryBuffer(*this, count * query.fields * sizeof(UINT64), segment->result);
-    if (FAILED(status)) return status;
+    if (!segment) {
+        segment = std::make_shared<NativeQuerySegment>(*this, query.type);
+        auto status = transport.createQueryHeap(query.heapType, count, segment->heap);
+        if (SUCCEEDED(status)) status = makeQueryBuffer(*this, count * query.fields * sizeof(UINT64), segment->result);
+        if (FAILED(status)) return status;
+    }
     query.segments.push_back(segment);
     for (UINT i = 0; begin && i < count; ++i) {
         auto &packet = commands.reserveCommand<QueryCommand>(CommandOpcode::BeginQuery);
@@ -314,7 +351,6 @@ try {
     }
     if (!query->fields || query->type == D3D10DDI_QUERY_TIMESTAMP) return E_INVALIDARG;
     query->issued = false;
-    query->segments.clear();
     auto status = beginQuerySegment(*query, true);
     if (FAILED(status)) return status;
     activeQueries_.push_back(query);
@@ -334,12 +370,11 @@ try {
         query->active = false;
     }
     if (query->type == D3D10DDI_QUERY_EVENT || query->type == D3D10DDI_QUERY_TIMESTAMPDISJOINT) {
-        query->eventPending = !commands.chunks().empty();
-        if (query->eventPending) pendingEvents_.push_back(query);
-        else query->eventCompletion = submitted_;
+        const auto status = flush();
+        if (FAILED(status)) return status;
+        query->eventCompletion = submitted_;
     } else {
         if (query->type == D3D10DDI_QUERY_TIMESTAMP) {
-            query->segments.clear();
             const auto status = beginQuerySegment(*query, false);
             if (FAILED(status)) return status;
         } else if (!query->active) return E_INVALIDARG;
@@ -356,7 +391,12 @@ try {
 
 HRESULT Device::discardQuery(const Query &query)
 {
-    if (query && query->active) return endQuery(query);
+    if (!query) return S_OK;
+    if (query->active) {
+        const auto status = endQuery(query);
+        if (FAILED(status)) return status;
+    }
+    retireQuerySegments(*query);
     return S_OK;
 }
 
@@ -365,7 +405,7 @@ HRESULT Device::queryData(const Query &query, void *data, UINT bytes, UINT flags
     if (!query || flags & ~D3D10_DDI_GET_DATA_DO_NOT_FLUSH ||
         (bytes && (!data || bytes != query->bytes))) return E_INVALIDARG;
     if (!query->issued || query->active) return DXGI_DDI_ERR_WASSTILLDRAWING;
-    bool pending = query->eventPending;
+    bool pending = false;
     for (const auto &segment : query->segments) pending |= !segment->completion;
     if (pending) {
         if (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) return DXGI_DDI_ERR_WASSTILLDRAWING;
@@ -462,3 +502,4 @@ void fillQueryFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnSetPredication = nativeSetPredication;
 }
 }
+#endif

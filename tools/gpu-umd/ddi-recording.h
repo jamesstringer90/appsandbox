@@ -43,6 +43,9 @@ struct WorkGraphProgramDescription {
     std::vector<std::pair<std::string,std::uint32_t>> nodeIds;
     std::vector<std::uint32_t> nodeRecordBytes;
 };
+using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
+using ViewRecords = std::map<ViewKey,NativeViewRecord>;
+
 struct Device {
     D3D12DDI_HRTDEVICE runtime{};
     D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 callbacks{};
@@ -67,8 +70,7 @@ struct Device {
     bool nativeHevcExtendedReferences=false;
     std::shared_mutex descriptorMutex;
     std::map<std::uintptr_t, DescriptorHeap *> descriptorHeaps;
-    using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
-    std::map<ViewKey,NativeViewRecord> viewRecords;
+    ViewRecords viewRecords;
     std::unordered_set<ObjectId> liveTypedViewResources;
     std::mutex metaCommandMutex;
     ObjectId gdeflatePipeline=0;

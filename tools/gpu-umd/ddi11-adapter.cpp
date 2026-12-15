@@ -1,7 +1,7 @@
+#if defined(_WIN32)
 #include "ddi11-graphics.h"
 #include "ddi-trace.h"
 #include "ddi11-video.h"
-#include "video-decode-profiles.h"
 #include "format-ddi-policy.h"
 #include <cstring>
 
@@ -11,7 +11,14 @@ namespace {
 struct Adapter {
     GpuPvTransport transport;
     bool unified = false, tileBased = false;
+    bool sharedResourceTier3 = false;
     UINT64 features = 0, maxBufferLength = 0;
+
+    bool supportsInterface(UINT version) const
+    {
+        return version == D3DWDDM2_6_DDI_INTERFACE_VERSION ||
+            (sharedResourceTier3 && version == D3DWDDM2_7_DDI_INTERFACE_VERSION);
+    }
 };
 
 template<class T> HRESULT cap(const D3D10_2DDIARG_GETCAPS &args, const T &value)
@@ -76,19 +83,22 @@ HRESULT APIENTRY getCaps(D3D10DDI_HADAPTER h, const D3D10_2DDIARG_GETCAPS *args)
     }
 }
 
-HRESULT APIENTRY supportedVersions(D3D10DDI_HADAPTER, UINT32 *count, UINT64 *versions)
+HRESULT APIENTRY supportedVersions(D3D10DDI_HADAPTER h, UINT32 *count, UINT64 *versions)
 {
-    if (!count) return E_INVALIDARG;
-    if (!versions) { *count = 1; return S_OK; }
-    if (!*count) return E_INVALIDARG;
+    if (!h.pDrvPrivate || !count) return E_INVALIDARG;
+    const auto required = static_cast<Adapter *>(h.pDrvPrivate)->sharedResourceTier3 ? 2u : 1u;
+    if (!versions) { *count = required; return S_OK; }
+    if (*count < required) return E_INVALIDARG;
     versions[0] = D3DWDDM2_6_DDI_SUPPORTED;
-    *count = 1;
+    if (required == 2) versions[1] = D3DWDDM2_7_DDI_SUPPORTED;
+    *count = required;
     return S_OK;
 }
 
-SIZE_T APIENTRY deviceSize(D3D10DDI_HADAPTER, const D3D10DDIARG_CALCPRIVATEDEVICESIZE *args)
+SIZE_T APIENTRY deviceSize(D3D10DDI_HADAPTER h, const D3D10DDIARG_CALCPRIVATEDEVICESIZE *args)
 {
-    return args && args->Interface == D3DWDDM2_6_DDI_INTERFACE_VERSION ? sizeof(Device) : 0;
+    const auto *adapter = static_cast<Adapter *>(h.pDrvPrivate);
+    return args && adapter && adapter->supportsInterface(args->Interface) ? sizeof(Device) : 0;
 }
 
 void APIENTRY destroyDevice(D3D10DDI_HDEVICE h)
@@ -122,7 +132,7 @@ void APIENTRY checkFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT *support)
     if (info.tiled) *support |= D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED;
     *support &= ddi::legalFormatFlags(format);
     for (const auto &profile : profiles)
-        if (profile.mode == VideoPacketMode::DxvaAv1 && profileFormat(profile, format) &&
+        if (nativeDecodeProfile(profile) && profileFormat(profile, format) &&
             supports(device.transport, profile, 1920, 1080, {30, 1}, 0, 0, format)) {
             *support |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
             break;
@@ -195,7 +205,8 @@ void fillDeviceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
 HRESULT APIENTRY createDevice(D3D10DDI_HADAPTER h, D3D10DDIARG_CREATEDEVICE *args)
 try {
     traceDdi("D3D11.CreateDevice", args ? args->Interface : 0, args ? args->Flags : 0);
-    if (!h.pDrvPrivate || !args || args->Interface != D3DWDDM2_6_DDI_INTERFACE_VERSION ||
+    const auto *adapter = static_cast<Adapter *>(h.pDrvPrivate);
+    if (!adapter || !args || !adapter->supportsInterface(args->Interface) ||
         !args->hDrvDevice.pDrvPrivate || !args->pWDDM2_6DeviceFuncs || !args->ppfnRetrieveSubObject ||
         !args->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1) return E_INVALIDARG;
     auto *device = ::new (args->hDrvDevice.pDrvPrivate) Device(*args);
@@ -228,6 +239,11 @@ try {
     auto status = adapter->transport.open();
     if (SUCCEEDED(status)) status = adapter->transport.queryDeviceInfo(adapter->unified,
         adapter->maxBufferLength, adapter->tileBased, &adapter->features);
+    if (SUCCEEDED(status) && adapter->transport.nativeTextureSupported() && adapter->transport.nativeAllocationSupported()) {
+        FormatInfo format{};
+        status = adapter->transport.queryFormatInfo(DXGI_FORMAT_R11G11B10_FLOAT, format);
+        adapter->sharedResourceTier3 = SUCCEEDED(status) && format.pixelFormat;
+    }
     if (FAILED(status)) return status;
     *args->pAdapterFuncs_2 = {deviceSize, createDevice, closeAdapter, supportedVersions, getCaps};
     args->hAdapter.pDrvPrivate = adapter.release();
@@ -243,3 +259,4 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *args)
     asb::traceDdi("OpenAdapter10_2.exit", 0, 0, status);
     return status;
 }
+#endif

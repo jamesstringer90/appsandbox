@@ -229,17 +229,13 @@ void APIENTRY setVertexBuffers(D3D12DDI_HCOMMANDLIST h, UINT first, UINT count, 
     auto *list = static_cast<CommandList *>(h.pDrvPrivate);
     if (!list || !count || !views) return;
     static_assert(VertexInputSlots == D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+    static_assert(sizeof(D3D12DDI_VERTEX_BUFFER_VIEW) == sizeof(D3D12_VERTEX_BUFFER_VIEW));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, BufferLocation) == offsetof(D3D12_VERTEX_BUFFER_VIEW, BufferLocation));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, SizeInBytes) == offsetof(D3D12_VERTEX_BUFFER_VIEW, SizeInBytes));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, StrideInBytes) == offsetof(D3D12_VERTEX_BUFFER_VIEW, StrideInBytes));
     if (first > VertexInputSlots || count > VertexInputSlots - first) { list->error(E_INVALIDARG); return; }
     list->record([&](CommandStream &stream) {
-        const auto bytes = count * sizeof(D3D12_VERTEX_BUFFER_VIEW);
-        auto &packet = stream.reserveCommand<VertexBuffersCommand>(CommandOpcode::IASetVertexBuffers,
-            sizeof(VertexBuffersCommand) + bytes);
-        packet.first = first; packet.count = count; packet.present = 1;
-        auto *target = reinterpret_cast<std::byte *>(&packet) + sizeof(packet);
-        for (UINT i = 0; i < count; ++i) {
-            const D3D12_VERTEX_BUFFER_VIEW view{views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
-            std::memcpy(target + i * sizeof(view), &view, sizeof(view));
-        }
+        stream.IASetVertexBuffers(first, count, views);
     });
 }
 namespace {
@@ -835,10 +831,10 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
     }
     std::lock_guard<std::mutex> queueLock(queue->execution);
     try {
-        std::vector<ObjectId> ids;
+        std::vector<GpuPvTransport::Recording> recordings;
         std::vector<ObjectId> descriptorHeapIdentities;
         std::vector<std::shared_ptr<CommandPoolState>> pools;
-        ids.reserve(count);
+        recordings.reserve(count);
         pools.reserve(count);
         for (UINT i = 0; i < count; ++i) {
             auto *list = static_cast<CommandList *>(lists[i].pDrvPrivate);
@@ -848,7 +844,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
                 device->error(E_INVALIDARG);
                 return;
             }
-            ids.push_back(list->remote);
+            recordings.push_back({list->remote, list->stream});
             pools.push_back(list->pool);
             descriptorHeapIdentities.insert(descriptorHeapIdentities.end(),list->descriptorHeapIdentities.begin(),list->descriptorHeapIdentities.end());
         }
@@ -874,38 +870,18 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         const auto published=publishPendingTypedViews(*device,descriptorHeapIdentities);
         if(FAILED(published)){device->error(published);return;}
         std::uint64_t completion = 0;
-        HRESULT status=S_FALSE;
-        if(count){
-            std::vector<GpuPvTransport::InlineRecording> recordings;
-            recordings.reserve(count);
-            for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote&&list->executedInline){
-                    status=device->transport.publishRecording(list->stream,list->remote);
-                    if(FAILED(status)){device->error(status);return;}
-                }
-                recordings.push_back({list->remote,&list->stream});
-            }
-            status=device->transport.executeInline(queue->state->identity,recordings.data(),count,completion);
-            if(status==S_OK)for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote)list->executedInline=true;
+        for (UINT i = 0; i < count; ++i) {
+            auto *list = static_cast<CommandList *>(lists[i].pDrvPrivate);
+            if (!list->remote && list->executedInline) {
+                const auto status = device->transport.publishRecording(list->stream, list->remote);
+                if (FAILED(status)) return device->error(status);
             }
         }
-        if(status==S_FALSE){
-            for(UINT i=0;i<count;++i){
-                auto *list=static_cast<CommandList *>(lists[i].pDrvPrivate);
-                if(!list->remote){
-                    status=device->transport.publishRecording(list->stream,list->remote);
-                    if(FAILED(status)){device->error(status);return;}
-                }
-                ids[i]=list->remote;
-            }
-            status=device->transport.execute(queue->state->identity,ids.data(),count,completion);
-        }
-        if (FAILED(status)) {
-            device->error(status);
-            return;
+        const auto status = device->transport.submitRecordings(queue->state->identity, recordings.data(), count, completion);
+        if (FAILED(status)) return device->error(status);
+        for (UINT i = 0; i < count; ++i) {
+            auto *list = static_cast<CommandList *>(lists[i].pDrvPrivate);
+            if (!list->remote) list->executedInline = true;
         }
         for (auto &pool : pools) {
             auto found = std::find_if(pool->submissions.begin(), pool->submissions.end(),

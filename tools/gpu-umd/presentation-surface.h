@@ -62,7 +62,8 @@ inline bool validSurface(const AsbStandardSurface &s)
         asb_surface_pool_layout(s.slot + 1, nullptr, nullptr);
 }
 
-inline HRESULT describeStandardSurface(const TextureDescription &description, AsbStandardSurface &surface, bool sharedVideo = false)
+inline HRESULT reserveStandardSurface(GpuPvTransport &transport, const TextureDescription &description,
+    AsbStandardSurface &surface, bool sharedVideo = false)
 {
     if (!standardSurface(description, sharedVideo)) return DXGI_ERROR_UNSUPPORTED;
     surface.magic = ASB_STANDARD_SURFACE_MAGIC;
@@ -74,7 +75,8 @@ inline HRESULT describeStandardSurface(const TextureDescription &description, As
     surface.row_pitch = static_cast<UINT>((description.width * asb_surface_format_bytes(description.format) + 255) & ~UINT64_C(255));
     surface.bytes = (std::uint64_t(surface.row_pitch) * asb_surface_rows(surface.format, surface.height) + 65535) & ~UINT64_C(65535);
     surface.flags = description.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? ASB_SURFACE_SIMULTANEOUS_ACCESS : 0;
-    return surface.bytes <= ASB_STANDARD_SURFACE_MAX_BYTES ? S_OK : E_OUTOFMEMORY;
+    if (surface.bytes > ASB_STANDARD_SURFACE_MAX_BYTES) return E_OUTOFMEMORY;
+    return transport.reserveSurface(surface);
 }
 
 }

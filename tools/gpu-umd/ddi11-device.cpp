@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 #include "ddi11-device.h"
 #include "ddi11-graphics.h"
 #include "ddi-trace.h"
@@ -29,11 +30,14 @@ Device::~Device()
         kernel->pfnDestroyContextCb(runtime.handle, &args);
     }
     resources_.clear();
+    constantPools_.clear();
+    uploadPages_.clear();
     pendingQueries_.clear();
-    pendingEvents_.clear();
+    retiredQueries_.fill(nullptr);
     graphics.reset();
     if (queue_) transport.release(queue_);
     if (completion_.object) transport.releaseMappedBuffer(completion_);
+    if (completionTimer_) CloseHandle(completionTimer_);
 }
 
 HRESULT Device::initialize()
@@ -44,6 +48,8 @@ try {
     if (FAILED(status)) return status;
     status = transport.createQueue(queue_, completion_);
     if (FAILED(status)) return status;
+    completionTimer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_MODIFY_STATE | SYNCHRONIZE);
     AsbGpuQueueBinding binding{};
     if (!transport.queueBinding(queue_, binding)) return DXGI_ERROR_UNSUPPORTED;
     D3DDDICB_CREATECONTEXT args{};
@@ -70,6 +76,11 @@ void Device::error(HRESULT status, const char *where, UINT line) const
 HRESULT Device::keep(const Resource &value)
 try {
     if (!value || &value->device != this || !value->identity) return E_INVALIDARG;
+    if (value->pendingUse) return S_OK;
+    if (value->uploadPage) {
+        const auto status = keep(value->uploadPage);
+        if (FAILED(status)) return status;
+    }
     resources_.push_back({value, value->generation});
     value->pendingUse = true;
     return S_OK;
@@ -78,41 +89,54 @@ try {
 HRESULT Device::flush()
 try {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if (commands.chunks().empty()) return S_OK;
+    if (!hasCommands()) return S_OK;
     if (!queue_) return E_UNEXPECTED;
+    if (graphics) {
+        const auto status = graphics->resolvePipelines();
+        if (FAILED(status)) return status;
+    }
     for (auto &query : activeQueries_) {
         auto status = endQuerySegment(*query);
         if (FAILED(status)) return status;
     }
     UINT64 completion = 0;
-    const GpuPvTransport::InlineRecording recording{0, &commands};
-    auto status = transport.executeInline(queue_, &recording, 1, completion);
-    if (status == S_FALSE) {
-        ObjectId remote = 0;
-        status = transport.publishRecording(commands, remote);
-        if (SUCCEEDED(status)) {
-            status = transport.execute(queue_, &remote, 1, completion);
-            const auto released = transport.release(remote);
-            if (SUCCEEDED(status) && FAILED(released)) error(released);
-        }
+    ObjectId remote = 0;
+    const GpuPvTransport::Recording recording{remote, commands};
+    auto status = transport.submitRecordings(queue_, &recording, 1, completion);
+    if (remote) {
+        const auto released = transport.release(remote);
+        if (SUCCEEDED(status) && FAILED(released)) error(released);
     }
     if (FAILED(status)) return status;
     submitted_ = completion;
     if (graphics) graphics->submitted(completion);
     for (auto &segment : pendingQueries_) segment->completion = completion;
     pendingQueries_.clear();
-    for (auto &query : pendingEvents_) {
-        query->eventCompletion = completion;
-        query->eventPending = false;
-    }
-    pendingEvents_.clear();
     commands.reset();
     for (auto &entry : resources_) {
         if (entry.generation != entry.resource->generation) continue;
         entry.resource->lastUse = completion;
+        entry.resource->descriptorStages = 0;
         entry.resource->pendingUse = false;
     }
     resources_.clear();
+    for (auto it = constantPools_.begin(); it != constantPools_.end();) {
+        auto &pool = it->second;
+        if (pool.pending) {
+            auto index = pool.next;
+            while (pool.pending) {
+                if (!index) index = pool.ranges.size();
+                pool.ranges[--index].lastUse = completion;
+                --pool.pending;
+            }
+            pool.lastUse = completion;
+        }
+        if (completion - pool.lastUse >= 50) it = constantPools_.erase(it);
+        else ++it;
+    }
+    uploadPages_.erase(std::remove_if(uploadPages_.begin(), uploadPages_.end(), [completion](const UploadPage &page) {
+        return completion - page.resource->lastUse >= 50;
+    }), uploadPages_.end());
     for (auto &query : activeQueries_) {
         status = beginQuerySegment(*query, true);
         if (FAILED(status)) return status;
@@ -120,17 +144,25 @@ try {
     return predicate_ ? recordPredicate() : S_OK;
 } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 
-HRESULT Device::wait(bool noWait)
+HRESULT Device::wait(bool noWait, const ResourceStorage *resource)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    auto status = flush();
-    if (FAILED(status) || !submitted_) return status;
+    const bool staging = resource && resource->buffer() && resource->usage == D3D10_DDI_USAGE_STAGING &&
+        !resource->bindFlags && !(resource->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED);
+    auto status = staging && !resource->pendingUse ? S_OK : flush();
+    if (FAILED(status)) return status;
+    const auto required = staging ? resource->lastUse : submitted_;
+    if (!required) return S_OK;
     for (;;) {
         UINT64 completed = 0;
-        status = transport.queryCompletion(queue_, completed, completion_, submitted_);
-        if (FAILED(status) || completed >= submitted_) return status;
+        status = transport.queryCompletion(queue_, completed, completion_, required);
+        if (FAILED(status) || completed >= required) return status;
         if (noWait) return DXGI_ERROR_WAS_STILL_DRAWING;
-        Sleep(1);
+        LARGE_INTEGER due{};
+        due.QuadPart = -10000;
+        if (!completionTimer_ || !SetWaitableTimer(completionTimer_, &due, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(completionTimer_, INFINITE) != WAIT_OBJECT_0)
+            Sleep(1);
     }
 }
 
@@ -196,7 +228,7 @@ struct TilePool {
 
 ResourceStorage::~ResourceStorage()
 {
-    if (identity && (!mapped.object || identity != mapped.object)) device.transport.release(identity);
+    if (identity && !uploadPage && identity != mapped.object) device.transport.release(identity);
     if (totalTiles && tilePool) tilePool->trim();
     if (backingHeap) device.transport.release(backingHeap);
     if (mapped.object) device.transport.releaseMappedBuffer(mapped);
@@ -225,8 +257,7 @@ HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
             (args.BindFlags&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
         status=device.transport.createTexture(description,identity,&surface);
     }else{
-        status=describeStandardSurface(description,surface);
-        if(SUCCEEDED(status))status=device.transport.reserveSurface(surface);
+        status = reserveStandardSurface(device.transport, description, surface);
     }
     if(FAILED(status))return status;
     const auto reservation = surface;
@@ -255,7 +286,7 @@ HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
     return device.transport.importSurface(surface, identity);
 }
 
-HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10DDI_HRTRESOURCE rt)
+HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10DDI_HRTRESOURCE rt, bool transientUpload)
 {
     if (!args.pMipInfoList || !args.MipLevels || args.MipLevels > UINT16_MAX || !args.ArraySize ||
         args.ArraySize > UINT16_MAX || !args.SampleDesc.Count) return E_INVALIDARG;
@@ -302,7 +333,9 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
     }
     if (args.MiscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER | D3DWDDM2_0DDI_RESOURCE_MISC_HW_PROTECTED |
         D3DWDDM2_0DDI_RESOURCE_MISC_CONTAINS_HW_PROTECTED)) return DXGI_ERROR_UNSUPPORTED;
-    if (args.BindFlags & D3D10_DDI_BIND_RENDER_TARGET) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if ((args.BindFlags & D3D10_DDI_BIND_RENDER_TARGET) ||
+        (args.Usage == D3D10_DDI_USAGE_DEFAULT && (description.format == DXGI_FORMAT_NV12 || description.format == DXGI_FORMAT_P010)))
+        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (args.BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (args.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) description.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (miscFlags & (D3DWDDM1_3DDI_RESOURCE_MISC_TILED | D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL)) {
@@ -328,9 +361,12 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
     }
     HRESULT status = S_OK;
     if (buffer()) {
-        if (mapFlags || (args.BindFlags & D3D11_DDI_BIND_DECODER)) {
-            status = device.transport.createMappedBuffer(description.width, mapped, true);
-            if (SUCCEEDED(status)) { identity = mapped.object; gpuAddress = mapped.gpuAddress; }
+        if (usage == D3D10_DDI_USAGE_DYNAMIC && mapFlags == D3D10_DDI_CPU_ACCESS_WRITE &&
+            bindFlags == D3D10_DDI_BIND_CONSTANT_BUFFER && !miscFlags) {
+            std::lock_guard<std::recursive_mutex> lock(device.mutex);
+            status = device.reserveConstantBuffer(*this, 0);
+        } else if (mapFlags || (args.BindFlags & D3D11_DDI_BIND_DECODER)) {
+            status = allocateMappedStorage();
         } else if (description.flags) {
             UINT64 bytes = 0, alignment = 0;
             const bool tight = device.transport.tightAlignmentSupported();
@@ -345,15 +381,19 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
                 alignment == 4096 ? 4096 : 0);
             if (SUCCEEDED(status)) status = device.transport.createPlacedBuffer(backingHeap, 0,
                 description.width, identity, gpuAddress, description.flags);
+            if (SUCCEEDED(status) && (bindFlags & D3D10_DDI_BIND_INDEX_BUFFER) &&
+                !(bindFlags & ~(D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_VERTEX_BUFFER |
+                    D3D10_DDI_BIND_SHADER_RESOURCE | D3D11_DDI_BIND_UNORDERED_ACCESS)))
+                indexVersion = 1;
         } else status = device.transport.createBuffer(description.width, BufferStorage::Private, identity, gpuAddress);
     } else if (mapFlags && description.sampleCount == 1) {
         status = device.transport.queryLinearTextureLayout(description, linear);
-        if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(linear.bytes, mapped);
-        if (SUCCEEDED(status)) {
-            if (usage == D3D10_DDI_USAGE_STAGING && linearDepthFormat(description.format)) {
-                identity = mapped.object;
-            } else status = device.transport.createLinearTexture(mapped.object, 0, description, identity, linear);
+        if (SUCCEEDED(status) && transientUpload && planarVideoPlanes(description.format) == 1) {
+            status = device.reserveUpload(linear.bytes, std::max<UINT>(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+                linear.planes[0].alignment), uploadPage, uploadOffset);
+            return FAILED(status) ? status : initializeData(args);
         }
+        if (SUCCEEDED(status)) status = allocateMappedStorage();
     } else {
         if (mapFlags && (usage != D3D10_DDI_USAGE_DYNAMIC || mapFlags != D3D10_DDI_CPU_ACCESS_WRITE ||
             bindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args.pInitialDataUP)) return E_INVALIDARG;
@@ -362,42 +402,182 @@ HRESULT ResourceStorage::allocate(const D3D11DDIARG_CREATERESOURCE &args, D3D10D
     return FAILED(status) ? status : initializeData(args);
 }
 
+HRESULT Device::reserveUpload(UINT64 bytes, UINT alignment, Resource &source, UINT &start)
+try {
+    constexpr UINT granularity = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    constexpr UINT maxPage = 1024 * 1024;
+    if (!bytes || !alignment || (alignment & (alignment - 1))) return E_INVALIDARG;
+    bool shared = bytes <= maxPage && alignment <= granularity;
+    UINT64 capacity = shared ? (bytes + granularity - 1) & ~UINT64(granularity - 1) : bytes;
+    start = 0;
+    UploadPage *page = nullptr;
+    if (shared && !uploadPages_.empty()) {
+        UINT64 completed = 0;
+        const auto status = completedValue(completed);
+        if (FAILED(status)) return status;
+        for (auto it = uploadPages_.rbegin(); it != uploadPages_.rend(); ++it) {
+            const auto &resource = *it->resource;
+            if (!resource.pendingUse && resource.lastUse <= completed && it->resource.use_count() == 1) it->used = 0;
+            const auto size = static_cast<UINT>(resource.description.width);
+            const auto offset = (it->used + alignment - 1) & ~(alignment - 1);
+            if (offset <= size && bytes <= size - offset) {
+                start = offset;
+                page = &*it;
+                break;
+            }
+            capacity = std::max<UINT64>(capacity, std::min(maxPage, size * 2));
+        }
+    }
+    source = page ? page->resource : nullptr;
+    if (!source) {
+        source = std::make_shared<ResourceStorage>(*this);
+        source->description = {capacity, 1, D3D12_RESOURCE_DIMENSION_BUFFER,
+            DXGI_FORMAT_UNKNOWN, 1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, 0};
+        auto status = transport.createMappedBuffer(capacity, source->mapped);
+        if (status == E_OUTOFMEMORY && (!uploadPages_.empty() || capacity > bytes)) {
+            uploadPages_.clear();
+            shared = false;
+            source->description.width = bytes;
+            status = transport.createMappedBuffer(bytes, source->mapped);
+        }
+        if (FAILED(status)) return status;
+        source->identity = source->mapped.object;
+        source->gpuAddress = source->mapped.gpuAddress;
+        if (shared) page = &uploadPages_.emplace_back(UploadPage{source, 0});
+    }
+    if (page) page->used = start + static_cast<UINT>(bytes);
+    return S_OK;
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+HRESULT Device::reserveConstantBuffer(ResourceStorage &buffer, UINT64 completed)
+{
+    Resource page;
+    UINT offset = 0;
+    auto *pool = buffer.uploadPage ? &constantPools_[buffer.description.width] : nullptr;
+    if (pool && pool->pending < pool->ranges.size() && pool->ranges[pool->next].lastUse <= completed) {
+        auto &range = pool->ranges[pool->next];
+        page = std::move(range.page);
+        offset = range.offset;
+    } else {
+        const auto status = reserveUpload(buffer.description.width, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, page, offset);
+        if (FAILED(status)) return status;
+        if (pool) {
+            auto &ranges = pool->ranges;
+            if (pool->next) {
+                std::rotate(ranges.begin(), ranges.begin() + pool->next, ranges.end());
+                pool->next = 0;
+            }
+            ranges.emplace_back();
+            pool->next = ranges.size() - 1;
+        }
+    }
+    if (pool) {
+        pool->ranges[pool->next] = {std::move(buffer.uploadPage), buffer.uploadOffset, 0};
+        if (++pool->next == pool->ranges.size()) pool->next = 0;
+        ++pool->pending;
+    }
+    buffer.identity = page->identity;
+    buffer.gpuAddress = page->gpuAddress + offset;
+    buffer.uploadOffset = offset;
+    buffer.uploadPage = std::move(page);
+    return S_OK;
+}
+
+void *ResourceStorage::bufferData() const
+{
+    return uploadPage ? static_cast<BYTE *>(uploadPage->mapped.allocation.cpu) + uploadOffset : mapped.allocation.cpu;
+}
+
+HRESULT Device::uploadBuffer(const Resource &destination, UINT offset, const void *data, UINT bytes)
+try {
+    Resource source;
+    UINT start = 0;
+    const auto reserved = reserveUpload(bytes, 16, source, start);
+    if (FAILED(reserved)) return reserved;
+    auto *upload = static_cast<BYTE *>(source->mapped.allocation.cpu) + start;
+    std::memcpy(upload, data, bytes);
+    const D3D10_DDI_BOX region{LONG(start), 0, 0, LONG(start + bytes), 1, 1};
+    return recordCopy(*this, destination, 0, offset, 0, 0, source, 0,
+        bytes == source->description.width ? nullptr : &region, true);
+} catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+
+bool ResourceStorage::restartFree(UINT64 begin, UINT64 bytes, bool direct) const
+{
+    if (((begin | bytes) & 1) || !bytes || begin > description.width || bytes > description.width - begin)
+        return false;
+    if (direct && cpuWrittenIndices) {
+        const void *data = nullptr;
+        if (FAILED(cpuBytes(begin, bytes, data))) return false;
+        const auto *first = static_cast<const UINT16 *>(data);
+        const auto *last = first + bytes / sizeof(UINT16);
+        return std::find(first, last, UINT16_MAX) == last;
+    }
+    if (restartFreeCount * 2 == description.width) return true;
+    if (bytes / 2 > restartFreeCount || (begin + bytes) / 2 > restartFreeIndices.size()) return false;
+    const auto first = restartFreeIndices.begin() + begin / 2;
+    const auto last = first + bytes / 2;
+    return std::find(first, last, false) == last;
+}
+
+void ResourceStorage::trackIndexUpload(UINT64 offset, const void *data, UINT64 bytes)
+try {
+    if (!(bindFlags & D3D10_DDI_BIND_INDEX_BUFFER) ||
+        (bindFlags & ~(D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_SHADER_RESOURCE)) ||
+        mapFlags || (miscFlags & (D3D10_DDI_RESOURCE_MISC_SHARED | D3DWDDM1_3DDI_RESOURCE_MISC_TILED)) ||
+        ((offset | bytes) & 1)) return invalidateIndices();
+    const auto *indices = static_cast<const UINT16 *>(data);
+    const auto *end = indices + bytes / sizeof(UINT16);
+    if (indexVersion) ++indexVersion;
+    auto cut = std::find(indices, end, UINT16_MAX);
+    if (bytes == description.width && cut == end) {
+        restartFreeIndices.clear();
+        restartFreeCount = bytes / 2;
+        return;
+    }
+    if (restartFreeIndices.empty())
+        restartFreeIndices.resize(description.width / 2, restartFreeCount * 2 == description.width);
+    const auto first = restartFreeIndices.begin() + offset / 2;
+    const auto last = first + bytes / 2;
+    restartFreeCount += std::count(first, last, false);
+    std::fill(first, last, true);
+    for (; cut != end; cut = std::find(cut + 1, end, UINT16_MAX)) {
+        first[cut - indices] = false;
+        --restartFreeCount;
+    }
+} catch (const std::bad_alloc &) { invalidateIndices(); }
+
 HRESULT ResourceStorage::initializeData(const D3D11DDIARG_CREATERESOURCE &args)
 try {
     if (!args.pInitialDataUP) return S_OK;
     auto upload = shared_from_this();
-    if (!mapped.allocation.cpu) {
+    if (buffer()) {
+        const auto data = args.pInitialDataUP[0].pSysMem;
+        if (!data || description.width > UINT_MAX) return E_INVALIDARG;
+        if (!bufferData()) return device.uploadBuffer(upload, 0, data, UINT(description.width));
+        std::memcpy(bufferData(), data, static_cast<SIZE_T>(description.width));
+        return S_OK;
+    }
+    if (!mapped.allocation.cpu && !uploadPage) {
         upload = std::make_shared<ResourceStorage>(device);
         upload->description = description;
-        HRESULT status;
-        if (buffer()) {
-            status = device.transport.createMappedBuffer(description.width, upload->mapped);
-            if (SUCCEEDED(status)) {
-                upload->identity = upload->mapped.object;
-                upload->gpuAddress = upload->mapped.gpuAddress;
-            }
-        } else {
-            const bool depth = (description.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
-                linearDepthFormat(description.format);
-            if (depth) {
-                upload->description.flags = 0;
-                upload->usage = D3D10_DDI_USAGE_STAGING;
-            }
-            status = device.transport.queryLinearTextureLayout(upload->description, upload->linear);
-            if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(upload->linear.bytes, upload->mapped);
-            if (SUCCEEDED(status)) {
-                if (depth) upload->identity = upload->mapped.object;
-                else status = device.transport.createLinearTexture(upload->mapped.object, 0,
-                    description, upload->identity, upload->linear);
-            }
+        const bool depth = (description.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            linearDepthFormat(description.format);
+        if (depth) {
+            upload->description.flags = 0;
+            upload->usage = D3D10_DDI_USAGE_STAGING;
+        }
+        auto status = device.transport.queryLinearTextureLayout(upload->description, upload->linear);
+        if (SUCCEEDED(status)) status = device.transport.createMappedBuffer(upload->linear.bytes, upload->mapped);
+        if (SUCCEEDED(status)) {
+            if (depth) upload->identity = upload->mapped.object;
+            else status = device.transport.createLinearTexture(upload->mapped.object, 0,
+                description, upload->identity, upload->linear);
         }
         if (FAILED(status)) return status;
     }
-    if (buffer()) {
-        if (!args.pInitialDataUP[0].pSysMem || description.width > SIZE_MAX) return E_INVALIDARG;
-        std::memcpy(upload->mapped.allocation.cpu, args.pInitialDataUP[0].pSysMem, static_cast<SIZE_T>(description.width));
-        return upload.get() == this ? S_OK : recordCopy(device, shared_from_this(), 0, 0, 0, 0, upload, 0, nullptr);
-    }
+    const auto &storage = (uploadPage ? uploadPage : upload)->mapped.allocation;
+    if (uploadOffset > storage.logicalBytes || upload->linear.bytes > storage.logicalBytes - uploadOffset)
+        return E_INVALIDARG;
     const UINT subresources = description.mipLevels *
         (description.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : description.depthOrArraySize);
     for (UINT sub = 0; sub != subresources; ++sub) {
@@ -408,7 +588,7 @@ try {
             LinearSubresourceLayout layout{};
             UINT64 total = 0;
             if (!describeLinearTexture(description, upload->linear, sub + plane * subresources, layout, total) ||
-                total != upload->linear.bytes || total > upload->mapped.allocation.logicalBytes) return E_INVALIDARG;
+                total != upload->linear.bytes) return E_INVALIDARG;
             const auto &block = upload->linear.planes[plane];
             const UINT64 rows = (layout.height + block.blockHeight - 1) / block.blockHeight;
             const UINT64 bytes = ((layout.width + block.blockWidth - 1) / block.blockWidth) * block.blockBytes;
@@ -419,7 +599,7 @@ try {
             if (sourcePitch < bytes || sourceImagePitch < sourcePitch * rows ||
                 sourceImagePitch > SIZE_MAX / layout.depth || sourcePlaneOffset > SIZE_MAX - sourceImagePitch * layout.depth)
                 return E_INVALIDARG;
-            auto *dst = static_cast<std::byte *>(upload->mapped.allocation.cpu) + layout.offset;
+            auto *dst = static_cast<std::byte *>(storage.cpu) + uploadOffset + layout.offset;
             const auto *src = static_cast<const std::byte *>(source.pSysMem) + sourcePlaneOffset;
             for (UINT64 z = 0; z != layout.depth; ++z)
                 for (UINT64 row = 0; row != rows; ++row)
@@ -455,34 +635,60 @@ HRESULT ResourceStorage::open(const D3D10DDIARG_OPENRESOURCE &args, D3D10DDI_HRT
     return S_OK;
 }
 
-HRESULT ResourceStorage::discardDynamicBuffer(bool noWait)
+HRESULT ResourceStorage::allocateMappedStorage()
+{
+    const auto status = device.transport.createMappedBuffer(buffer() ? description.width : linear.bytes, mapped, buffer());
+    if (FAILED(status)) return status;
+    if (!buffer() && !(usage == D3D10_DDI_USAGE_STAGING && linearDepthFormat(description.format)))
+        return device.transport.createLinearTexture(mapped.object, 0, description, identity, linear);
+    identity = mapped.object;
+    if (buffer()) gpuAddress = mapped.gpuAddress;
+    return S_OK;
+}
+
+HRESULT ResourceStorage::discardDynamicStorage(bool noWait)
 try {
-    if (!pendingUse) {
-        if (!lastUse) return S_OK;
-        UINT64 completed = 0;
+    if (!pendingUse && !lastUse) return S_OK;
+    UINT64 completed = 0;
+    if (!pendingUse || uploadPage || (previousStorage_ && !previousStorage_->pendingUse)) {
         const auto status = device.completedValue(completed);
         if (FAILED(status)) return status;
-        if (completed >= lastUse) return S_OK;
-    }
-    auto retired = std::make_shared<ResourceStorage>(device);
-    MappedBuffer next{};
-    auto status = device.transport.createMappedBuffer(description.width, next, true);
-    if (status == E_OUTOFMEMORY) return device.wait(noWait);
-    if (FAILED(status)) return status;
-    if (pendingUse) {
-        retired->identity = identity;
-        status = device.keep(retired);
-        if (FAILED(status)) {
-            retired->identity = 0;
-            device.transport.releaseMappedBuffer(next);
-            return status;
+        if (!pendingUse && completed >= lastUse) {
+            previousStorage_.reset();
+            return S_OK;
         }
     }
-    retired->identity = identity;
-    retired->mapped = mapped;
-    mapped = next;
-    identity = mapped.object;
-    gpuAddress = mapped.gpuAddress;
+    if (uploadPage) {
+        const auto status = device.reserveConstantBuffer(*this, completed);
+        if (status == E_OUTOFMEMORY) return device.wait(noWait);
+        if (FAILED(status)) return status;
+    } else {
+        auto retired = previousStorage_;
+        if (!retired || retired->pendingUse || retired->lastUse > completed) {
+            retired = std::make_shared<ResourceStorage>(device);
+            retired->description = description;
+            retired->usage = usage;
+            retired->linear = linear;
+            const auto status = retired->allocateMappedStorage();
+            if (status == E_OUTOFMEMORY) return device.wait(noWait);
+            if (FAILED(status)) return status;
+        }
+        if (pendingUse) {
+            const auto status = device.keep(retired);
+            if (FAILED(status)) return status;
+        }
+        std::swap(retired->mapped, mapped);
+        std::swap(retired->identity, identity);
+        std::swap(retired->viewRecords, viewRecords);
+        retired->lastUse = lastUse;
+        std::swap(retired->gpuAddress, gpuAddress);
+        if (!buffer()) std::swap(retired->linear, linear);
+        previousStorage_ = std::move(retired);
+    }
+    if (descriptorStages) {
+        device.graphics->invalidateResources(descriptorStages);
+        descriptorStages = 0;
+    }
     ++generation;
     lastUse = 0;
     pendingUse = false;
@@ -492,7 +698,8 @@ try {
 HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE &out)
 {
     out = {};
-    if (!mapped.allocation.cpu || mapActive(subresource) || (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) return E_INVALIDARG;
+    if ((!mapped.allocation.cpu && !(buffer() && uploadPage)) || mapActive(subresource) ||
+        (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) return E_INVALIDARG;
     const bool read = type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE;
     const bool write = type != D3D10_DDI_MAP_READ;
     if ((read && !(mapFlags & D3D10_DDI_CPU_ACCESS_READ)) ||
@@ -503,11 +710,14 @@ HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D
     const bool noWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
     const bool dynamicBuffer = buffer() && usage == D3D10_DDI_USAGE_DYNAMIC;
     HRESULT status = S_OK;
-    if (dynamicBuffer && type == D3D10_DDI_MAP_WRITE_DISCARD) status = discardDynamicBuffer(noWait);
-    else if (!dynamicBuffer || type != D3D10_DDI_MAP_WRITE_NOOVERWRITE) status = device.wait(noWait);
+    const bool dynamicTexture = !buffer() && usage == D3D10_DDI_USAGE_DYNAMIC && !miscFlags &&
+        bindFlags == D3D10_DDI_BIND_SHADER_RESOURCE && mapFlags == D3D10_DDI_CPU_ACCESS_WRITE &&
+        description.mipLevels == 1 && description.depthOrArraySize == 1 && planarVideoPlanes(description.format) == 1;
+    if ((dynamicBuffer || dynamicTexture) && type == D3D10_DDI_MAP_WRITE_DISCARD) status = discardDynamicStorage(noWait);
+    else if (!dynamicBuffer || type != D3D10_DDI_MAP_WRITE_NOOVERWRITE) status = device.wait(noWait, this);
     if (FAILED(status)) return status;
     if (buffer()) {
-        out = {mapped.allocation.cpu, static_cast<UINT>(description.width), static_cast<UINT>(description.width)};
+        out = {bufferData(), static_cast<UINT>(description.width), static_cast<UINT>(description.width)};
     } else {
         LinearSubresourceLayout layout{};
         UINT64 total = 0;
@@ -521,6 +731,9 @@ HRESULT ResourceStorage::map(UINT subresource, D3D10_DDI_MAP type, UINT flags, D
     }
     try{mappedSubresources.push_back(subresource);}
     catch(const std::bad_alloc &){out={};return E_OUTOFMEMORY;}
+    if (dynamicBuffer && type == D3D10_DDI_MAP_WRITE_DISCARD && (bindFlags & D3D10_DDI_BIND_INDEX_BUFFER))
+        cpuWrittenIndices = mapFlags == D3D10_DDI_CPU_ACCESS_WRITE && !miscFlags &&
+            !(bindFlags & ~(D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_SHADER_RESOURCE));
     return S_OK;
 }
 
@@ -535,9 +748,9 @@ HRESULT ResourceStorage::unmap(UINT subresource)
 HRESULT ResourceStorage::cpuBytes(UINT64 offset, UINT64 bytes, const void *&data) const
 {
     data = nullptr;
-    if (!buffer() || !mapped.allocation.cpu || mapActive() || !bytes ||
+    if (!buffer() || !bufferData() || mapActive() || !bytes ||
         offset > description.width || bytes > description.width - offset) return E_INVALIDARG;
-    data = static_cast<const std::byte *>(mapped.allocation.cpu) + offset;
+    data = static_cast<const std::byte *>(bufferData()) + offset;
     return S_OK;
 }
 
@@ -549,7 +762,7 @@ Resource resource(Device &device, D3D10DDI_HRESOURCE handle)
 }
 
 HRESULT recordCopy(Device &device, const Resource &destination, UINT dstSubresource, UINT x, UINT y, UINT z,
-    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box)
+    const Resource &source, UINT srcSubresource, const D3D10_DDI_BOX *box, bool upload)
 try {
     if (!destination || !source || destination->buffer() != source->buffer() ||
         destination->mapActive(dstSubresource) || source->mapActive(srcSubresource)) return E_INVALIDARG;
@@ -557,14 +770,36 @@ try {
         return E_INVALIDARG;
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     auto status = device.keep(destination);
-    if (SUCCEEDED(status)) status = device.keep(source);
+    if (SUCCEEDED(status)) status = device.keep(source->identity ? source : source->uploadPage);
     if (FAILED(status)) return status;
+    const auto copyOverlapping = [&](UINT64 width, UINT height, UINT depth) -> HRESULT {
+        auto temporary = std::make_shared<ResourceStorage>(device);
+        auto &d = temporary->description;
+        d = source->description;
+        d.width = width;
+        d.height = height;
+        d.depthOrArraySize = static_cast<UINT16>(depth);
+        d.mipLevels = 1;
+        d.layout = source->buffer() ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        auto result = source->buffer() ?
+            device.transport.createBuffer(width, BufferStorage::Private, temporary->identity, temporary->gpuAddress) :
+            device.transport.createTexture(d, temporary->identity);
+        if (SUCCEEDED(result)) result = recordCopy(device, temporary, 0, 0, 0, 0, source, srcSubresource, box);
+        return FAILED(result) ? result : recordCopy(device, destination, dstSubresource, x, y, z, temporary, 0, nullptr);
+    };
     if (destination->buffer()) {
         const UINT64 start = box ? box->left : 0;
         const UINT64 end = box ? box->right : source->description.width;
         if (dstSubresource || srcSubresource || y || z || start > end || end > source->description.width ||
             x > destination->description.width || end - start > destination->description.width - x) return E_INVALIDARG;
-        if (start != end) device.commands.CopyBufferRegion(destination->identity, x, source->identity, start, end - start);
+        if (start == end || (source == destination && start == x)) return S_OK;
+        if (source == destination && start < x + (end - start) && x < end)
+            return copyOverlapping(end - start, 1, 1);
+        device.commands.CopyBufferRegion(destination->identity, destination->uploadOffset + UINT64(x),
+            source->identity, source->uploadOffset + start, end - start);
+        if (upload) destination->trackIndexUpload(x, static_cast<const BYTE *>(source->mapped.allocation.cpu) + start, end - start);
+        else destination->invalidateIndices();
         return S_OK;
     }
     const auto &src = source->description;
@@ -599,23 +834,38 @@ try {
     const auto yMask = (1u << (subsample & 15)) - 1;
     if (((region.left | region.right | x) & xMask) || ((region.top | region.bottom | y) & yMask) ||
         subsample != planarVideoSubsample(dst.format, 1)) return E_INVALIDARG;
-    const bool rawSource = source->usage == D3D10_DDI_USAGE_STAGING && source->mapped.object;
+    if (source == destination && srcSubresource == dstSubresource) {
+        if (x == region.left && y == region.top && z == region.front) return S_OK;
+        const auto width = region.right - region.left, height = region.bottom - region.top, depth = region.back - region.front;
+        if (x < region.right && region.left < x + width && y < region.bottom && region.top < y + height &&
+            z < region.back && region.front < z + depth)
+            return copyOverlapping(width, height, depth);
+    }
+    const bool rawSource = source->usage == D3D10_DDI_USAGE_STAGING && (source->mapped.object || source->uploadPage);
     const bool rawDestination = destination->usage == D3D10_DDI_USAGE_STAGING && destination->mapped.object;
     const auto packedBytes = packedDepthStencilBytes(src.format);
     if (packedBytes != packedDepthStencilBytes(dst.format)) return E_INVALIDARG;
+    if ((packedBytes || destination->surface.kind == 1) && !rawSource && !rawDestination &&
+        src.format == dst.format && src.sampleCount == 1 &&
+        srcSubCount == 1 && dstSubCount == 1 && !box && !x && !y && !z && sw == dw && sh == dh && sd == dd) {
+        device.commands.CopyResource(destination->identity, source->identity, dst.format, src.format);
+        return S_OK;
+    }
     const auto planes = packedBytes && !rawSource && !rawDestination ? 2u : videoPlanes;
     const auto project = [videoPlanes](const Resource &res, UINT index, TextureCopyLocation &location) {
         location = {res->identity, index, 0x40, res->description.format};
-        if (videoPlanes != 1 || res->usage != D3D10_DDI_USAGE_STAGING || !res->mapped.object) return true;
+        const auto &storage = (res->uploadPage ? res->uploadPage : res)->mapped;
+        if (videoPlanes != 1 || res->usage != D3D10_DDI_USAGE_STAGING || !storage.object) return true;
         LinearSubresourceLayout layout{};
         UINT64 total = 0;
         if (!describeLinearTexture(res->description, res->linear, index, layout, total) ||
-            total != res->linear.bytes || total > res->mapped.allocation.logicalBytes ||
+            total != res->linear.bytes || res->uploadOffset > storage.allocation.logicalBytes ||
+            total > storage.allocation.logicalBytes - res->uploadOffset ||
             layout.width > UINT_MAX || layout.height > UINT_MAX || layout.depth > UINT_MAX ||
             layout.rowPitch > UINT_MAX || layout.imagePitch > UINT_MAX) return false;
         const auto &block = res->linear.planes[0];
         const auto copyLayout = packedDepthStencilBytes(res->description.format) ? PackedDepthStencilCopyLayout : 2u;
-        location = {res->mapped.object, layout.offset, copyLayout, res->description.format,
+        location = {storage.object, res->uploadOffset + layout.offset, copyLayout, res->description.format,
             UINT(layout.width), UINT(layout.height), UINT(layout.depth), UINT(layout.rowPitch), UINT(layout.imagePitch),
             UINT((layout.width + block.blockWidth - 1) / block.blockWidth),
             UINT((layout.height + block.blockHeight - 1) / block.blockHeight), UINT(layout.depth)};
@@ -679,7 +929,8 @@ void APIENTRY createResource(D3D10DDI_HDEVICE handle, const D3D11DDIARG_CREATERE
     D3D10DDI_HRESOURCE h, D3D10DDI_HRTRESOURCE rt)
 {
     auto &device = deviceFrom(handle);
-    std::lock_guard<std::recursive_mutex> lock(device.mutex);
+    std::unique_lock<std::recursive_mutex> lock(device.mutex, std::defer_lock);
+    if (!args || args->ResourceDimension != D3D10DDIRESOURCE_BUFFER || !args->MapFlags) lock.lock();
     if (!h.pDrvPrivate) return device.error(E_INVALIDARG);
     auto &result = *::new (h.pDrvPrivate) Resource{};
     if (!args) return device.error(E_INVALIDARG);
@@ -749,15 +1000,22 @@ void APIENTRY setResourceMinLOD(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h, F
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
     const auto res = resource(device, h);
     if (!res || res->buffer() || res->description.sampleCount != 1) return;
-    res->minLOD = std::min<FLOAT>(std::max(0.0f, minLOD), res->description.mipLevels);
+    const auto level = std::min<FLOAT>(std::max(0.0f, minLOD), res->description.mipLevels);
+    if (level == res->minLOD) return;
+    res->minLOD = level;
+    if (res->descriptorStages) {
+        device.graphics->invalidateResources(res->descriptorStages);
+        res->descriptorStages = 0;
+    }
 }
 
 BOOL APIENTRY stagingBusy(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE h)
 {
     auto &device = deviceFrom(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
-    if (!resource(device, h)) { device.error(E_INVALIDARG); return TRUE; }
-    const auto status = device.wait(true);
+    const auto res = resource(device, h);
+    if (!res) { device.error(E_INVALIDARG); return TRUE; }
+    const auto status = device.wait(true, res.get());
     if (status == DXGI_ERROR_WAS_STILL_DRAWING) return TRUE;
     device.error(status);
     return FAILED(status);
@@ -767,7 +1025,7 @@ BOOL APIENTRY flushDevice(D3D10DDI_HDEVICE handle, UINT, UINT flags)
 {
     auto &device = deviceFrom(handle);
     std::lock_guard<std::recursive_mutex> lock(device.mutex);
-    if (device.commands.chunks().empty() && (flags & D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS)) return FALSE;
+    if ((flags & D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS) && !device.hasCommands()) return FALSE;
     const auto status = device.flush();
     device.error(status);
     return SUCCEEDED(status);
@@ -995,7 +1253,8 @@ try {
     auto status = device.keep(tiled);
     if (SUCCEEDED(status)) status = device.keep(buffer);
     if (FAILED(status)) return status;
-    device.commands.CopyTiles(tiled->identity, buffer->identity, offset, tileCoordinate(*coord),
+    buffer->invalidateIndices();
+    device.commands.CopyTiles(tiled->identity, buffer->identity, buffer->uploadOffset + offset, tileCoordinate(*coord),
         tileRegion(*size), flags, tiled->description.format);
     recordTileBarrier(device);
     return S_OK;
@@ -1090,7 +1349,8 @@ void APIENTRY updateResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destina
     upload.pMipInfoList = &extent;
     upload.pInitialDataUP = &initial;
     switch (d.dimension) {
-    case D3D12_RESOURCE_DIMENSION_BUFFER: upload.ResourceDimension = D3D10DDIRESOURCE_BUFFER; break;
+    case D3D12_RESOURCE_DIMENSION_BUFFER:
+        return device.error(device.uploadBuffer(dst, UINT(region.left), data, extent.TexelWidth));
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE1D; break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D: upload.ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D; break;
@@ -1103,7 +1363,7 @@ void APIENTRY updateResource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE destina
     upload.MipLevels = upload.ArraySize = 1;
     try {
         auto src = std::make_shared<ResourceStorage>(device);
-        auto status = src->allocate(upload, {});
+        auto status = src->allocate(upload, {}, true);
         if (SUCCEEDED(status)) status = recordCopy(device, dst, subresource, UINT(region.left), UINT(region.top),
             UINT(region.front), src, 0, nullptr);
         device.error(status);
@@ -1128,6 +1388,7 @@ void fillResourceFunctions(D3DWDDM2_6DDI_DEVICEFUNCS &table)
     table.pfnDynamicIABufferMapDiscard = mapResource;
     table.pfnDynamicIABufferUnmap = unmapResource;
     table.pfnDynamicConstantBufferMapDiscard = mapResource;
+    table.pfnDynamicConstantBufferMapNoOverwrite = mapResource;
     table.pfnDynamicConstantBufferUnmap = unmapResource;
     table.pfnDynamicResourceMapDiscard = mapResource;
     table.pfnDynamicResourceUnmap = unmapResource;
@@ -1302,6 +1563,7 @@ try {
         auto &previous = *resources[i - 1];
         auto &next = *resources[i];
         std::swap(previous.identity, next.identity);
+        std::swap(previous.viewRecords, next.viewRecords);
         std::swap(previous.gpuAddress, next.gpuAddress);
         std::swap(previous.surface, next.surface);
         std::swap(previous.allocation, next.allocation);
@@ -1411,3 +1673,4 @@ void fillPresentationFunctions(DXGI1_6_1_DDI_BASE_FUNCTIONS &table)
 }
 
 }
+#endif

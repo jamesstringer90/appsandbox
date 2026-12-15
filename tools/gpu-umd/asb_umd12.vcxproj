@@ -86,6 +86,12 @@
     <ClCompile Include="ddi-video.cpp" />
     <ClCompile Include="video-decode-av1.cpp" />
     <ClInclude Include="video-decode-av1.h" />
+    <ClCompile Include="video-decode-avc.cpp" />
+    <ClInclude Include="video-decode-avc.h" />
+    <ClCompile Include="video-decode-hevc.cpp" />
+    <ClInclude Include="video-decode-hevc.h" />
+    <ClCompile Include="video-decode-vp9.cpp" />
+    <ClInclude Include="video-decode-vp9.h" />
     <ClInclude Include="video-decode-profiles.h" />
     <ClInclude Include="video-process.h" />
     <ClCompile Include="ddi-video-encode.cpp" />

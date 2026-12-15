@@ -301,7 +301,46 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         d.sampleCount>projectedRasterSamples||d.depth.stencilEnable||d.depth.depthBounds))return nullptr;
     auto result = std::make_shared<NativeGraphicsPipeline>();
     result->requiresStreamOutputCapture=!captureStreamOutput&&(d.streamOutput.requiresCapture()||requiresPatchStreamCapture(d));
-    result->vertexUsesUav=stages.vertex&&shaderUsesUav(stages.vertex->bytecode);
+    const auto vertexBindings=stages.vertex?shaderBindings(stages.vertex->bytecode):ShaderBindings{};
+    result->vertexUsesUav=vertexBindings.usesUav;
+    if(vertexBindings.complete&&!geometry&&!tessellated&&!mesh&&!streamOutput&&!root->vertexFetch.original&&
+        !(root->flags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)){
+        const auto fragmentBindings=stages.fragment?shaderBindings(stages.fragment->bytecode):ShaderBindings{};
+        if(!stages.fragment||fragmentBindings.complete){
+            result->descriptorUsage.resize(root->ranges.size());
+            for(std::uint32_t i=0;i<root->publicArgumentCount;++i){
+                const auto &arg=root->arguments[i];
+                if(arg.type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)continue;
+                const RootArgument *aliases=nullptr;
+                for(const auto &mapping:root->metadataArguments)
+                    if(mapping.unclampedView&&mapping.source==i)aliases=&root->arguments[mapping.target];
+                std::uint32_t aliasIndex=0;
+                for(std::uint32_t j=0;j<arg.rangeCount;++j){
+                    const auto index=arg.firstRange+j;
+                    const auto &range=root->ranges[index];
+                    auto aliasSpace=range.registerSpace;
+                    if(aliases&&range.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV&&aliasIndex<aliases->rangeCount)
+                        aliasSpace=root->ranges[aliases->firstRange+aliasIndex++].registerSpace;
+                    auto &usage=result->descriptorUsage[index];
+                    if(range.count==UINT32_MAX){usage={range.count,UINT64_MAX};continue;}
+                    auto include=[&](const ShaderBindings &bindings,std::uint32_t visibility){
+                        if(arg.visibility!=D3D12_SHADER_VISIBILITY_ALL&&arg.visibility!=visibility)return;
+                        for(const auto &binding:bindings.ranges){
+                            if(binding.type!=range.type||(binding.space!=range.registerSpace&&binding.space!=aliasSpace)||
+                                binding.last<range.shaderRegister||std::uint64_t(binding.first)>=std::uint64_t(range.shaderRegister)+range.count)continue;
+                            const auto first=std::max(binding.first,range.shaderRegister)-range.shaderRegister;
+                            const auto end=std::min(range.count,binding.last-range.shaderRegister+1);
+                            usage.count=std::max(usage.count,end);
+                            if(end>64)usage.mask=UINT64_MAX;
+                            else if(first<end)usage.mask|=(UINT64_MAX<<first)&(UINT64_MAX>>(64-end));
+                        }
+                    };
+                    include(vertexBindings,D3D12_SHADER_VISIBILITY_VERTEX);
+                    include(fragmentBindings,D3D12_SHADER_VISIBILITY_PIXEL);
+                }
+            }
+        }
+    }
     for(const auto &shader:{stages.vertex,stages.fragment,stages.geometry,stages.hull,stages.domain,stages.mesh,stages.amplification}){
         if(!shader)continue;
         result->usesInlineRaytracing|=shaderUsesInlineRaytracing(shader->bytecode);
@@ -697,16 +736,24 @@ static std::shared_ptr<NativeGraphicsPipeline> createGraphicsPipelineVariant(con
         descriptor.vertexLinkedFunctions=linked;[linked release];
     }
     if(!setFragmentInlineRayQueryFilter(descriptor,ps.get())){[descriptor release];return nullptr;}
-    NSError *nativeError = nil;
-    result->state = [device.native() newRenderPipelineStateWithDescriptor:descriptor error:&nativeError];
-    if(!result->state&&nativeError) NSLog(@"ASB native render pipeline failed: %@",nativeError);
-    if(result->state){
-        result->vertexDescriptor=[descriptor retain];
-        result->modernVertex=vs;result->modernFragment=ps;
+    if(d.pipelineFlags&NativeAsyncRenderPipeline)result->compilation=dispatch_group_create();
+    if(result->compilation){
+        dispatch_group_enter(result->compilation);
+        [device.native() newRenderPipelineStateWithDescriptor:descriptor
+            completionHandler:^(id<MTLRenderPipelineState> state,NSError *error){
+                if(!state&&error)NSLog(@"ASB native render pipeline failed: %@",error);
+                result->state=[state retain];
+                dispatch_group_leave(result->compilation);
+            }];
+    }else{
+        NSError *nativeError=nil;
+        result->state=[device.native() newRenderPipelineStateWithDescriptor:descriptor error:&nativeError];
+        if(!result->state&&nativeError)NSLog(@"ASB native render pipeline failed: %@",nativeError);
     }
-    [descriptor release];
+    result->vertexDescriptor=descriptor;
+    result->modernVertex=vs;result->modernFragment=ps;
     }
-    if (!result->state)
+    if (!result->compilation && !result->state)
         return nullptr;
     if (!device.newDepthStencilStates(depthDescription(d.depth),result->depthStencilStates))
         return nullptr;
@@ -753,7 +800,10 @@ id<MTLRenderPipelineState> NativeGraphicsPipeline::stateForPass(id<MTLDevice> de
             descriptor.rasterSampleCount==key[10]&&nativeOutputSampleCount(description)==key[11];
     };
     if(key[12]&&!colorMapping)return nil;
-    if(bool(key[12])==colorMapping&&((vertexDescriptor&&matches(vertexDescriptor))||(meshDescriptor&&matches(meshDescriptor))))return state;
+    if(bool(key[12])==colorMapping&&((vertexDescriptor&&matches(vertexDescriptor))||(meshDescriptor&&matches(meshDescriptor)))){
+        if(compilation)dispatch_group_wait(compilation,DISPATCH_TIME_FOREVER);
+        return state;
+    }
     std::lock_guard<std::mutex> lock(attachmentMutex);
     if(auto found=attachmentVariants.find(key);found!=attachmentVariants.end())return found->second;
     auto configure=[&](auto *descriptor){

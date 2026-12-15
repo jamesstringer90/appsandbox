@@ -522,7 +522,7 @@ HRESULT publishGraphicsPipelineImpl(GpuPvTransport &transport,GraphicsPipelineDe
         const auto &code=*stages[i].bytecode;
         const bool mip=rootMetadata&&shaderMipMetadataVariant(code.data(),static_cast<UINT>(code.size()),
             static_cast<ShaderStage>(i),rootWire,rootMetadata,transport.customBorderSupported(),
-            transport.viewMetadataStride(),transport.samplerHeapCapacity(),variants.code[i]);
+            transport.viewMetadataStride(),transport.samplerHeapCapacity(),variants.code[i],nullptr,0,stages[i].nativeSampling);
         if(!mip){
             variants.code[i].clear();
             if(*stageIds[i])continue;
@@ -1357,13 +1357,68 @@ void createShaderStage(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_SHADER_
 }
 }
 
-HRESULT publishGraphicsPipelineShared(GpuPvTransport &transport,GraphicsPipelineDescription wire,
-    const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,
-    const std::array<PipelineShaderInput,8> &stages,ObjectId &pipeline,bool adjacency)
+#if defined(_WIN32)
+struct GraphicsPipelineBuild::Work {
+    GpuPvTransport &transport;
+    GraphicsPipelineDescription description;
+    const std::vector<std::byte> &root;
+    std::uint32_t metadata;
+    std::array<PipelineShaderInput,8> stages;
+    bool adjacency;
+    PTP_WORK callback=nullptr;
+    HRESULT status=E_PENDING;
+    ObjectId identity=0;
+
+    static void CALLBACK compile(PTP_CALLBACK_INSTANCE,void *context,PTP_WORK) noexcept
+    {
+        auto &job=*static_cast<Work *>(context);
+        try {
+            job.status=publishGraphicsPipelineImpl(job.transport,job.description,job.root,job.metadata,
+                job.stages,job.identity,true,job.adjacency);
+        } catch(const std::bad_alloc &) { job.status=E_OUTOFMEMORY; }
+        catch(...) { job.status=E_FAIL; }
+    }
+};
+
+GraphicsPipelineBuild::GraphicsPipelineBuild(GpuPvTransport &transport):transport_(transport) {}
+
+GraphicsPipelineBuild::~GraphicsPipelineBuild()
 {
-    return publishGraphicsPipelineImpl(transport,wire,rootWire,rootMetadata,stages,pipeline,true,adjacency);
+    resolve();
+    if(identity_)transport_.release(identity_);
 }
 
+HRESULT GraphicsPipelineBuild::start(const GraphicsPipelineDescription &wire,const std::vector<std::byte> &root,
+    std::uint32_t metadata,const std::array<PipelineShaderInput,8> &stages,bool adjacency)
+{
+    if((wire.pipelineFlags&NativeAsyncRenderPipeline)&&
+        std::all_of(stages.begin(),stages.end(),[](const auto &s){return (!s.bytecode&&!s.streamSource)||s.owner;})){
+        pending_.reset(new(std::nothrow) Work{transport_,wire,root,metadata,stages,adjacency});
+        if(pending_){
+            pending_->callback=CreateThreadpoolWork(Work::compile,pending_.get(),nullptr);
+            if(pending_->callback){
+                SubmitThreadpoolWork(pending_->callback);
+                return S_OK;
+            }
+            pending_.reset();
+        }
+    }
+    status_=publishGraphicsPipelineImpl(transport_,wire,root,metadata,stages,identity_,true,adjacency);
+    return status_;
+}
+
+HRESULT GraphicsPipelineBuild::resolve()
+{
+    if(pending_){
+        WaitForThreadpoolWorkCallbacks(pending_->callback,FALSE);
+        CloseThreadpoolWork(pending_->callback);
+        status_=pending_->status;
+        identity_=pending_->identity;
+        pending_.reset();
+    }
+    return status_;
+}
+#endif
 HRESULT publishComputePipelineShared(GpuPvTransport &transport,const std::vector<std::uint8_t> &code,
     ObjectId rootIdentity,const std::vector<std::byte> &rootWire,std::uint32_t rootMetadata,ObjectId &pipeline)
 {

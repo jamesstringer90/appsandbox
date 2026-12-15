@@ -173,7 +173,7 @@ struct DrawIndexedCommand {
 struct IndexBufferCommand {
     std::uint64_t header;
     D3D12_INDEX_BUFFER_VIEW view;
-    std::uint32_t present, reserved;
+    std::uint32_t present, contentVersion;
 };
 struct VertexBuffersCommand {
     std::uint64_t header;
@@ -485,6 +485,7 @@ public:
     }
 
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY);
+    void IASetVertexBuffers(UINT first, UINT count, const void *views);
     void SetRasterState(CommandOpcode, UINT count, const void *values);
     void OMSetStencilRef(UINT);
     void OMSetStencilRefs(UINT front,UINT back);
@@ -508,7 +509,7 @@ public:
     void ClearState(ObjectId);
     void SetComputeRootSignature(ObjectId);
     void SetGraphicsRootSignature(ObjectId);
-    void SetPipelineState(ObjectId);
+    ObjectCommand &SetPipelineState(ObjectId);
     void SetPipelineState1(ObjectId);
     void DispatchRays(const RaytracingDispatchCommand &);
     void GDeflate(const GDeflateCommand &);

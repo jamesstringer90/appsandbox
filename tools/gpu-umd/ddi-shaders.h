@@ -29,6 +29,8 @@ struct PipelineShaderInput {
     const std::vector<std::uint8_t> *bytecode = nullptr;
     bool streamOutputOnly = false;
     const std::vector<std::uint8_t> *streamSource = nullptr;
+    bool nativeSampling = false;
+    std::shared_ptr<const void> owner;
 };
 inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, bool pixelShader, bool legacy) noexcept
 {
@@ -36,8 +38,23 @@ inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, boo
         !d.depth.depthBounds && (legacy || (!d.colorCount && !d.depthFormat)))
         d.streamOutput.rasterizedStream = UINT32_MAX;
 }
-HRESULT publishGraphicsPipelineShared(GpuPvTransport &, GraphicsPipelineDescription, const std::vector<std::byte> &,
-    std::uint32_t, const std::array<PipelineShaderInput,8> &, ObjectId &, bool adjacency);
+#if defined(_WIN32)
+class GraphicsPipelineBuild {
+public:
+    explicit GraphicsPipelineBuild(GpuPvTransport &);
+    ~GraphicsPipelineBuild();
+    HRESULT start(const GraphicsPipelineDescription &, const std::vector<std::byte> &,
+        std::uint32_t, const std::array<PipelineShaderInput,8> &, bool adjacency);
+    HRESULT resolve();
+    ObjectId identity() const { return identity_; }
+private:
+    struct Work;
+    GpuPvTransport &transport_;
+    std::unique_ptr<Work> pending_;
+    ObjectId identity_ = 0;
+    HRESULT status_ = E_PENDING;
+};
+#endif
 HRESULT publishComputePipelineShared(GpuPvTransport &, const std::vector<std::uint8_t> &, ObjectId,
     const std::vector<std::byte> &, std::uint32_t, ObjectId &);
 struct CachedPipeline;

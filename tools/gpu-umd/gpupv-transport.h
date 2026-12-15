@@ -26,7 +26,10 @@ struct MappedBuffer {
 class GpuPvTransport {
 public:
     HRESULT open();
+#if defined(_WIN32)
     HRESULT sampleClock(std::uint64_t &frequency, std::uint64_t &ticks) { return transport_.sample_clock(frequency, ticks); }
+#endif
+
     HRESULT createQueue(std::uint64_t &queue,MappedBuffer &completion);
     HRESULT createBuffer(std::uint64_t length, BufferStorage storage,
                          std::uint64_t &buffer, std::uint64_t &gpuAddress);
@@ -204,6 +207,7 @@ public:
     bool geometryClipStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryClipStatistics)!=0;}
     bool cullDistanceStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureCullDistanceStatistics)!=0;}
     bool vertexRasterDisabledSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexRasterDisabled)!=0;}
+    bool asyncRenderPipelineSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureAsyncRenderPipeline)!=0;}
     bool listPrimitiveRestartSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureListPrimitiveRestart)!=0;}
     bool vertexFetchSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexFetch)!=0;}
     bool geometryPatchProjectionSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryPatchProjection)!=0;}
@@ -213,10 +217,8 @@ public:
     }
     bool sharedVideoSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
-    HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
-                    UINT count, std::uint64_t &completion);
-    struct InlineRecording { ObjectId remote; const CommandStream *stream; };
-    HRESULT executeInline(ObjectId queue,const InlineRecording *,UINT count,std::uint64_t &completion);
+    struct Recording { ObjectId &remote; const CommandStream &stream; };
+    HRESULT submitRecordings(ObjectId queue, const Recording *, UINT count, std::uint64_t &completion);
     HRESULT queryCompletion(std::uint64_t queue,std::uint64_t &completion,const MappedBuffer &mapped,std::uint64_t required);
     HRESULT release(std::uint64_t object);
     HRESULT queryVideoCodec(const VideoCodecDescription &, bool &, std::uint64_t requiredFeatures = 0,
@@ -235,6 +237,7 @@ public:
     }
 
 private:
+    HRESULT executeInline(ObjectId queue, const Recording *, UINT count, std::uint64_t &completion);
     HRESULT submitSparseMappings(ObjectId,ObjectId,ObjectId,const void *,UINT,UINT64 *);
     HRESULT call(DeviceOperation operation, const std::uint64_t (&args)[8],
                  const void *input, UINT bytes, DeviceReply &reply);
@@ -260,6 +263,7 @@ private:
     HRESULT collectMappedRetirements(bool &,std::uint64_t *releasedArenaBytes=nullptr);
     std::mutex formatMutex_;
     std::array<FormatInfo,192> formatCache_{};
+    std::array<LinearTextureLayout,DXGI_FORMAT_AYUV> linearLayouts_{};
     std::bitset<192> cachedFormats_{};
     AsbD3DBackend transport_;
     SRWLOCK mappedRetirementLock_=SRWLOCK_INIT;

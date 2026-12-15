@@ -443,6 +443,23 @@ HRESULT writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, U
     return S_OK;
 }
 
+HRESULT createViewCached(GpuPvTransport &transport,ViewRecords &records,const ViewDescription &view,NativeViewRecord &record)
+{
+    ViewKey key{};
+    std::memcpy(key.data(), &view, sizeof(view));
+    const auto found = records.find(key);
+    if(found!=records.end()){
+        record=found->second;
+        return S_OK;
+    }
+    const auto status=transport.createView(view,record);
+    if(SUCCEEDED(status)){
+        try{records.emplace(key,record);}
+        catch(const std::bad_alloc &){}
+    }
+    return status;
+}
+
 namespace {
 
 bool resourceIdentity(Device &device, D3D12DDI_HRESOURCE handle, std::uint64_t &id)
@@ -450,23 +467,6 @@ bool resourceIdentity(Device &device, D3D12DDI_HRESOURCE handle, std::uint64_t &
     const auto *resource = static_cast<const Resource *>(handle.pDrvPrivate);
     id = resource ? resource->identity : 0;
     return !resource || (resource->device == &device && id);
-}
-
-HRESULT createViewCached(Device &device,const ViewDescription &view,NativeViewRecord &record)
-{
-    Device::ViewKey key{};
-    std::memcpy(key.data(), &view, sizeof(view));
-    const auto found = device.viewRecords.find(key);
-    if(found!=device.viewRecords.end()){
-        record=found->second;
-        return S_OK;
-    }
-    const auto status=device.transport.createView(view,record);
-    if(SUCCEEDED(status)){
-        try{device.viewRecords.emplace(key,record);}
-        catch(const std::bad_alloc &){}
-    }
-    return status;
 }
 
 void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE counter,
@@ -525,7 +525,7 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
     auto &words=native.view;
     if(acceleration)words[0]=view.firstElement;
     else if (view.resource) {
-        const auto status = createViewCached(device, view, native);
+        const auto status = createViewCached(device.transport, device.viewRecords, view, native);
         if (FAILED(status)) {
             device.error(status);
             return;
@@ -577,7 +577,7 @@ bool readResourceDescriptor(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handl
     // a lightweight slot owned by another descriptor heap.
     if(heap->typedViews&&heap->typedViews[slot].resource){
         NativeViewRecord native{};
-        if(FAILED(createViewCached(device,heap->typedViews[slot],native)))return false;
+        if(FAILED(createViewCached(device.transport,device.viewRecords,heap->typedViews[slot],native)))return false;
         std::memcpy(out,native.view,sizeof(out));return true;
     }
     std::memcpy(out, record, sizeof(out));

@@ -70,6 +70,7 @@ bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTrans
     GraphicsPipelineDescription &wire,std::vector<std::uint8_t> &variant);
 bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant);
 bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs);
+void shaderNullInputLayout(const std::vector<std::uint8_t> &vertex,GraphicsPipelineDescription &wire);
 HRESULT shaderLegacyVertexOutputs(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
     std::vector<std::uint8_t> &variant);
 HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &,std::vector<std::uint8_t> &variant,bool legacyRegisterOutput);
@@ -82,7 +83,7 @@ bool shaderGuardBandVariant(const std::vector<std::uint8_t> &dxil,std::vector<st
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed);
 bool shaderComputeLodVariant(const void *dxil,UINT bytes,const std::vector<std::byte> &root,std::vector<std::uint8_t> &variant);
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
-    const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0);
+    const std::vector<std::byte> *globalRoot=nullptr,std::uint32_t globalMetadataKinds=0,bool nativeSampling=false);
 enum class LineCoverageMode : std::uint32_t { None, Native, LogicalColor, LogicalOutputless, NativeOutputless, NativeBroadcastColor, Aliased };
 bool shaderGeometryPrimitiveIdLinkage(const std::vector<std::uint8_t> &geometry,const std::vector<std::uint8_t> &fragment,
     std::uint32_t rasterStream,std::vector<std::uint8_t> &projectedGeometry,std::vector<std::uint8_t> &projectedFragment);

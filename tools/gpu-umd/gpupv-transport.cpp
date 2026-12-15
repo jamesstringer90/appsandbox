@@ -73,6 +73,7 @@ HRESULT GpuPvTransport::open()
             (reply.values[5]&RequiredExtendedTransportFeatures)!=RequiredExtendedTransportFeatures)
             return DXGI_ERROR_UNSUPPORTED;
         device_ = reply.values[0];
+        linearLayouts_.fill({});
         transportFeatures_ = reply.values[1];
         extendedTransportFeatures_ = reply.values[5];
 #if !defined(_WIN32)
@@ -364,10 +365,35 @@ HRESULT GpuPvTransport::queryLinearTextureLayout(const TextureDescription &descr
 {
     if(samplerFeedbackFormat(description.format)&&!samplerFeedbackSupported())return DXGI_ERROR_UNSUPPORTED;
     layout={};
+    const bool reusable=device_&&description.format<linearLayouts_.size()&&!rowPitch&&!imagePitch&&
+        description.dimension>=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&description.dimension<=D3D12_RESOURCE_DIMENSION_TEXTURE3D&&
+        !description.layout&&!description.flags&&!description.castableCount;
+    if(reusable){
+        LinearTextureLayout cached{};
+        {
+            std::lock_guard<std::mutex> guard(formatMutex_);
+            cached=linearLayouts_[description.format];
+        }
+        LinearSubresourceLayout first{};
+        std::uint64_t bytes=0;
+        if(cached.bytes&&describeLinearTexture(description,cached,0,first,bytes)&&bytes<=cached.bytes){
+            const auto status=transport_.connection_status();
+            if(FAILED(status))return status;
+            layout=cached;
+            layout.bytes=bytes;
+            return S_OK;
+        }
+    }
     const std::uint64_t args[8]={device_,rowPitch,imagePitch}; DeviceReply reply{};
     const auto status=call(DeviceOperation::QueryLinearTextureLayout,args,&description,textureDescriptionWireBytes(description),reply);
     if(FAILED(status))return status;
-    return decodeLinearLayout(description,reply,3,layout)?S_OK:E_UNEXPECTED;
+    if(!decodeLinearLayout(description,reply,3,layout))return E_UNEXPECTED;
+    if(reusable&&!layout.fixedRowPitch&&!layout.fixedImagePitch){
+        std::lock_guard<std::mutex> guard(formatMutex_);
+        auto &cached=linearLayouts_[description.format];
+        if(layout.bytes>cached.bytes)cached=layout;
+    }
+    return S_OK;
 }
 
 HRESULT GpuPvTransport::createLinearTexture(ObjectId buffer,UINT64 offset,
@@ -1142,22 +1168,35 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
     return S_OK;
 }
 
-HRESULT GpuPvTransport::execute(std::uint64_t queue, const std::uint64_t *recordings,
-                                UINT count, std::uint64_t &completion)
+HRESULT GpuPvTransport::submitRecordings(ObjectId queue, const Recording *recordings,
+    UINT count, std::uint64_t &completion)
 {
     completion = 0;
-    if (count > ASB_GPU_RPC_DATA_CAP / sizeof(std::uint64_t) || (count && !recordings))
-        return E_INVALIDARG;
+    if (count > ASB_GPU_RPC_DATA_CAP / sizeof(ObjectId) || (count && !recordings)) return E_INVALIDARG;
+    if (count) {
+        const auto status = executeInline(queue, recordings, count, completion);
+        if (status != S_FALSE) return status;
+    }
+    std::vector<ObjectId> ids;
+    if (count > 1) ids.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        auto &entry = recordings[i];
+        if (!entry.remote) {
+            const auto status = publishRecording(entry.stream, entry.remote);
+            if (FAILED(status)) return status;
+        }
+        if (count > 1) ids.push_back(entry.remote);
+    }
     const std::uint64_t args[8] = {queue};
     DeviceReply reply{};
-    const HRESULT status = call(DeviceOperation::ExecuteRecordings, args, recordings,
-                                 static_cast<UINT>(count * sizeof(std::uint64_t)), reply);
-    if (SUCCEEDED(status))
-        completion = reply.values[0];
-    return SUCCEEDED(status) && !completion ? E_UNEXPECTED : status;
+    const auto status = call(DeviceOperation::ExecuteRecordings, args, count == 1 ? &recordings->remote : ids.data(),
+        static_cast<UINT>(count * sizeof(ObjectId)), reply);
+    if (FAILED(status)) return status;
+    completion = reply.values[0];
+    return completion ? S_OK : E_UNEXPECTED;
 }
 
-HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *recordings,UINT count,std::uint64_t &completion)
+HRESULT GpuPvTransport::executeInline(ObjectId queue,const Recording *recordings,UINT count,std::uint64_t &completion)
 {
     completion=0;
     if(count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
@@ -1165,8 +1204,7 @@ HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *reco
     std::size_t total=std::size_t(count)*sizeof(ExecuteRecordingWire);
     for(UINT i=0;i<count;++i){
         if(recordings[i].remote)continue;
-        if(!recordings[i].stream)return E_INVALIDARG;
-        for(const auto &chunk:recordings[i].stream->chunks()){
+        for(const auto &chunk:recordings[i].stream.chunks()){
             if(chunk.used>ASB_GPU_RPC_DATA_CAP-total)return S_FALSE;
             total+=chunk.used;
         }
@@ -1175,9 +1213,9 @@ HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *reco
     std::size_t offset=0;
     for(UINT i=0;i<count;++i){
         ExecuteRecordingWire wire{recordings[i].remote,0};
-        if(!wire.remote)for(const auto &chunk:recordings[i].stream->chunks())wire.bytes+=chunk.used;
+        if(!wire.remote)for(const auto &chunk:recordings[i].stream.chunks())wire.bytes+=chunk.used;
         std::memcpy(payload.data()+offset,&wire,sizeof(wire));offset+=sizeof(wire);
-        if(!wire.remote)for(const auto &chunk:recordings[i].stream->chunks()){
+        if(!wire.remote)for(const auto &chunk:recordings[i].stream.chunks()){
             if(chunk.used)std::memcpy(payload.data()+offset,chunk.words.get(),chunk.used);
             offset+=chunk.used;
         }

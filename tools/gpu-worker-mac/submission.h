@@ -11,6 +11,7 @@
 #include "viewer-bridge.h"
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -59,7 +60,8 @@ struct BufferResource {
     // A shared-arena span may be reused only after all actual native
     // submissions and aliases have retired this span's ownership token.
     std::shared_ptr<void> sliceLifetime{};
-    bool transportAnchor = false;
+    using TransportSlices = std::vector<std::weak_ptr<void>>;
+    std::shared_ptr<TransportSlices> transportAnchor{};
     std::shared_ptr<DescriptorViewPools> descriptorPools{};
     // Actual D3D12_RESOURCE_FLAGS on a logical placed/reserved buffer,
     // independent of any native parent allocation shared by other buffers.
@@ -75,6 +77,7 @@ struct BufferResource {
     bool descriptorCompactSparse=false;
     bool descriptorDeferredMetadata=false;
     std::uint64_t descriptorMetadataRecord[3]{};
+    std::shared_ptr<std::atomic<std::uint32_t>> restartFreeVersion{};
 };
 using BufferTable = std::unordered_map<std::uint64_t, BufferResource>;
 class BufferAddressIndex {

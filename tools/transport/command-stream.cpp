@@ -122,6 +122,20 @@ void CommandStream::IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology)
     writeSingle(this, CommandOpcode::PrimitiveTopology, static_cast<std::uint32_t>(topology));
 }
 
+void CommandStream::IASetVertexBuffers(UINT first, UINT count, const void *views)
+{
+    if (!count) return;
+    if (!views || first > VertexInputSlots || count > VertexInputSlots - first)
+        throw std::length_error("invalid vertex buffers");
+    const auto bytes = count * sizeof(D3D12_VERTEX_BUFFER_VIEW);
+    auto &packet = reserveCommand<VertexBuffersCommand>(CommandOpcode::IASetVertexBuffers,
+        sizeof(VertexBuffersCommand) + bytes);
+    packet.first = first;
+    packet.count = count;
+    packet.present = 1;
+    std::memcpy(&packet + 1, views, bytes);
+}
+
 void CommandStream::OMSetStencilRef(UINT reference)
 {
     OMSetStencilRefs(reference,reference);
@@ -219,10 +233,11 @@ void CommandStream::SetGraphicsRootSignature(ObjectId signature)
     command.object = signature;
 }
 
-void CommandStream::SetPipelineState(ObjectId pipeline)
+ObjectCommand &CommandStream::SetPipelineState(ObjectId pipeline)
 {
     auto &command = reserveCommand<ObjectCommand>(CommandOpcode::SetPipelineState);
     command.object = pipeline;
+    return command;
 }
 
 void CommandStream::SetPipelineState1(ObjectId object)

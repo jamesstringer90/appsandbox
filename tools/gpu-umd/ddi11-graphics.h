@@ -2,6 +2,7 @@
 
 #include "ddi11-device.h"
 #include "ddi-descriptors.h"
+#include "ddi-shaders.h"
 #include <d3d11_1.h>
 #include <array>
 #include <map>
@@ -25,7 +26,7 @@ struct NativeView {
     Resource resource, counter;
     ViewDescription description{};
     NativeViewRecord record{};
-    ObjectId generation = 0;
+    ObjectId generation = UINT64_MAX;
     HRESULT resolve();
 };
 using View = std::shared_ptr<NativeView>;
@@ -81,10 +82,34 @@ public:
     std::array<D3D12_VIEWPORT, 16> viewports{};
     std::array<D3D12_RECT, 16> scissors{};
     UINT viewportCount = 0, scissorCount = 0;
-    HRESULT prepare(bool compute);
+    HRESULT prepare(bool compute, UINT firstIndex = 0, UINT indexCount = 0);
+    HRESULT resolvePipelines();
     HRESULT clearUav(const View &, const void *, CommandOpcode, UINT count = 0, const D3D12_RECT *rects = nullptr);
     void submitted(UINT64 completion);
+    void invalidateResources(UINT mask) { recorded_.resourceStages &= ~mask; }
+    void invalidateSamplers(UINT mask) { recorded_.samplerStages &= ~mask; }
 private:
+    struct RecordedBindings {
+        ObjectId pipeline = 0, graphicsRoot = 0, computeRoot = 0;
+        ddi::GraphicsPipelineBuild *pending = nullptr;
+        std::array<ObjectId, 2> heaps{};
+        UINT emptyStages = 0, resourceStages = 0, samplerStages = 0;
+        UINT operations = 0;
+        bool compute = false;
+        std::array<ObjectId, 8> targets{};
+        ObjectId depth = 0;
+        UINT targetCount = 0, depthAccess = 0;
+        std::array<D3D12_VIEWPORT, 16> viewports{};
+        std::array<D3D12_RECT, 16> scissors{};
+        UINT rasterCount = 0, stencilRef = 0;
+        FLOAT blendFactor[4]{};
+        D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        std::array<D3D12_VERTEX_BUFFER_VIEW, VertexInputSlots> vertices{};
+        UINT slots = 0;
+        D3D12_INDEX_BUFFER_VIEW index{};
+        UINT indexVersion = 0;
+        bool raster = false, streamOutput = false, indexed = false;
+    } recorded_;
     struct DescriptorBatch;
     std::vector<std::unique_ptr<DescriptorBatch>> batches_;
     struct RootBinding {
@@ -93,13 +118,14 @@ private:
         std::uint32_t metadata = 0;
     };
     std::map<std::array<UINT, 7>, RootBinding> roots_;
-    using GraphicsPipelineKey = std::array<std::byte, sizeof(GraphicsPipelineDescription)+sizeof(std::uint64_t)+1>;
-    std::map<GraphicsPipelineKey, ObjectId> graphicsPipelines_;
+    using GraphicsPipelineKey = std::array<std::byte, sizeof(GraphicsPipelineDescription)+sizeof(std::uint64_t)+2>;
+    std::map<GraphicsPipelineKey, ddi::GraphicsPipelineBuild> graphicsPipelines_;
+    std::vector<std::pair<ddi::GraphicsPipelineBuild *, ObjectCommand *>> pendingPipelines_;
     std::map<ObjectId, ObjectId> computePipelines_;
     HRESULT root(bool compute, const RootBinding *&);
     HRESULT descriptors(bool compute);
     HRESULT reserveDescriptors(UINT resources, UINT samplers, DescriptorBatch *&);
-    HRESULT pipeline(bool compute, const RootBinding &, ObjectId &);
+    HRESULT pipeline(bool compute, const RootBinding &, ObjectId &, ddi::GraphicsPipelineBuild *&, UINT, UINT);
     HRESULT rasterBindings();
 };
 

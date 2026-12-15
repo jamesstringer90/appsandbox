@@ -1840,6 +1840,20 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
 // 68/69, rawBufferLoad/Store 139/140, annotateHandle 216. ResourceKind 11
 // is RawBuffer (DxilConstants.h / DxilResourceProperties.h).
 namespace {
+bool rawFloatingBits(std::string_view source,std::uint64_t &bits)
+{
+    const auto end=source.data()+source.size();
+    if(begins(source,"0x")){
+        const auto parsed=std::from_chars(source.data()+2,end,bits,16);
+        return parsed.ec==std::errc()&&parsed.ptr==end;
+    }
+    double value=0;
+    const auto parsed=std::from_chars(source.data(),end,value);
+    if(parsed.ec!=std::errc()||parsed.ptr!=end)return false;
+    std::memcpy(&bits,&value,sizeof(bits));
+    return true;
+}
+
 struct RawCall {
     std::string result, type, name, suffix;
     Fields args;
@@ -5559,15 +5573,7 @@ bool legalizeDoubleArithmeticModule(std::string_view original,std::string &varia
         if(source.empty())return false;
         if(source.front()=='%'||source=="undef"){bits=std::string(source);return true;}
         std::uint64_t value=0;
-        if(begins(source,"0x")){
-            const auto parsed=std::from_chars(source.data()+2,source.data()+source.size(),value,16);
-            if(parsed.ec!=std::errc()||parsed.ptr!=source.data()+source.size())return false;
-        }else{
-            double fp=0;
-            const auto parsed=std::from_chars(source.data(),source.data()+source.size(),fp);
-            if(parsed.ec!=std::errc()||parsed.ptr!=source.data()+source.size())return false;
-            std::memcpy(&value,&fp,sizeof(value));
-        }
+        if(!rawFloatingBits(source,value))return false;
         bits=std::to_string(value);return true;
     };
     const auto projectTypes=[&](std::string_view code,std::string &output){
@@ -7621,7 +7627,7 @@ bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage st
                 if(!doc.get(ref,field)||field.size()!=11||!value8(field[3],kind))return false;
                 frontFace|=kind==13;
                 if(slot==1&&stage==ShaderStage::Fragment){
-                    if(kind==17||kind==18||kind==19){
+                    if(kind==14||kind==17||kind==18||kind==19){
                         Fields indices;std::uint32_t index=0;
                         if(!doc.get(field[4],indices)||indices.size()!=1||!value32(indices[0],index))return false;
                         if(index==UINT32_MAX){
@@ -8359,6 +8365,8 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
             !value32(state[hull?3:0],domain)||domain!=1)return false;
         stateId=props[i+1];
     }
+    std::uint32_t constantDetail=!hull&&partition>4?partition>>1:0;
+    if(constantDetail)partition=(partition&1u)?3u:4u;
     if(stateId.empty()||(hull&&!value32(state[4],partition))||!partition||partition>4)return false;
     const bool fractional=partition>=3,odd=partition==3;
     if(hull){
@@ -8381,7 +8389,29 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
         reg=std::max(reg,start+rows);next=std::max(next,id+1);
     }
     if(factors==UINT32_MAX)return false;
-    if(fractional){
+    if(fractional&&hull&&(reg>=32||next>=128)){
+        for(const auto &line:doc.lines){
+            RawCall call;
+            if(!rawCall(line,call)||call.name!="@dx.op.storePatchConstant.f32")continue;
+            std::uint32_t id=0,row=0;
+            if(call.args.size()!=5||!value32(call.args[1],id))return false;
+            if(id!=factors)continue;
+            if(!value32(call.args[2],row))return false;
+            if(row)continue;
+            std::uint64_t bits=0;
+            if(!begins(call.args[4],"float ")||!rawFloatingBits(std::string_view(call.args[4]).substr(6),bits))return false;
+            double value=0;
+            std::memcpy(&value,&bits,sizeof(value));
+            const auto detail=static_cast<float>(value);
+            std::uint32_t literal=0;
+            std::memcpy(&literal,&detail,sizeof(literal));
+            if(literal<0x00800000u||literal>=0x7f800000u||(constantDetail&&constantDetail!=literal))return false;
+            constantDetail=literal;
+        }
+        if(!constantDetail)return false;
+        flags=(constantDetail<<1)|(partition&1u);
+    }
+    if(fractional&&!constantDetail){
         if(reg>=32||next>=128)return false;
         fields.push_back(doc.add({"i32 "+std::to_string(next),"!\"ASB_ISOLINE_DETAIL\"","i8 9","i8 0",
             doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(reg),"i8 0","null"}));
@@ -8423,7 +8453,8 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
         };
         auto fixed=emit("mul i32 "+half+", "+step(segments));
         if(fractional&&!axis){
-            const auto originalDetail=clamp(load(next,0),true);
+            const auto originalDetail=clamp(constantDetail?
+                emit("bitcast i32 "+std::to_string(constantDetail)+" to float"):load(next,0),true);
             const auto scaled=emit("fmul float "+originalDetail+", 6.553600e+04");
             const auto detail=emit("fptoui float "+unary(26,scaled)+" to i32");
             const auto rounded=emit("add i32 "+detail+(odd?", 65537":", 1"));
@@ -8489,8 +8520,12 @@ bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint3
             call.args.size()==(hull?5u:4u)&&value32(call.args[1],id)&&id==factors){
             if(!value32(call.args[2],row))return false;
             if(!row){
-                call.args[1]="i32 "+std::to_string(next);call.args[2]="i32 0";
-                variant+=rawRender(call,call.args,call.result,true);
+                if(!constantDetail){
+                    call.args[1]="i32 "+std::to_string(next);call.args[2]="i32 0";
+                    variant+=rawRender(call,call.args,call.result,true);
+                }else if(!hull){
+                    variant+="  "+call.result+" = bitcast i32 "+std::to_string(constantDetail)+" to float\n";
+                }
                 if(hull){
                     if(!begins(call.args[4],"float "))return false;
                     const auto originalValue=call.args[4].substr(6);
@@ -11312,6 +11347,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(sampler==handles.end()||sampler->second.resource.kind!=14)continue;
             sampleBinding=&sampler->second;
             sampleRange=findRange(*sampleBinding);
+            const bool nativeSample=sampleRange&&sampleRange->nativeSampling&&mipResource&&
+                (gather(call)||(opcode>=60&&opcode<=65&&args.size()>=11&&
+                    std::all_of(args.begin()+7,args.begin()+10,[](const auto &arg){return arg=="i32 undef"||arg=="i32 0";})&&
+                    (opcode!=60||!begins(args[10],"float %"))));
             const auto uses=sampleUses.find(lineIndex);
             const bool borderType=call.type=="%dx.types.ResRet.f32"||
                 (sampleRange&&sampleRange->packedBorder&&call.type=="%dx.types.ResRet.f16")||
@@ -11319,7 +11358,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             pointReduction=sampleRange&&sampleRange->pointReduction&&sampledTexture&&range&&
                 sampleRange->stride==sizeof(DescriptorFeedbackSamplerMetadata)&&
                 (call.type=="%dx.types.ResRet.f32"||call.type=="%dx.types.ResRet.f16")&&!gather(call);
-            customBorder=sampleRange&&sampleRange->border&&range&&extendedViewMetadataStride(range->stride)&&
+            customBorder=!nativeSample&&sampleRange&&sampleRange->border&&range&&extendedViewMetadataStride(range->stride)&&
                 borderType&&uses!=sampleUses.end()&&!uses->second.empty()&&
                 !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex)&&
                 (pointReduction||std::any_of(uses->second.begin(),uses->second.end(),[](const auto &use){return use.lane<4;}));
@@ -11342,7 +11381,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 if(!clampSample&&!packedStatic&&!staticReduction)continue;
             }else{
                 if(!explicitLod&&!customBorder)continue;
-                clampSample=explicitLod&&mipResource&&range&&uses!=sampleUses.end()&&
+                clampSample=!nativeSample&&explicitLod&&mipResource&&range&&uses!=sampleUses.end()&&
                     !uses->second.empty()&&!opaqueSamples.count(lineIndex);
             }
             if(!sampleRange||clampSample||customBorder){

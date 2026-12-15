@@ -74,6 +74,22 @@ inline VideoConversion processRgb(bool enabled, VideoFormat source, VideoFormat 
     return VideoConversion::None;
 }
 
+inline bool validProcessRects(const TextureDescription &source, const TextureDescription &destination,
+    const RECT &src, const RECT &dst, const RECT &target)
+{
+    const auto within = [](const RECT &r, const TextureDescription &texture) {
+        return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top &&
+            UINT64(r.right) <= texture.width && UINT(r.bottom) <= texture.height;
+    };
+    return within(src, source) && within(dst, destination) && within(target, destination);
+}
+
+inline bool processCopyFits(const RECT &src, const RECT &dst, const RECT &target)
+{
+    return dst.left == target.left && dst.top == target.top && dst.right == target.right && dst.bottom == target.bottom &&
+        src.right - src.left == dst.right - dst.left && src.bottom - src.top == dst.bottom - dst.top;
+}
+
 inline void recordProcess(CommandStream &stream, ObjectId source, ObjectId destination, UINT sourceSlice,
     UINT destinationSlice, VideoConversion conversion, bool preserveAlpha,
     const RECT &src, const RECT &dst, const RECT &target, const float (&background)[4])

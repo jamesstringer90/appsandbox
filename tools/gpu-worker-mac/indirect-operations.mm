@@ -121,6 +121,7 @@ struct IndirectKernelEncoding {
 
 IndirectOperations::~IndirectOperations()
 {
+    [listCuts_ release];
     [stripSummary_ release];[stripPrefix_ release];[stripPropagate_ release];[stripEmit_ release];[segmentedSummary_ release];
     [pipeline_ release];
     [predicatePipeline_ release];
@@ -524,11 +525,37 @@ bool IndirectOperations::prepare(id<MTLCommandBuffer> submission, const ExecuteI
     return true;
 }
 
+bool IndirectOperations::summarizeListCuts(id<MTLCommandBuffer> submission,id<MTLBuffer> source,
+    NSUInteger offset,std::uint32_t count,id<MTLFence> fence,PreparedIndirect &summary)
+{
+    if(!count||!source||(offset&3)||offset>source.length||count>(source.length-offset)/2||
+        !ensurePipeline("summarize_list_cuts",listCuts_))return false;
+    const auto blocks=(NSUInteger(count)+listCutBlock-1)/listCutBlock;
+    if(summary.buffer.length<blocks){
+        [summary.buffer release];
+        summary.buffer=[device_ newBufferWithLength:blocks options:MTLResourceStorageModeShared];
+    }
+    if(!summary.buffer.contents)return false;
+    auto encoder=[submission computeCommandEncoder];
+    if(!encoder)return false;
+    const std::uint32_t range[]={count,listCutBlock};
+    [encoder waitForFence:fence];
+    [encoder setComputePipelineState:listCuts_];
+    [encoder setBuffer:source offset:offset atIndex:0];
+    [encoder setBuffer:summary.buffer offset:0 atIndex:1];
+    [encoder setBytes:range length:sizeof(range) atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(blocks,1,1) threadsPerThreadgroup:MTLSizeMake(listCuts_.threadExecutionWidth,1,1)];
+    [encoder updateFence:fence];
+    [encoder endEncoding];
+    return true;
+}
+
 bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
     std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
     std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
     PrimitiveAssemblyMode mode,bool projectAdjacency,std::uint32_t firstVertex,
-    id<MTLBuffer> predicate,id<MTLFence> fence,bool wait,PreparedPrimitiveAssembly &out,IndirectCaptureLayout capture)
+    id<MTLBuffer> predicate,id<MTLFence> fence,bool wait,NativeTransientStorage &storage,
+    PreparedPrimitiveAssembly &out,IndirectCaptureLayout capture)
 {
     const bool list=mode==PrimitiveAssemblyMode::List,fan=mode==PrimitiveAssemblyMode::Fan;
     const bool adjacency=vertices==6&&!list;
@@ -551,23 +578,24 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
         segmentPrefix?segmentedSummary_.maxTotalThreadsPerThreadgroup:256});
     if(width<2)return false;
     const auto groups=(std::uint64_t(count)+width-1)/width;
-    out.indices=[device_ newBufferWithLength:std::max<std::uint64_t>(4,maxIndices*4) options:MTLResourceStorageModePrivate];
-    out.arguments=[device_ newBufferWithLength:PreparedIndirect::meshRecordBytes options:MTLResourceStorageModePrivate];
-    if(!out.indices||!out.arguments)return false;
-    struct Levels {
-        std::vector<std::pair<id<MTLBuffer>,NSUInteger>> buffers;
-        ~Levels(){for(const auto &v:buffers)[v.first release];}
-    } levels;
+    const auto allocate=[&](NSUInteger bytes){return storage.allocate(device_,bytes,16,MTLStorageModePrivate);};
+    out.indexLength=std::max<std::uint64_t>(4,maxIndices*4);
+    const auto indices=allocate(out.indexLength),arguments=allocate(PreparedIndirect::meshRecordBytes);
+    if(!indices.buffer||!arguments.buffer)return false;
+    out.indices=indices.buffer;out.indexOffset=indices.offset;
+    out.arguments=arguments.buffer;out.argumentOffset=arguments.offset;
+    struct Level { NativeTransientStorage::Allocation data; NSUInteger count; };
+    std::vector<Level> levels;
     for(NSUInteger n=groups;;n=(n+width-1)/width){
         if(n>device_.maxBufferLength/8)return false;
-        RetainedBuffer level{[device_ newBufferWithLength:n*8 options:MTLResourceStorageModePrivate]};
-        if(!level.buffer)return false;
-        levels.buffers.emplace_back(level.buffer,n);level.buffer=nil;
+        const auto data=allocate(n*8);
+        if(!data.buffer)return false;
+        levels.push_back({data,n});
         if(n<=width)break;
     }
-    RetainedBuffer segmentCuts;
+    NativeTransientStorage::Allocation segmentCuts;
     if(segmentPrefix){
-        segmentCuts.buffer=[device_ newBufferWithLength:groups*8 options:MTLResourceStorageModePrivate];
+        segmentCuts=allocate(groups*8);
         if(!segmentCuts.buffer)return false;
     }
     struct Args {
@@ -589,51 +617,52 @@ bool IndirectOperations::assemblePrimitives(id<MTLCommandBuffer> submission,id<M
     };
     auto barrier=[&]{[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];};
     [encoder setComputePipelineState:stripSummary_];
-    [encoder setBuffer:source?source:out.indices offset:0 atIndex:0];
-    [encoder setBuffer:levels.buffers[0].first offset:0 atIndex:1];
+    [encoder setBuffer:source?source:out.indices offset:source?0:out.indexOffset atIndex:0];
+    [encoder setBuffer:levels[0].data.buffer offset:levels[0].data.offset atIndex:1];
     [encoder setBytes:&args length:sizeof(args) atIndex:2];
-    [encoder setBuffer:predicate?predicate:out.arguments offset:0 atIndex:3];
+    [encoder setBuffer:predicate?predicate:out.arguments offset:predicate?0:out.argumentOffset atIndex:3];
     dispatch(count);barrier();
     const auto scanGroups=[&]{
-        for(std::size_t i=0;i<levels.buffers.size();++i){
-            const auto &level=levels.buffers[i];
-            const bool parent=i+1<levels.buffers.size();
-            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),parent?1u:0u};
+        for(std::size_t i=0;i<levels.size();++i){
+            const auto &level=levels[i];
+            const bool parent=i+1<levels.size();
+            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.count),parent?1u:0u};
             [encoder setComputePipelineState:stripPrefix_];
-            [encoder setBuffer:level.first offset:0 atIndex:0];
-            [encoder setBuffer:parent?levels.buffers[i+1].first:level.first offset:0 atIndex:1];
+            [encoder setBuffer:level.data.buffer offset:level.data.offset atIndex:0];
+            const auto &next=parent?levels[i+1].data:level.data;
+            [encoder setBuffer:next.buffer offset:next.offset atIndex:1];
             [encoder setBytes:layout length:sizeof(layout) atIndex:2];
-            dispatch(level.second);barrier();
+            dispatch(level.count);barrier();
         }
-        for(std::size_t i=levels.buffers.size()-1;i>0;--i){
-            const auto &level=levels.buffers[i-1];
-            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.second),static_cast<std::uint32_t>(width)};
+        for(std::size_t i=levels.size()-1;i>0;--i){
+            const auto &level=levels[i-1];
+            const std::uint32_t layout[2]={static_cast<std::uint32_t>(level.count),static_cast<std::uint32_t>(width)};
             [encoder setComputePipelineState:stripPropagate_];
-            [encoder setBuffer:level.first offset:0 atIndex:0];
-            [encoder setBuffer:levels.buffers[i].first offset:0 atIndex:1];
+            [encoder setBuffer:level.data.buffer offset:level.data.offset atIndex:0];
+            [encoder setBuffer:levels[i].data.buffer offset:levels[i].data.offset atIndex:1];
             [encoder setBytes:layout length:sizeof(layout) atIndex:2];
-            dispatch(level.second);barrier();
+            dispatch(level.count);barrier();
         }
     };
     scanGroups();
     if(segmentPrefix){
-        std::swap(segmentCuts.buffer,levels.buffers[0].first);
+        std::swap(segmentCuts,levels[0].data);
         [encoder setComputePipelineState:segmentedSummary_];
-        [encoder setBuffer:source?source:out.indices offset:0 atIndex:0];
-        [encoder setBuffer:levels.buffers[0].first offset:0 atIndex:1];
+        [encoder setBuffer:source?source:out.indices offset:source?0:out.indexOffset atIndex:0];
+        [encoder setBuffer:levels[0].data.buffer offset:levels[0].data.offset atIndex:1];
         [encoder setBytes:&args length:sizeof(args) atIndex:2];
-        [encoder setBuffer:predicate?predicate:out.arguments offset:0 atIndex:3];
-        [encoder setBuffer:segmentCuts.buffer offset:0 atIndex:4];
+        [encoder setBuffer:predicate?predicate:out.arguments offset:predicate?0:out.argumentOffset atIndex:3];
+        [encoder setBuffer:segmentCuts.buffer offset:segmentCuts.offset atIndex:4];
         dispatch(count);barrier();
         scanGroups();
     }
     [encoder setComputePipelineState:stripEmit_];
-    [encoder setBuffer:source?source:out.indices offset:0 atIndex:0];
-    [encoder setBuffer:levels.buffers[0].first offset:0 atIndex:1];
-    [encoder setBuffer:out.indices offset:0 atIndex:2];
-    [encoder setBuffer:out.arguments offset:0 atIndex:3];
+    [encoder setBuffer:source?source:out.indices offset:source?0:out.indexOffset atIndex:0];
+    [encoder setBuffer:levels[0].data.buffer offset:levels[0].data.offset atIndex:1];
+    [encoder setBuffer:out.indices offset:out.indexOffset atIndex:2];
+    [encoder setBuffer:out.arguments offset:out.argumentOffset atIndex:3];
     [encoder setBytes:&args length:sizeof(args) atIndex:4];
-    [encoder setBuffer:predicate?predicate:out.arguments offset:0 atIndex:5];
+    [encoder setBuffer:predicate?predicate:out.arguments offset:predicate?0:out.argumentOffset atIndex:5];
     dispatch(count);
     [encoder updateFence:fence];[encoder endEncoding];return true;
 }

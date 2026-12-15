@@ -221,9 +221,7 @@ HRESULT createSurface(Device &device, const D3D12DDIARG_CREATEHEAP_0001 &heap, D
     auto state = std::make_shared<HeapState>(&device);
     state->kind = HeapKind::Presentation;
     auto &surface = state->surface;
-    auto status = describeStandardSurface(description, surface, device.transport.sharedVideoSupported());
-    if (FAILED(status)) return status;
-    status = device.transport.reserveSurface(surface);
+    auto status = reserveStandardSurface(device.transport, description, surface, device.transport.sharedVideoSupported());
     if (FAILED(status)) return status;
     const auto reservation = surface;
     D3D12DDI_ALLOCATION_INFO_0022 allocation{};
@@ -260,15 +258,19 @@ HRESULT registerNativeAllocation(HeapState &state,D3D12DDI_HRTRESOURCE runtime,c
     if(surface.flags!=ASB_SURFACE_NATIVE_ALLOCATION)return S_OK;
     if(!runtime.handle||!device.callbacks.pfnAllocateCb||!device.callbacks.pfnDeallocateCb||
         surface.resource_key!=state.identity||surface.bytes!=state.bytes)return E_UNEXPECTED;
-    AsbNativeHeapDescription description{};
-    std::memcpy(&description,&surface,sizeof(description));
-    if(state.alignment>UINT32_MAX||(resource&&resource->dimension!=D3D12DDI_RT_BUFFER))return E_INVALIDARG;
-    description.alignment=static_cast<UINT>(state.alignment);
-    if(resource){
-        description.logical_bytes=resource->width;
-        description.resource_flags=resource->flags;
+    if(surface.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE){
+        if(!resource||resource->dimension!=D3D12DDI_RT_TEXTURE2D||!validSurface(surface))return E_INVALIDARG;
+    }else{
+        AsbNativeHeapDescription description{};
+        std::memcpy(&description,&surface,sizeof(description));
+        if(state.alignment>UINT32_MAX||(resource&&resource->dimension!=D3D12DDI_RT_BUFFER))return E_INVALIDARG;
+        description.alignment=static_cast<UINT>(state.alignment);
+        if(resource){
+            description.logical_bytes=resource->width;
+            description.resource_flags=resource->flags;
+        }
+        std::memcpy(&surface,&description,sizeof(surface));
     }
-    std::memcpy(&surface,&description,sizeof(surface));
     const auto ticket=surface;
     D3D12DDI_ALLOCATION_INFO_0022 allocation{};
     allocation.pPrivateDriverData=&surface;
@@ -658,7 +660,14 @@ static HRESULT createHeapAndResourceImpl(D3D12DDI_HDEVICE handle,
                 state->gpuAddressBytes = state->bytes;
             } else if (resourceDescription && description.dimension != D3D12DDI_RT_BUFFER&&!tiledTexture) {
                 state->kind = HeapKind::Committed;
-                status = device->transport.createTexture(description, state->identity);
+                const bool shareable = nativeAllocation && device->transport.nativeTextureSupported() &&
+                    description.format == DXGI_FORMAT_R11G11B10_FLOAT && description.dimension == D3D12DDI_RT_TEXTURE2D &&
+                    description.sampleCount == 1 && !description.sampleQuality && !description.castableCount &&
+                    description.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && heapSpan == placementBytes &&
+                    alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && description.width <= 16384 &&
+                    asb_native_texture_shape(static_cast<UINT>(description.width), description.height, description.format,
+                        UINT(description.depthOrArraySize) << 16 | description.mipLevels, description.flags);
+                status = device->transport.createTexture(description, state->identity, shareable ? nativeAllocation : nullptr);
                 resourceId = state->identity;
                 ownedResource = false;
             } else {

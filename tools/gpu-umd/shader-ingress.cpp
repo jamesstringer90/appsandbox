@@ -22,6 +22,7 @@ using BSTR = WCHAR *;
 #include <string>
 #include <algorithm>
 #include <iterator>
+#include <list>
 #include <initializer_list>
 #include <utility>
 #include <cwchar>
@@ -37,6 +38,7 @@ constexpr std::uint32_t dxbcMagic = 0x43425844, dxilMagic = 0x4c495844;
 constexpr std::uint32_t maxShaderBytes = ASB_GPU_RPC_DATA_CAP;
 thread_local const RuntimeShaderCacheScope *runtimeShaderCache=nullptr;
 
+#if defined(_WIN32)
 struct ShaderCompilerPool {
     PTP_POOL pool = nullptr;
     ShaderCompilerPool()
@@ -106,7 +108,9 @@ bool prepareMipMetadata(std::string_view source, const std::vector<MipDescriptor
     if (work.failure) std::rethrow_exception(work.failure);
     return work.result;
 }
-
+#else
+constexpr auto prepareMipMetadata = legalizeMipMetadataModule;
+#endif
 
 using CreateInstance = HRESULT (WINAPI *)(REFCLSID, REFIID, LPVOID *);
 
@@ -205,6 +209,7 @@ bool validateShaderContainer(CreateInstance factory,IDxcBlob *container,HRESULT 
     std::unique_ptr<IDxcOperationResult,ReleaseCom<IDxcOperationResult>> validation(validationRaw);
     if(FAILED(status)||!validation||FAILED(validation->GetStatus(&status)))return false;
     if(rejection&&deterministicShaderRejection(status))*rejection=status;
+#if defined(_WIN32)
     if (FAILED(status) && TraceLoggingProviderEnabled(umdDiagnostics, 4, 1)) {
         IDxcBlobEncoding *errorsRaw = nullptr;
         if (SUCCEEDED(validation->GetErrorBuffer(&errorsRaw)) && errorsRaw) {
@@ -215,6 +220,7 @@ bool validateShaderContainer(CreateInstance factory,IDxcBlob *container,HRESULT 
                     static_cast<USHORT>(std::min<SIZE_T>(errors->GetBufferSize(), 8192)), "Message"));
         }
     }
+#endif
     return SUCCEEDED(status);
 }
 
@@ -1187,14 +1193,18 @@ std::wstring shaderCacheFile(const RuntimeShaderKey &key)
     path+=L".shader";
     return path;
 }
-void pruneShaderCache()
+void pruneShaderCache(std::uint64_t storedBytes)
 {
-    static std::atomic<std::uint64_t> writes{0};
-    if(writes.fetch_add(1,std::memory_order_relaxed)%128)return;
+    constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
+    constexpr auto interval=budget/16;
+    static std::atomic<std::uint64_t> written{0};
+    const auto previous=written.fetch_add(storedBytes,std::memory_order_relaxed);
+    if(previous&&previous/interval==(previous+storedBytes)/interval)return;
     const auto directory=shaderCacheDirectory();
     if(directory.empty())return;
     WIN32_FIND_DATAW data{};
-    const auto search=FindFirstFileW((directory+L"\\*.shader").c_str(),&data);
+    const auto search=FindFirstFileExW((directory+L"\\*.shader").c_str(),FindExInfoBasic,&data,
+        FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
     if(search==INVALID_HANDLE_VALUE)return;
     struct Record {std::wstring name;std::uint64_t bytes,time;};
     std::vector<Record> records;
@@ -1210,7 +1220,6 @@ void pruneShaderCache()
         }while(FindNextFileW(search,&data));
     }catch(const std::bad_alloc &){FindClose(search);return;}
     FindClose(search);
-    constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
     if(total<=budget)return;
     std::sort(records.begin(),records.end(),[](const auto &a,const auto &b){return a.time<b.time;});
     for(const auto &record:records){
@@ -1276,7 +1285,7 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
     if(!ok||!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
         DeleteFileW(temporary.c_str());return E_FAIL;
     }
-    pruneShaderCache();
+    pruneShaderCache(value.size());
     return S_OK;
 #else
     return E_NOTIMPL;
@@ -1364,25 +1373,33 @@ struct ShaderVariantCacheEntry {
     std::condition_variable ready;
     UINT flags=0;
     bool complete=false,reusable=false,changed=false,mipFallback=false;
-    std::uint64_t age=0;
+    std::list<RuntimeShaderKey>::iterator position;
+    std::size_t cost() const{
+        return sizeof(*this)+sizeof(RuntimeShaderKey)*2+bytes.size()+view.order.size()*sizeof(UINT);
+    }
 };
 struct ShaderVariantCache {
+    struct Hash {
+        std::size_t operator()(const RuntimeShaderKey &key) const noexcept{
+            std::size_t hash;
+            std::memcpy(&hash,key.data(),sizeof(hash));
+            return hash;
+        }
+    };
     std::mutex mutex;
-    std::unordered_map<std::string,std::shared_ptr<ShaderVariantCacheEntry>> entries;
-    std::uint64_t age=0;
+    std::unordered_map<RuntimeShaderKey,std::shared_ptr<ShaderVariantCacheEntry>,Hash> entries;
+    std::list<RuntimeShaderKey> order;
     std::size_t bytes=0;
     std::size_t budget=0;
     ShaderVariantCache(){
         budget=shaderMemoryBudget();
     }
     void trim(){
-        if(bytes<=budget)return;
-        while(bytes>budget){
-            auto oldest=entries.end();
-            for(auto it=entries.begin();it!=entries.end();++it)
-                if(it->second->complete&&(oldest==entries.end()||it->second->age<oldest->second->age))oldest=it;
-            if(oldest==entries.end())break;
-            bytes-=oldest->first.size()+oldest->second->bytes.size()+oldest->second->view.order.size()*sizeof(UINT)+sizeof(ShaderVariantCacheEntry);
+        while(bytes>budget&&!order.empty()){
+            const auto oldest=entries.find(order.front());
+            bytes-=oldest->second->cost();
+            oldest->second->position=order.end();
+            order.pop_front();
             entries.erase(oldest);
         }
     }
@@ -1407,7 +1424,7 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
     append(static_cast<std::uint32_t>(stage));append(static_cast<std::uint32_t>(mode));append(samples);append(bytes);
     if((mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute)||
-        (mode==ModuleVariant::Isoline&&stage==ShaderStage::Domain&&samples>=3))append(std::uint8_t(1));
+        (mode==ModuleVariant::Isoline&&(stage==ShaderStage::Hull||samples>=3)))append(std::uint8_t(1));
     key.append(static_cast<const char *>(dxil),bytes);
     append(std::uint64_t(semantic.size()));if(!semantic.empty())key.append(semantic);
     append(std::uint8_t(samplers!=nullptr));
@@ -1423,7 +1440,7 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
             append(range.stride);append(std::uint8_t(range.sampler));append(std::uint8_t(range.border));
             append(std::uint8_t(range.uav));append(std::uint8_t(range.multisample));append(std::uint8_t(range.packedBorder));append(std::uint8_t(range.pointReduction));append(range.unclampedViewSpace);
             append(std::uint8_t(range.structuredTriple));append(std::uint8_t(range.sparse));append(std::uint8_t(range.root));append(std::uint8_t(range.local));
-            if(range.border)append(std::uint8_t(25));
+            if(range.border)append(std::uint8_t(range.nativeSampling?26:25));
         }
     }
     append(std::uint8_t(feedback!=nullptr));
@@ -1446,10 +1463,12 @@ ShaderVariantCache &shaderVariantCache()
 }
 
 template<class Generate>
-bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vector<std::uint8_t> &variant,UINT &flags,
+bool cachedShaderVariant(std::string_view source,ModuleVariant mode,UINT bytes,std::vector<std::uint8_t> &variant,UINT &flags,
     bool *hasMipFallback,bool &mipFallback,bool &validated,bool allowPersistent,Generate &&run,bool *resultReusable=nullptr,ShaderViewResult *view=nullptr)
 {
     if(resultReusable)*resultReusable=false;
+    RuntimeShaderKey key{};
+    if(!runtimeShaderKey(source,key))return run(resultReusable);
     auto &cache=shaderVariantCache();
     std::shared_ptr<ShaderVariantCacheEntry> entry;
     {
@@ -1459,7 +1478,7 @@ bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vect
             entry=found->second;
             entry->ready.wait(lock,[&]{return entry->complete;});
             if(!entry->reusable){lock.unlock();return run(resultReusable);}
-            entry->age=++cache.age;
+            if(entry->position!=cache.order.end())cache.order.splice(cache.order.end(),cache.order,entry->position);
             lock.unlock();
             variant=entry->bytes;flags=entry->flags;
             if(view)*view=entry->view;
@@ -1475,29 +1494,33 @@ bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vect
     }
     bool reusable=false,result=false;
     const auto finish=[&]{
-        std::lock_guard<std::mutex> lock(cache.mutex);
         if(reusable){
             try{entry->bytes=variant;if(view)entry->view=*view;}catch(const std::bad_alloc &){reusable=false;}
         }
-        entry->changed=result;entry->flags=flags;entry->mipFallback=hasMipFallback?*hasMipFallback:mipFallback;
-        entry->reusable=reusable;entry->complete=true;entry->age=++cache.age;
+        std::lock_guard<std::mutex> lock(cache.mutex);
         if(reusable){
-            cache.bytes+=key.size()+entry->bytes.size()+entry->view.order.size()*sizeof(UINT)+sizeof(ShaderVariantCacheEntry);
+            try{
+                cache.order.push_back(key);
+                entry->position=std::prev(cache.order.end());
+            }catch(const std::bad_alloc &){reusable=false;}
+        }
+        entry->changed=result;entry->flags=flags;entry->mipFallback=hasMipFallback?*hasMipFallback:mipFallback;
+        entry->reusable=reusable;entry->complete=true;
+        if(reusable){
+            cache.bytes+=entry->cost();
             cache.trim();
         }else cache.entries.erase(key);
         entry->ready.notify_all();
     };
     try{
         const auto *scope=runtimeShaderCache;
-        RuntimeShaderKey persistentKey{};
-        const bool persistent=allowPersistent&&runtimeShaderKey(key,persistentKey);
-        if(persistent&&loadRuntimeShader(scope,persistentKey,mode,variant,flags,mipFallback,result,view)){
+        if(allowPersistent&&loadRuntimeShader(scope,key,mode,variant,flags,mipFallback,result,view)){
             if(hasMipFallback)*hasMipFallback=mipFallback;
             reusable=true;
         }else{
             result=run(&reusable);
-            if(persistent&&reusable)
-                storeRuntimeShader(scope,persistentKey,mode,variant,flags,hasMipFallback?*hasMipFallback:mipFallback,result,validated,view);
+            if(allowPersistent&&reusable)
+                storeRuntimeShader(scope,key,mode,variant,flags,hasMipFallback?*hasMipFallback:mipFallback,result,validated,view);
         }
     }catch(...){reusable=false;finish();throw;}
     finish();
@@ -1547,7 +1570,7 @@ static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage
             }
         }
     }catch(const std::bad_alloc &){run();return status;}
-    cachedShaderVariant(std::move(key),ModuleVariant::IngressProgram,bytes,dxil,flags,nullptr,mipFallback,validated,persistent,run);
+    cachedShaderVariant(key,ModuleVariant::IngressProgram,bytes,dxil,flags,nullptr,mipFallback,validated,persistent,run);
     return status;
 }
 
@@ -1606,7 +1629,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
         }
         return result;
     };
-    const auto result=cachedShaderVariant(std::move(key),mode,bytes,variant,flags,hasMipFallback,mipFallback,validated,true,generate,resultReusable,view?&viewResult:nullptr);
+    const auto result=cachedShaderVariant(key,mode,bytes,variant,flags,hasMipFallback,mipFallback,validated,true,generate,resultReusable,view?&viewResult:nullptr);
     if(view){
         if(requiresView)*requiresView=viewResult.required;
         if(linkedIndices)*linkedIndices=viewResult.indices;
@@ -1633,7 +1656,7 @@ HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage 
     interfaceLayout=0;
     std::vector<std::uint8_t> variant;
     UINT flags=0;
-    const UINT revision=stage==ShaderStage::Hull?12u:11u;
+    const UINT revision=stage==ShaderStage::Hull||stage==ShaderStage::Fragment?12u:11u;
     if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,revision,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},streams))
         return stage==ShaderStage::Compute&&flags==UINT_MAX?S_OK:E_NOTIMPL;
     interfaceLayout=flags;
@@ -1739,7 +1762,7 @@ bool shaderRasterSampleCountVariant(const void *dxil,UINT bytes,UINT samples,std
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::RasterSamples,samples);}
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
     const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
-    const std::vector<std::byte> *globalRoot,std::uint32_t globalMetadataKinds)
+    const std::vector<std::byte> *globalRoot,std::uint32_t globalMetadataKinds,bool nativeSampling)
 {
     variant.clear();
     if(!dxil||bytes<32)return false;
@@ -1820,6 +1843,7 @@ bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
         for(auto i=first;i<ranges.size();++i){
             auto &range=ranges[i];
             range.local=local;
+            range.nativeSampling=nativeSampling&&range.sampler;
             range.sparse=(metadataKinds&DescriptorMetadataSparse)&&!range.sampler&&range.stride==sizeof(DescriptorSparseViewMetadata);
             range.structuredTriple=(metadataKinds&DescriptorMetadataStructuredTriple)&&!range.root&&!range.sampler&&
                 extendedViewMetadataStride(range.stride)&&(!range.uav||range.space==directDescriptorMetadataBinding);
@@ -2103,6 +2127,19 @@ bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs)
         else if(kind==69)outputs|=FragmentOmitStencil;
     }
     return true;
+}
+
+void shaderNullInputLayout(const std::vector<std::uint8_t> &vertex,GraphicsPipelineDescription &wire)
+{
+    std::vector<SignatureField> inputs;
+    if(wire.elementCount||!signature(vertex,0x31475349u,inputs))return;
+    constexpr DXGI_FORMAT formats[]={DXGI_FORMAT_R32G32B32A32_UINT,DXGI_FORMAT_R32G32B32A32_SINT,DXGI_FORMAT_R32G32B32A32_FLOAT};
+    for(const auto &input:inputs){
+        if(input.systemValue)continue;
+        if(wire.elementCount==VertexInputElements){wire.elementCount=0;return;}
+        wire.elements[wire.elementCount++]={0,0,static_cast<std::uint32_t>(formats[input.component-1]),
+            D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0,input.reg};
+    }
 }
 
 HRESULT shaderLegacyVertexOutputs(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
@@ -2611,7 +2648,7 @@ std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> compileGeneratedShader(CreateInst
         validated=validate;
         return true;
     };
-    if(!cachedShaderVariant(std::move(key),ModuleVariant::GeneratedSource,static_cast<UINT>(source.size()),
+    if(!cachedShaderVariant(key,ModuleVariant::GeneratedSource,static_cast<UINT>(source.size()),
         bytes,flags,nullptr,mipFallback,validated,true,run))return {};
     if(compiled)return compiled;
     if(bytes.empty()||bytes.size()>UINT_MAX)return compile();

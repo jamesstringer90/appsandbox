@@ -96,6 +96,7 @@ void APIENTRY createUAV(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_UNORDERED_ACC
 void APIENTRY createRTV(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_RENDER_TARGET_VIEW_0002 *, D3D12DDI_CPU_DESCRIPTOR_HANDLE);
 void APIENTRY createDSV(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_DEPTH_STENCIL_VIEW *, D3D12DDI_CPU_DESCRIPTOR_HANDLE);
 bool readResourceDescriptor(Device &, D3D12DDI_CPU_DESCRIPTOR_HANDLE, std::uint64_t (&)[3]);
+HRESULT createViewCached(GpuPvTransport &, ViewRecords &, const ViewDescription &, NativeViewRecord &);
 void forgetResourceViewRecords(Device &, ObjectId);
 HRESULT publishPendingTypedViews(Device &,const std::vector<ObjectId> &);
 bool readAttachment(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle,

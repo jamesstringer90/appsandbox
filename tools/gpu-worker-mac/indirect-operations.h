@@ -48,8 +48,8 @@ struct PreparedIndirect {
 
 struct PreparedPrimitiveAssembly {
     id<MTLBuffer> indices=nil,arguments=nil;
+    NSUInteger indexOffset=0,indexLength=0,argumentOffset=0;
     static constexpr NSUInteger meshOffset=32;
-    ~PreparedPrimitiveAssembly(){[indices release];[arguments release];}
 };
 enum class PrimitiveAssemblyMode : std::uint32_t { Strip, Fan, List };
 
@@ -72,11 +72,14 @@ public:
         MTLPrimitiveType, const BufferResource * const heaps[2],
         const std::vector<std::pair<std::uint64_t,std::uint64_t>> &ranges,
         id<MTLFence>);
+    static constexpr std::uint32_t listCutBlock=512;
+    bool summarizeListCuts(id<MTLCommandBuffer>,id<MTLBuffer> source,NSUInteger offset,std::uint32_t count,
+        id<MTLFence>,PreparedIndirect &summary);
     bool assemblePrimitives(id<MTLCommandBuffer>,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
         std::uint32_t elementBytes,std::uint32_t cut,std::uint32_t vertices,std::uint32_t count,
         std::uint32_t instances,std::int32_t baseVertex,std::uint32_t baseInstance,std::uint32_t meshStride,
         PrimitiveAssemblyMode mode,bool projectAdjacency,std::uint32_t firstVertex,
-        id<MTLBuffer> predicate,id<MTLFence>,bool wait,PreparedPrimitiveAssembly &,IndirectCaptureLayout capture);
+        id<MTLBuffer> predicate,id<MTLFence>,bool wait,NativeTransientStorage &,PreparedPrimitiveAssembly &,IndirectCaptureLayout capture);
     id<MTLBuffer> prepareStreamDraw(id<MTLCommandBuffer>,const BufferResource &,std::uint64_t,
         std::uint32_t,std::uint32_t,id<MTLFence>,bool);
     id<MTLBuffer> capturePredicate(id<MTLCommandBuffer>, const BufferResource &, std::uint64_t offset,
@@ -109,6 +112,6 @@ private:
     id<MTLComputePipelineState> meshPipeline_=nil;
     id<MTLComputePipelineState> pipeline_ = nil, predicatePipeline_ = nil, icbPipeline_ = nil;
     id<MTLComputePipelineState> copyPipelines_[2]{};
-    id<MTLComputePipelineState> stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,segmentedSummary_=nil;
+    id<MTLComputePipelineState> listCuts_=nil,stripSummary_=nil,stripPrefix_=nil,stripPropagate_=nil,stripEmit_=nil,segmentedSummary_=nil;
 };
 }

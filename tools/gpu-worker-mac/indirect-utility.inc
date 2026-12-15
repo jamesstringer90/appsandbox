@@ -229,6 +229,16 @@ static uint2 assembly_scan(threadgroup uint2* scratch,uint2 value,uint lane,uint
     }
     return value;
 }
+kernel void summarize_list_cuts(device const ushort* source [[buffer(0)]],device uchar* cuts [[buffer(1)]],
+    constant uint2& range [[buffer(2)]],uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])
+{
+    const uint start=group*range.y,end=min(start+range.y,range.x);
+    bool found=false;
+    for(uint pos=start+lane;pos<end;pos+=width)found|=source[pos]==0xffffu;
+    const bool cut=simd_any(found);
+    if(!lane)cuts[group]=uchar(cut);
+}
 kernel void summarize_strip(device const uchar* source [[buffer(0)]],device uint2* summaries [[buffer(1)]],
     constant PrimitiveAssemblyArgs& a [[buffer(2)]],device const uint* predicate [[buffer(3)]],
     uint lane [[thread_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])

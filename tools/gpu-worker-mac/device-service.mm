@@ -875,6 +875,7 @@ bool DeviceService::makeResourceTextureView(id<MTLTexture> texture,NativeView &v
     const auto resource=textures_.find(original.resource);
     if(resource!=textures_.end()&&packedVideoStorageFormat(resource->second.format)){
         const auto format=resource->second.format;
+        if(palettizedVideoFormat(format))return false;
         const auto typed=packedVideoStorageFormat(format);
         const auto integer=format==DXGI_FORMAT_AYUV||format==DXGI_FORMAT_YUY2?DXGI_FORMAT_R8G8B8A8_UINT:
             format==DXGI_FORMAT_Y410?DXGI_FORMAT_R10G10B10A2_UINT:DXGI_FORMAT_R16G16B16A16_UINT;
@@ -1069,8 +1070,9 @@ DeviceReply DeviceService::importSharedBuffer(std::uint64_t device, void *storag
     try {
         BufferResource resource{buffer, offset, logicalLength};
         resource.poolBacking = true;
-        resource.transportAnchor = alignmentAnchor;
-        if (!alignmentAnchor) resource.sliceLifetime = std::make_shared<std::uint8_t>(0);
+        if (alignmentAnchor)
+            resource.transportAnchor = std::make_shared<BufferResource::TransportSlices>(logicalLength / 65536);
+        else resource.sliceLifetime = std::make_shared<std::uint8_t>(0);
         buffers_.emplace(identity, std::move(resource));
     } catch (...) {
         [buffer release];
@@ -1102,17 +1104,21 @@ DeviceReply DeviceService::importSharedBufferSlice(std::uint64_t device, std::ui
         ((offset - base.baseOffset) & 65535) ||
         ((base.native.gpuAddress + offset) & 65535))
         return failure(invalidArgument);
-    for (const auto &entry : buffers_)
-        if (entry.second.native == base.native && entry.second.sliceLifetime &&
-            entry.second.baseOffset < offset + length && offset < entry.second.baseOffset + entry.second.length)
-            return failure(invalidArgument);
+    auto &slices = *base.transportAnchor;
+    const auto first = (offset - base.baseOffset) / 65536;
+    const auto count = length / 65536;
+    if (first > slices.size() || count > slices.size() - first)
+        return failure(invalidArgument);
+    for (NSUInteger i = first; i < first + count; ++i)
+        if (!slices[i].expired()) return failure(invalidArgument);
     const auto identity = allocateObjectId();
     BufferResource slice{[base.native retain], offset, length};
     slice.ownsAllocation = false;
     slice.poolBacking = true;
     try {
         slice.sliceLifetime = std::make_shared<std::uint8_t>(0);
-        buffers_.emplace(identity, std::move(slice));
+        const auto inserted = buffers_.emplace(identity, std::move(slice));
+        std::fill_n(slices.begin() + first, count, inserted.first->second.sliceLifetime);
     } catch (...) { [slice.native release]; throw; }
     invalidateSubmissionInputs(SubmissionChange::Buffers);
     DeviceReply result{};
@@ -1510,7 +1516,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             reply.values[0] = deviceId_;
             reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
             reply.values[5]|=ExtendedTransportFeatureColorBlit|ExtendedTransportFeatureFramebufferLogic|
-                ExtendedTransportFeatureMaskedDepthFragment|ExtendedTransportFeatureVertexRasterDisabled;
+                ExtendedTransportFeatureMaskedDepthFragment|ExtendedTransportFeatureVertexRasterDisabled|ExtendedTransportFeatureAsyncRenderPipeline;
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){
@@ -2927,6 +2933,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             try {
                 const bool explicitAS=(resource.resourceFlags&D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE)!=0;
                 const bool nativePlacement=resource.native.heap&&resource.native.storageMode==MTLStorageModePrivate;
+                if(nativePlacement&&(resource.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    resource.restartFreeVersion=std::make_shared<std::atomic<std::uint32_t>>(0);
                 if(explicitAS&&!nativePlacement){
                     [resource.native release];return failure(notImplemented);
                 }
