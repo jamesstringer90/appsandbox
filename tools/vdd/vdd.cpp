@@ -199,7 +199,7 @@ static UINT VddReadModes(const IDDCX_MONITOR_DESCRIPTION* description, Resolutio
             UINT64 clock = 1 + ext[offset] + ((UINT)ext[offset + 1] << 8) + ((UINT)ext[offset + 2] << 16);
             UINT64 pixels = (UINT64)(width + 160) * (height + 30);
             UINT refresh = (UINT)((clock * 10000 + pixels / 2) / pixels);
-            if (refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_REFRESH) return 0;
+            if (refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_WINDOWS_REFRESH) return 0;
             modes[count++] = { width, height, refresh };
         }
     }
@@ -518,7 +518,7 @@ static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpu
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
                               InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0)) &&
-                             request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_REFRESH)) &&
+                             request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
          (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT))) {

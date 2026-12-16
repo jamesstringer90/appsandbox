@@ -784,7 +784,7 @@ static int display_resize(int fd, int client_fd, struct display_config *config,
     reply.status = EINVAL;
     if (supported && request->session == session && request->slot <= DISPLAY_SIZE_WINDOW &&
         (!request->handle || (config->current.refresh &&
-         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_REFRESH)) &&
+         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request->width >= 64 && request->height >= 64 &&
         request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT &&
         (request->slot == DISPLAY_SIZE_GUEST ||

@@ -33,6 +33,7 @@
 #include <d3dkmthk.h>
 #pragma warning(pop)
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 
@@ -279,6 +280,7 @@ struct VmDisplayIdd {
     UINT                    display_height;
     UINT                    guest_size_mode;
     UINT                    size_mode;
+    UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
     BOOL                    size_follow_pending;
@@ -1868,7 +1870,7 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
     return !packet.type || idd_send_gpu(s, &packet);
 }
 
-static UINT idd_monitor_refresh(HWND hwnd)
+static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
 {
     MONITORINFOEXW monitor = {0};
     DEVMODEW settings = {0};
@@ -1879,7 +1881,7 @@ static UINT idd_monitor_refresh(HWND hwnd)
         return refresh;
     if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &settings))
         refresh = settings.dmDisplayFrequency;
-    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, DISPLAY_MAX_REFRESH) : 60;
+    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
 }
 
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
@@ -1905,7 +1907,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     height = d->frame_height;
     refresh = 60;
     if (mode == DISPLAY_SIZE_WINDOW) {
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd);
+        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
         GetClientRect(d->hwnd, &rc);
         width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
         height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
@@ -3043,7 +3045,13 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     packet.status = status;
                     if (!idd_send_gpu(s, &packet)) break;
                 } else if (packet.type == DISPLAY_GPU_RESIZED) {
-                    if (packet.status != S_OK) {
+                    if ((packet.status == (UINT32)E_INVALIDARG || packet.status == EINVAL) &&
+                        packet.slot == DISPLAY_SIZE_WINDOW && packet.handle > DISPLAY_MAX_REFRESH) {
+                        EnterCriticalSection(&d->frame_cs);
+                        d->max_refresh = DISPLAY_MAX_REFRESH;
+                        LeaveCriticalSection(&d->frame_cs);
+                        PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, FALSE, 0);
+                    } else if (packet.status != S_OK) {
                         d->size_reconnect_until = 0;
                         idd_log(d, L"Display resize rejected (0x%08X).", packet.status);
                         if (broker) PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, TRUE, packet.status);
@@ -4233,6 +4241,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->hInstance    = hInstance;
     d->main_hwnd   = main_hwnd;
     d->open         = TRUE;
+    d->max_refresh  = DISPLAY_MAX_WINDOWS_REFRESH;
     d->stop         = FALSE;
     InitializeSRWLock(&d->input_lock);
     d->keyboard_version   = 1;
