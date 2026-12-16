@@ -894,7 +894,7 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
                     return FALSE;
                 }
             }
-            hr = direct ? S_OK : slot->pMutex->AcquireSync(0, 0);
+            hr = direct ? S_OK : slot->pMutex->AcquireSync(0, 16);
             failedSlot = index;
             if (hr != S_OK) break;
             proc->pDeviceContext->CopyResource(slot->pTexture, source);
@@ -1308,7 +1308,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             if (proc->hGpuIoWake && proc->screenshot.handoffState == ASB_SCREENSHOT_HANDOFF_QUEUED)
                 SetEvent(proc->hGpuIoWake);
             DWORD waitResult = WaitForMultipleObjects(waitCount, waitHandles, FALSE,
-                proc->bGpuPendingFrame || proc->screenshot.handoffState ? 1 : 100);
+                proc->bGpuPendingFrame ? 0 : proc->screenshot.handoffState ? 1 : 100);
             if (waitResult == WAIT_OBJECT_0 + 1) {
                 break;  /* Terminate */
             }
