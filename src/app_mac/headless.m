@@ -726,13 +726,10 @@ static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,cons
     __block BOOL open=NO,focused=NO;
     on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=vm && vm->display && !vm->display.userClosed;
         focused=open && vm->display.window.isKeyWindow; });
-    NSMutableArray *pads=[NSMutableArray array];
-    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
-        const uint8_t *m=(const uint8_t *)s->gamepads.motors[i];
-        [pads addObject:@{@"slot":@(i),@"attached":@((BOOL)!!(s->gamepads.attached&(1u<<i))),
-            @"active":@((BOOL)!!(s->gamepads.active&(1u<<i))),@"motorSequence":@(s->gamepads.motor_sequence[i]),
-            @"low":@(m[3]),@"high":@(m[4]),@"leftTrigger":@(m[1]),@"rightTrigger":@(m[2]),@"durationMs":@(m[5]*10)}];
-    }
+    char array[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,array,sizeof(array))) return nil;
+    NSArray *pads=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:array length:strlen(array)] options:0 error:nil];
+    if (!pads) return nil;
     NSMutableDictionary *result=[@{@"vmId":@(identity),@"vm":@(target->name),
         @"gamepadVersion":@(s->gamepads.version),@"gamepadError":@(asb_gamepad_error(&s->gamepads)),@"gamepads":pads,
         @"state":(s->flags&ASB_STATUS_AGENT_HAS_CONTROL)?@"agent":(s->flags&ASB_STATUS_USER_PAUSED)?@"user":@"available",
@@ -913,7 +910,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     } else if (strcmp(operation,"input_status")) error=ASB_INVALID;
     if (!error) {
         asb_mac_input_status(session,&status);NSDictionary *control=input_status_object(target,&status);
-        *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
+        if (!control) error=ASB_MEMORY;
+        else *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
             @"acknowledgement":!strcasecmp(target->os_type,"macOS")?@"virtual_device_dispatched":@"injector_processed",@"control":control}:control;
     }
     asb_mac_input_release(session);return error;

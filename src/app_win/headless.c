@@ -760,17 +760,13 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_bool(&b,L"revoked",!!(s->flags&ASB_STATUS_USER_PAUSED));
     jb_int(&b,L"gamepadVersion",s->gamepads.version);
     jb_int(&b,L"gamepadError",asb_gamepad_error(&s->gamepads));
-    jb_append(&b,L",\"gamepads\":[");
-    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
-        wchar_t pad[256];
-        const BYTE *m=(const BYTE *)s->gamepads.motors[i];
-        swprintf_s(pad,ARRAYSIZE(pad),L"%s{\"slot\":%u,\"attached\":%s,\"active\":%s,\"motorSequence\":%u,"
-            L"\"low\":%u,\"high\":%u,\"leftTrigger\":%u,\"rightTrigger\":%u,\"durationMs\":%u}",
-            i?L",":L"",i,s->gamepads.attached&(1u<<i)?L"true":L"false",s->gamepads.active&(1u<<i)?L"true":L"false",
-            s->gamepads.motor_sequence[i],m[3],m[4],m[1],m[2],m[5]*10);
-        jb_append(&b,pad);
-    }
-    jb_append(&b,L"]");
+    char pads[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,pads,sizeof(pads))) return NULL;
+    wchar_t *array=api_json_wide(pads);
+    if (!array) return NULL;
+    jb_append(&b,L",\"gamepads\":");
+    jb_append(&b,array);
+    free(array);
     jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);

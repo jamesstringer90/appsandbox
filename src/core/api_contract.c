@@ -1,5 +1,4 @@
 #include "api_contract.h"
-#include "input_router.h"
 #include "api_operations.h"
 #include "asb_events.h"
 #include <stdlib.h>
@@ -113,6 +112,20 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
         } else return 87;
     }
     return *count?0:87;
+}
+
+int asb_api_gamepads_json(const AsbGamepadStatus *pads,char *out,size_t capacity)
+{
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+        const uint8_t *m=(const uint8_t *)pads->motors[i];
+        int n=snprintf(out,capacity,"%c{\"slot\":%u,\"attached\":%s,\"active\":%s,\"motorSequence\":%u,"
+            "\"low\":%u,\"high\":%u,\"leftTrigger\":%u,\"rightTrigger\":%u,\"durationMs\":%u}%s",
+            i?',':'[',i,pads->attached&(1u<<i)?"true":"false",pads->active&(1u<<i)?"true":"false",
+            pads->motor_sequence[i],m[3],m[4],m[1],m[2],m[5]*10u,i+1==INPUT_PAD_SLOTS?"]":"");
+        if (n<0 || (size_t)n>=capacity) return 0;
+        out+=n;capacity-=n;
+    }
+    return 1;
 }
 
 uint32_t asb_api_input_devices(const AsbApiInputAction *actions,int count)
