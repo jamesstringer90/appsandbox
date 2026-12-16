@@ -60,9 +60,6 @@
     <ResourceCompile>
       <PreprocessorDefinitions>ASB_FILE_DESC=App Sandbox Virtual Gamepad (VID $(AsbPadVid) PID $(AsbPadPid));%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ResourceCompile>
-    <Link>
-      <AdditionalDependencies>Cng.lib;%(AdditionalDependencies)</AdditionalDependencies>
-    </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>

@@ -7,7 +7,6 @@
 #include <wdfusb.h>
 #include <udecx.h>
 #include <ntstrsafe.h>
-#include <bcrypt.h>
 #include "AppSandboxPad.h"
 
 C_ASSERT(ASB_PAD_VID>0 && ASB_PAD_VID<0xffff);
@@ -316,9 +315,8 @@ static NTSTATUS connect_port(WDFDEVICE device,Port *p,ULONG slot)
     DECLARE_CONST_UNICODE_STRING(product,L"App Sandbox Virtual Gamepad");
     WCHAR text[33];
     UNICODE_STRING serial;
-    NTSTATUS status=BCryptGenRandom(NULL,(PUCHAR)&p->id,sizeof(p->id),BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    if (!NT_SUCCESS(status)) return status;
-    status=RtlStringCchPrintfW(text,RTL_NUMBER_OF(text),L"00000000000000000000FFFB%08X",p->id);
+    p->id=slot+1;
+    NTSTATUS status=RtlStringCchPrintfW(text,RTL_NUMBER_OF(text),L"00000000000000000000FFFB%08X",p->id);
     if (!NT_SUCCESS(status)) return status;
     RtlInitUnicodeString(&serial,text);
     PUDECXUSBDEVICE_INIT init=UdecxUsbDeviceInitAllocate(device);
