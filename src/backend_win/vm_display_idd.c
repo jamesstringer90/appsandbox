@@ -392,7 +392,8 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_FULLSCREEN     0x1070
 #define IDM_FILE_TRANSFER  0x1080
 #define IDM_USE_HDR        0x1090
-static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR};
+static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
+    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -3558,6 +3559,14 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
     int hdr = idd_viewer_hdr_state(d, vm);
     *enabled=28;*checked=0;
+    if (agent_overlay_is_ready(d->agent_overlay)) *enabled|=128;
+    if (d->fullscreen) *checked|=128;
+    if (!_wcsicmp(d->os_type,L"Windows")) {
+        int state=asb_vm_display_monitor_state(vm);
+        if (state>=0) *enabled|=256;
+        if (state>0) *checked|=256;
+    }
+    *enabled|=512;
     if (hdr >= 0) *enabled|=64;
     if (hdr > 0) *checked|=64;
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
@@ -3600,7 +3609,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
                 idd_viewer_option_state(d,&enabled,&checked);
             }
-            agent_overlay_viewer_options(d->agent_overlay,enabled,checked);
+            agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
         }
         return 0;
     case WM_IDD_FULLSCREEN:
@@ -3621,14 +3630,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
                 EnableMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((enabled&(1u<<i))?MF_ENABLED:MF_GRAYED));
                 CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
-            }
-            EnableMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND |
-                (agent_overlay_is_ready(d->agent_overlay)?MF_ENABLED:MF_GRAYED));
-            CheckMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND | (d->fullscreen?MF_CHECKED:MF_UNCHECKED));
-            if (!_wcsicmp(d->os_type, L"Windows")) {
-                int state = asb_vm_display_monitor_state((AsbVm)asb_find_vm_by_id(d->vm_id));
-                EnableMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state >= 0 ? MF_ENABLED : MF_GRAYED));
-                CheckMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state > 0 ? MF_CHECKED : MF_UNCHECKED));
             }
         }
         break;
