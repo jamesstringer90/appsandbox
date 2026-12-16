@@ -22,10 +22,12 @@ using BSTR = WCHAR *;
 #include <string>
 #include <algorithm>
 #include <iterator>
+#include <list>
 #include <initializer_list>
 #include <utility>
 #include <cwchar>
 #include <condition_variable>
+#include <exception>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -35,6 +37,80 @@ namespace {
 constexpr std::uint32_t dxbcMagic = 0x43425844, dxilMagic = 0x4c495844;
 constexpr std::uint32_t maxShaderBytes = ASB_GPU_RPC_DATA_CAP;
 thread_local const RuntimeShaderCacheScope *runtimeShaderCache=nullptr;
+
+#if defined(_WIN32)
+struct ShaderCompilerPool {
+    PTP_POOL pool = nullptr;
+    ShaderCompilerPool()
+    {
+        pool = CreateThreadpool(nullptr);
+        if (!pool) return;
+        TP_POOL_STACK_INFORMATION stack{};
+        stack.StackReserve = 1024 * 1024;
+        stack.StackCommit = 64 * 1024;
+        if (!SetThreadpoolStackInformation(pool, &stack)) {
+            CloseThreadpool(pool);
+            pool = nullptr;
+        }
+    }
+    ~ShaderCompilerPool() { if (pool) CloseThreadpool(pool); }
+};
+
+struct MipMetadataWork {
+    std::string_view source;
+    const std::vector<MipDescriptorRange> &ranges;
+    const std::vector<std::uint64_t> &samplers;
+    const std::vector<FeedbackStaticSampler> *feedback;
+    UINT count;
+    std::string &output;
+    bool &comparison;
+    bool result = false;
+    std::exception_ptr failure{};
+    void run()
+    {
+        result = legalizeMipMetadataModule(source, ranges, samplers, feedback, count, output, comparison);
+    }
+    static void CALLBACK dispatch(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK) noexcept
+    {
+        auto &work = *static_cast<MipMetadataWork *>(context);
+        try { work.run(); }
+        catch (...) { work.failure = std::current_exception(); }
+    }
+};
+
+bool prepareMipMetadata(std::string_view source, const std::vector<MipDescriptorRange> &ranges,
+    const std::vector<std::uint64_t> &samplers, const std::vector<FeedbackStaticSampler> *feedback,
+    UINT count, std::string &output, bool &comparison)
+{
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    const auto current = reinterpret_cast<ULONG_PTR>(&low);
+    MipMetadataWork work{source, ranges, samplers, feedback, count, output, comparison};
+    if (current >= low && current <= high && current - low >= 512 * 1024) {
+        work.run();
+        return work.result;
+    }
+    static ShaderCompilerPool compiler;
+    if (!compiler.pool) throw std::bad_alloc();
+    TP_CALLBACK_ENVIRON environment{};
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, compiler.pool);
+    SetThreadpoolCallbackRunsLong(&environment);
+    const auto job = CreateThreadpoolWork(MipMetadataWork::dispatch, &work, &environment);
+    if (!job) {
+        DestroyThreadpoolEnvironment(&environment);
+        throw std::bad_alloc();
+    }
+    SubmitThreadpoolWork(job);
+    WaitForThreadpoolWorkCallbacks(job, FALSE);
+    CloseThreadpoolWork(job);
+    DestroyThreadpoolEnvironment(&environment);
+    if (work.failure) std::rethrow_exception(work.failure);
+    return work.result;
+}
+#else
+constexpr auto prepareMipMetadata = legalizeMipMetadataModule;
+#endif
 
 using CreateInstance = HRESULT (WINAPI *)(REFCLSID, REFIID, LPVOID *);
 
@@ -133,6 +209,18 @@ bool validateShaderContainer(CreateInstance factory,IDxcBlob *container,HRESULT 
     std::unique_ptr<IDxcOperationResult,ReleaseCom<IDxcOperationResult>> validation(validationRaw);
     if(FAILED(status)||!validation||FAILED(validation->GetStatus(&status)))return false;
     if(rejection&&deterministicShaderRejection(status))*rejection=status;
+#if defined(_WIN32)
+    if (FAILED(status) && TraceLoggingProviderEnabled(umdDiagnostics, 4, 1)) {
+        IDxcBlobEncoding *errorsRaw = nullptr;
+        if (SUCCEEDED(validation->GetErrorBuffer(&errorsRaw)) && errorsRaw) {
+            std::unique_ptr<IDxcBlobEncoding,ReleaseCom<IDxcBlobEncoding>> errors(errorsRaw);
+            TraceLoggingWrite(umdDiagnostics, "ShaderValidationError", TraceLoggingLevel(4), TraceLoggingKeyword(1),
+                TraceLoggingHexUInt32(static_cast<std::uint32_t>(status), "Status"),
+                TraceLoggingCountedString(static_cast<const char *>(errors->GetBufferPointer()),
+                    static_cast<USHORT>(std::min<SIZE_T>(errors->GetBufferSize(), 8192)), "Message"));
+        }
+    }
+#endif
     return SUCCEEDED(status);
 }
 
@@ -502,14 +590,14 @@ bool shaderLibraryLinkVariant(const std::vector<const std::vector<std::uint8_t> 
 bool shaderLibraryExportVariant(const std::vector<std::uint8_t> &dxil,LPCWSTR name,std::vector<std::uint8_t> &variant)
 {return shaderLibraryLinkVariant({&dxil},name,variant);}
 
-enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource };
+enum class ModuleVariant { Query, DualSource, NativeLegalization, Atomic64, DoubleLibrary, RasterSamples, AttachmentOutputs, ComputeLod, CullDistance, GuardBand, MipMetadata, RasterInputPlan, RasterInput, HullInputCount, ViewInstance, StreamOutputMarker, StreamOutputInstance, FixedDepthBias, LineCoverage, WorkGraphRecords, ForcedTriangleCoverage, GeometryProjection, IntegerAttachment, DomainInputRows, MeshCullDistance, IngressProgram, GeneratedSource, LegacyRegisterLinkage, FramebufferLogic, PrimitiveIdLinkage, StreamOutputControlFlow, EarlyTypedUavStores, GeometryPatchInput, VertexInputs, TessellationPoints, Isoline };
 static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,ModuleVariant mode,UINT samples=0,
     const std::vector<std::uint64_t> *samplers=nullptr,std::string_view semantic={},std::string_view clip={},
     std::vector<std::uint32_t> *order=nullptr,const std::vector<MipDescriptorRange> *mipRanges=nullptr,
     bool *hasMipFallback=nullptr,std::vector<RasterInputProjection> *rasterInputs=nullptr,
     std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,const std::vector<FeedbackStaticSampler> *feedbackSamplers=nullptr,bool *requiresView=nullptr,
     const ViewInstanceLocationWire *viewRouting=nullptr,UINT rasterStream=0,UINT linkage=0,std::string_view viewSemantic={},UINT *linkedIndices=nullptr,
-    UINT fragmentIndices=0,std::string_view fragmentSemantic={},const StreamOutputWire *streamOutput=nullptr,bool *cacheable=nullptr,const std::vector<std::uint8_t> *composition=nullptr,const RasterSidecarPlan *sidecar=nullptr,bool *validated=nullptr)
+    UINT fragmentIndices=0,std::string_view fragmentSemantic={},const StreamOutputWire *streamOutput=nullptr,bool *cacheable=nullptr,const std::vector<std::uint8_t> *composition=nullptr,const RasterSidecarPlan *sidecar=nullptr,bool *validated=nullptr,std::uint64_t scalarUavSlots=0)
 {
     variant.clear();flags=0;
     if(validated)*validated=false;
@@ -552,8 +640,25 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     std::uint32_t variantFlags=0;
     bool changed=false,inlineRecordHelpers=false;
     bool comparisonMipVariant=false;
+    const bool legacyStreams=streamOutput&&stage==ShaderStage::Geometry&&
+        (mode==ModuleVariant::LegacyRegisterLinkage||(mode==ModuleVariant::Query&&(samples&256u)));
+    std::string linkedStreams;
+    if(legacyStreams&&mode==ModuleVariant::Query){
+        UINT layout=0;
+        if(!projectLegacyRegisterLinkageModule(disassembly,stage,linkedStreams,layout)||layout)return false;
+        disassembly=linkedStreams;
+    }
     switch(mode){
     case ModuleVariant::IngressProgram:case ModuleVariant::GeneratedSource:return false;
+    case ModuleVariant::LegacyRegisterLinkage:
+        changed=projectLegacyRegisterLinkageModule(disassembly,stage,instrumented,variantFlags);
+        if(changed&&stage==ShaderStage::Compute&&instrumented.empty()){
+            flags=UINT_MAX;if(cacheable)*cacheable=true;return false;
+        }
+        break;
+    case ModuleVariant::PrimitiveIdLinkage:
+        changed=projectSystemLinkageModule(disassembly,samples&3u,semantic,instrumented,nullptr,nullptr,true,samples>>2)&&
+            !instrumented.empty();break;
     case ModuleVariant::GeometryProjection:{
         if(!composition||composition->empty()||composition->size()>maxShaderBytes)return false;
         IDxcBlobEncoding *projectionRaw=nullptr;
@@ -568,19 +673,39 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(!textView.empty()&&textView.back()=='\0')textView.remove_suffix(1);
         changed=composeGeometryProjectionModule(disassembly,textView,instrumented);break;
     }
-    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0);break;
+    case ModuleVariant::Query:changed=instrumentQueryModule(disassembly,stage,instrumented,&variantFlags,(samples&1u)!=0,(samples&2u)==0,{},{},{},(samples&4u)!=0,(samples&8u)!=0,(samples&16u)!=0,streamOutput,(samples&32u)!=0,(samples&64u)!=0,(samples&128u)!=0);break;
     case ModuleVariant::RasterInputPlan:return rasterInputs&&rasterInterpolation&&
         rasterInputProjectionPlan(disassembly,*rasterInputs,*rasterInterpolation,samples==1,samples==2);
-    case ModuleVariant::RasterInput:changed=rasterInputs&&(samples==2?
-        rebindRasterInputModule(disassembly,*rasterInputs,instrumented):
+    case ModuleVariant::RasterInput:changed=rasterInputs&&(samples>=2?
+        rebindRasterInputModule(disassembly,*rasterInputs,instrumented,samples==3):
         projectRasterInputModule(disassembly,*rasterInputs,instrumented,samples!=0));break;
     case ModuleVariant::FixedDepthBias:changed=projectFixedDepthBiasModule(disassembly,instrumented);break;
     case ModuleVariant::StreamOutputInstance:
-        changed=projectStreamOutputInstanceModule(disassembly,instrumented);
+        changed=samples?forwardStreamOutputInstanceModule(disassembly,instrumented):
+            projectStreamOutputInstanceModule(disassembly,instrumented);
         if(changed&&instrumented.empty()){if(cacheable)*cacheable=true;return true;}
         break;
     case ModuleVariant::StreamOutputMarker:changed=markStreamOutputModule(disassembly,instrumented,variantFlags);break;
+    case ModuleVariant::StreamOutputControlFlow:
+        if(stage==ShaderStage::Geometry&&disassembly.find("@dx.op.emitStream")!=std::string_view::npos&&
+            disassembly.find("br label %")!=std::string_view::npos){
+            instrumented.assign(disassembly);changed=true;
+        }
+        break;
+    case ModuleVariant::Isoline:
+        changed=projectIsolineModule(disassembly,stage,samples,instrumented,variantFlags);
+        if(changed&&stage==ShaderStage::Hull&&instrumented.empty()){
+            flags=variantFlags;
+            if(cacheable)*cacheable=true;
+            return false;
+        }
+        break;
+    case ModuleVariant::TessellationPoints:changed=projectTessellationPointsModule(disassembly,stage,samples&255u,samples>>8,instrumented);break;
     case ModuleVariant::HullInputCount:changed=projectHullInputCountModule(disassembly,samples,instrumented);break;
+    case ModuleVariant::VertexInputs:
+        changed=samples?projectVertexFetchModule(disassembly,samples,instrumented):pruneVertexInputModule(disassembly,instrumented,stage!=ShaderStage::Vertex);
+        break;
+    case ModuleVariant::GeometryPatchInput:changed=projectGeometryPatchInputModule(disassembly,samples,instrumented);break;
     case ModuleVariant::DomainInputRows:changed=projectDomainInputRowsModule(disassembly,instrumented);break;
     case ModuleVariant::GuardBand:changed=guardBandPositionModule(disassembly,instrumented);break;
     case ModuleVariant::DualSource:changed=pruneDualSourceModule(disassembly,instrumented);break;
@@ -678,44 +803,74 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
                 variantFlags|=NativeMeshOutputRows;instrumented=std::move(meshRows);
             }
         }
+        if(stage==ShaderStage::Fragment){
+            std::string earlyDepth;
+            bool required=false;
+            const auto pruned=pruneEarlyDepthOutputModule(variantFlags?std::string_view(instrumented):disassembly,earlyDepth,required);
+            if(required){
+                flags|=NativeEarlyDepthOutputs;
+                if(!pruned)return false;
+                variantFlags|=NativeEarlyDepthOutputs;instrumented=std::move(earlyDepth);
+            }
+        }
         std::string rov;
         if(stage==ShaderStage::Fragment&&legalizeLegacyRovLoopModule(variantFlags?std::string_view(instrumented):disassembly,rov)){
             variantFlags|=NativeRovLoop;instrumented=std::move(rov);
         }
+        if(stage==ShaderStage::Fragment){
+            std::string discarded;
+            bool required=false;
+            const auto legalized=legalizeDiscardedUavModule(variantFlags?std::string_view(instrumented):disassembly,discarded,required);
+            if(required){
+                flags|=NativeDiscardedUav;
+                if(!legalized)return false;
+                variantFlags|=NativeDiscardedUav;instrumented=std::move(discarded);
+            }
+        }
+        if(stage==ShaderStage::Geometry){
+            std::string limited;
+            if(limitGeometryEmissionsModule(variantFlags?std::string_view(instrumented):disassembly,limited)){
+                variantFlags|=NativeGeometryEmissionLimit;instrumented=std::move(limited);
+            }
+        }
         changed=variantFlags!=0;break;
     }
     case ModuleVariant::LineCoverage:{
-        const auto alpha=static_cast<AlphaLineCoverage>(samples&7u);
-        const bool logical=alpha==AlphaLineCoverage::LogicalColor||alpha==AlphaLineCoverage::LogicalOutputless;
+        const auto coverage=static_cast<LineCoverageMode>(samples&7u);
+        const bool logical=coverage==LineCoverageMode::LogicalColor||coverage==LineCoverageMode::LogicalOutputless;
         std::string samplePattern;
         if(logical){
             bool sampleFrequency=false;
             if(!projectForcedTriangleCoverageModule(disassembly,{},false,0,false,(samples&8u)!=0,false,
-                samplePattern,sampleFrequency))return false;
+                samplePattern,sampleFrequency,(samples>>10)&63u))return false;
         }
         changed=projectLineCoverageModule(samplePattern.empty()?disassembly:std::string_view(samplePattern),semantic,
-            logical||alpha==AlphaLineCoverage::NativeOutputless||alpha==AlphaLineCoverage::NativeBroadcastColor,
-            alpha==AlphaLineCoverage::Native||alpha==AlphaLineCoverage::LogicalColor||alpha==AlphaLineCoverage::NativeBroadcastColor,
-            instrumented);break;
+            logical||coverage==LineCoverageMode::NativeOutputless||coverage==LineCoverageMode::NativeBroadcastColor,
+            coverage==LineCoverageMode::Native||coverage==LineCoverageMode::LogicalColor||coverage==LineCoverageMode::NativeBroadcastColor,
+            coverage==LineCoverageMode::Aliased,instrumented);break;
     }
     case ModuleVariant::ForcedTriangleCoverage:{
         bool sampleFrequency=false;
         changed=projectForcedTriangleCoverageModule(disassembly,semantic,(samples&1u)!=0,(samples>>6)&15u,(samples&2u)!=0,
-            (samples&4u)!=0,(samples&8u)!=0,instrumented,sampleFrequency,(samples&16u)!=0,(samples&32u)!=0,
-            (samples&0x80000000u)!=0,(samples>>10)&63u,(samples&0x40000000u)!=0,(samples&0x20000000u)!=0,(samples&0x10000000u)!=0,sidecar);
+            (samples&4u)!=0,(samples&8u)!=0,instrumented,sampleFrequency,(samples>>10)&63u,(samples&16u)!=0,(samples&32u)!=0,
+            (samples&0x80000000u)!=0,(samples&0x40000000u)!=0,(samples&0x20000000u)!=0,(samples&0x10000000u)!=0,sidecar);
         if(changed&&instrumented.empty())return true;
         variantFlags=sampleFrequency?1u:0u;break;
     }
     case ModuleVariant::RasterSamples:changed=specializeRasterSampleCountModule(disassembly,samples,instrumented);break;
-    case ModuleVariant::AttachmentOutputs:changed=pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
-    case ModuleVariant::IntegerAttachment:changed=projectIntegerAttachmentModule(disassembly,samples,instrumented);break;
+    case ModuleVariant::EarlyTypedUavStores:changed=projectEarlyTypedUavStoresModule(disassembly,scalarUavSlots,instrumented);break;
+    case ModuleVariant::AttachmentOutputs:changed=stage!=ShaderStage::Fragment?
+        pruneStageOutputModule(disassembly,stage,instrumented,samples):
+        pruneAttachmentOutputModule(disassembly,samples,instrumented,variantFlags);break;
+    case ModuleVariant::IntegerAttachment:changed=projectOutputComponentModule(disassembly,samples,semantic,instrumented);break;
+    case ModuleVariant::FramebufferLogic:changed=projectFramebufferLogicModule(disassembly,samples,semantic,instrumented);break;
     case ModuleVariant::ComputeLod:changed=samplers&&legalizeComputeLodModule(disassembly,*samplers,instrumented);break;
     case ModuleVariant::MipMetadata:{
         std::string gathers,offsets;
         const bool rawGather=legalizeRawGatherModule(disassembly,gathers);
         const auto source=rawGather?std::string_view(gathers):disassembly;
         const bool textureOffsets=legalizeTextureOffsetsModule(source,offsets);
-        changed=mipRanges&&samplers&&legalizeMipMetadataModule(textureOffsets?std::string_view(offsets):source,*mipRanges,*samplers,feedbackSamplers,samples,instrumented,comparisonMipVariant);
+        changed=mipRanges&&samplers&&prepareMipMetadata(textureOffsets?std::string_view(offsets):source,*mipRanges,*samplers,feedbackSamplers,samples,instrumented,comparisonMipVariant);
         if(!changed&&(rawGather||textureOffsets)){instrumented=textureOffsets?std::move(offsets):std::move(gathers);changed=true;}
         break;
     }
@@ -726,7 +881,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         if(changed&&order&&!shaderSignatureOrder(disassembly,true,*order))return false;
         if(changed&&samples){
             std::string linked;
-            if(!projectViewLinkageModule(instrumented,samples,std::string(semantic)+"_ROUTING",linked))return false;
+            if(!projectSystemLinkageModule(instrumented,samples,std::string(semantic)+"_ROUTING",linked))return false;
             if(!linked.empty())instrumented=std::move(linked);
         }
         break;
@@ -739,7 +894,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
             if(order&&linkage==1&&!shaderSignatureOrder(disassembly,false,*order)){
                 order->clear();if(requiresView)*requiresView=true;return false;
             }
-            if(!projectViewLinkageModule(changed?std::string_view(instrumented):disassembly,linkage,viewSemantic,linked,linkedIndices,
+            if(!projectSystemLinkageModule(changed?std::string_view(instrumented):disassembly,linkage,viewSemantic,linked,linkedIndices,
                 linkage==2?order:nullptr)){
                 if(requiresView)*requiresView=true;
                 return false;
@@ -756,7 +911,16 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     }
     }
     if(!changed){if(cacheable)*cacheable=true;return false;}
-    if(disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos){
+    if(legacyStreams){
+        std::string projected;
+        const auto stream=streamOutput->rasterizedStream==UINT32_MAX?streamOutput->entry(0).stream:streamOutput->rasterizedStream;
+        const auto rows=mode==ModuleVariant::Query&&streamOutput->rasterizedStream==UINT32_MAX?1u:0u;
+        if(!pruneStageOutputModule(instrumented,stage,projected,rows,stream))return false;
+        instrumented=std::move(projected);
+    }
+    const bool legacyModule=disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos||
+        (mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute&&disassembly.find("target triple =")==std::string_view::npos);
+    if(mode==ModuleVariant::LegacyRegisterLinkage||legacyStreams||legacyModule){
         if(disassembly.find("target triple =")==std::string_view::npos)
             instrumented.insert(0,"target triple = \"dxil-ms-dx\"\n");
         if(disassembly.find("target datalayout =")==std::string_view::npos)
@@ -776,14 +940,23 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         disassembly.find("@dx.op.checkAccessFullyMapped")!=std::string_view::npos&&
         std::any_of(mipRanges->begin(),mipRanges->end(),[](const auto &range){return range.sparse;});
     const bool comparisonVariant=mode==ModuleVariant::MipMetadata&&comparisonMipVariant;
-    const bool legacyMetadataVariant=mode==ModuleVariant::MipMetadata&&disassembly.find("!\"dxbc2dxil ")!=std::string_view::npos;
+    const bool integerRegisterVariant=mode==ModuleVariant::IntegerAttachment&&
+        instrumented.find("%asb.integer.output.")!=std::string::npos;
+    const bool legacyMetadataVariant=mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||
+        (mode==ModuleVariant::GeometryPatchInput&&samples)||mode==ModuleVariant::VertexInputs||
+        (mode==ModuleVariant::AttachmentOutputs&&stage!=ShaderStage::Fragment&&samples)||
+        (mode==ModuleVariant::MipMetadata&&legacyModule);
     const bool capturedQueryVariant=mode==ModuleVariant::Query&&((stage==ShaderStage::Mesh&&(variantFlags&QueryVariantMeshCapture))||
-        (stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
+        (stage==ShaderStage::Domain&&streamOutput)||(stage==ShaderStage::Geometry&&(streamOutput||(variantFlags&QueryVariantGeometryPositionMask))));
     const bool rovLoop=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeRovLoop);
+    const bool discardedUav=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeDiscardedUav);
     const bool meshOutputRows=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeMeshOutputRows);
+    const bool geometryEmissionLimit=mode==ModuleVariant::NativeLegalization&&(variantFlags&NativeGeometryEmissionLimit);
     const bool atomicLibrary=mode==ModuleVariant::Atomic64&&samples!=0;
-    if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
-        rovLoop||meshOutputRows||sparseVariant||comparisonVariant||legacyMetadataVariant||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
+    const bool earlyTypedStores=mode==ModuleVariant::EarlyTypedUavStores;
+    const bool aliasedLine=mode==ModuleVariant::LineCoverage&&(samples&7u)==static_cast<UINT>(LineCoverageMode::Aliased);
+    if(mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterInput||mode==ModuleVariant::Isoline||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||(mode==ModuleVariant::ViewInstance&&(viewRouting||linkage))||
+        discardedUav||rovLoop||meshOutputRows||geometryEmissionLimit||sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||capturedQueryVariant||multisampleVariant||(mode==ModuleVariant::MipMetadata&&feedbackSamplers&&disassembly.find("@dx.op.writeSamplerFeedback")!=std::string_view::npos)){
         IDxcOptimizer *optimizerRaw=nullptr;status=factory(CLSID_DxcOptimizer,IID_PPV_ARGS(&optimizerRaw));
         std::unique_ptr<IDxcOptimizer,ReleaseCom<IDxcOptimizer>> optimizer(optimizerRaw);
         if(FAILED(status)||!optimizer)return false;
@@ -793,14 +966,26 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
         LPCWSTR atomicPasses[]={L"-always-inline",L"-globaldce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilemit"};
         LPCWSTR recordPasses[]={L"-always-inline",L"-hlsl-dxilemit"};
         LPCWSTR atomicLibraryPasses[]={L"-always-inline",L"-strip-dead-prototypes",L"-hlsl-dxilemit"};
+        LPCWSTR controlPointPasses[]={L"-dce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilemit"};
         LPCWSTR metadataPasses[]={L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
+        LPCWSTR interfacePasses[]={L"-always-inline",L"-globaldce",L"-globalopt",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR rovPasses[]={L"-loop-rotate",L"-instcombine",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
+        LPCWSTR discardPasses[]={L"-loop-rotate",L"-instcombine",L"-always-inline",L"-mem2reg",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshOutputPasses[]={L"-always-inline",L"-globaldce",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
         LPCWSTR meshCullPasses[]={L"-mem2reg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
-        status=mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
+        LPCWSTR streamOutputPasses[]={L"-loop-rotate",L"-loop-unroll",L"-simplifycfg",L"-strip-dead-prototypes",L"-viewid-state",L"-hlsl-dxilfinalize",L"-hlsl-dxilemit"};
+        status=mode==ModuleVariant::LegacyRegisterLinkage&&variantFlags?
+            optimizer->RunOptimizer(module.get(),interfacePasses,static_cast<UINT>(std::size(interfacePasses)),&optimizedRaw,nullptr):
+            ((mode==ModuleVariant::TessellationPoints&&stage==ShaderStage::Domain&&(samples>>8))||
+                (mode==ModuleVariant::AttachmentOutputs&&stage==ShaderStage::Hull))?
+            optimizer->RunOptimizer(module.get(),controlPointPasses,static_cast<UINT>(std::size(controlPointPasses)),&optimizedRaw,nullptr):
+            mode==ModuleVariant::MeshCullDistance?optimizer->RunOptimizer(module.get(),meshCullPasses,static_cast<UINT>(std::size(meshCullPasses)),&optimizedRaw,nullptr):
+            mode==ModuleVariant::StreamOutputControlFlow?optimizer->RunOptimizer(module.get(),streamOutputPasses,static_cast<UINT>(std::size(streamOutputPasses)),&optimizedRaw,nullptr):
             meshOutputRows?optimizer->RunOptimizer(module.get(),meshOutputPasses,static_cast<UINT>(std::size(meshOutputPasses)),&optimizedRaw,nullptr):
+            geometryEmissionLimit?optimizer->RunOptimizer(module.get(),interfacePasses,static_cast<UINT>(std::size(interfacePasses)),&optimizedRaw,nullptr):
+            discardedUav?optimizer->RunOptimizer(module.get(),discardPasses+(rovLoop?0u:2u),static_cast<UINT>(std::size(discardPasses))-(rovLoop?0u:2u),&optimizedRaw,nullptr):
             rovLoop?optimizer->RunOptimizer(module.get(),rovPasses,static_cast<UINT>(std::size(rovPasses)),&optimizedRaw,nullptr):
-            (sparseVariant||comparisonVariant||legacyMetadataVariant||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||(mode==ModuleVariant::ForcedTriangleCoverage&&(samples&0x80000000u)))?
+            (sparseVariant||comparisonVariant||legacyMetadataVariant||integerRegisterVariant||earlyTypedStores||aliasedLine||capturedQueryVariant||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ForcedTriangleCoverage)?
             optimizer->RunOptimizer(module.get(),metadataPasses,static_cast<UINT>(std::size(metadataPasses)),&optimizedRaw,nullptr):
             atomicLibrary?optimizer->RunOptimizer(module.get(),atomicLibraryPasses,static_cast<UINT>(std::size(atomicLibraryPasses)),&optimizedRaw,nullptr):
             (mode==ModuleVariant::Atomic64||mode==ModuleVariant::GeometryProjection)?optimizer->RunOptimizer(module.get(),atomicPasses,static_cast<UINT>(std::size(atomicPasses)),&optimizedRaw,nullptr):
@@ -823,7 +1008,7 @@ static bool shaderModuleVariantImpl(const void *dxil,UINT bytes,ShaderStage stag
     IDxcBlob *containerRaw=nullptr;status=result->GetResult(&containerRaw);
     std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> container(containerRaw);
     if(FAILED(status)||!container||container->GetBufferSize()<32||container->GetBufferSize()>maxShaderBytes)return false;
-    if(capturedQueryVariant||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage){
+    if(earlyTypedStores||capturedQueryVariant||mode==ModuleVariant::LegacyRegisterLinkage||mode==ModuleVariant::FramebufferLogic||mode==ModuleVariant::PrimitiveIdLinkage||mode==ModuleVariant::MeshCullDistance||mode==ModuleVariant::GeometryProjection||mode==ModuleVariant::NativeLegalization||mode==ModuleVariant::Atomic64||mode==ModuleVariant::DoubleLibrary||mode==ModuleVariant::WorkGraphRecords||mode==ModuleVariant::RasterSamples||mode==ModuleVariant::AttachmentOutputs||mode==ModuleVariant::IntegerAttachment||mode==ModuleVariant::ComputeLod||mode==ModuleVariant::CullDistance||mode==ModuleVariant::GuardBand||mode==ModuleVariant::MipMetadata||mode==ModuleVariant::RasterInput||mode==ModuleVariant::Isoline||mode==ModuleVariant::TessellationPoints||mode==ModuleVariant::HullInputCount||mode==ModuleVariant::DomainInputRows||mode==ModuleVariant::ViewInstance||mode==ModuleVariant::StreamOutputMarker||mode==ModuleVariant::StreamOutputControlFlow||mode==ModuleVariant::StreamOutputInstance||mode==ModuleVariant::FixedDepthBias||mode==ModuleVariant::LineCoverage||mode==ModuleVariant::ForcedTriangleCoverage||mode==ModuleVariant::GeometryPatchInput||mode==ModuleVariant::VertexInputs){
         // The SDK's original validator checks SSA, DXIL resource operations
         // and shader metadata after component legalization. Never send a
         // rejected alternate to the Metal converter.
@@ -1008,14 +1193,18 @@ std::wstring shaderCacheFile(const RuntimeShaderKey &key)
     path+=L".shader";
     return path;
 }
-void pruneShaderCache()
+void pruneShaderCache(std::uint64_t storedBytes)
 {
-    static std::atomic<std::uint64_t> writes{0};
-    if(writes.fetch_add(1,std::memory_order_relaxed)%128)return;
+    constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
+    constexpr auto interval=budget/16;
+    static std::atomic<std::uint64_t> written{0};
+    const auto previous=written.fetch_add(storedBytes,std::memory_order_relaxed);
+    if(previous&&previous/interval==(previous+storedBytes)/interval)return;
     const auto directory=shaderCacheDirectory();
     if(directory.empty())return;
     WIN32_FIND_DATAW data{};
-    const auto search=FindFirstFileW((directory+L"\\*.shader").c_str(),&data);
+    const auto search=FindFirstFileExW((directory+L"\\*.shader").c_str(),FindExInfoBasic,&data,
+        FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
     if(search==INVALID_HANDLE_VALUE)return;
     struct Record {std::wstring name;std::uint64_t bytes,time;};
     std::vector<Record> records;
@@ -1031,7 +1220,6 @@ void pruneShaderCache()
         }while(FindNextFileW(search,&data));
     }catch(const std::bad_alloc &){FindClose(search);return;}
     FindClose(search);
-    constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
     if(total<=budget)return;
     std::sort(records.begin(),records.end(),[](const auto &a,const auto &b){return a.time<b.time;});
     for(const auto &record:records){
@@ -1097,7 +1285,7 @@ HRESULT writeShaderCache(const RuntimeShaderCacheScope *scope,const RuntimeShade
     if(!ok||!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
         DeleteFileW(temporary.c_str());return E_FAIL;
     }
-    pruneShaderCache();
+    pruneShaderCache(value.size());
     return S_OK;
 #else
     return E_NOTIMPL;
@@ -1185,25 +1373,33 @@ struct ShaderVariantCacheEntry {
     std::condition_variable ready;
     UINT flags=0;
     bool complete=false,reusable=false,changed=false,mipFallback=false;
-    std::uint64_t age=0;
+    std::list<RuntimeShaderKey>::iterator position;
+    std::size_t cost() const{
+        return sizeof(*this)+sizeof(RuntimeShaderKey)*2+bytes.size()+view.order.size()*sizeof(UINT);
+    }
 };
 struct ShaderVariantCache {
+    struct Hash {
+        std::size_t operator()(const RuntimeShaderKey &key) const noexcept{
+            std::size_t hash;
+            std::memcpy(&hash,key.data(),sizeof(hash));
+            return hash;
+        }
+    };
     std::mutex mutex;
-    std::unordered_map<std::string,std::shared_ptr<ShaderVariantCacheEntry>> entries;
-    std::uint64_t age=0;
+    std::unordered_map<RuntimeShaderKey,std::shared_ptr<ShaderVariantCacheEntry>,Hash> entries;
+    std::list<RuntimeShaderKey> order;
     std::size_t bytes=0;
     std::size_t budget=0;
     ShaderVariantCache(){
         budget=shaderMemoryBudget();
     }
     void trim(){
-        if(bytes<=budget)return;
-        while(bytes>budget){
-            auto oldest=entries.end();
-            for(auto it=entries.begin();it!=entries.end();++it)
-                if(it->second->complete&&(oldest==entries.end()||it->second->age<oldest->second->age))oldest=it;
-            if(oldest==entries.end())break;
-            bytes-=oldest->first.size()+oldest->second->bytes.size()+oldest->second->view.order.size()*sizeof(UINT)+sizeof(ShaderVariantCacheEntry);
+        while(bytes>budget&&!order.empty()){
+            const auto oldest=entries.find(order.front());
+            bytes-=oldest->second->cost();
+            oldest->second->position=order.end();
+            order.pop_front();
             entries.erase(oldest);
         }
     }
@@ -1214,8 +1410,8 @@ bool cacheableShaderVariant(ModuleVariant mode)
     case ModuleVariant::Query:case ModuleVariant::DualSource:case ModuleVariant::NativeLegalization:
     case ModuleVariant::Atomic64:case ModuleVariant::DoubleLibrary:case ModuleVariant::WorkGraphRecords:case ModuleVariant::RasterSamples:
     case ModuleVariant::AttachmentOutputs:case ModuleVariant::IntegerAttachment:case ModuleVariant::ComputeLod:case ModuleVariant::GuardBand:
-    case ModuleVariant::MipMetadata:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:
-    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::MeshCullDistance:
+    case ModuleVariant::MipMetadata:case ModuleVariant::Isoline:case ModuleVariant::TessellationPoints:case ModuleVariant::HullInputCount:case ModuleVariant::DomainInputRows:case ModuleVariant::VertexInputs:case ModuleVariant::FixedDepthBias:case ModuleVariant::LineCoverage:case ModuleVariant::GeometryPatchInput:
+    case ModuleVariant::StreamOutputInstance:case ModuleVariant::StreamOutputMarker:case ModuleVariant::StreamOutputControlFlow:case ModuleVariant::MeshCullDistance:case ModuleVariant::LegacyRegisterLinkage:case ModuleVariant::FramebufferLogic:case ModuleVariant::PrimitiveIdLinkage:case ModuleVariant::EarlyTypedUavStores:
         return true;
     default:return false;
     }
@@ -1227,18 +1423,24 @@ std::string shaderVariantCacheKey(const void *dxil,UINT bytes,ShaderStage stage,
     std::string key;
     const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
     append(static_cast<std::uint32_t>(stage));append(static_cast<std::uint32_t>(mode));append(samples);append(bytes);
+    if((mode==ModuleVariant::MipMetadata&&stage==ShaderStage::Compute)||
+        (mode==ModuleVariant::Isoline&&(stage==ShaderStage::Hull||samples>=3)))append(std::uint8_t(1));
     key.append(static_cast<const char *>(dxil),bytes);
     append(std::uint64_t(semantic.size()));if(!semantic.empty())key.append(semantic);
     append(std::uint8_t(samplers!=nullptr));
     if(samplers){append(std::uint64_t(samplers->size()));for(auto sampler:*samplers)append(sampler);}
     append(std::uint8_t(ranges!=nullptr));
     if(ranges){
+        if(std::any_of(ranges->begin(),ranges->end(),[](const auto &range){return range.structuredTriple;}))append(std::uint8_t(1));
+        if(std::any_of(ranges->begin(),ranges->end(),[](const auto &range){return !range.sampler&&extendedViewMetadataStride(range.stride);}))
+            append(std::uint8_t(DescriptorViewSampleShift));
         append(std::uint64_t(ranges->size()));
         for(const auto &range:*ranges){
             append(range.table);append(range.space);append(range.first);append(range.count);append(range.offset);
             append(range.stride);append(std::uint8_t(range.sampler));append(std::uint8_t(range.border));
             append(std::uint8_t(range.uav));append(std::uint8_t(range.multisample));append(std::uint8_t(range.packedBorder));append(std::uint8_t(range.pointReduction));append(range.unclampedViewSpace);
             append(std::uint8_t(range.structuredTriple));append(std::uint8_t(range.sparse));append(std::uint8_t(range.root));append(std::uint8_t(range.local));
+            if(range.border)append(std::uint8_t(range.nativeSampling?26:25));
         }
     }
     append(std::uint8_t(feedback!=nullptr));
@@ -1261,10 +1463,12 @@ ShaderVariantCache &shaderVariantCache()
 }
 
 template<class Generate>
-bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vector<std::uint8_t> &variant,UINT &flags,
+bool cachedShaderVariant(std::string_view source,ModuleVariant mode,UINT bytes,std::vector<std::uint8_t> &variant,UINT &flags,
     bool *hasMipFallback,bool &mipFallback,bool &validated,bool allowPersistent,Generate &&run,bool *resultReusable=nullptr,ShaderViewResult *view=nullptr)
 {
     if(resultReusable)*resultReusable=false;
+    RuntimeShaderKey key{};
+    if(!runtimeShaderKey(source,key))return run(resultReusable);
     auto &cache=shaderVariantCache();
     std::shared_ptr<ShaderVariantCacheEntry> entry;
     {
@@ -1274,7 +1478,7 @@ bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vect
             entry=found->second;
             entry->ready.wait(lock,[&]{return entry->complete;});
             if(!entry->reusable){lock.unlock();return run(resultReusable);}
-            entry->age=++cache.age;
+            if(entry->position!=cache.order.end())cache.order.splice(cache.order.end(),cache.order,entry->position);
             lock.unlock();
             variant=entry->bytes;flags=entry->flags;
             if(view)*view=entry->view;
@@ -1290,29 +1494,33 @@ bool cachedShaderVariant(std::string key,ModuleVariant mode,UINT bytes,std::vect
     }
     bool reusable=false,result=false;
     const auto finish=[&]{
-        std::lock_guard<std::mutex> lock(cache.mutex);
         if(reusable){
             try{entry->bytes=variant;if(view)entry->view=*view;}catch(const std::bad_alloc &){reusable=false;}
         }
-        entry->changed=result;entry->flags=flags;entry->mipFallback=hasMipFallback?*hasMipFallback:mipFallback;
-        entry->reusable=reusable;entry->complete=true;entry->age=++cache.age;
+        std::lock_guard<std::mutex> lock(cache.mutex);
         if(reusable){
-            cache.bytes+=key.size()+entry->bytes.size()+entry->view.order.size()*sizeof(UINT)+sizeof(ShaderVariantCacheEntry);
+            try{
+                cache.order.push_back(key);
+                entry->position=std::prev(cache.order.end());
+            }catch(const std::bad_alloc &){reusable=false;}
+        }
+        entry->changed=result;entry->flags=flags;entry->mipFallback=hasMipFallback?*hasMipFallback:mipFallback;
+        entry->reusable=reusable;entry->complete=true;
+        if(reusable){
+            cache.bytes+=entry->cost();
             cache.trim();
         }else cache.entries.erase(key);
         entry->ready.notify_all();
     };
     try{
         const auto *scope=runtimeShaderCache;
-        RuntimeShaderKey persistentKey{};
-        const bool persistent=allowPersistent&&runtimeShaderKey(key,persistentKey);
-        if(persistent&&loadRuntimeShader(scope,persistentKey,mode,variant,flags,mipFallback,result,view)){
+        if(allowPersistent&&loadRuntimeShader(scope,key,mode,variant,flags,mipFallback,result,view)){
             if(hasMipFallback)*hasMipFallback=mipFallback;
             reusable=true;
         }else{
             result=run(&reusable);
-            if(persistent&&reusable)
-                storeRuntimeShader(scope,persistentKey,mode,variant,flags,hasMipFallback?*hasMipFallback:mipFallback,result,validated,view);
+            if(allowPersistent&&reusable)
+                storeRuntimeShader(scope,key,mode,variant,flags,hasMipFallback?*hasMipFallback:mipFallback,result,validated,view);
         }
     }catch(...){reusable=false;finish();throw;}
     finish();
@@ -1362,7 +1570,7 @@ static HRESULT cachedShaderIngress(const UINT *code,UINT bytes,ShaderStage stage
             }
         }
     }catch(const std::bad_alloc &){run();return status;}
-    cachedShaderVariant(std::move(key),ModuleVariant::IngressProgram,bytes,dxil,flags,nullptr,mipFallback,validated,persistent,run);
+    cachedShaderVariant(key,ModuleVariant::IngressProgram,bytes,dxil,flags,nullptr,mipFallback,validated,persistent,run);
     return status;
 }
 
@@ -1373,23 +1581,24 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
     std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,const std::vector<FeedbackStaticSampler> *feedbackSamplers=nullptr,bool *requiresView=nullptr,
     const ViewInstanceLocationWire *viewRouting=nullptr,UINT rasterStream=0,UINT linkage=0,std::string_view viewSemantic={},UINT *linkedIndices=nullptr,
     UINT fragmentIndices=0,std::string_view fragmentSemantic={},const StreamOutputWire *streamOutput=nullptr,
-    const std::vector<std::uint8_t> *composition=nullptr,const RasterSidecarPlan *sidecar=nullptr,bool *resultReusable=nullptr)
+    const std::vector<std::uint8_t> *composition=nullptr,const RasterSidecarPlan *sidecar=nullptr,bool *resultReusable=nullptr,std::uint64_t scalarUavSlots=0)
 {
     bool mipFallback=false,validated=false;
     auto run=[&](bool *cacheable=nullptr){
         return shaderModuleVariantImpl(dxil,bytes,stage,variant,flags,mode,samples,samplers,semantic,clip,order,
             mipRanges,hasMipFallback?hasMipFallback:&mipFallback,rasterInputs,rasterInterpolation,feedbackSamplers,requiresView,viewRouting,
-            rasterStream,linkage,viewSemantic,linkedIndices,fragmentIndices,fragmentSemantic,streamOutput,cacheable,composition,sidecar,&validated);
+            rasterStream,linkage,viewSemantic,linkedIndices,fragmentIndices,fragmentSemantic,streamOutput,cacheable,composition,sidecar,&validated,scalarUavSlots);
     };
     const bool view=mode==ModuleVariant::ViewInstance;
     if(sidecar||!dxil||!bytes||bytes>maxShaderBytes||(!view&&!cacheableShaderVariant(mode))||rasterInputs||rasterInterpolation||
         (!view&&(order||requiresView||viewRouting||linkedIndices||streamOutput||!viewSemantic.empty()||
         !fragmentSemantic.empty()||rasterStream||linkage||fragmentIndices))||
-        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&!semantic.empty())||!clip.empty())return run(resultReusable);
+        (mode!=ModuleVariant::LineCoverage&&mode!=ModuleVariant::MeshCullDistance&&mode!=ModuleVariant::FramebufferLogic&&mode!=ModuleVariant::IntegerAttachment&&!semantic.empty())||!clip.empty())return run(resultReusable);
     std::string key;
     ShaderViewResult viewResult;
     try{
         key=shaderVariantCacheKey(dxil,bytes,stage,mode,samples,samplers,mipRanges,feedbackSamplers,semantic);
+        if(mode==ModuleVariant::EarlyTypedUavStores)key.append(reinterpret_cast<const char *>(&scalarUavSlots),sizeof(scalarUavSlots));
         if(view){
             const auto append=[&](auto value){key.append(reinterpret_cast<const char *>(&value),sizeof(value));};
             const auto string=[&](std::string_view value){append(std::uint64_t(value.size()));if(!value.empty())key.append(value);};
@@ -1402,11 +1611,11 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
             append(std::uint8_t(streamOutput!=nullptr));
             if(streamOutput){
                 const auto &so=*streamOutput;
-                if(so.count>std::size(so.entries)||so.strideCount>std::size(so.strides)||so.signatureCount>std::size(so.signature))
+                if(!so.validCounts())
                     return run(resultReusable);
                 append(so.count);append(so.strideCount);append(so.rasterizedStream);append(so.signatureCount);
                 for(UINT i=0;i<so.strideCount;++i)append(so.strides[i]);
-                for(UINT i=0;i<so.count;++i){const auto &entry=so.entries[i];append(entry.stream);append(entry.slot);append(entry.reg);append(entry.mask);}
+                for(UINT i=0;i<so.count;++i){const auto entry=so.entry(i);append(entry.stream);append(entry.slot);append(entry.reg);append(entry.mask);}
                 for(UINT i=0;i<so.signatureCount;++i){const auto &entry=so.signature[i];append(entry.systemValue);append(entry.reg);append(entry.mask);append(entry.stream);}
             }
         }
@@ -1420,7 +1629,7 @@ static bool shaderModuleVariant(const void *dxil,UINT bytes,ShaderStage stage,st
         }
         return result;
     };
-    const auto result=cachedShaderVariant(std::move(key),mode,bytes,variant,flags,hasMipFallback,mipFallback,validated,true,generate,resultReusable,view?&viewResult:nullptr);
+    const auto result=cachedShaderVariant(key,mode,bytes,variant,flags,hasMipFallback,mipFallback,validated,true,generate,resultReusable,view?&viewResult:nullptr);
     if(view){
         if(requiresView)*requiresView=viewResult.required;
         if(linkedIndices)*linkedIndices=viewResult.indices;
@@ -1442,12 +1651,25 @@ HRESULT projectWorkGraphLibrary(std::vector<std::uint8_t> &dxil)
     return (flags&libraryRecordScanValid)?S_OK:E_FAIL;
 }
 
+HRESULT shaderLegacyRegisterLinkage(std::vector<std::uint8_t> &dxil,ShaderStage stage,UINT &interfaceLayout,const StreamOutputWire *streams)
+{
+    interfaceLayout=0;
+    std::vector<std::uint8_t> variant;
+    UINT flags=0;
+    const UINT revision=stage==ShaderStage::Hull||stage==ShaderStage::Fragment?12u:11u;
+    if(!shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),stage,variant,flags,ModuleVariant::LegacyRegisterLinkage,revision,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},streams))
+        return stage==ShaderStage::Compute&&flags==UINT_MAX?S_OK:E_NOTIMPL;
+    interfaceLayout=flags;
+    dxil=std::move(variant);
+    return S_OK;
+}
+
 bool shaderQueryVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,
-    bool afterCoverage,bool capturePosition,bool indexedCapture,bool meshCapture,bool geometryCapture,bool meshCullCapture)
+    bool afterCoverage,bool capturePosition,bool indexedCapture,bool meshCapture,bool geometryCapture,bool meshCullCapture,bool geometryClip)
 {
     const auto options=(afterCoverage?1u:0u)|(capturePosition?0u:2u)|(indexedCapture?4u:0u);
     if(geometryCapture&&stage==ShaderStage::Geometry&&
-        shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|16u))return true;
+        shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|16u|(geometryClip?128u:0u)))return true;
     if(meshCapture&&(stage==ShaderStage::Mesh||stage==ShaderStage::Amplification)&&
         shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options|8u|((stage==ShaderStage::Mesh&&meshCullCapture)?32u:0u)))return true;
     return shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::Query,options);
@@ -1456,12 +1678,69 @@ bool shaderDualSourceVariant(const void *dxil,UINT bytes,std::vector<std::uint8_
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::DualSource);}
 bool shaderAttachmentVariant(const void *dxil,UINT bytes,std::uint32_t omitted,std::vector<std::uint8_t> &variant,UINT &removed)
 {return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,removed,ModuleVariant::AttachmentOutputs,omitted);}
-bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,bool polygonFacing,
+bool shaderPruneVertexInputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+{UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::VertexInputs);}
+bool shaderVertexFetchVariant(const std::vector<std::uint8_t> &vertex,GpuPvTransport &transport,
+    GraphicsPipelineDescription &wire,std::vector<std::uint8_t> &variant)
+{
+    if(wire.elementCount!=VertexInputElements)return false;
+    std::array<VertexElementWire,VertexInputElements> elements;
+    std::copy_n(wire.elements,elements.size(),elements.begin());
+    const bool append=std::any_of(elements.begin(),elements.end(),[](const auto &v){return v.offset==UINT_MAX;});
+    std::array<UINT,VertexInputSlots> slotEnd{};
+    const bool capture=wire.streamOutput.count&&(wire.streamOutput.rasterizedStream!=UINT32_MAX||
+        (wire.streamOutput.requiresCapture()&&transport.instancedStreamOutputCaptureSupported()));
+    UINT layout=0,otherLayout=0;
+    auto selected=elements.end(),other=elements.end();
+    for(auto it=elements.begin();it!=elements.end();++it){
+        auto &element=*it;
+        if(element.slot>=VertexInputSlots||element.classification>1||element.inputRegister>=VertexInputElements)return false;
+        if(append){
+            FormatInfo info{};
+            if(FAILED(transport.queryFormatInfo(element.format,info))||!info.vertexFormatBytes)return false;
+            auto &end=slotEnd[element.slot];
+            if(element.offset==UINT_MAX)element.offset=end;
+            if(element.offset>UINT_MAX-info.vertexFormatBytes)return false;
+            end=std::max(end,element.offset+info.vertexFormatBytes);
+        }
+        if(element.offset%4||element.offset>(UINT_MAX>>10))continue;
+        UINT lanes=0;
+        switch(element.format){
+        case DXGI_FORMAT_R32_FLOAT:case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32_SINT:lanes=1;break;
+        case DXGI_FORMAT_R32G32_FLOAT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32_SINT:lanes=2;break;
+        case DXGI_FORMAT_R32G32B32_FLOAT:case DXGI_FORMAT_R32G32B32_UINT:case DXGI_FORMAT_R32G32B32_SINT:lanes=3;break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:case DXGI_FORMAT_R32G32B32A32_UINT:case DXGI_FORMAT_R32G32B32A32_SINT:lanes=4;break;
+        default:continue;
+        }
+        if(capture&&selected!=elements.end()&&selected->classification&&!element.classification)continue;
+        other=selected;otherLayout=layout;
+        selected=it;
+        layout=element.inputRegister|(lanes<<5)|(element.classification<<8)|(element.offset<<9);
+    }
+    UINT flags=0;
+    if(selected==elements.end()||!shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,
+        variant,flags,ModuleVariant::VertexInputs,layout))return false;
+    std::rotate(selected,selected+1,elements.end());
+    if(capture&&other!=elements.end()&&!elements.back().classification){
+        std::vector<std::uint8_t> paired;
+        if(shaderModuleVariant(variant.data(),static_cast<UINT>(variant.size()),ShaderStage::Vertex,
+            paired,flags,ModuleVariant::VertexInputs,otherLayout|0x80000000u)){
+            variant=std::move(paired);
+            std::rotate(other,other+1,elements.end()-1);
+            wire.pipelineFlags|=NativeVertexFetchPair;
+        }
+    }
+    std::copy(elements.begin(),elements.end(),wire.elements);
+    return true;
+}
+bool shaderDiscardVertexOutputsVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+{UINT flags=0;return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,ModuleVariant::AttachmentOutputs);}
+bool shaderAliasedLineCoverageVariant(const std::vector<std::uint8_t> &fragment,bool dynamicPattern,unsigned rasterSamples,bool polygonFacing,
     std::vector<std::uint8_t> &variant)
 {
     UINT flags=0;
     return shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,variant,flags,
-        ModuleVariant::ForcedTriangleCoverage,(dynamicPattern?4u:0u)|(polygonFacing?8u:0u));
+        ModuleVariant::ForcedTriangleCoverage,(rasterSamples<<10)|(dynamicPattern?4u:0u)|(polygonFacing?8u:0u));
 }
 bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool polygonFacing,bool suppressFragments,
     std::vector<std::uint8_t> &variant)
@@ -1471,11 +1750,19 @@ bool shaderSampleBroadcastVariant(const std::vector<std::uint8_t> &fragment,bool
         ModuleVariant::ForcedTriangleCoverage,16u|(polygonFacing?8u:0u)|(suppressFragments?32u:0u));
 }
 
+bool shaderEarlyTypedUavStoresVariant(const std::vector<std::uint8_t> &dxil,std::uint64_t slots,std::vector<std::uint8_t> &variant)
+{
+    UINT flags=0;
+    return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,variant,flags,ModuleVariant::EarlyTypedUavStores,
+        0,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},
+        nullptr,nullptr,nullptr,nullptr,slots);
+}
+
 bool shaderRasterSampleCountVariant(const void *dxil,UINT bytes,UINT samples,std::vector<std::uint8_t> &variant)
 {UINT flags=0;return shaderModuleVariant(dxil,bytes,ShaderStage::Fragment,variant,flags,ModuleVariant::RasterSamples,samples);}
 bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
     const std::vector<std::byte> &root,std::uint32_t metadataKinds,bool extendedMetadata,std::uint32_t viewMetadataStride,std::uint32_t companionCount,std::vector<std::uint8_t> &variant,
-    const std::vector<std::byte> *globalRoot,std::uint32_t globalMetadataKinds)
+    const std::vector<std::byte> *globalRoot,std::uint32_t globalMetadataKinds,bool nativeSampling)
 {
     variant.clear();
     if(!dxil||bytes<32)return false;
@@ -1556,6 +1843,7 @@ bool shaderMipMetadataVariant(const void *dxil,UINT bytes,ShaderStage stage,
         for(auto i=first;i<ranges.size();++i){
             auto &range=ranges[i];
             range.local=local;
+            range.nativeSampling=nativeSampling&&range.sampler;
             range.sparse=(metadataKinds&DescriptorMetadataSparse)&&!range.sampler&&range.stride==sizeof(DescriptorSparseViewMetadata);
             range.structuredTriple=(metadataKinds&DescriptorMetadataStructuredTriple)&&!range.root&&!range.sampler&&
                 extendedViewMetadataStride(range.stride)&&(!range.uav||range.space==directDescriptorMetadataBinding);
@@ -1654,7 +1942,7 @@ bool shaderAtomic64Variant(const void *dxil,UINT bytes,ShaderStage stage,std::ve
 bool shaderNativeLegalizationVariant(const void *dxil,UINT bytes,ShaderStage stage,std::vector<std::uint8_t> &variant,UINT &flags,bool *reusable)
 {
     return shaderModuleVariant(dxil,bytes,stage,variant,flags,ModuleVariant::NativeLegalization,
-        0,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},nullptr,nullptr,nullptr,reusable);
+        stage==ShaderStage::Geometry?1u:0u,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},nullptr,nullptr,nullptr,reusable);
 }
 HRESULT shaderViewInstanceVariant(const void *dxil,UINT bytes,ShaderStage stage,UINT viewId,std::vector<std::uint8_t> &variant,
     const ViewInstanceLocationWire *routing,UINT rasterStream,UINT linkage,std::string_view semantic,UINT *linkedIndices,
@@ -1841,16 +2129,59 @@ bool shaderAttachmentOutputs(const void *dxil,UINT bytes,std::uint32_t &outputs)
     return true;
 }
 
-HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &description,
+void shaderNullInputLayout(const std::vector<std::uint8_t> &vertex,GraphicsPipelineDescription &wire)
+{
+    std::vector<SignatureField> inputs;
+    if(wire.elementCount||!signature(vertex,0x31475349u,inputs))return;
+    constexpr DXGI_FORMAT formats[]={DXGI_FORMAT_R32G32B32A32_UINT,DXGI_FORMAT_R32G32B32A32_SINT,DXGI_FORMAT_R32G32B32A32_FLOAT};
+    for(const auto &input:inputs){
+        if(input.systemValue)continue;
+        if(wire.elementCount==VertexInputElements){wire.elementCount=0;return;}
+        wire.elements[wire.elementCount++]={0,0,static_cast<std::uint32_t>(formats[input.component-1]),
+            D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0,input.reg};
+    }
+}
+
+HRESULT shaderLegacyVertexOutputs(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
     std::vector<std::uint8_t> &variant)
+{
+    std::vector<SignatureField> outputs,inputs;
+    if(!signature(vertex,0x3147534fu,outputs)||!signature(fragment,0x31475349u,inputs))return S_FALSE;
+    std::string registers;
+    for(const auto &input:inputs){
+        if(input.systemValue||input.minPrecision)continue;
+        const auto output=std::find_if(outputs.begin(),outputs.end(),[&](const auto &field){
+            return !field.systemValue&&!field.minPrecision&&field.reg==input.reg&&field.mask==input.mask&&
+                field.index==input.index&&sameName(field.name,input.name);
+        });
+        if(output==outputs.end()||output->component==input.component)continue;
+        if(registers.empty())registers.resize(128);
+        unsigned col=0;
+        while(!(input.mask&(1u<<col)))++col;
+        registers[input.reg*4+col]=static_cast<char>(input.component);
+    }
+    if(registers.empty())return S_FALSE;
+    UINT flags=0;
+    return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,
+        ModuleVariant::IntegerAttachment,0,nullptr,registers)?S_OK:E_NOTIMPL;
+}
+
+HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,const GraphicsPipelineDescription &description,
+    std::vector<std::uint8_t> &variant,bool legacyRegisterOutput)
 {
     variant.clear();
     if(description.colorCount>8)return E_INVALIDARG;
-    std::uint32_t types=0;
+    std::uint32_t types=0,narrowSigned=0;
     for(unsigned i=0;i<description.colorCount;++i){
         switch(description.colorFormats[i]){
-        case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32B32A32_UINT:types|=1u<<(2*i);break;
-        case DXGI_FORMAT_R32_SINT:case DXGI_FORMAT_R32G32_SINT:case DXGI_FORMAT_R32G32B32A32_SINT:types|=2u<<(2*i);break;
+        case DXGI_FORMAT_R32_UINT:case DXGI_FORMAT_R32G32_UINT:case DXGI_FORMAT_R32G32B32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:types|=1u<<(2*i);break;
+        case DXGI_FORMAT_R8_SINT:case DXGI_FORMAT_R8G8_SINT:case DXGI_FORMAT_R8G8B8A8_SINT:
+            narrowSigned|=1u<<(2*i);types|=2u<<(2*i);break;
+        case DXGI_FORMAT_R16_SINT:case DXGI_FORMAT_R16G16_SINT:case DXGI_FORMAT_R16G16B16A16_SINT:
+            narrowSigned|=2u<<(2*i);types|=2u<<(2*i);break;
+        case DXGI_FORMAT_R32_SINT:case DXGI_FORMAT_R32G32_SINT:case DXGI_FORMAT_R32G32B32_SINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:types|=2u<<(2*i);break;
         default:break;
         }
     }
@@ -1859,37 +2190,78 @@ HRESULT shaderIntegerAttachmentVariant(const std::vector<std::uint8_t> &dxil,con
     if(!containerPart(dxil,0x3147534fu,part,length)||length<8)return S_FALSE;
     const auto count=readWord(part),first=readWord(part+4);
     if(first<8||first>length||count>(length-first)/32)return E_INVALIDARG;
-    std::uint32_t mismatch=0;
+    std::uint32_t mismatch=0,signedWidths=0;
     for(std::uint32_t i=0;i<count;++i){
         const auto *row=part+first+32*i;
         if(readWord(row+12)!=D3D_NAME_TARGET)continue;
         const auto slot=readWord(row+8),component=readWord(row+16),precision=readWord(row+28);
         if(slot>=8)return E_INVALIDARG;
         const auto type=(types>>(2*slot))&3u;
-        if(type&&(component==1||component==2)&&type!=component&&!precision)mismatch|=type<<(2*slot);
+        if(type&&((component==1||component==2)||(legacyRegisterOutput&&component==3))&&!precision){
+            if(type!=component)mismatch|=type<<(2*slot);
+            signedWidths|=narrowSigned&(3u<<(2*slot));
+        }
     }
-    if(!mismatch)return S_FALSE;
+    if(!mismatch&&!signedWidths)return S_FALSE;
     UINT flags=0;
     return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,variant,flags,
-        ModuleVariant::IntegerAttachment,mismatch)?S_OK:E_NOTIMPL;
+        ModuleVariant::IntegerAttachment,mismatch|(signedWidths<<16))?S_OK:E_NOTIMPL;
 }
 
-std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull)
+HRESULT shaderFramebufferLogicVariant(const std::vector<std::uint8_t> &dxil,
+    const GraphicsPipelineDescription &description,std::vector<std::uint8_t> &variant)
+{
+    variant.clear();
+    if(!description.colorCount||description.colorCount>8||description.sampleCount!=1||
+        description.blend.independent||!description.blend.targets[0].logicEnabled)return S_FALSE;
+    const auto operation=description.blend.targets[0].logicOp;
+    if(operation>D3D12_LOGIC_OP_OR_INVERTED)return E_INVALIDARG;
+    std::string widths(8*4,'\0');
+    bool packed=false;
+    for(unsigned i=0;i<description.colorCount;++i){
+        std::array<unsigned,4> bits{};
+        switch(description.colorFormats[i]){
+        case DXGI_FORMAT_UNKNOWN:continue;
+        case DXGI_FORMAT_R32G32B32A32_UINT:bits={32,32,32,32};break;
+        case DXGI_FORMAT_R32G32B32_UINT:bits={32,32,32,0};break;
+        case DXGI_FORMAT_R16G16B16A16_UINT:bits={16,16,16,16};break;
+        case DXGI_FORMAT_R32G32_UINT:bits={32,32,0,0};break;
+        case DXGI_FORMAT_R10G10B10A2_UINT:bits={10,10,10,2};packed=true;break;
+        case DXGI_FORMAT_R8G8B8A8_UINT:bits={8,8,8,8};break;
+        case DXGI_FORMAT_R16G16_UINT:bits={16,16,0,0};break;
+        case DXGI_FORMAT_R32_UINT:bits={32,0,0,0};break;
+        case DXGI_FORMAT_R8G8_UINT:bits={8,8,0,0};break;
+        case DXGI_FORMAT_R16_UINT:bits={16,0,0,0};break;
+        case DXGI_FORMAT_R8_UINT:bits={8,0,0,0};break;
+        default:return S_FALSE;
+        }
+        for(unsigned c=0;c<4;++c)widths[i*4+c]=static_cast<char>(bits[c]);
+    }
+    if(!packed)return S_FALSE;
+    UINT flags=0;
+    return shaderModuleVariant(dxil.data(),static_cast<UINT>(dxil.size()),ShaderStage::Fragment,
+        variant,flags,ModuleVariant::FramebufferLogic,operation,nullptr,widths)?S_OK:E_NOTIMPL;
+}
+
+std::uint32_t shaderTessellationOutputPrimitive(const std::vector<std::uint8_t> &hull,std::uint32_t *domain)
 {
     const std::uint8_t *psv=nullptr;std::size_t psvBytes=0;
     if(!containerPart(hull,0x30565350u,psv,psvBytes)||psvBytes<20||readWord(psv)<16||
         readWord(psv)>psvBytes-4)return 0;
+    if(domain)*domain=readWord(psv+12);
     return readWord(psv+16);
 }
 namespace {
-bool signatureSystemValue(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::uint32_t value)
+bool signatureSystemValue(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::uint32_t value,std::uint32_t stream=UINT32_MAX)
 {
     const std::uint8_t *p=nullptr;std::size_t size=0;
     if(!containerPart(bytes,kind,p,size)||size<8)return false;
     const auto count=readWord(p),first=readWord(p+4);
     if(first<8||first>size||count>(size-first)/32)return false;
-    for(std::uint32_t i=0;i<count;++i)
-        if(readWord(p+first+32*i+12)==value)return true;
+    for(std::uint32_t i=0;i<count;++i){
+        const auto *row=p+first+32*i;
+        if(readWord(row+12)==value&&(stream==UINT32_MAX||readWord(row)==stream))return true;
+    }
     return false;
 }
 bool signatureSemanticName(const std::vector<std::uint8_t> &bytes,std::uint32_t kind,std::string_view semantic)
@@ -2276,7 +2648,7 @@ std::unique_ptr<IDxcBlob,ReleaseCom<IDxcBlob>> compileGeneratedShader(CreateInst
         validated=validate;
         return true;
     };
-    if(!cachedShaderVariant(std::move(key),ModuleVariant::GeneratedSource,static_cast<UINT>(source.size()),
+    if(!cachedShaderVariant(key,ModuleVariant::GeneratedSource,static_cast<UINT>(source.size()),
         bytes,flags,nullptr,mipFallback,validated,true,run))return {};
     if(compiled)return compiled;
     if(bytes.empty()||bytes.size()>UINT_MAX)return compile();
@@ -2365,7 +2737,7 @@ bool projectConservativeStreamOutput(StreamOutputWire &wire,const std::vector<Si
 
 bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32_t primitive,
     std::string_view cullSemantic,const std::vector<std::uint8_t> *fragment,std::vector<std::uint8_t> &geometry,
-    std::string_view clipSemantic={},const std::vector<std::uint32_t> *producerOrder=nullptr,ShaderOutputWire *validity=nullptr,
+    std::string_view clipSemantic={},const std::vector<std::uint32_t> *producerOrder=nullptr,ShaderOutputWire *validity=nullptr,std::uint32_t pointDomain=0,
     std::vector<RasterInputProjection> *rasterInputs=nullptr,const std::vector<RasterInputInterpolation> *rasterInterpolation=nullptr,
     bool lineExpansion=false,bool depthClip=true,float lineWidth=1.0f,std::string_view lineSemantic={},
     std::string_view coverageSemantic={},bool sampleFrequency=false,unsigned applicationClipPlanes=0,bool applicationGeometry=false,bool conservative=false,bool frontCCW=false,bool drawableProjection=false,
@@ -2375,7 +2747,9 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
     if(sidecar){*sidecar={};sidecar->keySemantic=std::string(coverageSemantic)+"_KEY";}
     const bool cull=!cullSemantic.empty(),forcedCoverage=!coverageSemantic.empty();
     const bool deferred=projectedStreamOutput||fixedCapture||sidecar;
-    const bool point=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,line=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    const bool adjacency=primitive==6||primitive==7;
+    const bool point=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,line=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE||primitive==6;
+    if(adjacency&&(cull||validity||rasterInputs||lineExpansion||forcedCoverage||deferred||applicationGeometry))return false;
     const ForcedRasterClipLayout layout(conservative?0u:applicationClipPlanes,point||line);
     std::vector<std::string> coveragePlanes;
     if((cull&&validity)||(rasterInputs&&(validity||!rasterInterpolation||(!conservative&&(cull||(primitive!=3&&!line)))))||
@@ -2390,10 +2764,18 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
     case 1:input="point";stream="PointStream";vertices=1;break;
     case 2:input="line";stream="LineStream";vertices=2;break;
     case 3:case 4:input="triangle";stream="TriangleStream";vertices=3;break;
+    case 6:input="lineadj";stream="LineStream";vertices=2;break;
+    case 7:input="triangleadj";stream="TriangleStream";vertices=3;break;
     default:return false;
     }
     std::vector<SignatureField> fields;
     if(!signature(producer,0x3147534fu,fields,false,applicationGeometry,conservative))return false;
+    const bool tessellatedPoints=pointDomain!=0;
+    if(tessellatedPoints){
+        if(pointDomain>3||primitive!=(pointDomain==1?2u:3u)||fields.empty()||!sameName(fields.back().name,"ASB_TESS_LOCATION")||
+            fields.back().component!=3||fields.back().mask!=3||fields.back().index)return false;
+        stream="PointStream";
+    }
     std::string validityName="ASB_SO_VALID";
     if(validity)while(signatureSemanticName(producer,0x3147534fu,validityName))validityName+="X";
     if(producerOrder&&!applicationGeometry&&!orderSignature(fields,*producerOrder))return false;
@@ -2424,6 +2806,9 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
         "noperspective centroid ","sample ","noperspective sample "};
     for(std::size_t i=0;i<fields.size();++i){
         const auto &f=fields[i];if(!identifier(f.name))return false;
+        if(tessellatedPoints&&i+1==fields.size()){
+            members+="    float2 asbLocation : ASB_TESS_LOCATION0;\n";continue;
+        }
         const bool rasterOutput=!conservative||f.systemValue||
             std::any_of(fragmentInputs.begin(),fragmentInputs.end(),[&](const auto &input){
                 return input.index==f.index&&sameName(input.name,f.name);
@@ -2655,7 +3040,8 @@ bool geometryStreamVariant(const std::vector<std::uint8_t> &producer,std::uint32
         replaySource+="o.asbRecordKey=record/3u; return o; }\n";
         source+=storage+"struct ASB_Token { float4 position : SV_Position; nointerpolation uint record : ASB_CAPTURE_TOKEN0; };\n";
     }
-    if(cull||validity||rasterInputs||lineExpansion||forcedCoverage||primitiveId)source+="struct ASB_Input {\n"+members+"};\n";
+    const bool separateInputs=cull||validity||rasterInputs||lineExpansion||forcedCoverage||primitiveId||tessellatedPoints;
+    if(separateInputs)source+="struct ASB_Input {\n"+members+"};\n";
     if(lineExpansion||forcedCoverage){
         if(linePosition.empty())return false;
         const auto viewportCount=std::to_string(rasterViewportCount);
@@ -2678,15 +3064,44 @@ float asbClipDistance(float4 p,uint plane)
         default:return p.w-p.z;
     }
 }
+)hlsl";
+    if(forcedCoverage||(tessellatedPoints&&!line))source+=R"hlsl(
 int64_t asbCross(int2 a,int2 b)
 {
     return int64_t(a.x)*int64_t(b.y)-int64_t(a.y)*int64_t(b.x);
 }
 )hlsl";
+    if(pointDomain==2)source+=R"hlsl(
+bool asbOwnsBoundaryPoint(int2 a,int2 b,int2 c)
+{
+    int3 x=int3(a.x,b.x,c.x),y=int3(a.y,b.y,c.y);
+    int3 edge;
+    if(all(x==0))edge=65536-y;
+    else if(all(y==0))edge=x;
+    else if(all(x+y==65536))edge=y;
+    else return false;
+    return edge.x<edge.y&&((edge.z==0&&(edge.y<65536||edge.x==0))||(edge.z==65536&&edge.x>0));
+}
+)hlsl";
+    if(tessellatedPoints&&!line)source+=R"hlsl(
+bool asbPositive(int2 edge,int2 p)
+{
+    int64_t side=asbCross(p,edge);
+    return side!=0?side>0:(edge.y!=0?edge.y<0:edge.x>0);
+}
+bool asbOwnsPoint(float2 a,float2 b,float2 c)
+{
+    int2 p=int2(round(a*65536.0f));
+    int2 u=int2(round(b*65536.0f))-p,v=int2(round(c*65536.0f))-p;
+    int64_t area=asbCross(u,v);
+)hlsl";
+    if(pointDomain==2)source+="    if(area==0)return asbOwnsBoundaryPoint(p,p+u,p+v);\n";
+    if(tessellatedPoints&&!line)source+="    return area!=0&&asbPositive(u,p)==(area>0)&&asbPositive(v,p)==(area<0);\n}\n";
+    if(tessellatedPoints&&line)source+="bool asbOwnsPoint(float2 a,float2 b){return a.x<b.x||(a.x==1.0f&&b.x<a.x);}\n";
     const auto outputVertices=sampleFrequency?(conservative?3:4)*projectedRasterSamples/projectedNativeSampleGroup:
         conservative?3:lineExpansion||forcedCoverage?4:vertices;
     const auto mainDeclaration="[maxvertexcount("+std::to_string(outputVertices)+")]\nvoid main("+std::string(input)+
-        ((cull||validity||rasterInputs||lineExpansion||forcedCoverage||primitiveId)?" ASB_Input v[":" ASB_Output v[")+std::to_string(vertices)+"]"+
+        (separateInputs?" ASB_Input v[":" ASB_Output v[")+std::to_string(adjacency?vertices*2:vertices)+"]"+
         (primitiveId?", uint primitive : SV_PrimitiveID":"")+", inout "+std::string(stream)+(sidecar?"<ASB_Token>":"<ASB_Output>")+" s) {\n";
     if(deferred){
         source+="void asbProject(ASB_Input v[3]"+std::string(primitiveId?", uint primitive":"")+
@@ -2706,7 +3121,7 @@ int64_t asbCross(int2 a,int2 b)
             source+="float2 origin=asbViewports[viewport].zw+asbViewports[viewport].xy*0.5f;\n"
                 "float2 pa=origin+p.xy/p.w*extent*0.5f, pb=origin+q.xy/q.w*extent*0.5f;\n"
                 "float2 direction=normalize(delta), normal=float2(-direction.y,direction.x);\n"
-                "float axial=dot(abs(direction),float2(0.5f,0.5f));\n"
+                "float axial=dot(abs(direction),float2(0.5f,0.5f))+"+std::to_string(0.5f*(lineWidth-1.0f))+"f;\n"
                 "float radial=0.5f+dot(abs(normal),float2(0.5f,0.5f));\n"
                 "float lineLength=sqrt(length2)*0.5f;\n"
                 "offset=normal*radial*2.0f/extent;\n"
@@ -2723,9 +3138,15 @@ int64_t asbCross(int2 a,int2 b)
         source+="o."+linePosition+"=pos; o."+linePosition+".xy+=offset*pos.w*(k&1 ? -1.0f : 1.0f); s.Append(o); }\n";
         source+="s.RestartStrip();\n";
     }else for(unsigned i=0;i<vertices;++i){
-        if(!cull&&!validity&&!rasterInputs&&!primitiveId)source+="s.Append(v["+std::to_string(i)+"]);\n";
+        const auto inputVertex=adjacency?(line?i+1:i*2):i;
+        if(tessellatedPoints){
+            source+="if(asbOwnsPoint(";
+            for(unsigned j=0;j<vertices;++j)source+=(j?",v[":"v[")+std::to_string((i+j)%vertices)+"].asbLocation";
+            source+="))";
+        }
+        if(!separateInputs)source+="s.Append(v["+std::to_string(inputVertex)+"]);\n";
         else {
-            source+="{ ASB_Input input=v["+std::to_string(i)+"]; ASB_Output o;\n"+assignments;
+            source+="{ ASB_Input input=v["+std::to_string(inputVertex)+"]; ASB_Output o;\n"+assignments;
             if(primitiveId)source+="o.asbPrimitive=primitive;\n";
             if(validity)source+="o.asbValidity=1;\n";
             if(rasterInputs)for(std::size_t n=0;n<rasterInputs->size();++n){
@@ -2736,7 +3157,7 @@ int64_t asbCross(int2 a,int2 b)
             source+="s.Append(o); }\n";
         }
     }
-    if(vertices>1&&!lineExpansion&&!forcedCoverage)source+="s.RestartStrip();\n";
+    if(vertices>1&&!lineExpansion&&!forcedCoverage&&!tessellatedPoints)source+="s.RestartStrip();\n";
     if(deferred){
         source+="emitted=true;\n}\n"+mainDeclaration+"ASB_Output projected["+std::to_string(outputVertices)+"]; bool emitted; asbProject(v"+
             std::string(primitiveId?",primitive":"")+",projected,emitted);\n";
@@ -2779,11 +3200,13 @@ int64_t asbCross(int2 a,int2 b)
         if(!signature(candidate,0x31475349u,inputFields,primitiveId,false,conservative)||
             !signature(candidate,0x3147534fu,outputFields,primitiveId,false,conservative))continue;
         if(conservative&&!applicationGeometry&&attempt&&!compatibleSignature(fields,inputFields))continue;
-        if(conservative&&!applicationGeometry&&!attempt){
-            if(!compatibleSignature(fields,inputFields,true))continue;
+        const bool passthrough=!applicationGeometry&&!conservative&&!cull&&!forcedCoverage&&!rasterInputs&&
+            !lineExpansion&&!primitiveId&&!validity&&!tessellatedPoints&&(!sameSignature(fields,inputFields)||!sameSignature(fields,outputFields));
+        if((conservative&&!applicationGeometry&&!attempt)||passthrough){
+            if(!compatibleSignature(fields,inputFields,true)||(passthrough&&!compatibleSignature(fields,outputFields,true)))continue;
             auto expected=fields;
             std::sort(expected.begin(),expected.end(),[](const auto &a,const auto &b){return a.reg!=b.reg?a.reg<b.reg:a.mask<b.mask;});
-            if(!sameSignature(expected,inputFields)){
+            if(!sameSignature(expected,inputFields)||(passthrough&&!sameSignature(expected,outputFields))){
                 std::vector<RasterInputProjection> locations;locations.reserve(expected.size());
                 for(const auto &f:expected){
                     RasterInputProjection location{};location.sourceName=f.name;location.sourceIndex=f.index;
@@ -2791,10 +3214,11 @@ int64_t asbCross(int2 a,int2 b)
                 }
                 std::vector<std::uint8_t> rebound;UINT flags=0;
                 if(!shaderModuleVariant(candidate.data(),static_cast<UINT>(candidate.size()),ShaderStage::Geometry,rebound,flags,
-                    ModuleVariant::RasterInput,2,nullptr,{},{},nullptr,nullptr,nullptr,&locations))continue;
+                    ModuleVariant::RasterInput,passthrough?3u:2u,nullptr,{},{},nullptr,nullptr,nullptr,&locations))continue;
                 inputFields.clear();outputFields.clear();
-                if(!signature(rebound,0x31475349u,inputFields,primitiveId,false,true)||!sameSignature(expected,inputFields)||
-                    !signature(rebound,0x3147534fu,outputFields,primitiveId,false,true))continue;
+                if(!signature(rebound,0x31475349u,inputFields,primitiveId,false,conservative)||!sameSignature(expected,inputFields)||
+                    !signature(rebound,0x3147534fu,outputFields,primitiveId,false,conservative)||
+                    (passthrough&&!sameSignature(expected,outputFields)))continue;
                 candidate=std::move(rebound);
             }
         }
@@ -2944,6 +3368,10 @@ int64_t asbCross(int2 a,int2 b)
                 std::sort(inputFields.begin(),inputFields.end(),[](const auto &a,const auto &b){return a.index<b.index;});
                 if(!compatibleSignature(expected,inputFields)||!compatibleSignature(fields,outputFields))return false;
             }else if(!compatibleSignature(fields,inputFields)||!compatibleSignature(fields,outputFields))return false;
+        }else if(tessellatedPoints){
+            if(!sameSignature(fields,inputFields))return false;
+            fields.pop_back();
+            if(!sameSignature(fields,outputFields))return false;
         }else if(!sameSignature(fields,inputFields)||!sameSignature(fields,outputFields))return false;
     }
     if(primitiveId&&!signatureSystemValue(generated,0x3147534fu,7))return false;
@@ -3019,8 +3447,38 @@ bool shaderConservativeReplayVertex(const std::vector<std::uint8_t> &geometry,co
     vertex=std::move(candidate);return true;
 }
 
+bool shaderGeometryPrimitiveIdLinkage(const std::vector<std::uint8_t> &geometry,const std::vector<std::uint8_t> &fragment,
+    std::uint32_t rasterStream,std::vector<std::uint8_t> &projectedGeometry,std::vector<std::uint8_t> &projectedFragment)
+{
+    if(rasterStream>3||!signatureSystemValue(geometry,0x3147534fu,7,rasterStream)||
+        !signatureSystemValue(fragment,0x31475349u,7))return false;
+    std::string semantic="ASB_PRIMITIVE_ID";
+    while(signatureSemanticName(geometry,0x3147534fu,semantic)||signatureSemanticName(fragment,0x31475349u,semantic))semantic+="X";
+    UINT flags=0;
+    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,projectedGeometry,flags,
+        ModuleVariant::PrimitiveIdLinkage,2u|(rasterStream<<2),nullptr,semantic)&&
+        shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,projectedFragment,flags,
+        ModuleVariant::PrimitiveIdLinkage,1,nullptr,semantic);
+}
+
+bool shaderPassthroughGeometryVariant(const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> *fragment,std::uint32_t topology,bool adjacency,std::vector<std::uint8_t> &geometry,
+    std::vector<std::uint8_t> &projectedFragment)
+{
+    projectedFragment.clear();
+    const auto primitive=topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT&&!adjacency?1u:
+        topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE?(adjacency?6u:2u):
+        topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE?(adjacency?7u:3u):0u;
+    if(!primitive||!geometryStreamVariant(producer,primitive,{},fragment,geometry))return false;
+    if(!fragment||!signatureSystemValue(*fragment,0x31475349u,7))return true;
+    std::vector<std::uint8_t> projectedGeometry;
+    if(!shaderGeometryPrimitiveIdLinkage(geometry,*fragment,0,projectedGeometry,projectedFragment))return false;
+    geometry=std::move(projectedGeometry);
+    return true;
+}
+
 bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> *fragment,
-    bool depthClip,float width,AlphaLineCoverage alpha,bool dynamicPattern,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
+    bool depthClip,float width,LineCoverageMode coverage,bool dynamicPattern,unsigned rasterSamples,std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projectedFragment)
 {
     std::vector<RasterInputProjection> inputs;
     std::vector<RasterInputInterpolation> interpolation;
@@ -3029,14 +3487,22 @@ bool shaderLineGeometryVariant(const std::vector<std::uint8_t> &producer,const s
     if(fragment&&!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,unused,flags,
         ModuleVariant::RasterInputPlan,1,nullptr,{},{},nullptr,nullptr,nullptr,&inputs,&interpolation))return false;
     std::string semantic;
-    if(alpha!=AlphaLineCoverage::None){
+    if(coverage!=LineCoverageMode::None){
         if(!fragment)return false;
         semantic="ASB_LINE_ENDPOINTS";
         while(signatureSemanticName(producer,0x3147534fu,semantic)||signatureSemanticName(*fragment,0x31475349u,semantic))semantic+='X';
         if(!shaderModuleVariant(fragment->data(),static_cast<UINT>(fragment->size()),ShaderStage::Fragment,projectedFragment,flags,
-            ModuleVariant::LineCoverage,static_cast<UINT>(alpha)|(dynamicPattern?8u:0u),nullptr,semantic))return false;
+            ModuleVariant::LineCoverage,static_cast<UINT>(coverage)|(dynamicPattern?8u:0u)|(rasterSamples<<10),nullptr,semantic))return false;
     }else projectedFragment.clear();
-    return geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,nullptr,&interpolation,true,depthClip,width,semantic);
+    if(!geometryStreamVariant(producer,2,{},fragment,geometry,{},nullptr,nullptr,false,nullptr,&interpolation,true,depthClip,width,semantic))return false;
+    if(fragment&&signatureSystemValue(*fragment,0x31475349u,7)){
+        const auto &pixel=projectedFragment.empty()?*fragment:projectedFragment;
+        std::vector<std::uint8_t> linkedGeometry,linkedFragment;
+        if(!shaderGeometryPrimitiveIdLinkage(geometry,pixel,0,linkedGeometry,linkedFragment))return false;
+        geometry=std::move(linkedGeometry);
+        projectedFragment=std::move(linkedFragment);
+    }
+    return true;
 }
 
 
@@ -3079,7 +3545,7 @@ static bool projectRasterDistanceStages(const std::vector<std::uint8_t> &produce
     return true;
 }
 
-bool shaderConservativeEmptyFragment(std::vector<std::uint8_t> &fragment)
+bool shaderEmptyFragment(std::vector<std::uint8_t> &fragment)
 {
     static std::mutex mutex;
     static std::vector<std::uint8_t> code;
@@ -3108,7 +3574,7 @@ static void nameRasterInputProjections(const std::vector<std::uint8_t> &producer
 bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,const std::vector<std::uint8_t> &fragment,
     ShaderStage producerStage,std::uint32_t primitive,float lineWidth,bool depthClip,bool allowSampleFrequency,bool dynamicPattern,
     std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &projected,
-    std::vector<std::uint8_t> &projectedProducer,bool &sampleFrequency,bool conservative,bool frontCCW,unsigned conservativeSamples,
+    std::vector<std::uint8_t> &projectedProducer,bool &sampleFrequency,unsigned rasterSamples,bool conservative,bool frontCCW,
     std::vector<std::uint8_t> *visibilityQuery,bool earlyLogicalVisibility,bool drawableProjection,StreamOutputWire *projectedStreamOutput,bool fixedCapture,RasterSidecarPlan *sidecar)
 {
     std::string cull,clip;
@@ -3141,10 +3607,10 @@ bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,
         semantic+='X';
     const bool fourSided=primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT||primitive==D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     const auto settings=(clipPlanes<<6)|(dynamicPattern?4u:0u)|(fourSided?2u:0u)|(allowSampleFrequency?1u:0u)|
-        (conservative?(0x80000000u|(conservativeSamples<<10)):0u)|(visibilityQuery?0x20000000u:0u);
+        (rasterSamples<<10)|(conservative?0x80000000u:0u)|(visibilityQuery?0x20000000u:0u);
     if(sidecar){
         if(!conservative||dynamicPattern||visibilityQuery||producerStage==ShaderStage::Geometry)return false;
-        if(!geometryStreamVariant(preRaster,primitive,cull,&applicationPixel,geometry,clip,order.empty()?nullptr:&order,nullptr,
+        if(!geometryStreamVariant(preRaster,primitive,cull,&applicationPixel,geometry,clip,order.empty()?nullptr:&order,nullptr,false,
             inputs.empty()?nullptr:&inputs,&interpolation,false,depthClip,lineWidth,{},semantic,false,clipPlanes,
             false,conservative,frontCCW,drawableProjection,projectedStreamOutput,fixedCapture,sidecar))return false;
     }
@@ -3158,7 +3624,7 @@ bool shaderForcedRasterCoverageStages(const std::vector<std::uint8_t> &producer,
         if(!shaderModuleVariant(applicationPixel.data(),static_cast<UINT>(applicationPixel.size()),ShaderStage::Fragment,*visibilityQuery,queryFlags,
             ModuleVariant::ForcedTriangleCoverage,settings|0x40000000u|(earlyLogicalVisibility?0x10000000u:0u),nullptr,semantic)||visibilityQuery->empty())return false;
     }
-    if(!sidecar&&!geometryStreamVariant(preRaster,primitive,cull,conservative?&projected:&applicationPixel,geometry,clip,order.empty()?nullptr:&order,nullptr,
+    if(!sidecar&&!geometryStreamVariant(preRaster,primitive,cull,conservative?&projected:&applicationPixel,geometry,clip,order.empty()?nullptr:&order,nullptr,false,
         inputs.empty()?nullptr:&inputs,&interpolation,false,depthClip,lineWidth,{},semantic,sampleFrequency&&(!conservative||dynamicPattern),clipPlanes,
         producerStage==ShaderStage::Geometry,conservative,frontCCW,drawableProjection,projectedStreamOutput,fixedCapture,sidecar))return false;
     if(producerStage==ShaderStage::Geometry){
@@ -3182,6 +3648,9 @@ bool shaderWritesCoverage(const std::vector<std::uint8_t> &dxil)
 
 bool shaderWritesClipDistance(const std::vector<std::uint8_t> &dxil)
 {return signatureSystemValue(dxil,0x3147534fu,D3D_NAME_CLIP_DISTANCE);}
+
+bool shaderWritesViewportIndex(const std::vector<std::uint8_t> &dxil)
+{return signatureSystemValue(dxil,0x3147534fu,D3D_NAME_VIEWPORT_ARRAY_INDEX);}
 
 bool shaderUsesWaveOps(const std::vector<std::uint8_t> &dxil)
 {
@@ -3208,6 +3677,68 @@ bool shaderDomainInputRowsVariant(const std::vector<std::uint8_t> &domain,std::v
     return shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,variant,flags,ModuleVariant::DomainInputRows);
 }
 
+bool shaderPruneStageLinkage(ShaderStage producerStage,const std::vector<std::uint8_t> &producer,
+    const std::vector<std::uint8_t> &consumer,std::vector<std::uint8_t> &projectedProducer,
+    std::vector<std::uint8_t> &projectedConsumer,std::vector<std::uint8_t> *capture)
+{
+    if(producerStage!=ShaderStage::Vertex&&producerStage!=ShaderStage::Hull&&producerStage!=ShaderStage::Geometry)return false;
+    const auto consumerStage=producerStage==ShaderStage::Vertex?ShaderStage::Hull:
+        producerStage==ShaderStage::Geometry?ShaderStage::Fragment:ShaderStage::Domain;
+    std::vector<SignatureField> inputs,outputs;
+    if(!signature(producer,0x3147534fu,outputs)||outputs.size()<VertexInputElements||
+        !signature(consumer,0x31475349u,inputs))return false;
+    UINT flags=0;
+    if(inputs.size()>=VertexInputElements){
+        if(!shaderModuleVariant(consumer.data(),static_cast<UINT>(consumer.size()),consumerStage,projectedConsumer,
+            flags,ModuleVariant::VertexInputs))return false;
+        inputs.clear();
+        if(!signature(projectedConsumer,0x31475349u,inputs))return false;
+    }
+    if(inputs.empty()||inputs.back().reg>=outputs.back().reg)return false;
+    const auto project=[&](const auto &source,auto &target){
+        outputs.clear();
+        return shaderModuleVariant(source.data(),static_cast<UINT>(source.size()),producerStage,target,
+            flags,ModuleVariant::AttachmentOutputs,inputs.back().reg+1)&&
+            signature(target,0x3147534fu,outputs)&&sameSignature(outputs,inputs);
+    };
+    if(!project(producer,projectedProducer))return false;
+    if(capture){
+        std::vector<std::uint8_t> projected;
+        if(!project(*capture,projected))return false;
+        *capture=std::move(projected);
+    }
+    return true;
+}
+bool shaderIsolineVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    std::vector<std::uint8_t> &projectedHull,std::vector<std::uint8_t> &projectedDomain)
+{
+    std::uint32_t kind=0;
+    if(shaderTessellationOutputPrimitive(hull,&kind)!=2||kind!=1)return false;
+    UINT partition=0,flags=0;
+    if(!shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,projectedHull,partition,
+        ModuleVariant::Isoline)&&partition!=1&&partition!=2)return false;
+    return shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,
+        projectedDomain,flags,ModuleVariant::Isoline,partition);
+}
+bool shaderTessellationPointVariants(const std::vector<std::uint8_t> &hull,const std::vector<std::uint8_t> &domain,
+    const StreamOutputWire &streamOutput,std::vector<std::uint8_t> &pointHull,std::vector<std::uint8_t> &pointDomain)
+{
+    std::uint32_t kind=0;
+    if(shaderTessellationOutputPrimitive(hull,&kind)!=1)return false;
+    std::uint32_t rows=0;
+    if(streamOutput.rasterizedStream==UINT32_MAX&&!streamOutput.wide()){
+        for(unsigned i=0;i<streamOutput.count;++i){
+            const auto output=streamOutput.entry(i);
+            if(output.reg>=32)return false;
+            rows=std::max(rows,output.reg+1);
+        }
+    }
+    UINT flags=0;
+    return shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,pointHull,flags,
+        ModuleVariant::TessellationPoints,kind)&&shaderTessellationOutputPrimitive(pointHull)==(kind==1?2u:3u)&&
+        shaderModuleVariant(domain.data(),static_cast<UINT>(domain.size()),ShaderStage::Domain,pointDomain,flags,
+            ModuleVariant::TessellationPoints,kind|(rows<<8));
+}
 bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint32_t count,
     std::vector<std::uint8_t> &variant)
 {
@@ -3215,6 +3746,67 @@ bool shaderHullInputCountVariant(const std::vector<std::uint8_t> &hull,std::uint
     UINT flags=0;
     return shaderModuleVariant(hull.data(),static_cast<UINT>(hull.size()),ShaderStage::Hull,variant,flags,
         ModuleVariant::HullInputCount,count)&&shaderHullInputCount(variant)==count;
+}
+
+bool shaderGeometryPatchInputVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,
+    std::vector<std::uint8_t> &hull,std::vector<std::uint8_t> &domain)
+{
+    hull.clear();domain.clear();
+    const std::uint8_t *psv=nullptr;std::size_t size=0;
+    if(!containerPart(geometry,0x30565350u,psv,size)||size<16||readWord(psv)<12||readWord(psv)>size-4)return false;
+    const auto primitive=readWord(psv+4);
+    if(primitive<8||primitive>39)return false;
+    const auto width=primitive-7;
+    UINT flags=0;
+    if(width<geometryPatchInputPrimitives.size()&&geometryPatchInputPrimitives[width])
+        return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
+            ModuleVariant::GeometryPatchInput);
+    const auto rows=(width+1)/2;
+    std::vector<SignatureField> fields;
+    if(!signature(geometry,0x31475349u,fields,true)||fields.size()>32/rows)return false;
+    std::string control="struct Control {\n",payload="struct Payload {\n",assign;
+    unsigned endpoint=UINT_MAX;
+    for(unsigned i=0;i<fields.size();++i){
+        const auto &field=fields[i];const auto *base=signatureFieldType(field);
+        if(!base||field.reg!=i||!identifier(field.name)||field.minPrecision||field.systemValue||
+            (field.mask&(field.mask+1)))return false;
+        unsigned cols=0;for(auto m=field.mask;m;m>>=1)++cols;
+        const auto name="value"+std::to_string(i);
+        const auto type=std::string(base)+(cols==1?"":std::to_string(cols));
+        control+=type+" "+name+" : "+field.name+std::to_string(field.index)+";\n";
+        if(endpoint==UINT_MAX&&cols<4)endpoint=i;
+        const auto outputType=endpoint==i?std::string(base)+std::to_string(cols+1):type;
+        payload+=outputType+" "+name+"["+std::to_string(rows)+"] : ASB_PATCH"+std::to_string(i*rows)+";\n";
+        const auto value="p[index]."+name;
+        assign+="o."+name+"[i]="+(endpoint==i?outputType+"("+value+",side)":value)+";\n";
+    }
+    if(endpoint==UINT_MAX)return false;
+    const auto count=std::to_string(width);
+    control+="};\nstruct Factors { float edges[2] : SV_TessFactor; };\n";
+    const auto hs=control+
+        "Factors factors(InputPatch<Control,"+count+"> p){ Factors f; f.edges[0]=1; f.edges[1]=1; return f; }\n"
+        "[domain(\"isoline\")][partitioning(\"integer\")][outputtopology(\"line\")][maxtessfactor(1.0)]"
+        "[outputcontrolpoints("+count+")][patchconstantfunc(\"factors\")]\n"
+        "Control main(InputPatch<Control,"+count+"> p, uint i:SV_OutputControlPointID){ return p[i]; }\n";
+    const auto ds=control+payload+"};\n[domain(\"isoline\")]\n"
+        "Payload main(Factors f, float2 uv:SV_DomainLocation, const OutputPatch<Control,"+count+"> p){\n"
+        "Payload o; uint side=uint(uv.x); [unroll] for(uint i=0;i<"+std::to_string(rows)+";i++){\n"
+        "uint index=min(2*i+side,"+count+"u-1);\n"+assign+"} return o; }\n";
+    const auto factory=assemblerFactory();if(!factory)return false;
+    const auto compile=[&](const std::string &source,const wchar_t *profile,std::vector<std::uint8_t> &bytes){
+        const auto blob=compileGeneratedShader(factory,source,profile,true);
+        if(!blob)return false;
+        const auto *start=static_cast<const std::uint8_t *>(blob->GetBufferPointer());
+        bytes.assign(start,start+blob->GetBufferSize());return true;
+    };
+    if(!compile(hs,L"hs_6_0",hull)||!compile(ds,L"ds_6_0",domain)||shaderHullInputCount(hull)!=width||
+        !shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
+            ModuleVariant::GeometryPatchInput,endpoint+1))return false;
+    std::vector<SignatureField> hullInputs,hullOutputs,domainInputs,domainOutputs,geometryInputs;
+    return signature(hull,0x31475349u,hullInputs)&&sameSignature(fields,hullInputs)&&
+        signature(hull,0x3147534fu,hullOutputs)&&signature(domain,0x31475349u,domainInputs)&&sameSignature(hullOutputs,domainInputs)&&
+        signature(domain,0x3147534fu,domainOutputs)&&signature(variant,0x31475349u,geometryInputs,true)&&
+        sameSignature(domainOutputs,geometryInputs);
 }
 
 bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,const std::vector<std::uint8_t> &fragment,
@@ -3228,7 +3820,7 @@ bool rasterBarycentricPipelineVariants(const std::vector<std::uint8_t> &vertex,c
     if(!shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,projectedFragment,flags,
         ModuleVariant::RasterInputPlan,0,nullptr,{},{},nullptr,nullptr,nullptr,&inputs,&interpolation))return false;
     nameRasterInputProjections(vertex,fragment,inputs);
-    if(!geometryStreamVariant(vertex,topology,{},&fragment,geometry,{},nullptr,nullptr,&inputs,&interpolation))return false;
+    if(!geometryStreamVariant(vertex,topology,{},&fragment,geometry,{},nullptr,nullptr,false,&inputs,&interpolation))return false;
     return shaderModuleVariant(fragment.data(),static_cast<UINT>(fragment.size()),ShaderStage::Fragment,projectedFragment,flags,
         ModuleVariant::RasterInput,0,nullptr,{},{},nullptr,nullptr,nullptr,&inputs);
 }
@@ -3240,18 +3832,25 @@ bool shaderFixedDepthBiasVariant(const std::vector<std::uint8_t> &fragment,std::
         ModuleVariant::FixedDepthBias);
 }
 
-bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant)
+bool shaderStreamOutputInstanceVariant(const std::vector<std::uint8_t> &vertex,std::vector<std::uint8_t> &variant,bool forward)
 {
     UINT flags=0;
     return shaderModuleVariant(vertex.data(),static_cast<UINT>(vertex.size()),ShaderStage::Vertex,variant,flags,
-        ModuleVariant::StreamOutputInstance);
+        ModuleVariant::StreamOutputInstance,forward?1u:0u);
 }
 
-bool shaderStreamOutputCaptureVariant(const std::vector<std::uint8_t> &geometry,const StreamOutputWire &streamOutput,
-    std::vector<std::uint8_t> &variant,UINT &maxVertices)
+bool shaderStreamOutputCaptureVariant(ShaderStage stage,const std::vector<std::uint8_t> &shader,const StreamOutputWire &streamOutput,
+    std::vector<std::uint8_t> &variant,UINT &maxVertices,bool captureDrawInstance,bool legacyStreams)
 {
-    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,maxVertices,
-        ModuleVariant::Query,0,nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
+    return shaderModuleVariant(shader.data(),static_cast<UINT>(shader.size()),stage,variant,maxVertices,
+        ModuleVariant::Query,(captureDrawInstance?64u:0u)|(legacyStreams?256u:0u),nullptr,{},{},nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,{},nullptr,0,{},&streamOutput);
+}
+
+bool shaderStreamOutputControlFlowVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant)
+{
+    UINT flags=0;
+    return shaderModuleVariant(geometry.data(),static_cast<UINT>(geometry.size()),ShaderStage::Geometry,variant,flags,
+        ModuleVariant::StreamOutputControlFlow,1);
 }
 
 bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,std::vector<std::uint8_t> &variant,ShaderOutputWire &marker)
@@ -3265,9 +3864,11 @@ bool shaderStreamOutputMarkerVariant(const std::vector<std::uint8_t> &geometry,s
 
 bool tessellationPassthroughVariant(const std::vector<std::uint8_t> &hull,
     const std::vector<std::uint8_t> &domain,std::vector<std::uint8_t> &geometry,ShaderOutputWire *validity,
-    const std::vector<std::uint8_t> *fragment,std::vector<std::uint8_t> *linkedDomain)
+    const std::vector<std::uint8_t> *fragment,std::vector<std::uint8_t> *linkedDomain,bool tessellatedPoints)
 {
-    if(!geometryStreamVariant(domain,shaderTessellationOutputPrimitive(hull),{},fragment,geometry,{},nullptr,validity))return false;
+    std::uint32_t kind=0;
+    const auto primitive=shaderTessellationOutputPrimitive(hull,&kind);
+    if(!geometryStreamVariant(domain,primitive,{},fragment,geometry,{},nullptr,validity,tessellatedPoints?kind:0))return false;
     if(!linkedDomain)return true;
     linkedDomain->clear();
     const bool routed=signatureSystemValue(domain,0x3147534fu,4)||signatureSystemValue(domain,0x3147534fu,5);
@@ -3373,7 +3974,7 @@ bool cullDistancePipelineVariants(const std::vector<std::uint8_t> &producer,Shad
     if(stage!=ShaderStage::Vertex&&!project(*vertex,ShaderStage::Vertex,2,projectedVertex))return false;
     if(tessellated&&!project(*hull,ShaderStage::Hull,3,projectedHull))return false;
     if(applicationGeometry&&domain&&!project(*domain,ShaderStage::Domain,3,projectedDomain))return false;
-    if(!geometryStreamVariant(projectedProducer,primitive,name,fragment,geometry,clip,&order,nullptr,nullptr,nullptr,
+    if(!geometryStreamVariant(projectedProducer,primitive,name,fragment,geometry,clip,&order,nullptr,false,nullptr,nullptr,
         false,true,1.0f,{},{},false,0,applicationGeometry))return false;
     if(applicationGeometry){
         UINT flags=0;

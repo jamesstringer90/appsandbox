@@ -104,7 +104,7 @@ bool is_asb_umd(const WCHAR *path)
  * KMT device owns their backing; the D3D runtime still owns its normal heaps,
  * queues and fences. No guest pointer crosses the worker protocol. */
 struct AsbD3DPoolArena {
-    enum Type : unsigned { Buffer, Rpc, LargeBuffer, WriteBack, LargeWriteBack, WriteCombine, LargeWriteCombine, TypeCount };
+    enum Type : unsigned { Buffer, Rpc, LargeRpc, LargeBuffer, WriteBack, LargeWriteBack, WriteCombine, LargeWriteCombine, TypeCount };
     AsbD3DSharedBuffer backing;
     AsbD3DPoolArena *next = nullptr;
     static constexpr uint32_t largeUnits = 0x2000000 / 65536;
@@ -425,14 +425,15 @@ struct AsbD3DPoolClient {
                             uint64_t client, bool rpcOnly = false, AsbD3DBackend *alignedBackend = nullptr,
                             uint64_t hostDevice = 0, bool alignmentAnchor = false, bool writeCombine = false)
     {
-        if (!bytes || bytes > (rpcOnly ? arenaBytes / 4 : largeArenaBytes))
+        if (!bytes || bytes > largeArenaBytes)
             return allocate(bytes, out, epoch, client, alignedBackend != nullptr,0,nullptr,writeCombine);
         const bool large = bytes > arenaBytes / 8;
         const auto bufferType = alignedBackend
                                     ? (writeCombine ? (large ? AsbD3DPoolArena::LargeWriteCombine : AsbD3DPoolArena::WriteCombine)
                                                     : (large ? AsbD3DPoolArena::LargeWriteBack : AsbD3DPoolArena::WriteBack))
                                     : (large ? AsbD3DPoolArena::LargeBuffer : AsbD3DPoolArena::Buffer);
-        const auto type = rpcOnly ? AsbD3DPoolArena::Rpc : bufferType;
+        const auto type = !rpcOnly ? bufferType :
+            (bytes > arenaBytes / 4 ? AsbD3DPoolArena::LargeRpc : AsbD3DPoolArena::Rpc);
         uint32_t capacity = arenaBytes;
         AsbUmdTiming timing("Pool.Slice", 0, static_cast<uint32_t>(bytes));
         bool claimed = false, grow = false;
@@ -456,9 +457,9 @@ struct AsbD3DPoolClient {
 #endif
         }
         if (!claimed) {
+            while (capacity < bytes)
+                capacity *= 2;
             if (!rpcOnly && large) {
-                while (capacity < bytes)
-                    capacity *= 2;
                 for (auto arena = arenas[type]; arena; arena = arena->next)
                     if (!arena->retiring && !arena->empty())
                         capacity = std::max(capacity, static_cast<uint32_t>(
@@ -602,8 +603,9 @@ struct AsbD3DPoolClient {
             if (arena->empty())
                 for (auto other = arenas[arena->type]; other; other = other->next)
                     if (other != arena && other->empty() && !other->retiring) {
-                        arena->retiring = true;
-                        drop = arena;
+                        drop = arena->type == AsbD3DPoolArena::LargeRpc &&
+                            other->backing.logicalBytes < arena->backing.logicalBytes ? other : arena;
+                        drop->retiring = true;
                         break;
                     }
         }
@@ -839,6 +841,23 @@ HRESULT AsbD3DBackend::bind_rpc_channel(uint64_t *epoch, uint32_t *features)
     return S_OK;
 }
 
+#if defined(_WIN32)
+HRESULT AsbD3DBackend::sample_clock(std::uint64_t &frequency, std::uint64_t &ticks)
+{
+    frequency = ticks = 0;
+    AsbD3DPoolClient *pool = nullptr;
+    const auto opened = pool_client(&pool);
+    if (FAILED(opened)) return opened;
+    D3DKMT_QUERYCLOCKCALIBRATION query{};
+    query.hAdapter = pool->adapter;
+    const auto status = AsbD3DPoolClient::result(D3DKMTQueryClockCalibration(&query));
+    if (FAILED(status)) return status;
+    if (!query.ClockData.GpuFrequency) return DXGI_ERROR_UNSUPPORTED;
+    frequency = query.ClockData.GpuFrequency;
+    ticks = query.ClockData.GpuClockCounter;
+    return S_OK;
+}
+#endif
 HRESULT AsbD3DBackend::publish_clock_anchor()
 {
 #if defined(_M_ARM64) || defined(_M_ARM64EC)

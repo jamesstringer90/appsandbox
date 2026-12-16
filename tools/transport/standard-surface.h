@@ -23,6 +23,7 @@
 #define ASB_SURFACE_KIND_BUFFER 3u
 #define ASB_SURFACE_KIND_STAGING 4u
 #define ASB_SURFACE_KIND_NATIVE_HEAP 5u
+#define ASB_SURFACE_KIND_NATIVE_TEXTURE 6u
 #define ASB_SURFACE_POOL_FEATURE_BUFFERS 1u
 #define ASB_SURFACE_POOL_FEATURE_ADMISSION 2u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES 4u
@@ -43,6 +44,7 @@
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
 #define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
 #define ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO 1048576u
+#define ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE 2097152u
 #define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
     ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
@@ -111,6 +113,27 @@ typedef struct AsbNativeHeapDescription {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbNativeHeapDescription;
+typedef struct AsbNativeTextureDescription {
+    uint64_t magic;
+    uint32_t version, kind;
+    uint32_t width, height, format, subresources;
+    uint64_t bytes, resource_key;
+    uint32_t flags, resource_flags;
+    uint64_t epoch;
+} AsbNativeTextureDescription;
+static inline int asb_native_texture_shape(uint32_t width, uint32_t height,
+                                          uint32_t format, uint32_t subresources,
+                                          uint32_t resource_flags)
+{
+    uint32_t layers = subresources >> 16, mips = subresources & 65535;
+    if (!width || width > 16384 || !height || height > 16384 || !format ||
+        !layers || layers > 2048 || !mips || (resource_flags & ~47u))
+        return 0;
+    uint32_t size = width > height ? width : height;
+    while (size && --mips)
+        size >>= 1;
+    return size && !mips;
+}
 typedef struct AsbSurfacePoolHeader {
     uint64_t magic, epoch, bytes;
     uint32_t version, slots;
@@ -209,6 +232,7 @@ static inline int asb_surface_pool_header_layout(const AsbSurfacePoolHeader *hea
 #ifdef __cplusplus
 static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
+static_assert(sizeof(AsbNativeTextureDescription)==sizeof(AsbStandardSurface), "native texture ABI");
 static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
               "surface pool ABI");
 static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
@@ -218,6 +242,7 @@ static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
 #else
 _Static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 _Static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
+_Static_assert(sizeof(AsbNativeTextureDescription)==sizeof(AsbStandardSurface), "native texture ABI");
 _Static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
                "surface pool ABI");
 _Static_assert(sizeof(AsbGpuProcessSlot) == 32 &&

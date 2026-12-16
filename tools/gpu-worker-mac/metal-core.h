@@ -60,17 +60,22 @@ struct NativeMetal4CommandPair {
     id<MTLResidencySet> residency=nil;
 };
 
+class MetalDevice;
+
 class NativeTransientStorage {
 public:
     struct Allocation { id<MTLBuffer> buffer=nil; NSUInteger offset=0; };
     NativeTransientStorage()=default;
+    explicit NativeTransientStorage(const std::shared_ptr<MetalDevice> &owner):owner_(owner){}
     ~NativeTransientStorage();
     NativeTransientStorage(const NativeTransientStorage &)=delete;
     NativeTransientStorage &operator=(const NativeTransientStorage &)=delete;
     Allocation allocate(id<MTLDevice>,NSUInteger length,NSUInteger alignment,
         MTLStorageMode storage=MTLStorageModeShared);
 private:
-    struct Block { id<MTLBuffer> buffer; NSUInteger used; MTLStorageMode storage; };
+    static constexpr NSUInteger BlockSize=0x8000;
+    std::shared_ptr<MetalDevice> owner_;
+    struct Block { id<MTLBuffer> buffer; NSUInteger used,capacity; MTLStorageMode storage; };
     std::vector<Block> blocks_;
 };
 
@@ -146,6 +151,10 @@ private:
         void unlock() noexcept { os_unfair_lock_unlock(&mutex); }
     };
     mutable CommandPairPool commandPairs_,presentCommandPairs_,flushEventCommandPairs_;
+    friend class NativeTransientStorage;
+    std::mutex transientMutex_;
+    std::array<id<MTLBuffer>,32> transientBuffers_{};
+    std::size_t transientCount_=0;
     NativeMetal4CommandPair acquirePresentCommandPair() const;
     NativeMetal4CommandPair acquireFlushEventCommandPair() const;
     mutable std::mutex modernCompilerMutex_;
@@ -174,7 +183,7 @@ bool nativeLogicOperations();
 bool setNativeColorAttachmentMapping(id descriptor,bool enabled);
 bool nativeFamily10Features(id<MTLDevice> device);
 bool nativeAtomicCopy32Supported(id<MTLDevice> device);
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality);
+bool nativeSampleQuality(id<MTLDevice> device,std::uint32_t count,std::uint32_t quality);
 std::uint8_t ordinaryRgb32TypedBuffersPolicy() noexcept;
 bool nativeBufferViewPoolsEnabled(id<MTLBuffer> buffer);
 bool applyNativeDepthBounds(id<MTLRenderCommandEncoder>,bool,float,float);
@@ -189,7 +198,7 @@ struct NativeAttachmentPolicy {
     };
     std::array<Target,8> targets{};
     std::uint8_t count=0;
-    bool dualSource=false;
+    bool dualSource=false,requiresStoredAlpha=false;
 };
 bool applyBlendState(MTLMeshRenderPipelineDescriptor *pipeline,
                      const D3D12_BLEND_DESC &description, unsigned int colorAttachmentCount,NativeAttachmentPolicy &,std::uint8_t opaqueAlphaTargets);

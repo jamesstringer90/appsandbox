@@ -241,7 +241,12 @@ struct NativeMetal4Operation {
         const auto pair=device->acquireCommandPair();
         if(!pair.command)return false;
         pairOwner=device;command=pair.command;allocator=pair.allocator;residency=pair.residency;
-        if(mode==Residency::Fresh){[residency release];residency=nil;}
+        if(mode==Residency::Fresh&&residency){
+            auto fresh=[device->native() newCommandAllocator];
+            if(!fresh)return false;
+            [allocator release];allocator=fresh;
+            [residency release];residency=nil;
+        }
         if(mode!=Residency::Unused&&!residency){
             auto descriptor=[MTLResidencySetDescriptor new];
             descriptor.label=@"D3D12 Metal4 command residency";
@@ -279,18 +284,67 @@ struct SubmissionQueue::PreparationContext {
     std::shared_ptr<NativeRaytracingKernels> raytracing;
     id<MTLComputePipelineState> streamOutputCapacity=nil,streamOutputScan=nil,streamOutputScatter=nil;
     id<MTL4ArgumentTable> vertexTable=nil,fragmentTable=nil,computeTable=nil,indirectTable=nil;
+    struct ResourceAccess {
+        std::uint32_t reads=0,writes=0;
+    };
+    struct ResourceAccessTable {
+        struct Position {
+            id<MTLResource> native=nil;
+            std::uint64_t generation=0,rangeGeneration=0;
+            std::size_t index=0,rangeIndex=0;
+            ResourceAccess compute,render;
+        };
+        struct Entry {
+            id<MTLResource> native;
+            ResourceAccess access;
+            Position *position;
+        };
+        std::unordered_map<id<MTLResource>,Position> positions;
+        std::vector<Entry> entries;
+        std::uint64_t generation=1;
+        Position &position(id<MTLResource> resource)
+        {
+            auto &entry=positions[resource];
+            entry.native=resource;
+            return entry;
+        }
+        Position *resolve(id<MTLResource> resource){return resource?&position(resource):nullptr;}
+        ResourceAccess &access(id<MTLResource> resource,Position &position)
+        {
+            if(position.generation!=generation){
+                const auto index=entries.size();
+                entries.push_back({resource,{},&position});
+                position.generation=generation;position.index=index;
+            }
+            return entries[position.index].access;
+        }
+        ResourceAccess &operator[](id<MTLResource> resource){return access(resource,position(resource));}
+        void clear()
+        {
+            if(entries.empty())return;
+            entries.clear();
+            if(++generation==0){
+                for(auto &entry:positions)entry.second.generation=0;
+                generation=1;
+            }
+        }
+        auto begin() const {return entries.begin();}
+        auto end() const {return entries.end();}
+    };
+    ResourceAccessTable activeResources;
+    std::uint64_t shaderRangeGeneration=0;
     struct DescriptorBinding {
         struct View {
             const NativeView *view=nullptr;
-            const BufferResource *resource=nullptr,*counter=nullptr;
-            bool writes=false,staged=false;
+            ResourceAccessTable::Position *texture=nullptr,*resource=nullptr,*counter=nullptr;
+            bool writes=false,staged=false,bufferAlias=false;
         };
         std::uint64_t generation=0;
         std::array<std::uint64_t,3> record{};
         std::uint32_t type=0,count=0;
         std::array<View,4> views;
-        const BufferResource *buffer=nullptr;
-        bool bufferWrites=false;
+        ResourceAccessTable::Position *buffer=nullptr;
+        bool bufferWrites=false,bufferAlias=false;
     };
     static constexpr std::size_t DescriptorCacheSlots=1024;
     std::unique_ptr<DescriptorBinding[]> descriptorBindings;
@@ -299,7 +353,9 @@ struct SubmissionQueue::PreparationContext {
     bool descriptorCacheAttempted=false;
     void beginDescriptorBindings(const std::shared_ptr<SubmissionInputs> &inputs)
     {
+        activeResources.clear();
         if(!descriptorOwner.owner_before(inputs)&&!inputs.owner_before(descriptorOwner))return;
+        activeResources.positions.clear();
         descriptorOwner=inputs;
         if(++descriptorGeneration==0){
             if(descriptorBindings)for(std::size_t i=0;i<DescriptorCacheSlots;++i)descriptorBindings[i].generation=0;
@@ -406,6 +462,7 @@ SubmissionQueue::~SubmissionQueue()
     if(preparation_)dispatch_release(preparation_);
     if(submission_)dispatch_release(submission_);
     idleContexts_.clear();
+    surfaceBlitPipelines_.reset();
     [completionListener_ release];
     [execution_ release];
     [completion_ release];
@@ -819,14 +876,18 @@ struct MappingLifetime {
     NativeMemoryLeases memory;
     ~MappingLifetime(){for(auto r:resources)[r release];}
 };
-struct RetainedSurfaces {
+}
+
+struct SubmissionQueue::RetainedSurfaces {
     id<MTLTexture> source, destination;
     std::vector<NativeBlitRegion> regions;
-    RetainedSurfaces(id<MTLTexture> s, id<MTLTexture> d, const std::vector<NativeBlitRegion> &r)
-        : source(s), destination(d), regions(r) { [source retain]; [destination retain]; }
-    ~RetainedSurfaces() { [source release]; [destination release]; }
+    bool opaque;
+    id<MTLFence> orderingFence=nil;
+    NativeTransientStorage storage;
+    RetainedSurfaces(id<MTLTexture> s, id<MTLTexture> d, const std::vector<NativeBlitRegion> &r,bool o)
+        : source(s), destination(d), regions(r),opaque(o) { [source retain]; [destination retain]; }
+    ~RetainedSurfaces() { [source release]; [destination release]; [orderingFence release]; }
 };
-}
 
 SubmissionResult SubmissionQueue::submitWaits(const std::vector<NativeWait> &waits)
 {
@@ -996,27 +1057,28 @@ SubmissionResult SubmissionQueue::submitSparseMappingsNow(const std::function<vo
 }
 
 SubmissionResult SubmissionQueue::submitSurfaceBlit(id<MTLTexture> source, id<MTLTexture> destination,
-    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits)
+    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits,bool opaque)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(aborted_)return {SubmissionStatus::MetalFailure,0};
-    if (!source || !destination || source.pixelFormat != destination.pixelFormat)
+    if (!source || !destination || (source.pixelFormat != destination.pixelFormat&&
+        !ResolvePipelines::supportsColorBlit(source,destination)))
         return {SubmissionStatus::UnsupportedCommand, 0};
     if (!validWaits(waits)) return {SubmissionStatus::InvalidResource, 0};
     try {
         auto held = std::make_shared<RetainedWaits>(waits);
-        auto surfaces = std::make_shared<RetainedSurfaces>(source, destination, regions);
+        auto surfaces = std::make_shared<RetainedSurfaces>(source, destination, regions,opaque);
         return defer([held]{return held->ready();}, [this, held, surfaces]{
-            return submitSurfaceBlitNow(surfaces->source, surfaces->destination, surfaces->regions, held->waits);
+            return submitSurfaceBlitNow(surfaces, held->waits);
         });
     } catch (const std::bad_alloc &) { return {SubmissionStatus::MetalFailure, 0}; }
 }
 
-SubmissionResult SubmissionQueue::submitSurfaceBlitNow(id<MTLTexture> source, id<MTLTexture> destination,
-    const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits)
+SubmissionResult SubmissionQueue::submitSurfaceBlitNow(const std::shared_ptr<RetainedSurfaces> &surfaces,
+    const std::vector<NativeWait> &waits)
 {
-    if (!source || !destination || source.pixelFormat != destination.pixelFormat)
-        return {SubmissionStatus::UnsupportedCommand, 0};
+    const auto source=surfaces->source,destination=surfaces->destination;
+    const auto &regions=surfaces->regions;
     auto submission = [queue_ commandBuffer];
     if (!submission) return {SubmissionStatus::MetalFailure, 0};
     {
@@ -1025,6 +1087,28 @@ SubmissionResult SubmissionQueue::submitSurfaceBlitNow(id<MTLTexture> source, id
     }
     for (const auto &wait : waits) encodeWait(submission, wait.event, wait.value);
     if (!regions.empty()) {
+        if(source.pixelFormat!=destination.pixelFormat){
+            if(!surfaceBlitPipelines_)surfaceBlitPipelines_=std::make_unique<ResolvePipelines>(queue_.device);
+            surfaces->orderingFence=[queue_.device newFence];
+            if(!surfaces->orderingFence)return {SubmissionStatus::MetalFailure,0};
+            const auto box=[](MTLOrigin origin,MTLSize size,D3D12_BOX &out){
+                if(origin.z||size.depth!=1||origin.x>UINT32_MAX||origin.y>UINT32_MAX||
+                    size.width>UINT32_MAX-origin.x||size.height>UINT32_MAX-origin.y)return false;
+                out={static_cast<UINT>(origin.x),static_cast<UINT>(origin.y),0,
+                    static_cast<UINT>(origin.x+size.width),static_cast<UINT>(origin.y+size.height),1};
+                return true;
+            };
+            bool wait=false;
+            for(const auto &r:regions){
+                D3D12_BOX src{},dst{};
+                if(!box(r.source,r.size,src)||!box(r.destination,r.size,dst)||
+                    !surfaceBlitPipelines_->blitColor(submission,source,0,0,destination,0,0,src,dst,
+                        surfaces->opaque,surfaces->orderingFence,wait,nil,surfaces->storage))
+                    return {SubmissionStatus::UnsupportedCommand,0};
+                wait=true;
+            }
+            return commit(submission,surfaces);
+        }
         auto encoder = [submission blitCommandEncoder];
         if (!encoder) return {SubmissionStatus::MetalFailure, 0};
         for (const auto &r : regions)
@@ -1290,6 +1374,7 @@ struct RenderState {
     std::vector<tagRECT> scissors;
     D3D12_VERTEX_BUFFER_VIEW vertices[VertexInputSlots]{};
     D3D12_INDEX_BUFFER_VIEW index{0,0,DXGI_FORMAT_R32_UINT};
+    std::uint32_t indexVersion=0;
     StreamOutputView streamOutput[4]{};
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     float blend[4]{1, 1, 1, 1};
@@ -1319,10 +1404,38 @@ void encodePrimitiveTopology(std::uint8_t &state,D3D_PRIMITIVE_TOPOLOGY topology
     state=static_cast<std::uint8_t>(nativePrimitiveType(topology));
 }
 
+D3D_PRIMITIVE_TOPOLOGY geometryInputTopology(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology) noexcept
+{
+    if(!pipeline.geometryPatchWidth||static_cast<std::uint32_t>(topology)!=
+        D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+pipeline.geometryPatchWidth-1)return topology;
+    constexpr D3D_PRIMITIVE_TOPOLOGY inputs[]={
+        D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,D3D_PRIMITIVE_TOPOLOGY_POINTLIST,D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ,D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ};
+    return inputs[pipeline.geometryPatchWidth];
+}
+
+std::uint32_t listPrimitiveWidth(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology) noexcept
+{
+    if(!(pipeline.description.pipelineFlags&NativeListPrimitiveRestart))return 0;
+    switch(geometryInputTopology(pipeline,topology)){
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:return 1;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST:return 2;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:return 3;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:return 4;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:return 6;
+        default:return 0;
+    }
+}
+
 bool primitiveAssemblyRequired(const NativeGraphicsPipeline &pipeline,D3D_PRIMITIVE_TOPOLOGY topology,
     bool indexed,bool dynamicIndex,std::uint32_t logicalCut,std::uint32_t nativeCut) noexcept
 {
-    if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN)return true;
+    if(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ&&pipeline.trianglePassthrough)||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry))return true;
+    if(indexed&&logicalCut&&(listPrimitiveWidth(pipeline,topology)||
+        (topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ&&pipeline.mode==GraphicsMode::Geometry)))return true;
     if(!indexed||(topology!=D3D_PRIMITIVE_TOPOLOGY_LINESTRIP&&topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))return false;
     return (pipeline.mode==GraphicsMode::Vertex&&(dynamicIndex||logicalCut!=nativeCut))||
         (pipeline.mode==GraphicsMode::Geometry&&logicalCut)||
@@ -1553,6 +1666,7 @@ bool resetIndirectBindings(const std::vector<IndirectArgument> &arguments,
         switch (a.type) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
             render.index = {0,0,DXGI_FORMAT_R32_UINT};
+            render.indexVersion=0;
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
             if(a.index>=std::size(render.vertices))return false;
@@ -1713,7 +1827,10 @@ RenderPassProjection projectRenderPass(const RenderState &render,const NativeGra
     }
     const bool aliasedCenter=pipeline.aliasedLineCoverage&&!render.depth&&result.rasterSamples>1&&
         result.rasterSamples==result.colorSamples;
-    if(aliasedCenter||((description.pipelineFlags&NativeSampleBroadcast)&&!(description.pipelineFlags&NativeRasterSamplePattern))){
+    const bool centerPattern=description.sampleQuality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
+    if(centerPattern&&!(description.pipelineFlags&NativeRasterSamplePattern)){
+        result.customSamples=result.rasterSamples;
+    }else if(aliasedCenter||((description.pipelineFlags&NativeSampleBroadcast)&&!(description.pipelineFlags&NativeRasterSamplePattern))){
         result.customSamples=result.rasterSamples;
         const bool programmed=!aliasedCenter&&render.sampleCount==1;
         for(unsigned i=0;i<result.customSamples;++i){
@@ -1888,11 +2005,11 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
     const RenderState &render,BufferAddressIndex &addresses,id<MTLFence> fence,bool priorGPU,PreparedStreamOutput &out,
     const StreamOutputCompaction *compact=nullptr,std::uint64_t captureVertices=0,bool directCapture=false)
 {
-    if((!compact&&!capacityPipeline)||!primitiveVertices||primitiveVertices>3)return false;
+    if((!compact&&!capacityPipeline)||!primitiveVertices||primitiveVertices>((compact&&!compact->packed)||directCapture?3u:32u))return false;
     StreamOutputCapacity capacity{};
     for(auto &stream:capacity.stream)stream=UINT32_MAX;
     for(unsigned n=0;n<declaration.count;++n){
-        const auto &entry=declaration.entries[n];
+        const auto entry=declaration.entry(n);
         if(entry.slot>=4||entry.slot>=declaration.strideCount||entry.stream>=4||
             !declaration.strides[entry.slot]||declaration.strides[entry.slot]>UINT32_MAX/primitiveVertices||
             (capacity.stream[entry.slot]!=UINT32_MAX&&capacity.stream[entry.slot]!=entry.stream))return false;
@@ -1950,7 +2067,7 @@ bool prepareStreamOutput(id<MTLCommandBuffer> command,id<MTLComputePipelineState
         for(unsigned i=0;i<4;++i){
             out.compaction.source.buffers[i]=out.sink.gpuAddress;
             out.compaction.source.counters[i]=out.scratchCounters.gpuAddress+i*4;
-            if(!(compact->declaredMask&(1u<<i)))continue;
+            if(compact->domainStride||compact->packed?i!=compact->markerSlot:!(compact->declaredMask&(1u<<i)))continue;
             const auto bytes=std::uint64_t(compact->rawPrimitives)*primitiveVertices*compact->sourceStride[i];
             if(!bytes||bytes>UINT32_MAX||bytes>device.maxBufferLength)return false;
             auto buffer=[device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -2030,16 +2147,33 @@ bool tessellationCompactionPlan(const NativeGraphicsPipeline &base,const NativeG
     std::uint32_t minimumVertices=0,overlap=0;
     if(!asbTessellationIndirectConfiguration(IRRuntimePrimitiveTypeTriangle,MTLIndexTypeUInt32,false,
         &config,&info,&objectThreads,&meshThreads,&minimumVertices,&overlap)||!info.meshThreadgroupPrimitiveStride)return false;
-    const auto mesh=config.gsMaxInputPrimitivesPerMeshThreadgroup;
     const auto stride=info.meshThreadgroupPrimitiveStride;
     const auto vertices=patches*native.tessellationMaxVerticesPerPatch;
     const auto groups=(vertices+stride-1)/stride;
-    const auto raw=groups*mesh+patches;
+    const auto raw=groups*native.tessellationStreamGroupStride+patches;
     if(!raw||raw>UINT32_MAX)return false;
     const auto primitive=native.streamOutputPrimitiveVertices;
     if(!primitive||primitive>3)return false;
     plan.rawPrimitives=static_cast<std::uint32_t>(raw);plan.primitiveVertices=primitive;
     plan.markerSlot=base.compactMarkerSlot;plan.markerOffset=base.compactMarkerOffset;
+    if(usesDomainStreamCapture(base.description)){
+        StreamOutputCaptureLayout layout{};
+        const auto &so=base.description.streamOutput;
+        if(!streamOutputCaptureLayout(so,layout)||plan.markerSlot||plan.markerOffset||
+            native.description.streamOutput.strides[0]!=4||raw*primitive>(UINT32_MAX-QueryCaptureDataOffset)/layout.stride)return false;
+        plan.domainRecords=static_cast<std::uint32_t>(raw*primitive);
+        plan.domainStride=layout.stride;
+        plan.sourceStride[0]=4;
+        std::memcpy(plan.skippedWords,layout.skippedWords,sizeof(plan.skippedWords));
+        for(unsigned i=0;i<4;++i)if(layout.payloadBytes[i]){
+            if((so.strides[i]&3)||so.strides[i]>UINT32_MAX/primitive||layout.slotStreams[i])return false;
+            plan.declaredMask|=1u<<i;
+            plan.destinationStride[i]=so.strides[i];
+            plan.payloadBytes[i]=layout.payloadBytes[i];
+            plan.sourceOffsets[i]=layout.payloadOffsets[i];
+        }
+        return plan.declaredMask&&QueryCaptureDataOffset+plan.domainRecords*layout.stride<=device.maxBufferLength;
+    }
     for(unsigned i=0;i<4;++i){
         const auto payload=base.compactPayloadBytes[i];
         if(!payload)continue;
@@ -2111,8 +2245,10 @@ std::vector<MTLScissorRect> clearScissors(id<MTLTexture> texture, const std::byt
 }
 
 struct SubmissionLifetime {
+    explicit SubmissionLifetime(const std::shared_ptr<MetalDevice> &device):transientStorage(device){}
     NativeTransientStorage transientStorage;
     SubmissionMemory memory;
+    NativeMemoryLeases scratchMemory;
     std::vector<std::shared_ptr<NativeComputePipeline>> pipelines;
     std::vector<std::shared_ptr<NativeGraphicsPipeline>> graphicsPipelines;
     std::vector<std::shared_ptr<NativeRootSignature>> boundRoots;
@@ -2214,6 +2350,11 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
             switch(opcode){
             case CommandOpcode::EncodeFrame:case CommandOpcode::ProcessVideo:case CommandOpcode::DecodeAvc:case CommandOpcode::DecodeHevc:case CommandOpcode::DecodeVp9:case CommandOpcode::DecodeAv1:
                 policy.parallel=false;policy.modern=false;break;
+            case CommandOpcode::DrawAuto:
+                accountStatisticsDraws(1);
+                policy.modern=false;policy.serial=true;nativeWork=true;break;
+            case CommandOpcode::GenerateMips:case CommandOpcode::ColorBlit:
+                policy.modern=false;policy.serial=true;nativeWork=true;break;
             case CommandOpcode::GDeflate:policy.modern=false;break;
             case CommandOpcode::AtomicCopyBufferRegion:
                 if(tail)policy.modern=false;
@@ -2294,8 +2435,12 @@ static RecordingPreparationPolicy recordingPreparationPolicy(const std::vector<R
                     argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)){
                     policy.serial=true;accountStatisticsDraws(command.maxCount);
                 }
-                if(graphics&&(indexed||argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)&&
-                    primitiveAssemblyRequired(*graphics,topology,indexed,dynamicIndex,stripCut,nativeCut))policy.serial=true;
+                if(graphics&&(indexed||argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)){
+                    const bool triangleVariant=(topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ||
+                        topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)&&
+                        (!graphics->description.geometry||(graphics->description.pipelineFlags&NativeVertexPassthroughGeometry));
+                    if(triangleVariant||primitiveAssemblyRequired(*graphics,topology,indexed,dynamicIndex,stripCut,nativeCut))policy.serial=true;
+                }
                 if(dynamicIndex)nativeCut=2;
                 if(argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)policy.serial=true;
                 if(argument.type==D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)nativeWork=true;
@@ -2460,7 +2605,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     if(work.sequence&&work.phase>1)encodeWait(submission,work.sequence->event,work.phase-1);
     else if(work.serial>1)encodeWait(submission,execution_,work.serial-1);
     submission.label=[NSString stringWithFormat:@"D3D12 logical queue submission %llu",static_cast<unsigned long long>(work.serial)];
-    auto lifetime = std::make_shared<SubmissionLifetime>();
+    auto lifetime = std::make_shared<SubmissionLifetime>(work.inputs->videoCodecs.empty()?work.inputs->device:nullptr);
     lifetime->memory=work.inputs->memory;
     // Bindless tables can select mapped buffers dynamically. Retain all
     // currently live slice owners for this submission, including aliases;
@@ -2547,39 +2692,21 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         modernOperation=beginNativeOperation(NativeMetal4Operation::Kind::Recording);
         if(!modernOperation)return {SubmissionStatus::MetalFailure,0};
     }
-    struct ResourceAccess {
-        std::uint32_t reads=0,writes=0;
-    };
-    struct ResourceAccessTable {
-        struct Position {
-            std::uint64_t generation=0,rangeGeneration=0;
-            std::size_t index=0,rangeIndex=0;
-        };
-        std::unordered_map<id<MTLResource>,Position> positions;
-        std::vector<std::pair<id<MTLResource>,ResourceAccess>> entries;
-        std::uint64_t generation=1;
-        Position &position(id<MTLResource> resource){return positions[resource];}
-        ResourceAccess &access(id<MTLResource> resource,Position &position)
+    using ResourceAccess=PreparationContext::ResourceAccess;
+    using ResourceAccessTable=PreparationContext::ResourceAccessTable;
+    struct EncoderAccesses {
+        std::vector<ResourceAccess*> registered;
+        ~EncoderAccesses(){clear();}
+        ResourceAccess &track(ResourceAccess &access)
         {
-            if(position.generation!=generation){
-                const auto index=entries.size();
-                entries.emplace_back(resource,ResourceAccess{});
-                position.generation=generation;position.index=index;
-            }
-            return entries[position.index].second;
+            if(!access.reads&&!access.writes)registered.push_back(&access);
+            return access;
         }
-        ResourceAccess &operator[](id<MTLResource> resource){return access(resource,position(resource));}
         void clear()
         {
-            if(entries.empty())return;
-            entries.clear();
-            if(++generation==0){
-                for(auto &entry:positions)entry.second.generation=0;
-                generation=1;
-            }
+            for(auto *access:registered)*access={};
+            registered.clear();
         }
-        auto begin() const {return entries.begin();}
-        auto end() const {return entries.end();}
     };
     struct DirectComputeEncoding {
         id<MTLComputeCommandEncoder> encoder=nil;
@@ -2598,7 +2725,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         } pipeline;
         std::vector<std::byte> rootValues;
         std::array<std::uint64_t,2> heapAddresses{};
-        ResourceAccessTable resources;
+        EncoderAccesses resources;
         ~DirectComputeEncoding(){if(encoder)[encoder endEncoding];if(modernEncoder)[modernEncoder endEncoding];}
     } directCompute;
     auto closeDirectCompute=[&](bool extendOperation=false){
@@ -2645,7 +2772,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         MTLRenderPassDescriptor *pass=nil;
         RenderPassProjection projection{};
         MTLRenderStages stages=static_cast<MTLRenderStages>(0);
-        ResourceAccessTable resources;
+        EncoderAccesses resources;
         bool bufferAliases=false;
         struct PipelineState {
             std::uint32_t dirty=0;
@@ -2884,10 +3011,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     struct VisibilityScratch {
         id<MTLBuffer> buffer=nil;
         ~VisibilityScratch(){[buffer release];}
-    } visibilityScratch,statisticsScratch,streamScratch;
+    } visibilityScratch,statisticsScratch,streamScratch,streamCaptureScratch;
     RenderState render;
     const BufferResource *heaps[2]{};
-    ResourceAccessTable activeResources;
+    auto &activeResources=context.activeResources;
     bool activeBufferAliases=false,retainedSamplers=false;
     std::unordered_set<std::uint64_t> preparedMapped,dirtyMapped;
     std::unordered_set<ObjectId> pendingAtomicAcquires,atomicAcquired;
@@ -3019,13 +3146,19 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         std::vector<const NativeView*> staged;
         bool bufferAliases=false;
     };
-    using ShaderViewRange=std::tuple<std::uint32_t,std::uint32_t,std::uint32_t>;
+    using ShaderViewRange=std::tuple<std::uint32_t,std::uint32_t,std::uint32_t,std::uint64_t>;
+    struct BoundShaderRange {
+        const BufferResource *heap=nullptr;
+        ShaderViewRange key{};
+        ShaderRangeBinding binding;
+    };
+    std::vector<BoundShaderRange> boundShaderRanges;
     std::map<const BufferResource*,std::map<ShaderViewRange,ShaderRangeBinding>> shaderViewRanges;
     std::array<BufferAddressIndex::ResolvedPoint,4> constantBufferSpans{};
     std::size_t nextConstantBufferSpan=0;
-    std::uint64_t shaderRangeGeneration=0;
+    auto &shaderRangeGeneration=context.shaderRangeGeneration;
     auto scanShaderRange=[&](const BufferResource &heap,std::uint32_t first,std::uint32_t count,
-        std::uint32_t type,ShaderRangeBinding &binding){
+        std::uint32_t type,ShaderRangeBinding &binding,std::uint64_t mask=UINT64_MAX){
         if(!count||first>=heap.descriptorCount||count>heap.descriptorCount-first)return false;
         if(heap.native.storageMode!=MTLStorageModeShared||!heap.native.contents)return false;
         const auto *base=static_cast<const std::byte *>(heap.native.contents)+heap.baseOffset+std::uint64_t(first)*24;
@@ -3034,25 +3167,39 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             shaderRangeGeneration=1;
         }
         std::unordered_set<const NativeView*> seen;
-        auto add=[&](id<MTLResource> resource,bool writes){
-            if(!resource)return;
-            auto &position=activeResources.position(resource);
-            if(position.rangeGeneration==shaderRangeGeneration){
-                binding.resources[position.rangeIndex].writes|=writes;
+        auto add=[&](ResourceAccessTable::Position *position,bool writes){
+            if(!position)return;
+            if(position->rangeGeneration==shaderRangeGeneration){
+                binding.resources[position->rangeIndex].writes|=writes;
             }else{
                 const auto index=binding.resources.size();
-                binding.resources.push_back({resource,&position,writes});
-                position.rangeGeneration=shaderRangeGeneration;position.rangeIndex=index;
+                binding.resources.push_back({position->native,position,writes});
+                position->rangeGeneration=shaderRangeGeneration;position->rangeIndex=index;
             }
         };
         const auto &sparseTable=heap.descriptorSparseTable;
-        if(sparseTable)add(sparseTable->native,false);
+        if(sparseTable)add(activeResources.resolve(sparseTable->native),false);
+        auto nextDescriptor=[&](std::uint32_t next){
+            if(mask==UINT64_MAX)return next;
+            if(!mask)return count;
+            const auto slot=static_cast<std::uint32_t>(__builtin_ctzll(mask));
+            mask&=mask-1;
+            return slot;
+        };
         if(type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV){
-            id<MTLResource> previous=nil;
-            for(std::uint32_t i=0;i<count;++i){
-                std::uint64_t address=0;
-                std::memcpy(&address,base+std::uint64_t(i)*24,sizeof(address));
+            ResourceAccessTable::Position *previous=nullptr;
+            for(auto i=nextDescriptor(0);i<count;i=nextDescriptor(i+1)){
+                std::uint64_t record[3]{};
+                std::memcpy(record,base+std::uint64_t(i)*24,sizeof(record[0]));
+                const auto address=record[0];
                 if(!address)continue;
+                auto *cached=context.descriptorBinding(record,type);
+                if(cached&&cached->generation==context.descriptorGeneration&&cached->type==type&&
+                    cached->record[0]==address){
+                    if(cached->buffer!=previous)add(cached->buffer,false);
+                    previous=cached->buffer;
+                    continue;
+                }
                 const BufferResource *resource=nullptr;
                 for(const auto &span:constantBufferSpans){
                     if(address>=span.begin&&address<span.end){resource=span.resource;break;}
@@ -3066,9 +3213,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         nextConstantBufferSpan=(nextConstantBufferSpan+1)%constantBufferSpans.size();
                     }
                 }
-                if(resource&&resource->native!=previous){
-                    previous=resource->native;
+                if(!resource)continue;
+                if(!previous||previous->native!=resource->native){
+                    previous=activeResources.resolve(resource->native);
                     add(previous,false);
+                }
+                if(cached){
+                    cached->record[0]=address;cached->type=type;cached->buffer=previous;
+                    cached->generation=context.descriptorGeneration;
                 }
             }
             return true;
@@ -3077,14 +3229,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         std::uint64_t previous[3]{};
         bool hasPrevious=false;
         std::uint64_t previousSparseAddress=0;
-        for(std::uint32_t i=0;i<count;++i){
+        for(auto i=nextDescriptor(0);i<count;i=nextDescriptor(i+1)){
             std::uint64_t record[3];std::memcpy(record,base+std::uint64_t(i)*24,sizeof(record));
             if(sparseRecords&&!sparseResidencyAddresses.empty()){
                 const auto *companion=sparseRecords+std::uint64_t(first+i)*24;
                 std::uint64_t address=0;std::memcpy(&address,companion,sizeof(address));
                 if(address&&address!=previousSparseAddress){
                     const auto resource=sparseResidencyAddresses.find(address);
-                    if(resource!=sparseResidencyAddresses.end())add(resource->second,false);
+                    if(resource!=sparseResidencyAddresses.end())add(activeResources.resolve(resource->second),false);
                 }
                 previousSparseAddress=address;
             }
@@ -3093,24 +3245,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             if(!record[0]&&!record[1])continue;
             auto *cached=context.descriptorBinding(record,type);
             const auto applyView=[&](const PreparationContext::DescriptorBinding::View &entry){
-                if(!seen.insert(entry.view).second)return;
-                add(entry.view->texture,entry.writes);
-                if(entry.resource){
-                    add(entry.resource->native,entry.writes);
-                    binding.bufferAliases=true;
-                }
-                if(entry.counter)add(entry.counter->native,entry.writes);
+                if(entry.staged&&!seen.insert(entry.view).second)return;
+                add(entry.texture,entry.writes);
+                add(entry.resource,entry.writes);
+                add(entry.counter,entry.writes);
+                binding.bufferAliases|=entry.bufferAlias;
                 if(entry.staged)binding.staged.push_back(entry.view);
-            };
-            const auto applyBuffer=[&](const BufferResource *resource,bool writes){
-                if(!resource)return;
-                add(resource->native,writes);
-                binding.bufferAliases|=record[1]!=0;
             };
             if(cached&&cached->generation==context.descriptorGeneration&&cached->type==type&&
                 !std::memcmp(cached->record.data(),record,sizeof(record))){
                 for(std::uint32_t j=0;j<cached->count;++j)applyView(cached->views[j]);
-                applyBuffer(cached->buffer,cached->bufferWrites);
+                add(cached->buffer,cached->bufferWrites);
+                binding.bufferAliases|=cached->bufferAlias;
                 continue;
             }
             if(cached){cached->generation=0;cached->count=0;}
@@ -3124,10 +3270,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     matched=true;matchedWrites|=writes;
                     const auto resource=buffers.find(view->description.resource);
                     const auto counter=buffers.find(view->description.counter);
-                    const PreparationContext::DescriptorBinding::View entry{view,
-                        resource==buffers.end()?nullptr:&resource->second,
-                        counter==buffers.end()?nullptr:&counter->second,writes,
-                        bool(view->backing)||mappedTextures.count(view->description.resource)!=0};
+                    const PreparationContext::DescriptorBinding::View entry{view,activeResources.resolve(view->texture),
+                        resource==buffers.end()?nullptr:activeResources.resolve(resource->second.native),
+                        counter==buffers.end()?nullptr:activeResources.resolve(counter->second.native),writes,
+                        bool(view->backing)||mappedTextures.count(view->description.resource)!=0,resource!=buffers.end()};
                     applyView(entry);
                     if(cacheable){
                         if(cached->count<cached->views.size())cached->views[cached->count++]=entry;
@@ -3135,43 +3281,60 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                 }
             }
-            const BufferResource *resource=nullptr;
+            ResourceAccessTable::Position *resource=nullptr;
             const bool writes=type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV||
                 (type==UINT32_MAX&&(!matched||matchedWrites));
+            bool alias=false;
             if(record[0]){
                 NSUInteger offset=0;
-                resource=addresses.resolve(record[0],1,offset);
-                applyBuffer(resource,writes);
+                if(const auto *resolved=addresses.resolve(record[0],1,offset)){
+                    resource=activeResources.resolve(resolved->native);
+                    alias=record[1]!=0;
+                    add(resource,writes);
+                    binding.bufferAliases|=alias;
+                }
             }
             if(cacheable){
                 std::memcpy(cached->record.data(),record,sizeof(record));
-                cached->type=type;cached->buffer=resource;cached->bufferWrites=writes;
+                cached->type=type;cached->buffer=resource;cached->bufferWrites=writes;cached->bufferAlias=alias;
                 cached->generation=context.descriptorGeneration;
             }
         }
         return true;
     };
-    auto prepareShaderRange=[&](const BufferResource &heap,std::uint32_t first,std::uint32_t count,
-        std::uint32_t type,std::uint32_t visibility,bool rasterAttachments=false){
-        if(!count||first>=heap.descriptorCount||count>heap.descriptorCount-first)return !count;
+    auto resolveShaderRange=[&](const BufferResource &heap,std::uint32_t first,std::uint32_t count,
+        std::uint32_t type,std::uint64_t mask,std::uint32_t slot)->const ShaderRangeBinding *{
+        const ShaderViewRange key{first,count,type,mask};
+        if(mask!=UINT64_MAX){
+            if(slot>=boundShaderRanges.size())boundShaderRanges.resize(std::size_t(slot)+1);
+            auto &bound=boundShaderRanges[slot];
+            if(bound.heap!=&heap||bound.key!=key){
+                bound.binding.resources.clear();
+                bound.binding.staged.clear();
+                bound.binding.bufferAliases=false;
+                if(!scanShaderRange(heap,first,count,type,bound.binding,mask))return nullptr;
+                bound.heap=&heap;
+                bound.key=key;
+            }
+            return &bound.binding;
+        }
         auto &ranges=shaderViewRanges[&heap];
-        const ShaderViewRange key{first,count,type};
         auto found=ranges.find(key);
         if(found==ranges.end()){
             ShaderRangeBinding binding;
             constexpr std::uint32_t blockSize=4096;
             if(count<=blockSize){
-                if(!scanShaderRange(heap,first,count,type,binding))return false;
+                if(!scanShaderRange(heap,first,count,type,binding))return nullptr;
             }else{
                 std::unordered_map<id<MTLResource>,std::size_t> resources;
                 std::unordered_set<const NativeView*> seen;
                 for(std::uint32_t offset=first,remaining=count;remaining;){
                     const auto part=std::min(remaining,blockSize-offset%blockSize);
-                    const ShaderViewRange blockKey{offset,part,type};
+                    const ShaderViewRange blockKey{offset,part,type,UINT64_MAX};
                     auto block=ranges.find(blockKey);
                     if(block==ranges.end()){
                         ShaderRangeBinding collected;
-                        if(!scanShaderRange(heap,offset,part,type,collected))return false;
+                        if(!scanShaderRange(heap,offset,part,type,collected))return nullptr;
                         block=ranges.emplace(blockKey,std::move(collected)).first;
                     }
                     binding.bufferAliases|=block->second.bufferAliases;
@@ -3187,17 +3350,27 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             }
             found=ranges.emplace(key,std::move(binding)).first;
         }
-        activeBufferAliases|=found->second.bufferAliases;
-        for(const auto &entry:found->second.resources)addShaderAccess(entry.native,entry.writes,visibility,entry.position);
-        for(const auto *view:found->second.staged){
+        return &found->second;
+    };
+    auto prepareShaderRange=[&](const BufferResource &heap,std::uint32_t first,std::uint32_t count,
+        std::uint32_t type,std::uint32_t visibility,bool rasterAttachments=false,std::uint64_t mask=UINT64_MAX,std::uint32_t slot=0){
+        if(!count||first>=heap.descriptorCount||count>heap.descriptorCount-first)return !count;
+        const auto *binding=resolveShaderRange(heap,first,count,type,mask,slot);
+        if(!binding)return false;
+        activeBufferAliases|=binding->bufferAliases;
+        for(const auto &entry:binding->resources)addShaderAccess(entry.native,entry.writes,visibility,entry.position);
+        for(const auto *view:binding->staged){
             const bool writes=view->description.kind==ViewKind::UnorderedAccess;
             if(!prepareMapped(view->description.resource,writes)||!prepareViewBacking(*view,writes,rasterAttachments))return false;
         }
         return true;
     };
     std::map<const BufferResource*,std::unordered_map<std::uint64_t,NativeTransientStorage::Allocation>> metadataRecords;
-    auto prepareShaderViews=[&](RootState &root,const NativeRootSignature &signature,const BufferResource *const (&shaderHeaps)[2],bool atomic64=false){
+    auto prepareShaderViews=[&](RootState &root,const NativeRootSignature &signature,const BufferResource *const (&shaderHeaps)[2],
+        bool atomic64=false,const NativeGraphicsPipeline *graphics=nullptr){
         activeResources.clear();activeBufferAliases=false;
+        const auto *usage=graphics&&graphics->root.get()==&signature&&!graphics->descriptorUsage.empty()?
+            graphics->descriptorUsage.data():nullptr;
         if(atomic64){
             const auto lock=signature.atomic64Lock;
             if(!lock||signature.atomic64LockOffset>root.values.size()||sizeof(std::uint64_t)>root.values.size()-signature.atomic64LockOffset)return false;
@@ -3302,8 +3475,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(range.type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)continue;
                 if(offset>=heap->descriptorCount-tableStart)continue;
                 const auto first=static_cast<std::uint32_t>(tableStart+offset);
-                const auto count=std::min(range.count,heap->descriptorCount-first);
-                if(!prepareShaderRange(*heap,first,count,range.type,arg.visibility,&root==&graphicsRoot))return false;
+                const auto active=usage?usage[arg.firstRange+i]:NativeGraphicsPipeline::DescriptorUsage{range.count,UINT64_MAX};
+                const auto count=std::min(active.count,heap->descriptorCount-first);
+                if(!prepareShaderRange(*heap,first,count,range.type,arg.visibility,&root==&graphicsRoot,active.mask,arg.firstRange+i))return false;
             }
         }
         for(const auto &backing:preparedCasts){
@@ -3312,15 +3486,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             while(base.parentTexture)base=base.parentTexture;
             const bool stagedWrites=std::find(dirtyCasts.begin(),dirtyCasts.end(),backing)!=dirtyCasts.end();
             for(const auto &entry:activeResources){
-                if(![entry.first respondsToSelector:@selector(parentTexture)])continue;
-                id<MTLTexture> texture=(id<MTLTexture>)entry.first;
+                if(![entry.native respondsToSelector:@selector(parentTexture)])continue;
+                id<MTLTexture> texture=(id<MTLTexture>)entry.native;
                 if(texture==backing->ordinary)continue;
                 NSUInteger firstLevel=0,levelCount=texture.mipmapLevelCount;
                 while(texture.parentTexture){
                     firstLevel+=texture.parentRelativeLevel;texture=texture.parentTexture;
                 }
                 if(texture==base&&backing->mip>=firstLevel&&backing->mip-firstLevel<levelCount&&
-                    (stagedWrites||entry.second.writes))return false;
+                    (stagedWrites||entry.access.writes))return false;
             }
         }
         return true;
@@ -3377,9 +3551,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         if(!continuing)directCompute.resources.clear();
         std::vector<id<MTLResource>> reads,writes;
         for(const auto &entry:activeResources){
-            auto &registered=directCompute.resources[entry.first];
-            if(entry.second.writes&&!registered.writes){writes.push_back(entry.first);registered.reads=registered.writes=1;}
-            else if(entry.second.reads&&!registered.reads){reads.push_back(entry.first);registered.reads=1;}
+            auto &registered=directCompute.resources.track(entry.position->compute);
+            if(entry.access.writes&&!registered.writes){writes.push_back(entry.native);registered.reads=registered.writes=1;}
+            else if(entry.access.reads&&!registered.reads){reads.push_back(entry.native);registered.reads=1;}
         }
         if(!reads.empty())[encoder useResources:reads.data() count:reads.size() usage:MTLResourceUsageRead];
         if(!writes.empty())[encoder useResources:writes.data() count:writes.size() usage:MTLResourceUsageRead|MTLResourceUsageWrite];
@@ -3387,11 +3561,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     auto registerRenderAccesses=[&](id<MTLRenderCommandEncoder> encoder,MTLRenderStages firstStages){
         std::map<std::uint32_t,std::vector<id<MTLResource>>> reads,writes;
         for(const auto &entry:activeResources){
-            auto &registered=directRender.resources[entry.first];
-            const auto writeStages=nativeStages(entry.second.writes,firstStages)&~registered.writes;
-            const auto readStages=nativeStages(entry.second.reads,firstStages)&~registered.reads&~writeStages;
-            if(writeStages){writes[writeStages].push_back(entry.first);registered.writes|=writeStages;registered.reads|=writeStages;}
-            if(readStages){reads[readStages].push_back(entry.first);registered.reads|=readStages;}
+            auto &registered=directRender.resources.track(entry.position->render);
+            const auto writeStages=nativeStages(entry.access.writes,firstStages)&~registered.writes;
+            const auto readStages=nativeStages(entry.access.reads,firstStages)&~registered.reads&~writeStages;
+            if(writeStages){writes[writeStages].push_back(entry.native);registered.writes|=writeStages;registered.reads|=writeStages;}
+            if(readStages){reads[readStages].push_back(entry.native);registered.reads|=readStages;}
         }
         for(const auto &entry:reads)[encoder useResources:entry.second.data() count:entry.second.size()
             usage:MTLResourceUsageRead stages:static_cast<MTLRenderStages>(entry.first)];
@@ -3576,7 +3750,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             modernResource(input->native);
         }
         const auto retainRayResources=[&]{
-            for(const auto &entry:activeResources)modernResource(entry.first);
+            for(const auto &entry:activeResources)modernResource(entry.native);
             if(localArguments||command)for(const auto &entry:buffers)
                 if(!entry.second.transportAnchor)modernResource(entry.second.native);
             for(auto *heap:rayHeaps)if(heap)modernResource(heap->native);
@@ -3843,6 +4017,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
     finishArgumentPhase=[&]{
         if(modern||!work.serialPreparation)return false;
         utilityBatch.finish();closeDirectCompute();closeDirectRender();directBlit.finish();
+        const auto completed=dispatch_semaphore_create(0);
+        if(!completed)return false;
+        [submission addCompletedHandler:^(id<MTLCommandBuffer>){dispatch_semaphore_signal(completed);}];
+        const auto releaseSignal=[](dispatch_semaphore_t signal){dispatch_release(signal);};
+        std::unique_ptr<std::remove_pointer_t<dispatch_semaphore_t>,decltype(releaseSignal)> signal(completed,releaseSignal);
         if(commit(submission,lifetime,nativeTimestamps,work.serial,nativeVideo).status!=SubmissionStatus::Submitted)return false;
         for(;;){
             {std::lock_guard<std::mutex> lock(mutex_);if(aborted_||preparationFailed_)return false;}
@@ -3851,7 +4030,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 (nativeVideo&&nativeVideo->failed()))return false;
             if(submission.status==MTLCommandBufferStatusCompleted&&(!nativeTimestamps||
                 nativeTimestamps->retired.load(std::memory_order_acquire)==nativeTimestamps->operations.size()))break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            dispatch_semaphore_wait(completed,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_MSEC));
         }
         nativeTimestamps.reset();
         nativeVideo.reset();
@@ -3867,8 +4046,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
         if(!finishArgumentPhase())return false;
         statisticsPool.reset();return true;
     };
+    PreparedIndirect argumentReadback,listCuts;
+    std::uint64_t cutAddress=0;
+    std::uint32_t cutCount=0;
+    const BufferResource *argumentSource=nullptr;
+    NSUInteger argumentStart=0,argumentLength=0;
     for (const auto &range : recording) {
         if (range.beginList) {
+            argumentSource=nullptr;
             decodedInList = false;
             pendingAtomicAcquires.clear();atomicAcquired.clear();
             pendingAtomicAll=atomicAcquiredAll=false;
@@ -4009,10 +4194,15 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             case CommandOpcode::SetDescriptorHeaps:case CommandOpcode::SetPipelineState:case CommandOpcode::ClearRootArguments:
             case CommandOpcode::StreamOutputTargets:case CommandOpcode::OMSetDepthBounds:case CommandOpcode::SetSamplePositions:case CommandOpcode::RasterDepthBias:case CommandOpcode::ViewInstanceMask:
                 break;
+            case CommandOpcode::ExecuteIndirect:
+                if(indirectAction!=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)argumentSource=nullptr;
+                if(indirectAction!=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)closeDirectRender();
+                break;
             case CommandOpcode::ResourceBarrier:case CommandOpcode::SetPredication:
+                if(opcode==CommandOpcode::SetPredication)argumentSource=nullptr;
                 if(!modern)closeDirectRender();
                 break;
-            default:closeDirectRender();break;
+            default:argumentSource=nullptr;closeDirectRender();break;
             }
             if(opcode!=CommandOpcode::CopyBufferRegion&&opcode!=CommandOpcode::CopyResource&&
                 opcode!=CommandOpcode::CopyTextureRegion)closeModernBlit();
@@ -4849,9 +5039,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!batch&&directBlit.finish())waitNext=true;
                 if(!prepareMapped(command.source.resource,false)||!prepareMapped(command.destination.resource,true))
                     return {SubmissionStatus::MetalFailure,0};
+                const bool readback=command.source.layout==0x40&&command.destination.layout!=0x40;
                 const auto encodeRegion=[&]{
+                    const bool wait=waitNext||(priorGPU&&(capturedPredicate.buffer||readback));
                     return encodeTextureRegion(submission,command,buffers,textures,lifetime->orderingFence,
-                        capturedPredicate.buffer?priorGPU:waitNext,indirect_.get(),capturedPredicate.buffer,batch,
+                        wait,indirect_.get(),capturedPredicate.buffer,batch,
                         resolves_.get(),&lifetime->transientStorage,&utilityBatch,modern?&textureBlit:nullptr);
                 };
                 auto status=encodeRegion();
@@ -4872,7 +5064,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {status,0};
                 }
                 waitNext=false;
-                if(viewer_&&!capturedPredicate.buffer&&command.source.layout==0x40&&command.destination.layout!=0x40){
+                if(viewer_&&!capturedPredicate.buffer&&readback){
                     auto source=textures.find(command.source.resource);
                     auto destination=buffers.find(command.destination.resource);
                     if(source!=textures.end()&&destination!=buffers.end()&&destination->second.native.storageMode==MTLStorageModeShared){
@@ -4900,8 +5092,43 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     layout=&ordinary;
                 }
                 const auto status=encodeSparseTileCopy(submission,command,*layout,buffers,textures,
-                    lifetime->orderingFence,priorGPU,indirect_.get(),capturedPredicate.buffer);
+                    lifetime->orderingFence,priorGPU,indirect_.get(),capturedPredicate.buffer,lifetime->transientStorage);
                 if(status!=SubmissionStatus::Submitted)return {status,0};
+                priorGPU=true;waitNext=false;
+                break;
+            }
+            case CommandOpcode::GenerateMips: {
+                if(modern)return fallbackModern();
+                if(extent!=sizeof(GenerateMipsCommand))return {SubmissionStatus::InvalidRecording,0};
+                GenerateMipsCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                ViewKey key{};std::memcpy(key.data(),&command.view,sizeof(command.view));
+                const auto view=views.find(key);
+                const auto resource=textures.find(command.view.resource);
+                if(!view||view->description.kind!=ViewKind::ShaderResource||!view->texture||view->backing||
+                    resource==textures.end()||resource->second.chroma||view->texture.sampleCount!=1||
+                    !prepareMapped(command.view.resource,true))return {SubmissionStatus::InvalidResource,0};
+                const auto status=encodeMipGeneration(submission,*work.inputs->device,view->texture,command.view.format,
+                    lifetime->orderingFence,priorGPU,*indirect_,capturedPredicate.buffer,lifetime->scratchMemory);
+                if(status!=SubmissionStatus::Submitted)return {status,0};
+                priorGPU=true;waitNext=false;break;
+            }
+            case CommandOpcode::ColorBlit: {
+                if(extent!=sizeof(ColorBlitCommand))return {SubmissionStatus::InvalidRecording,0};
+                ColorBlitCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                const auto src=textures.find(command.source),dst=textures.find(command.destination);
+                if(src==textures.end()||dst==textures.end()||src->second.chroma||dst->second.chroma||
+                    !src->second.primary||!dst->second.primary)return {SubmissionStatus::InvalidResource,0};
+                const auto source=src->second.primary,destination=dst->second.primary;
+                if(!source.mipmapLevelCount||!destination.mipmapLevelCount||
+                    !prepareMapped(command.source,false)||!prepareMapped(command.destination,true))
+                    return {SubmissionStatus::InvalidResource,0};
+                const bool opaque=src->second.format==88||src->second.format==92||src->second.format==93;
+                if(!resolves_->blitColor(submission,source,command.sourceSubresource%source.mipmapLevelCount,
+                    command.sourceSubresource/source.mipmapLevelCount,destination,
+                    command.destinationSubresource%destination.mipmapLevelCount,
+                    command.destinationSubresource/destination.mipmapLevelCount,command.sourceBox,command.destinationBox,
+                    opaque,lifetime->orderingFence,priorGPU,capturedPredicate.buffer,lifetime->transientStorage))
+                    return {SubmissionStatus::UnsupportedCommand,0};
                 priorGPU=true;waitNext=false;
                 break;
             }
@@ -4934,6 +5161,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::memcpy(&command, cursor, sizeof(command));
                 const bool resourceTransition=command.kind==static_cast<std::uint32_t>(BarrierKind::Transition)||
                     (command.kind==static_cast<std::uint32_t>(BarrierKind::Enhanced)&&command.resource&&!command.flags);
+                if(!resourceTransition||command.flags||!command.resource)argumentSource=nullptr;
                 const bool computeBarrier=!command.flags&&
                     (resourceTransition||command.kind==static_cast<std::uint32_t>(BarrierKind::UAV));
                 const bool keepCompute=directCompute.modernEncoder&&sparse.empty()&&computeBarrier;
@@ -5160,6 +5388,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 IndexBufferCommand c{};
                 std::memcpy(&c, cursor, sizeof(c));
                 render.index = c.present ? c.view : D3D12_INDEX_BUFFER_VIEW{0,0,DXGI_FORMAT_R32_UINT};
+                render.indexVersion=c.present?c.contentVersion:0;
                 break;
             }
             case CommandOpcode::StreamOutputTargets: {
@@ -5196,10 +5425,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::InvalidRecording, 0};
                 if (viewport) {
                     render.viewports.resize(c.count);
-                    if (bytes) std::memcpy(render.viewports.data(), cursor + 12, bytes);
+                    if (bytes) std::memcpy(render.viewports.data(), cursor + RasterDataOffset, bytes);
                 } else {
                     render.scissors.resize(c.count);
-                    if (bytes) std::memcpy(render.scissors.data(), cursor + 12, bytes);
+                    if (bytes) std::memcpy(render.scissors.data(), cursor + RasterDataOffset, bytes);
                 }
                 break;
             }
@@ -5403,9 +5632,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
             case CommandOpcode::Dispatch:
             case CommandOpcode::DispatchMesh:
             case CommandOpcode::ExecuteIndirect:
+            case CommandOpcode::DrawAuto:
             case CommandOpcode::DrawInstanced:
             case CommandOpcode::DrawIndexedInstanced: {
-                const bool indirectCommand = opcode == CommandOpcode::ExecuteIndirect;
+                const bool autoDraw=opcode==CommandOpcode::DrawAuto;
+                bool indirectCommand=opcode==CommandOpcode::ExecuteIndirect||autoDraw;
                 bool indexed = opcode == CommandOpcode::DrawIndexedInstanced;
                 bool computeCommand = opcode == CommandOpcode::Dispatch;
                 bool meshCommand = opcode == CommandOpcode::DispatchMesh;
@@ -5418,8 +5649,25 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 PreparedIndirect prepared, directInput;
                 BufferResource directResource{};
                 const bool predicatedDirect = capturedPredicate.buffer && !indirectCommand;
+                bool restartFree=false,nativeIndexed=false;
                 bool useIndirect = indirectCommand || predicatedDirect;
-                if (indirectCommand) {
+                if(autoDraw){
+                    if(modern)return fallbackModern();
+                    if(extent!=sizeof(DrawAutoCommand))return {SubmissionStatus::InvalidRecording,0};
+                    DrawAutoCommand command{};std::memcpy(&command,cursor,sizeof(command));
+                    const auto source=buffers.find(command.buffer),counter=buffers.find(command.counter);
+                    if(source==buffers.end()||counter==buffers.end()||!command.stride||
+                        command.offset>source->second.length||!graphicsRoot.signature)
+                        return {SubmissionStatus::InvalidResource,0};
+                    directInput.buffer=indirect_->prepareStreamDraw(submission,counter->second,source->second.length,
+                        command.offset,command.stride,lifetime->orderingFence,priorGPU||waitNext);
+                    if(!directInput.buffer)return {SubmissionStatus::MetalFailure,0};
+                    directResource={directInput.buffer,0,sizeof(D3D12_DRAW_ARGUMENTS)};
+                    indirectBuffer=&directResource;
+                    execute.maxCount=execute.argumentCount=1;execute.stride=sizeof(D3D12_DRAW_ARGUMENTS);
+                    arguments={{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,0,0,0}};
+                    priorGPU=waitNext=true;
+                }else if (indirectCommand) {
                     if (extent < sizeof(execute)) return {SubmissionStatus::InvalidRecording, 0};
                     std::memcpy(&execute, cursor, sizeof(execute));
                     if (!execute.maxCount || !execute.argumentCount ||
@@ -5453,6 +5701,84 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if (!declared || declared != root.signature)
                             return {SubmissionStatus::InvalidResource, 0};
                     }
+                    const bool simpleIndexed=!modern&&indexed&&graphicsPipeline&&
+                        graphicsPipeline->mode==GraphicsMode::Vertex&&!graphicsPipeline->description.streamOutput.count&&
+                        !graphicsPipeline->viewInstancing.count&&
+                        !capturedPredicate.buffer&&!countBuffer&&execute.maxCount==1&&arguments.size()==1&&
+                        statistics.empty()&&streamQueries.empty()&&indirectBuffer->native&&!indirectBuffer->sparseResidency;
+                    const bool listRestart=simpleIndexed&&work.serialPreparation&&render.stripCut&&
+                        listPrimitiveWidth(*graphicsPipeline,render.topology);
+                    const BufferResource *versionedIndex=nullptr;
+                    if(simpleIndexed&&render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST&&
+                        !(graphicsPipeline->description.pipelineFlags&NativeConservativeReplay)&&
+                        render.index.BufferLocation&&render.index.SizeInBytes>=2&&render.index.Format==DXGI_FORMAT_R16_UINT&&
+                        !((indirectBuffer->baseOffset|execute.argumentOffset|execute.stride|render.index.BufferLocation)&3)&&
+                        execute.argumentOffset<=indirectBuffer->length&&
+                        validIndirectExtent(1,execute.stride,sizeof(di.draw),indirectBuffer->length-execute.argumentOffset)){
+                        NSUInteger indexOffset=0;
+                        const auto source=addresses.resolve(render.index.BufferLocation,render.index.SizeInBytes,indexOffset);
+                        if(source&&source->native&&!source->sparseResidency&&!(indexOffset&3)&&
+                            indexOffset<=source->native.length&&render.index.SizeInBytes==source->native.length-indexOffset){
+                            if(listRestart&&render.indexVersion&&source->restartFreeVersion){
+                                versionedIndex=source;
+                                restartFree=source->restartFreeVersion->load(std::memory_order_relaxed)==render.indexVersion;
+                            }
+                            nativeIndexed=(!render.stripCut||restartFree)&&visibility.empty()&&!viewGroup;
+                        }
+                    }
+                    if(listRestart&&!nativeIndexed){
+                        const auto offset=execute.argumentOffset;
+                        if((offset&3)||(execute.stride&3)||offset>indirectBuffer->length||
+                            !validIndirectExtent(1,execute.stride,sizeof(di.draw),indirectBuffer->length-offset))
+                            return {SubmissionStatus::InvalidRecording,0};
+                        if(argumentSource!=indirectBuffer||offset<argumentStart||offset-argumentStart>argumentLength-sizeof(di.draw)){
+                            closeDirectRender();
+                            constexpr NSUInteger capacity=2*D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                            if(!argumentReadback.buffer)
+                                argumentReadback.buffer=[queue_.device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+                            const auto length=indirectBuffer->length&~NSUInteger(3);
+                            argumentLength=std::min<NSUInteger>(capacity,length);
+                            argumentStart=offset>capacity/2?std::min<NSUInteger>(offset-capacity/2,length-argumentLength):0;
+                            if(!argumentReadback.buffer||!encodeBufferCopy(submission,indirectBuffer->native,
+                                indirectBuffer->baseOffset+argumentStart,argumentReadback.buffer,0,argumentLength,
+                                lifetime->orderingFence,priorGPU))
+                                return {SubmissionStatus::MetalFailure,0};
+                            cutCount=0;
+                            if(render.index.Format==DXGI_FORMAT_R16_UINT&&render.index.SizeInBytes>=2){
+                                NSUInteger indexOffset=0;
+                                const auto source=addresses.resolve(render.index.BufferLocation,render.index.SizeInBytes,indexOffset);
+                                if(source&&!source->sparseResidency){
+                                    const auto prefix=std::min<NSUInteger>(indexOffset-source->baseOffset,
+                                        UINT32_MAX-render.index.SizeInBytes)&~NSUInteger(3);
+                                    const auto elements=std::uint32_t((prefix+render.index.SizeInBytes)/2);
+                                    if(indirect_->summarizeListCuts(submission,source->native,indexOffset-prefix,
+                                        elements,lifetime->orderingFence,listCuts)){
+                                        cutAddress=render.index.BufferLocation-prefix;
+                                        cutCount=elements;
+                                    }
+                                }
+                            }
+                            if(!finishArgumentPhase()||!argumentReadback.buffer.contents)
+                                return {SubmissionStatus::MetalFailure,0};
+                            if(versionedIndex&&cutCount&&std::uint64_t(cutCount)*2==versionedIndex->length&&
+                                !std::memchr(listCuts.buffer.contents,1,(NSUInteger(cutCount)+IndirectOperations::listCutBlock-1)/
+                                    IndirectOperations::listCutBlock))
+                                versionedIndex->restartFreeVersion->store(render.indexVersion,std::memory_order_relaxed);
+                            argumentSource=indirectBuffer;
+                        }
+                        std::memcpy(&di.draw,static_cast<const std::byte *>(argumentReadback.buffer.contents)+
+                            (offset-argumentStart),sizeof(di.draw));
+                        if(!di.draw.IndexCountPerInstance||!di.draw.InstanceCount)break;
+                        const auto delta=render.index.BufferLocation-cutAddress;
+                        const auto start=delta/2+di.draw.StartIndexLocation;
+                        if(render.index.Format==DXGI_FORMAT_R16_UINT&&!(delta&1)&&
+                            start<cutCount&&di.draw.IndexCountPerInstance<=cutCount-start){
+                            const auto first=start/IndirectOperations::listCutBlock;
+                            const auto last=(start+di.draw.IndexCountPerInstance-1)/IndirectOperations::listCutBlock;
+                            restartFree=!std::memchr(static_cast<const std::uint8_t *>(listCuts.buffer.contents)+first,1,last-first+1);
+                        }
+                        indirectCommand=useIndirect=false;
+                    }else if(!nativeIndexed)closeDirectRender();
                 } else if (computeCommand || meshCommand) {
                     if (extent != sizeof(dispatch)) return {SubmissionStatus::InvalidRecording, 0};
                     std::memcpy(&dispatch, cursor, sizeof(dispatch));
@@ -5476,6 +5802,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(indirectCommand&&!resetIndirectBindings(arguments,graphicsRoot,render))return {SubmissionStatus::InvalidRecording,0};
                     break;
                 }
+                const auto &boundGraphicsPipeline=graphicsPipeline;
+                std::shared_ptr<NativeGraphicsPipeline> adjacencyPipeline;
+                if(!computeCommand&&!meshCommand&&boundGraphicsPipeline&&
+                    render.topology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ&&render.topology<=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&
+                    (!(boundGraphicsPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry)||
+                        boundGraphicsPipeline->requiresStreamOutputCapture))
+                    adjacencyPipeline=boundGraphicsPipeline->topologyVariant(VertexAdjacencyVariantKey);
+                const auto &graphicsPipeline=adjacencyPipeline?adjacencyPipeline:boundGraphicsPipeline;
                 if(segmented&&(!indirectCommand||nativeIndirectDispatch)&&!meshCommand){
                     const bool compatible=computeCommand?
                         pipeline&&!pipeline->usesInlineRaytracing&&!pipeline->usesAtomic64&&!capturedPredicate.buffer&&statistics.empty():
@@ -5585,7 +5919,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                         if(nativeIndirect||!continuing||directCompute.pipeline.state!=nativeState)[encoder setComputePipelineState:nativeState];
                         directCompute.pipeline.set(nativeState,dispatchPipeline->threadsPerGroup);
-                        for(const auto &entry:activeResources)modernResource(entry.first);
+                        for(const auto &entry:activeResources)modernResource(entry.native);
                         for(unsigned i=0;i<2;++i){
                             const auto address=dispatchHeaps[i]?dispatchHeaps[i]->native.gpuAddress+dispatchHeaps[i]->baseOffset:0;
                             if(!continuing||directCompute.heapAddresses[i]!=address){
@@ -5666,10 +6000,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!flushViewBackings())return {SubmissionStatus::MetalFailure,0};
                     break;
                 }
-                const auto count = indexed ? di.draw.IndexCountPerInstance : dn.draw.VertexCountPerInstance;
                 const auto instances = indexed ? di.draw.InstanceCount : dn.draw.InstanceCount;
                 if(!graphicsPipeline)return {SubmissionStatus::InvalidResource,0};
                 const auto &rasterDescription=graphicsPipeline->description;
+                const bool patchOutput=graphicsPipeline->vertexPassthrough&&rasterDescription.topology==D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+                if(patchOutput&&(render.topology<D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST||
+                    render.topology>D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST))return {SubmissionStatus::InvalidRecording,0};
+                const auto patchWidth=patchOutput?static_cast<std::uint32_t>(render.topology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1):0u;
+                auto count=indexed?di.draw.IndexCountPerInstance:dn.draw.VertexCountPerInstance;
+                if(patchWidth&&!indirectCommand){
+                    count-=count%patchWidth;
+                    if(!count)break;
+                }
                 const bool projectedRaster=(rasterDescription.pipelineFlags&NativeForcedRasterCoverage)!=0;
                 const bool singleSampleOverride=singleSampleOutputlessOverride(rasterDescription);
                 if(projectedRaster||singleSampleOverride){
@@ -5688,7 +6030,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             return {SubmissionStatus::InvalidResource,0};
                 }
                 const auto &applicationRoot=graphicsPipeline->applicationRoot?graphicsPipeline->applicationRoot:graphicsPipeline->root;
-                if(!graphicsRoot.matchesPipelineLayout(*applicationRoot))return {SubmissionStatus::InvalidResource,0};
+                const auto &fetch=applicationRoot->vertexFetch;
+                const auto &boundRoot=fetch.original?fetch.original:applicationRoot;
+                if(!graphicsRoot.matchesPipelineLayout(*boundRoot))return {SubmissionStatus::InvalidResource,0};
                 const bool strip=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
                 const bool fan=render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
@@ -5697,7 +6041,11 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool dynamicIndex=indirectCommand&&std::any_of(arguments.begin(),arguments.end(),
                     [](const auto &a){return a.type==D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;});
                 const bool assemblePrimitives=!meshCommand&&primitiveAssemblyRequired(*graphicsPipeline,render.topology,
-                    indexed,dynamicIndex,logicalCut,nativeCut);
+                    indexed,dynamicIndex,restartFree?0u:logicalCut,nativeCut);
+                const auto assembledListWidth=assemblePrimitives&&indexed&&logicalCut?
+                    listPrimitiveWidth(*graphicsPipeline,render.topology):0u;
+                const bool projectAdjacency=assemblePrimitives&&graphicsPipeline->trianglePassthrough&&
+                    (render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ);
                 const bool indirectAssembly=assemblePrimitives&&indirectCommand;
                 if(assemblePrimitives){
                     if(modern)return fallbackModern();
@@ -5706,19 +6054,22 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 RasterCache rasterProjection{};projectRasterState(render,rasterProjection);
                 if(graphicsPipeline->description.pipelineFlags&NativeViewShaderRouting){
                     const auto projection=projectRenderPass(render,*graphicsPipeline,rasterProjection);
-                    const auto offset=applicationRoot->viewRoutingOffset;
+                    const auto offset=boundRoot->viewRoutingOffset;
                     const std::uint32_t routing[2]={static_cast<std::uint32_t>(std::max<NSUInteger>(1,projection.layers)),rasterProjection.viewportCount};
                     if(offset>graphicsRoot.values.size()||sizeof(routing)>graphicsRoot.values.size()-offset)return {SubmissionStatus::InvalidResource,0};
                     std::memcpy(graphicsRoot.values.data()+offset,routing,sizeof(routing));
                 }
-                if(!prepareShaderViews(graphicsRoot,*applicationRoot,heaps,graphicsPipeline->usesAtomic64))return {SubmissionStatus::MetalFailure,0};
+                if(!prepareShaderViews(graphicsRoot,*boundRoot,heaps,graphicsPipeline->usesAtomic64,graphicsPipeline.get()))return {SubmissionStatus::MetalFailure,0};
                 if(graphicsPipeline->usesInlineRaytracing)addAccelerationStructureAccesses();
-                if(useIndirect)addIndirectAddressAccesses(arguments,*applicationRoot);
+                if(useIndirect)addIndirectAddressAccesses(arguments,*boundRoot);
+                if(argumentSource&&(graphicsPipeline->description.streamOutput.count||
+                    std::any_of(activeResources.begin(),activeResources.end(),[](const auto &entry){return entry.access.writes!=0;})))
+                    argumentSource=nullptr;
                 for(const auto *view:render.colors)
                     if(view&&(!prepareMapped(view->description.resource,true)||!prepareViewBacking(*view,true)))
                         return {SubmissionStatus::MetalFailure,0};
                 if(render.depth&&!prepareMapped(render.depth->description.resource,true))return {SubmissionStatus::MetalFailure,0};
-                const bool coalesce=!useIndirect&&!assemblePrimitives&&visibility.empty()&&statistics.empty()&&streamQueries.empty()&&
+                const bool coalesce=(!useIndirect||nativeIndexed)&&!assemblePrimitives&&visibility.empty()&&statistics.empty()&&streamQueries.empty()&&
                     preparedCasts.empty()&&!graphicsPipeline->description.streamOutput.count;
                 if(!coalesce)closeDirectRender();
                 const bool guardBand=graphicsPipeline->guardBand&&guardBandFits(render);
@@ -5727,20 +6078,20 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     render.topology<=D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST){
                     const auto count=static_cast<std::uint32_t>(render.topology-D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST+1);
                     if(count!=drawPipeline->tessellation.hsInputControlPointCount)
-                        if(auto alternate=drawPipeline->patchVariant(count))drawPipeline=std::move(alternate);
+                        if(auto alternate=drawPipeline->topologyVariant(count))drawPipeline=std::move(alternate);
                 }
-                const bool listNoCut=logicalCut&&(indexed||assemblePrimitives)&&
+                const bool disableGeometryCut=logicalCut&&
                     (drawPipeline->vertexPassthrough||drawPipeline->mode==GraphicsMode::Geometry)&&
-                    (assemblePrimitives||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
+                    (!indexed||assemblePrimitives||drawPipeline->geometryPatchWidth||render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST||
                      render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                const auto compilerCut=listNoCut?0u:logicalCut;
+                const auto compilerCut=disableGeometryCut?0u:logicalCut;
                 if(compilerCut!=drawPipeline->description.stripCut){
                     drawPipeline=drawPipeline->companion(compilerCut==0?GraphicsCompanion::CutDisabled:
                         compilerCut==1?GraphicsCompanion::Cut16:GraphicsCompanion::Cut32);
                     if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                 }
                 bool fixedDepthBias=false;
-                if(!indirectCommand&&!useIndirect&&!meshCommand&&!assemblePrimitives&&!viewGroup&&statistics.empty()&&streamQueries.empty()&&
+                if((nativeIndexed||(!indirectCommand&&!useIndirect))&&!meshCommand&&!assemblePrimitives&&!viewGroup&&statistics.empty()&&streamQueries.empty()&&
                     drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count&&
                     (render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)&&
                     drawPipeline->description.depth.depthEnable&&render.depth&&render.depth->description.format==DXGI_FORMAT_D24_UNORM_S8_UINT&&
@@ -5754,10 +6105,12 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 const bool vertexUavStrip=!indexed&&!meshCommand&&!assemblePrimitives&&strip&&
                     !guardBand&&!fixedDepthBias&&drawPipeline->mode==GraphicsMode::Vertex&&drawPipeline->vertexUsesUav;
                 auto uncompactedPipeline=drawPipeline;
+                const auto inputTopology=patchOutput?D3D_PRIMITIVE_TOPOLOGY_POINTLIST:geometryInputTopology(*drawPipeline,render.topology);
                 StreamOutputCompaction compactionPlan{};
                 bool compacted=false;
-                if(!indirectCommand&&!useIndirect&&!meshCommand&&statistics.empty()&&
-                    (instances==1||(streamQueries.empty()&&visibility.empty()))&&drawPipeline->compactStreamOutput&&
+                if(!indirectCommand&&!useIndirect&&!meshCommand&&
+                    (instances==1||(statistics.empty()&&streamQueries.empty()&&visibility.empty()))&&drawPipeline->compactStreamOutput&&
+                    (statistics.empty()||drawPipeline->compactStreamOutput->companion(GraphicsCompanion::Statistics))&&
                     tessellationCompactionPlan(*drawPipeline,*drawPipeline->compactStreamOutput,render.topology,count,instances,queue_.device,compactionPlan)){
                     drawPipeline=drawPipeline->compactStreamOutput;compacted=true;
                 }
@@ -5765,15 +6118,40 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 std::uint32_t directRecords=0;
                 std::uint64_t directBytes=0;
                 bool directCapture=false;
-                if(!compacted&&!indirectCommand&&!useIndirect&&!meshCommand&&instances==1&&count&&
+                const bool rasterizedStream=uncompactedPipeline->description.streamOutput.rasterizedStream!=UINT32_MAX;
+                const auto capturePrimitives=uncompactedPipeline->streamCaptureVertices?
+                    graphicsInputPrimitiveCount({count,1,0,0,static_cast<std::uint32_t>(render.topology),0}):0u;
+                const bool indirectCapture=useIndirect&&!rasterizedStream&&
+                    uncompactedPipeline->requiresStreamOutputCapture&&uncompactedPipeline->streamCaptureInstances&&
+                    (uncompactedPipeline->description.pipelineFlags&NativeVertexPassthroughGeometry)&&
+                    uncompactedPipeline->geometryInstances==1&&
+                    uncompactedPipeline->streamCaptureVertices==uncompactedPipeline->streamOutputPrimitiveVertices;
+                const bool directInputCapture=!indirectCommand&&!useIndirect&&instances&&count&&
+                    (instances==1||uncompactedPipeline->streamCaptureInstances||!capturePrimitives);
+                if(!compacted&&!meshCommand&&(directInputCapture||indirectCapture)&&
                     !uncompactedPipeline->applicationRoot&&!(uncompactedPipeline->description.pipelineFlags&NativeLogicalVisibility)&&
                     uncompactedPipeline->streamCaptureVertices&&uncompactedPipeline->streamOutputCapture&&
                     (statistics.empty()||uncompactedPipeline->streamOutputCaptureStatistics)&&
                     streamOutputCaptureLayout(uncompactedPipeline->description.streamOutput,directLayout)){
-                    const GraphicsStatisticsDraw input{count,1,0,0,static_cast<std::uint32_t>(render.topology),0};
-                    const auto records=std::uint64_t(graphicsInputPrimitiveCount(input))*uncompactedPipeline->streamCaptureVertices;
-                    if(records&&records<=(UINT32_MAX-QueryCaptureDataOffset)/directLayout.stride&&
-                        QueryCaptureDataOffset+records*directLayout.stride<=queue_.device.maxBufferLength){
+                    const auto recordsPerPrimitive=std::uint64_t(uncompactedPipeline->geometryInstances)*
+                        uncompactedPipeline->streamCaptureVertices;
+                    const auto maxBytes=std::min<std::uint64_t>(UINT32_MAX,queue_.device.maxBufferLength);
+                    std::uint64_t primitives=capturePrimitives;
+                    if(indirectCapture&&recordsPerPrimitive){
+                        const auto &output=uncompactedPipeline->description.streamOutput;
+                        primitives=UINT64_MAX;
+                        for(unsigned slot=0;slot<4;++slot){
+                            if(directLayout.slotStreams[slot]==UINT32_MAX)continue;
+                            const auto &target=render.streamOutput[slot];
+                            const auto available=target.address?target.length/output.strides[slot]/recordsPerPrimitive:0;
+                            primitives=std::min<std::uint64_t>(primitives,available);
+                        }
+                    }
+                    const auto draws=indirectCapture?1u:instances;
+                    if(recordsPerPrimitive&&maxBytes>QueryCaptureDataOffset&&
+                        (primitives?recordsPerPrimitive<=(maxBytes-QueryCaptureDataOffset)/directLayout.stride/primitives/draws:
+                            uncompactedPipeline->requiresStreamOutputCapture)){
+                        const auto records=primitives*recordsPerPrimitive*draws;
                         directRecords=static_cast<std::uint32_t>(records);
                         directBytes=QueryCaptureDataOffset+records*directLayout.stride;
                         directCapture=true;
@@ -5781,7 +6159,59 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             uncompactedPipeline->streamOutputCaptureStatistics;
                     }
                 }
-                const auto *boundGraphicsValues=&graphicsRoot.values;
+                const bool domainCapture=compacted&&compactionPlan.domainStride;
+                if(uncompactedPipeline->requiresStreamOutputCapture&&!directCapture&&!domainCapture)
+                    return {SubmissionStatus::UnsupportedCommand,0};
+                if(domainCapture){
+                    directRecords=compactionPlan.domainRecords;
+                    directLayout.stride=compactionPlan.domainStride;
+                    directBytes=QueryCaptureDataOffset+std::uint64_t(directRecords)*directLayout.stride;
+                }
+                const bool capturePayload=directCapture||domainCapture;
+                const IndirectCaptureLayout indirectLayout{indirectCapture?uncompactedPipeline->streamCaptureVertices:0u,
+                    directRecords,directLayout.stride};
+                const bool rasterizedCapture=directCapture&&rasterizedStream;
+                if(rasterizedCapture&&(!streamCaptureScratch.buffer||streamCaptureScratch.buffer.length<directBytes)){
+                    [streamCaptureScratch.buffer release];
+                    streamCaptureScratch.buffer=[queue_.device newBufferWithLength:directBytes
+                        options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
+                    if(!streamCaptureScratch.buffer)return {SubmissionStatus::MetalFailure,0};
+                }
+                const auto streamCaptureAddress=rasterizedCapture?streamCaptureScratch.buffer.gpuAddress:0;
+                const auto sharedCaptureBytes=rasterizedCapture?0:directBytes;
+                IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
+                for (unsigned i = 0; !meshCommand && i < VertexInputSlots; ++i) {
+                    const auto &v = render.vertices[i];
+                    if (v.BufferLocation && v.SizeInBytes) {
+                        NSUInteger offset = 0;
+                        const auto *buffer = addresses.resolve( v.BufferLocation, v.SizeInBytes, offset);
+                        if (!buffer) return {SubmissionStatus::InvalidResource, 0};
+                        addShaderAccess(buffer->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
+                        auto length=v.SizeInBytes;
+                        const auto mask=drawPipeline->vertexAlignmentMask[i];
+                        if((length&mask)&&!(v.StrideInBytes&mask))length&=~mask;
+                        vertexBuffers[i] = {v.BufferLocation, length, v.StrideInBytes};
+                    }
+                }
+                std::optional<RootState> fetchRoot;
+                if(fetch.original){
+                    std::array<std::array<std::uint32_t,4>,vertexFetchSpaces.size()> constants{};
+                    RootState::CompanionArgument tools[2*vertexFetchSpaces.size()]{};
+                    for(std::uint32_t i=0;i<fetch.count;++i){
+                        const auto &binding=fetch.bindings[i];
+                        const auto &v=vertexBuffers[binding.slot];
+                        const auto base=binding.classification?(indexed?di.draw.StartInstanceLocation:dn.draw.StartInstanceLocation):
+                            (indexed?static_cast<std::uint32_t>(di.draw.BaseVertexLocation):dn.draw.StartVertexLocation);
+                        constants[i]={v.length,v.stride,base,binding.stepRate};
+                        tools[2*i]={D3D12_ROOT_PARAMETER_TYPE_SRV,&v.addr,sizeof(v.addr)};
+                        tools[2*i+1]={D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,constants[i].data(),sizeof(constants[i])};
+                    }
+                    fetchRoot.emplace().signature=applicationRoot;
+                    if(!graphicsRoot.companionArguments(*applicationRoot,tools,2*fetch.count,fetchRoot->values))
+                        return {SubmissionStatus::InvalidResource,0};
+                }
+                const auto &drawRoot=fetchRoot?*fetchRoot:graphicsRoot;
+                const auto *boundGraphicsValues=&drawRoot.values;
                 std::vector<std::byte> companionGraphicsArguments,queryGraphicsArguments;
                 decltype(graphicsRoot)::CompanionArgument companionTools[3]{};
                 std::size_t companionToolCount=0;
@@ -5860,7 +6290,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             samples==8u?standardRasterSampleOffsets8:samples==projectedRasterSamples?projectedRasterSampleOffsets:nullptr;
                         if(!standard)return {SubmissionStatus::InvalidRecording,0};
                         for(unsigned i=0;i<samples;++i)for(unsigned axis=0;axis<2;++axis){
-                            const auto v=programmed?render.samplePositions[2*i+axis]:standard[i][axis];
+                            const auto v=drawPipeline->description.sampleQuality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN?0:
+                                programmed?render.samplePositions[2*i+axis]:standard[i][axis];
                             if(v<-8||v>7)return {SubmissionStatus::InvalidRecording,0};
                             raster.pattern[axis][i/8]|=(static_cast<std::uint32_t>(v)&15u)<<((i%8)*4);
                         }
@@ -5889,29 +6320,39 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 if(sidecarAddress)companionTools[companionToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&sidecarAddress,sizeof(sidecarAddress)};
                 if(companionToolCount){
-                    if(!graphicsRoot.companionArguments(*drawPipeline->root,companionTools,companionToolCount,
+                    if(!drawRoot.companionArguments(*drawPipeline->root,companionTools,companionToolCount,
                         companionGraphicsArguments))return {SubmissionStatus::InvalidResource,0};
                     boundGraphicsValues=&companionGraphicsArguments;
                 }
                 GraphicsStatisticsDraw statisticsDraw{};
                 MeshStatisticsDraw meshStatisticsDraw{};
                 const auto &logicalStatistics=graphicsPipeline->description;
+                const bool projectedStreamOutput=logicalStatistics.streamOutput.count&&
+                    (logicalStatistics.pipelineFlags&NativeVertexPassthroughGeometry);
                 const bool projectedVertex=graphicsPipeline->mode==GraphicsMode::Geometry&&usesSyntheticRasterGeometry(logicalStatistics)&&
                     !logicalStatistics.hull&&!logicalStatistics.domain&&!logicalStatistics.mesh&&!logicalStatistics.streamOutput.count;
-                const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&drawPipeline->mode==GraphicsMode::Geometry&&
-                    !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
+                const bool passthroughStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->mode==GraphicsMode::Geometry&&
+                    (drawPipeline->vertexPassthrough||projectedStreamOutput)&&drawPipeline->meshDescriptor;
+                bool noClipStatistics=(passthroughStatistics&&!drawPipeline->meshDescriptor.rasterizationEnabled)||
+                    (!statistics.empty()&&drawPipeline->mode==GraphicsMode::Vertex&&
+                     (logicalStatistics.pipelineFlags&NativeVertexRasterDisabled));
+                const bool geometryStatistics=!statistics.empty()&&!meshCommand&&!projectedVertex&&
+                    (drawPipeline->mode==GraphicsMode::Geometry||(drawPipeline->mode==GraphicsMode::Tessellation&&logicalStatistics.geometry))&&
+                    !passthroughStatistics&&drawPipeline->meshDescriptor&&!drawPipeline->meshDescriptor.rasterizationEnabled;
+                const bool tessellationGeometryStatistics=geometryStatistics&&drawPipeline->mode==GraphicsMode::Tessellation;
                 const bool syntheticTessellationStatistics=!statistics.empty()&&!meshCommand&&drawPipeline->queryTessellationProjection&&
                     drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
                 const bool rasterGeometryStatistics=syntheticTessellationStatistics||(!statistics.empty()&&!meshCommand&&!projectedVertex&&logicalStatistics.geometry&&
                     !usesSyntheticRasterGeometry(logicalStatistics)&&(drawPipeline->mode==GraphicsMode::Geometry||drawPipeline->mode==GraphicsMode::Tessellation)&&
                     !drawPipeline->vertexPassthrough&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled);
+                const bool meshGeometryStatistics=rasterGeometryStatistics||tessellationGeometryStatistics;
                 const bool iaStatistics=!statistics.empty()&&!meshCommand&&
-                    ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||geometryStatistics||rasterGeometryStatistics||
-                     (projectedVertex&&(logicalStatistics.pipelineFlags&NativeRasterInputProjection)));
+                    ((drawPipeline->mode==GraphicsMode::Vertex&&!drawPipeline->description.streamOutput.count)||passthroughStatistics||geometryStatistics||rasterGeometryStatistics||
+                     (projectedVertex&&(logicalStatistics.pipelineFlags&(NativeRasterInputProjection|NativeVertexPassthroughGeometry))));
                 const bool indexedStatistics=iaStatistics&&indexed;
                 const bool indirectMeshStatistics=!statistics.empty()&&meshCommand&&useIndirect&&
                     drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor&&drawPipeline->meshDescriptor.rasterizationEnabled;
-                const bool indirectStatistics=indirectMeshStatistics||(iaStatistics&&useIndirect&&(!assemblePrimitives||indexed));
+                const bool indirectStatistics=indirectMeshStatistics||(iaStatistics&&useIndirect&&(!assemblePrimitives||indexed||projectAdjacency));
                 const bool deferredStatistics=indexedStatistics||indirectStatistics;
                 auto reserveStatisticsScratch=[&](std::uint64_t bytes){
                     if(bytes>queue_.device.maxBufferLength)return false;
@@ -5922,12 +6363,17 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     return statisticsScratch.buffer!=nil;
                 };
-                auto rasterGeometryStatisticsSize=[&](std::uint64_t &bytes){
-                    const auto stream=logicalStatistics.streamOutput.count?logicalStatistics.streamOutput.rasterizedStream:0u;
-                    if(stream>=4||!(drawPipeline->queryGeometryPositionMask&(1u<<stream))||!drawPipeline->queryGeometryMaxVertices||
-                        !drawPipeline->queryGeometryPrimitiveVertices||drawPipeline->queryGeometryPrimitiveVertices>3)return false;
+                auto meshGeometryStatisticsSize=[&](std::uint64_t &bytes){
                     const auto iaVertices=std::uint64_t(statisticsDraw.vertices)*statisticsDraw.instances;
                     const auto iaPrimitives=std::uint64_t(graphicsInputPrimitiveCount(statisticsDraw))*statisticsDraw.instances;
+                    if(!drawPipeline->queryGeometryPrimitiveVertices||drawPipeline->queryGeometryPrimitiveVertices>3)return false;
+                    if(tessellationGeometryStatistics){
+                        meshStatisticsDraw={0,3,1,drawPipeline->queryGeometryPrimitiveVertices,statisticsDraw.depthClip,0,iaVertices,iaPrimitives};
+                        meshStatisticsDraw.clipCount=drawPipeline->queryGeometryClipCount;
+                        std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride);
+                    }
+                    const auto stream=logicalStatistics.streamOutput.count?logicalStatistics.streamOutput.rasterizedStream:0u;
+                    if(stream>=4||!(drawPipeline->queryGeometryPositionMask&(1u<<stream))||!drawPipeline->queryGeometryMaxVertices)return false;
                     std::uint64_t capacity=iaPrimitives;
                     const auto multiply=[&](std::uint32_t factor){
                         if(!factor||capacity>UINT32_MAX/factor)return false;capacity*=factor;return true;
@@ -5936,7 +6382,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!multiply(drawPipeline->geometryInstances)||!multiply(drawPipeline->queryGeometryMaxVertices))return false;
                     meshStatisticsDraw={static_cast<std::uint32_t>(capacity),3,1,drawPipeline->queryGeometryPrimitiveVertices,
                         statisticsDraw.depthClip,stream,iaVertices,iaPrimitives};
-                    std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride)&&stride==QueryGeometryRecordStride;
+                    meshStatisticsDraw.clipCount=drawPipeline->queryGeometryClipCount;
+                    std::uint32_t stride=0;return meshStatisticsSize(meshStatisticsDraw,bytes,stride);
                 };
                 auto meshStatisticsGroups=[&](std::uint32_t x,std::uint32_t y,std::uint32_t z){
                     if(x>=65536u||y>=65536u||z>=65536u)return false;
@@ -5965,11 +6412,14 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(!statistics.empty()){
                         meshGroupStatistics=meshCommand&&drawPipeline->mode==GraphicsMode::Mesh&&drawPipeline->meshDescriptor;
                         if(!meshGroupStatistics&&((indexed&&!indexedStatistics)||(useIndirect&&!indirectStatistics)||meshCommand||
-                            (graphicsPipeline->mode!=GraphicsMode::Vertex&&!projectedVertex&&!geometryStatistics&&!rasterGeometryStatistics)))
+                            (graphicsPipeline->mode!=GraphicsMode::Vertex&&!projectedVertex&&!passthroughStatistics&&!geometryStatistics&&!rasterGeometryStatistics)))
                             return {SubmissionStatus::UnsupportedCommand,0};
                         if(!directCapture)drawPipeline=drawPipeline->companion(GraphicsCompanion::Statistics);
+                        if(drawPipeline&&passthroughStatistics&&!drawPipeline->queryCapturesPosition&&
+                            !logicalStatistics.fragment&&!logicalStatistics.colorCount&&!logicalStatistics.depthFormat)
+                            noClipStatistics=true;
                         if(!drawPipeline||((geometryStatistics||rasterGeometryStatistics)?!drawPipeline->queryCapturesGeometryPrimitives:
-                            !meshGroupStatistics&&!drawPipeline->queryCapturesPosition))
+                            !meshGroupStatistics&&!noClipStatistics&&!drawPipeline->queryCapturesPosition))
                             return {SubmissionStatus::UnsupportedCommand,0};
                         if(meshGroupStatistics){
                             meshRasterStatistics=drawPipeline->meshDescriptor.rasterizationEnabled;
@@ -5990,8 +6440,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                         if(!meshGroupStatistics&&!deferredStatistics){
                             statisticsDraw={count,instances,dn.draw.StartVertexLocation,dn.draw.StartInstanceLocation,
-                                static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
-                            if(!(rasterGeometryStatistics?rasterGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
+                                static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
+                            if(!(meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
                                 bytes>queue_.device.maxBufferLength)return {SubmissionStatus::UnsupportedCommand,0};
                         }
                     }else{
@@ -5999,8 +6449,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             GraphicsCompanion::StreamStatisticsVisibility:GraphicsCompanion::LogicalVisibility);
                         if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                     }
-                    if(!reserveStatisticsScratch(std::max(bytes,directBytes))||
-                        (!deferredStatistics&&!((meshCaptureStatistics||rasterGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
+                    if(!reserveStatisticsScratch(std::max(bytes,sharedCaptureBytes))||
+                        (!deferredStatistics&&!((meshCaptureStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                         concurrentStreamVisibility?resetStreamOutputScratch(submission,statisticsScratch.buffer,lifetime->orderingFence,priorGPU):
                         (statistics.empty()||meshGroupStatistics)?resetStatistics(submission,statisticsScratch.buffer,0,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU))))
@@ -6008,6 +6458,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const auto statisticsAddress=statisticsScratch.buffer.gpuAddress;
                     decltype(graphicsRoot)::CompanionArgument statisticsTools[3]={{D3D12_ROOT_PARAMETER_TYPE_UAV,&statisticsAddress,sizeof(statisticsAddress)}};
                     unsigned statisticsToolCount=1;
+                    if(rasterizedCapture)statisticsTools[statisticsToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        &streamCaptureAddress,sizeof(streamCaptureAddress)};
                     if(countedLogicalVisibility){
                         if(!visibilityScratch.buffer)visibilityScratch.buffer=[queue_.device newBufferWithLength:8
                             options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
@@ -6017,26 +6469,32 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         statisticsTools[statisticsToolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&visibilityAddress,sizeof(visibilityAddress)};
                     }
                     if(rasterAddress)statisticsTools[statisticsToolCount++]=companionTools[0];
-                    if(!graphicsRoot.companionArguments(*drawPipeline->root,statisticsTools,statisticsToolCount,queryGraphicsArguments))
+                    if(!drawRoot.companionArguments(*drawPipeline->root,statisticsTools,statisticsToolCount,queryGraphicsArguments))
                         return {SubmissionStatus::MetalFailure,0};
                     boundGraphicsValues=&queryGraphicsArguments;priorGPU=true;waitNext=true;
                 }
                 const bool combinedStreamStatistics=streamQueryDraw&&(geometryStatistics||rasterGeometryStatistics);
-                bool streamQueryShader=concurrentStreamVisibility||combinedStreamStatistics||directCapture;
+                bool streamQueryShader=concurrentStreamVisibility||combinedStreamStatistics||capturePayload;
                 id<MTLBuffer> streamQueryBuffer=streamQueryShader?statisticsScratch.buffer:nil;
                 const auto bindStreamQueryArguments=[&](){
                     if(!drawPipeline||!streamQueryBuffer)return false;
                     const auto address=streamQueryBuffer.gpuAddress;
                     decltype(graphicsRoot)::CompanionArgument tools[3]={{D3D12_ROOT_PARAMETER_TYPE_UAV,&address,sizeof(address)}};
                     unsigned toolCount=1;
+                    if(rasterizedCapture)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&streamCaptureAddress,sizeof(streamCaptureAddress)};
                     if(concurrentStreamVisibility)tools[toolCount++]={D3D12_ROOT_PARAMETER_TYPE_UAV,&visibilityAddress,sizeof(visibilityAddress)};
                     if(rasterAddress)tools[toolCount++]=companionTools[0];
-                    return graphicsRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
+                    return drawRoot.companionArguments(*drawPipeline->root,tools,toolCount,queryGraphicsArguments);
                 };
-                if(directCapture&&statistics.empty()){
-                    if(!streamScratch.buffer||streamScratch.buffer.length<directBytes){
+                if(capturePayload&&statistics.empty()){
+                    if(domainCapture&&streamQueryDraw){
+                        drawPipeline=drawPipeline->companion(GraphicsCompanion::StreamStatistics);
+                        if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
+                    }
+                    const auto scratchBytes=rasterizedCapture?QueryCaptureDataOffset:directBytes;
+                    if(!streamScratch.buffer||streamScratch.buffer.length<scratchBytes){
                         [streamScratch.buffer release];
-                        streamScratch.buffer=[queue_.device newBufferWithLength:directBytes
+                        streamScratch.buffer=[queue_.device newBufferWithLength:scratchBytes
                             options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
                     }
                     streamQueryBuffer=streamScratch.buffer;
@@ -6044,13 +6502,13 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         !bindStreamQueryArguments())return {SubmissionStatus::MetalFailure,0};
                     boundGraphicsValues=&queryGraphicsArguments;priorGPU=waitNext=true;
                 }
-                if(streamQueryDraw&&!directCapture&&!concurrentStreamVisibility&&!combinedStreamStatistics){
+                if(streamQueryDraw&&!capturePayload&&!concurrentStreamVisibility&&!combinedStreamStatistics){
                     if(!streamScratch.buffer)streamScratch.buffer=[queue_.device newBufferWithLength:QueryCaptureDataOffset
                         options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
                     streamQueryBuffer=streamScratch.buffer;
                     if(!streamQueryBuffer||!resetStreamOutputScratch(submission,streamQueryBuffer,
                         lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
-                    if(!drawPipeline->vertexPassthrough){
+                    if(!drawPipeline->vertexPassthrough&&!projectedStreamOutput){
                         drawPipeline=drawPipeline->companion(GraphicsCompanion::StreamStatistics);
                         if(!drawPipeline)return {SubmissionStatus::UnsupportedCommand,0};
                         if(!bindStreamQueryArguments())return {SubmissionStatus::MetalFailure,0};
@@ -6067,6 +6525,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(compacted){
                     compactionPlan={};
                     if(!tessellationCompactionPlan(*uncompactedPipeline,*drawPipeline,render.topology,count,instances,queue_.device,compactionPlan)){
+                        if(domainCapture)return {SubmissionStatus::UnsupportedCommand,0};
                         compacted=false;drawPipeline=uncompactedPipeline;
                         if(streamQueryShader){
                             drawPipeline=drawPipeline->companion(concurrentStreamVisibility?
@@ -6127,7 +6586,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     const bool patch = render.topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
                         render.topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
                     if ((mode == GraphicsMode::Vertex && !ordinary) ||
-                        (mode == GraphicsMode::Geometry && !ordinary && !adjacency) ||
+                        (mode == GraphicsMode::Geometry && !patchOutput &&
+                            (drawPipeline->geometryPatchWidth ? inputTopology==render.topology : !ordinary&&!adjacency)) ||
                         (mode == GraphicsMode::Tessellation && !patch))
                         return {SubmissionStatus::UnsupportedCommand, 0};
                 }
@@ -6136,31 +6596,46 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     return {SubmissionStatus::UnsupportedCommand,0};
                 const auto &logicalStreamOutput=compacted?uncompactedPipeline->description.streamOutput:drawPipeline->description.streamOutput;
                 const bool streamOutput=logicalStreamOutput.count!=0;
-                const auto streamPrimitiveVertices=drawPipeline->streamOutputPrimitiveVertices?
+                if(drawPipeline->packedPatchOutput){
+                    StreamOutputCaptureLayout layout{};
+                    if(!patchWidth||!streamOutputCaptureLayout(logicalStreamOutput,layout))
+                        return {SubmissionStatus::InvalidRecording,0};
+                    auto &plan=compactionPlan;
+                    plan.packed=1;
+                    plan.primitiveVertices=patchWidth;
+                    plan.sourceStride[0]=layout.stride-4;
+                    std::uint64_t patches=useIndirect?UINT32_MAX:std::uint64_t(count/patchWidth)*instances;
+                    for(unsigned i=0;i<4;++i){
+                        if(!layout.payloadBytes[i])continue;
+                        const auto stride=logicalStreamOutput.strides[i];
+                        if(stride>UINT32_MAX/patchWidth)return {SubmissionStatus::InvalidRecording,0};
+                        plan.declaredMask|=1u<<i;
+                        plan.destinationStride[i]=stride;
+                        plan.sourceOffsets[i]=layout.payloadOffsets[i]-4;
+                        plan.payloadBytes[i]=layout.payloadBytes[i];
+                        patches=std::min<std::uint64_t>(patches,render.streamOutput[i].length/(stride*patchWidth));
+                    }
+                    if(patches>UINT32_MAX)return {SubmissionStatus::InvalidRecording,0};
+                    plan.rawPrimitives=std::max(1u,static_cast<std::uint32_t>(patches));
+                }
+                const bool scatterOutput=compacted||drawPipeline->packedPatchOutput;
+                const auto streamPrimitiveVertices=patchWidth?patchWidth:drawPipeline->streamOutputPrimitiveVertices?
                     drawPipeline->streamOutputPrimitiveVertices:
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_POINTLIST?1u:
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ||
                     render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?2u:3u;
+                auto assembledTopology=inputTopology;
+                if(assemblePrimitives&&(!assembledListWidth||projectAdjacency)){
+                    assembledTopology=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ&&!projectAdjacency?
+                            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                }
                 std::uint8_t nativePrimitive=MTLPrimitiveTypeTriangle;
-                if(!meshCommand){
-                    if(assemblePrimitives){
-                        if(render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP)nativePrimitive=MTLPrimitiveTypeLine;
-                    }else encodePrimitiveTopology(nativePrimitive,render.topology);
-                }
+                if(!meshCommand)encodePrimitiveTopology(nativePrimitive,assembledTopology);
                 const auto primitive=static_cast<MTLPrimitiveType>(nativePrimitive);
-                IRRuntimeVertexBuffer vertexBuffers[VertexInputSlots]{};
-                for (unsigned i = 0; !meshCommand && i < VertexInputSlots; ++i) {
-                    const auto &v = render.vertices[i];
-                    if (v.BufferLocation && v.SizeInBytes) {
-                        NSUInteger offset = 0;
-                        const auto *buffer = addresses.resolve( v.BufferLocation, v.SizeInBytes, offset);
-                        if (!buffer) return {SubmissionStatus::InvalidResource, 0};
-                        addShaderAccess(buffer->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
-                        vertexBuffers[i] = {v.BufferLocation, v.SizeInBytes, v.StrideInBytes};
-                    }
-                }
                 if(dynamicIndex&&(!indexed||(strip&&!indirectAssembly&&!emulatedMesh)))
                     return {SubmissionStatus::UnsupportedCommand,0};
                 const BufferResource *indexResource = nullptr;
@@ -6254,7 +6729,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 };
                 auto readStatisticsIndices=[&](GraphicsStatisticsDraw &draw,const StatisticsIndexRange &range){
                     const bool strip=draw.topology==3||draw.topology==5||draw.topology==6||draw.topology==11||draw.topology==13;
-                    if(rasterGeometryStatistics&&(!strip||!logicalCut)){
+                    const auto statisticsCut=(strip||assembledListWidth)?logicalCut:0u;
+                    if(meshGeometryStatistics&&!statisticsCut){
                         draw.indexedPrimitiveCount=graphicsInputPrimitiveCount(draw);draw.indexed=true;return true;
                     }
                     if(range.length&&(!range.source||range.offset>range.source.length||
@@ -6272,18 +6748,18 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             data=static_cast<const std::byte *>(readback.buffer.contents);
                         }
                     }
-                    return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,logicalCut)&&
-                        (draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
+                    return prepareIndexedGraphicsStatistics(draw,data,range.length,range.elementBytes,statisticsCut,!meshGeometryStatistics)&&
+                        (noClipStatistics||draw.lookup.empty()||drawPipeline->queryCapturesIndexedPosition);
                 };
                 auto initializeDeferredStatistics=[&]{
                     std::uint64_t bytes=0;
                     std::uint32_t stride=0;
                     if(!(indirectMeshStatistics?meshStatisticsSize(meshStatisticsDraw,bytes,stride):
-                        rasterGeometryStatistics?rasterGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
-                        !reserveStatisticsScratch(std::max(bytes,directBytes))||
-                        !((indirectMeshStatistics||rasterGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
+                        meshGeometryStatistics?meshGeometryStatisticsSize(bytes):graphicsStatisticsSize(statisticsDraw,bytes))||
+                        !reserveStatisticsScratch(std::max(bytes,sharedCaptureBytes))||
+                        !((indirectMeshStatistics||meshGeometryStatistics)?initializeMeshStatistics(submission,statisticsScratch.buffer,meshStatisticsDraw,lifetime->orderingFence,priorGPU):
                             initializeGraphicsStatistics(submission,statisticsScratch.buffer,statisticsDraw,lifetime->orderingFence,priorGPU)))return false;
-                    if(combinedStreamStatistics||directCapture)streamQueryBuffer=statisticsScratch.buffer;
+                    if(combinedStreamStatistics||capturePayload)streamQueryBuffer=statisticsScratch.buffer;
                     if(countedLogicalVisibility&&!resetVisibilityCounter(submission,visibilityScratch.buffer,0,lifetime->orderingFence,true))return false;
                     priorGPU=waitNext=true;
                     return true;
@@ -6308,12 +6784,19 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 auto encodeAssembly=[&](PreparedPrimitiveAssembly &out,id<MTLBuffer> source,NSUInteger offset,NSUInteger length,
                     std::uint32_t elementBytes,std::uint32_t drawCount,std::uint32_t drawInstances,std::int32_t baseVertex,
                     std::uint32_t baseInstance,std::uint32_t firstVertex,id<MTLBuffer> predicate){
-                    const auto vertices=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
+                    const bool projectList=projectAdjacency&&render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+                    const auto mode=assembledListWidth||projectList?PrimitiveAssemblyMode::List:
+                        fan?PrimitiveAssemblyMode::Fan:PrimitiveAssemblyMode::Strip;
+                    const auto vertices=assembledListWidth?assembledListWidth:projectList||render.topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ?6u:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ?4u:
+                        render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?2u:3u;
+                    const auto cut=indexed&&(!projectList||assembledListWidth)?logicalCut:0u;
                     closeDirectRender();
-                    if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,indexed?logicalCut:0,
+                    if(!indirect_->assemblePrimitives(submission,source,offset,length,elementBytes,cut,
                         vertices,drawCount,drawInstances,baseVertex,baseInstance,assembledUniforms.objectThreadgroupVertexStride,
-                        fan,firstVertex,predicate,lifetime->orderingFence,priorGPU,out))return false;
-                    assembledUniforms.indexBuffer=out.indices.gpuAddress;
+                        mode,projectAdjacency,firstVertex,predicate,lifetime->orderingFence,priorGPU,
+                        lifetime->transientStorage,out,indirectLayout))return false;
+                    assembledUniforms.indexBuffer=out.indices.gpuAddress+out.indexOffset;
                     priorGPU=waitNext=true;return true;
                 };
                 if(assemblePrimitives&&!indirectAssembly){
@@ -6334,25 +6817,25 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     addShaderAccess(assembled.arguments,false,D3D12_SHADER_VISIBILITY_VERTEX);
                 }
                 if(indexResource)addShaderAccess(indexResource->native,false,D3D12_SHADER_VISIBILITY_VERTEX);
+                if(iaStatistics&&!useIndirect&&capturedPredicate.buffer){
+                    PreparedIndirect predicateReadback;
+                    predicateReadback.buffer=[queue_.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+                    if(!predicateReadback.buffer||!encodeBufferCopy(submission,capturedPredicate.buffer,0,predicateReadback.buffer,0,4,lifetime->orderingFence,priorGPU)||
+                        !finishArgumentPhase())return {SubmissionStatus::MetalFailure,0};
+                    std::uint32_t predicate=0;
+                    std::memcpy(&predicate,predicateReadback.buffer.contents,sizeof(predicate));
+                    if(!predicate)break;
+                }
                 if(indexedStatistics&&!useIndirect){
-                    if(capturedPredicate.buffer){
-                        PreparedIndirect predicateReadback;
-                        predicateReadback.buffer=[queue_.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-                        if(!predicateReadback.buffer||!encodeBufferCopy(submission,capturedPredicate.buffer,0,predicateReadback.buffer,0,4,lifetime->orderingFence,priorGPU)||
-                            !finishArgumentPhase())return {SubmissionStatus::MetalFailure,0};
-                        std::uint32_t predicate=0;
-                        std::memcpy(&predicate,predicateReadback.buffer.contents,sizeof(predicate));
-                        if(!predicate)break;
-                    }
                     statisticsDraw={count,instances,static_cast<std::uint32_t>(di.draw.BaseVertexLocation),di.draw.StartInstanceLocation,
-                        static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
+                        static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                     StatisticsIndexRange range;
                     if(!resolveStatisticsIndices(render.index,di.draw.StartIndexLocation,count,range)||
                         !readStatisticsIndices(statisticsDraw,range)||!initializeDeferredStatistics()||
                         !patchStatisticsRoot(queryGraphicsArguments.data(),queryGraphicsArguments.size()))
                         return {SubmissionStatus::MetalFailure,0};
                 }
-                if (useIndirect) {
+                if (useIndirect&&!nativeIndexed) {
                     if (!indirect_->prepare(submission, execute, arguments, *indirectBuffer, countBuffer,
                         *drawPipeline->root, *boundGraphicsValues, sparseRootRanges, meshCommand ? nullptr : &vertexBuffers,
                         meshCommand ? 0 : sizeof(vertexBuffers),
@@ -6383,7 +6866,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             if (indexed && !dynamicIndex)
                                 uniforms.indexBuffer=indexResource->native.gpuAddress+indexOffset;
                             if (!indirect_->prepareMeshCommands(submission,prepared,execute.maxCount,uniforms,
-                                minimumVertices,overlap,ranges,lifetime->orderingFence))
+                                minimumVertices,overlap,ranges,lifetime->orderingFence,indirectLayout,patchWidth))
                                 return {SubmissionStatus::UnsupportedCommand,0};
                         } else if (!indirect_->encodeIndexedCommands(submission,prepared,execute.maxCount,
                             primitive,heaps,ranges,lifetime->orderingFence))
@@ -6438,7 +6921,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     statisticsDraw={drawCount,drawInstances,indexed?static_cast<std::uint32_t>(params.drawIndexed.baseVertexLocation):
                         params.draw.startVertexLocation,indexed?params.drawIndexed.startInstanceLocation:params.draw.startInstanceLocation,
-                        static_cast<std::uint32_t>(render.topology),drawPipeline->description.raster.depthClip};
+                        static_cast<std::uint32_t>(inputTopology),drawPipeline->description.raster.depthClip};
                     if(indexed){
                         auto view=render.index;
                         if(dynamicIndex)std::memcpy(&view,row+prepared.indexOffset,sizeof(view));
@@ -6477,9 +6960,19 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     !resetStreamOutputScratch(submission,streamQueryBuffer,lifetime->orderingFence,true))
                     return {SubmissionStatus::MetalFailure,0};
                 PreparedStreamOutput streamState;
-                if(directCapture&&!initializeStreamOutputCapture(submission,streamQueryBuffer,directRecords,directLayout.stride,
-                    lifetime->orderingFence,priorGPU))return {SubmissionStatus::MetalFailure,0};
-                if(directCapture)priorGPU=waitNext=true;
+                auto captureBuffer=rasterizedCapture?streamCaptureScratch.buffer:streamQueryBuffer;
+                if(domainCapture){
+                    if(!captureBuffer||compactionPlan.domainRecords!=directRecords||compactionPlan.domainStride!=directLayout.stride)
+                        return {SubmissionStatus::InvalidRecording,0};
+                    compactionPlan.domainPayload=captureBuffer.gpuAddress+QueryCaptureDataOffset;
+                    streamState.compactionResources.push_back(captureBuffer);
+                }
+                if(capturePayload&&!initializeStreamOutputCapture(submission,captureBuffer,directRecords,directLayout.stride,
+                    uncompactedPipeline->streamCaptureInstances&&!indirectCapture?instances:0u,lifetime->orderingFence,priorGPU||indirectCapture,
+                    indirectCapture?(indirectAssembly?drawAssembly.arguments:prepared.meshArguments):nil,
+                    (indirectAssembly?drawAssembly.argumentOffset:std::uint64_t(streamDraw)*PreparedIndirect::meshRecordBytes)+
+                    PreparedIndirect::captureHeaderOffset))return {SubmissionStatus::MetalFailure,0};
+                if(capturePayload)priorGPU=waitNext=true;
                 if(streamOutput){
                     if(streamQueryDraw&&!streamQueryShader){
                         StreamOutputAssembly assembly{};
@@ -6487,12 +6980,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         assembly.stripCut=logicalCut;
                         assembly.indexed=indexed||assemblePrimitives;assembly.indirect=useIndirect||assemblePrimitives;
                         if(assemblePrimitives){
-                            assembly.topology=render.topology==D3D_PRIMITIVE_TOPOLOGY_LINESTRIP?
-                                D3D_PRIMITIVE_TOPOLOGY_LINELIST:D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                            assembly.topology=static_cast<std::uint32_t>(assembledTopology);
                             assembly.stripCut=0;
-                        }
-                        if(assemblePrimitives){
-                            assembly.indexElementBytes=4;assembly.indexLength=drawAssembly.indices.length;
+                            assembly.indexElementBytes=4;assembly.indexOffset=drawAssembly.indexOffset;
+                            assembly.indexLength=drawAssembly.indexLength;
                         }else if(indexed&&indexResource&&indexResource->native){
                             assembly.indexElementBytes=indexType==MTLIndexTypeUInt32?4u:2u;
                             assembly.indexOffset=indexOffset;
@@ -6508,13 +6999,13 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         if(!countStreamOutputAssembly(submission,*streamQueries.front().heap,streamQueryBuffer,
                             assembly,assemblePrimitives?drawAssembly.indices:indexResource?indexResource->native:nil,
                             assemblePrimitives?drawAssembly.arguments:prepared.buffer,
-                            assemblePrimitives?0:argumentOffset,directDraw,
+                            assemblePrimitives?drawAssembly.argumentOffset:argumentOffset,directDraw,
                             lifetime->orderingFence,true))return {SubmissionStatus::UnsupportedCommand,0};
                     }
                     if(!streamOutputCapacity_)streamOutputCapacity_=newStreamOutputCapacityPipeline(queue_.device);
                     if(!prepareStreamOutput(submission,streamOutputCapacity_,
                         logicalStreamOutput,streamPrimitiveVertices,render,addresses,lifetime->orderingFence,
-                        priorGPU||useIndirect,streamState,compacted?&compactionPlan:nullptr,captureVertices,directCapture))return {SubmissionStatus::MetalFailure,0};
+                        priorGPU||useIndirect,streamState,scatterOutput?&compactionPlan:nullptr,captureVertices,directCapture))return {SubmissionStatus::MetalFailure,0};
                     for(unsigned i=0;!internalCapture&&i<4;++i){
                         if(!(streamState.boundMask&(1u<<i)))continue;
                         NSUInteger offset=0;
@@ -6538,7 +7029,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(modern&&!nativePipeline)return fallbackModern();
                 if(!modern)nativePipeline=drawPipeline->stateForPass(queue_.device,attachmentKey);
                 if(!nativePipeline)return {SubmissionStatus::MetalFailure,0};
-                const bool continuing=coalesce&&(modern?directRender.modernEncoder!=nil:directRender.encoder!=nil)&&
+                const bool continuing=coalesce&&!drawPipeline->attachmentPolicy.requiresStoredAlpha&&
+                    (modern?directRender.modernEncoder!=nil:directRender.encoder!=nil)&&
                     directRender.projection.identical(projection);
                 if(!continuing){
                     closeDirectRender();
@@ -6582,6 +7074,21 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 }
                 auto encoder=modern?(id<MTLRenderCommandEncoder>)directRender.modernEncoder:
                     continuing?directRender.encoder:[submission renderCommandEncoderWithDescriptor:pass];
+                if(!encoder&&!modern&&!continuing&&projection.colorMapping){
+                    auto ordinaryProjection=logical;
+                    ordinaryProjection.colorMapping=false;
+                    auto ordinaryState=drawPipeline->stateForPass(queue_.device,logicalAttachmentKey(logical,false));
+                    auto *ordinaryPass=ordinaryState?makeRenderPass(ordinaryProjection):nil;
+                    if(ordinaryPass){
+                        ordinaryPass.visibilityResultBuffer=pass.visibilityResultBuffer;
+                        ordinaryPass.visibilityResultType=pass.visibilityResultType;
+                        [pass release];
+                        pass=ordinaryPass;directRender.pass=ordinaryPass;
+                        projection=ordinaryProjection;directRender.projection=projection;
+                        mapping={0,1,2,3,4,5,6,7};nativePipeline=ordinaryState;
+                        encoder=[submission renderCommandEncoderWithDescriptor:pass];
+                    }
+                }
                 if (!encoder) return {SubmissionStatus::MetalFailure, 0};
                 if(!modern)directRender.encoder=encoder;
                 if(modern)directRender.bufferAliases|=activeBufferAliases;
@@ -6665,7 +7172,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     directRender.raster=rasterProjection;directRender.rasterValid=true;directRender.viewportMode=viewportMode;
                 }
                 if(modern){
-                    for(const auto &entry:activeResources)modernResource(entry.first);
+                    for(const auto &entry:activeResources)modernResource(entry.native);
                     for(unsigned i=0;i<2;++i){
                         auto buffer=heaps[i]?heaps[i]->native:nil;
                         auto offset=heaps[i]?heaps[i]->baseOffset:0;
@@ -6677,7 +7184,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         }
                         modernResource(buffer);
                     }
-                    const auto &samplerRoot=boundGraphicsValues==&graphicsRoot.values?graphicsRoot.signature:drawPipeline->root;
+                    const auto &samplerRoot=boundGraphicsValues==&drawRoot.values?drawRoot.signature:drawPipeline->root;
                     modernResource(samplerRoot->staticSamplers);
                     if(samplerRoot!=drawPipeline->root)lifetime->boundRoots.push_back(samplerRoot);
                     std::uint64_t address=0;
@@ -6718,6 +7225,8 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     [encoder useResource:visibilityScratch.buffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:MTLRenderStageFragment];
                 if(streamQueryShader)
                     [encoder useResource:streamQueryBuffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
+                if(rasterizedCapture)
+                    [encoder useResource:captureBuffer usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:MTLRenderStageMesh];
                 if(paddedIndex.buffer)[encoder useResource:paddedIndex.buffer usage:MTLResourceUsageRead stages:firstStages];
                 if(streamOutput){
                     [encoder useResource:streamState.sink usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
@@ -6729,10 +7238,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         stages:firstStages|MTLRenderStageVertex|MTLRenderStageFragment];
                     [encoder setMeshBuffer:streamState.nativeArguments offset:0 atIndex:8];
                     [encoder setObjectBuffer:streamState.nativeArguments offset:0 atIndex:8];
-                    if(compacted&&!streamState.scratchResources.empty())
+                    if(scatterOutput&&!streamState.scratchResources.empty())
                         [encoder useResources:streamState.scratchResources.data() count:streamState.scratchResources.size()
                             usage:MTLResourceUsageRead|MTLResourceUsageWrite stages:firstStages];
-                    [encoder setMeshBuffer:compacted?streamState.nativeSnapshot:streamState.snapshot offset:0 atIndex:9];
+                    [encoder setMeshBuffer:scatterOutput?streamState.nativeSnapshot:streamState.snapshot offset:0 atIndex:9];
                 }
                 if(mode==GraphicsMode::Tessellation){
                     if(!drawPipeline->tessellatorTables)return {SubmissionStatus::MetalFailure,0};
@@ -6751,12 +7260,12 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     }
                     directRender.heaps[i]=buffer;directRender.heapOffsets[i]=offset;
                 }
-                const auto &samplerRoot=boundGraphicsValues==&graphicsRoot.values?graphicsRoot.signature:drawPipeline->root;
+                const auto &samplerRoot=boundGraphicsValues==&drawRoot.values?drawRoot.signature:drawPipeline->root;
                 if (samplerRoot->staticSamplers){
                     [encoder useResource:samplerRoot->staticSamplers usage:MTLResourceUsageRead stages:stages];
                     if(samplerRoot!=drawPipeline->root)lifetime->boundRoots.push_back(samplerRoot);
                 }
-                if (!useIndirect) {
+                if (!useIndirect||nativeIndexed) {
                     if (meshWork) {
                         [encoder setObjectBytes:boundGraphicsValues->data() length:boundGraphicsValues->size() atIndex:kIRArgumentBufferBindPoint];
                         [encoder setMeshBytes:boundGraphicsValues->data() length:boundGraphicsValues->size() atIndex:kIRArgumentBufferBindPoint];
@@ -6816,9 +7325,10 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     if(emulatedMesh){
                         [encoder setObjectBytes:&assembledUniforms length:sizeof(assembledUniforms) atIndex:kIRArgumentBufferUniformsBindPoint];
                         [encoder setMeshBytes:&assembledUniforms length:sizeof(assembledUniforms) atIndex:kIRArgumentBufferUniformsBindPoint];
-                        [encoder setObjectBuffer:drawAssembly.arguments offset:0 atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
-                        [encoder setMeshBuffer:drawAssembly.arguments offset:0 atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
-                        [encoder drawMeshThreadgroupsWithIndirectBuffer:drawAssembly.arguments indirectBufferOffset:PreparedPrimitiveAssembly::meshOffset
+                        [encoder setObjectBuffer:drawAssembly.arguments offset:drawAssembly.argumentOffset atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+                        [encoder setMeshBuffer:drawAssembly.arguments offset:drawAssembly.argumentOffset atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+                        [encoder drawMeshThreadgroupsWithIndirectBuffer:drawAssembly.arguments
+                            indirectBufferOffset:drawAssembly.argumentOffset+PreparedPrimitiveAssembly::meshOffset
                             threadsPerObjectThreadgroup:assembledObject threadsPerMeshThreadgroup:assembledMesh];
                     }else if(!indexed){
                         IRRuntimeDrawParams params{};params.draw={count,instances,dn.draw.StartVertexLocation,dn.draw.StartInstanceLocation};
@@ -6826,9 +7336,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         else [encoder setVertexBytes:&params length:sizeof(params) atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
                         [encoder setVertexBytes:&kIRNonIndexedDraw length:sizeof(std::uint16_t) atIndex:kIRArgumentBufferUniformsBindPoint];
                         [encoder drawIndexedPrimitives:primitive indexType:MTLIndexTypeUInt32 indexBuffer:drawAssembly.indices
-                            indexBufferOffset:0 indirectBuffer:drawAssembly.arguments indirectBufferOffset:0];
+                            indexBufferOffset:drawAssembly.indexOffset indirectBuffer:drawAssembly.arguments indirectBufferOffset:drawAssembly.argumentOffset];
                     }else IRRuntimeDrawIndexedPrimitives(encoder,primitive,MTLIndexTypeUInt32,
-                        drawAssembly.indices,0,drawAssembly.arguments,0);
+                        drawAssembly.indices,drawAssembly.indexOffset,drawAssembly.arguments,drawAssembly.argumentOffset);
                 } else if (emulatedMesh) {
                     if(indirectStrip){
                         const auto rootOffset=argumentOffset+prepared.rootOffset;
@@ -6847,7 +7357,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         const auto end=streamOutput?streamDraw+1:execute.maxCount;
                         for (std::uint32_t i=first;i<end;++i) {
                             const auto offset=prepared.stride*i;
-                            const auto meshOffset=std::uint64_t(i)*64;
+                            const auto meshOffset=std::uint64_t(i)*PreparedIndirect::meshRecordBytes;
                             const auto rootOffset=offset+prepared.rootOffset;
                             [encoder setObjectBuffer:prepared.buffer offset:rootOffset atIndex:kIRArgumentBufferBindPoint];
                             [encoder setMeshBuffer:prepared.buffer offset:rootOffset atIndex:kIRArgumentBufferBindPoint];
@@ -6906,6 +7416,9 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     [encoder executeCommandsInBuffer:prepared.commands withRange:indirectStatistics?NSMakeRange(streamDraw,1):NSMakeRange(0,execute.maxCount)];
                     if(indirectCommand&&!indirectStatistics&&!resetIndirectBindings(arguments,graphicsRoot,render))
                         return {SubmissionStatus::InvalidRecording,0};
+                } else if (nativeIndexed) {
+                    IRRuntimeDrawIndexedPrimitives(encoder,primitive,indexType,indexResource->native,indexOffset,
+                        indirectBuffer->native,indirectBuffer->baseOffset+execute.argumentOffset);
                 } else if (useIndirect) {
                     const auto first=(indirectStatistics||indirectStrip)?streamDraw:0u;
                     const auto end=(indirectStatistics||indirectStrip)?streamDraw+1:execute.maxCount;
@@ -6945,20 +7458,21 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                     IRRuntimeDrawPrimitives(encoder,MTLPrimitiveTypeTriangle,0,vertices,1,0);
                 }
                 if(!coalesce)closeDirectRender();
-                if(directCapture){
+                if(directCapture&&directRecords){
                     if(!context.streamOutputScan)context.streamOutputScan=newStreamOutputCompactionPipeline(queue_.device,false);
                     if(!context.streamOutputScatter)context.streamOutputScatter=newStreamOutputCompactionPipeline(queue_.device,true);
                     auto &resources=streamState.compactionResources;
-                    resources.push_back(streamQueryBuffer);
+                    resources.push_back(captureBuffer);
                     for(unsigned stream=0;stream<4;++stream){
                         StreamOutputCompaction plan{};
+                        std::memcpy(plan.skippedWords,directLayout.skippedWords,sizeof(plan.skippedWords));
                         plan.destination=streamState.arguments;plan.boundMask=streamState.boundMask;
-                        plan.rawPrimitives=directRecords;plan.primitiveVertices=1;plan.markerValue=stream+1;plan.directCapture=1;
+                        plan.rawPrimitives=directRecords;plan.primitiveVertices=streamPrimitiveVertices;plan.markerValue=stream+1;plan.directCapture=1;
                         plan.markerSlot=UINT32_MAX;
                         for(unsigned slot=0;slot<4;++slot)if(directLayout.slotStreams[slot]==stream){
                             plan.declaredMask|=1u<<slot;
                             if(plan.markerSlot==UINT32_MAX)plan.markerSlot=slot;
-                            plan.source.buffers[slot]=streamQueryBuffer.gpuAddress+QueryCaptureDataOffset;
+                            plan.source.buffers[slot]=captureBuffer.gpuAddress+QueryCaptureDataOffset;
                             plan.sourceStride[slot]=directLayout.stride;
                             plan.sourceOffsets[slot]=directLayout.payloadOffsets[slot];
                             plan.payloadBytes[slot]=directLayout.payloadBytes[slot];
@@ -6969,7 +7483,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                             return {SubmissionStatus::MetalFailure,0};
                     }
                 }
-                if(compacted){
+                if(scatterOutput){
                     if(!context.streamOutputScan)context.streamOutputScan=newStreamOutputCompactionPipeline(queue_.device,false);
                     if(!context.streamOutputScatter)context.streamOutputScatter=newStreamOutputCompactionPipeline(queue_.device,true);
                     if(!compactStreamOutput(submission,context.streamOutputScan,context.streamOutputScatter,streamState.compaction,
@@ -6987,17 +7501,20 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                 if(!statistics.empty()){
                     if((meshRasterStatistics||rasterGeometryStatistics)&&!clipMeshStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         meshStatisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
-                    if(!meshGroupStatistics&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
+                    if(!meshGroupStatistics&&!noClipStatistics&&!geometryStatistics&&!rasterGeometryStatistics&&!(drawPipeline->description.pipelineFlags&NativeConservativeNoRaster)&&
                         !clipGraphicsStatistics(submission,*statistics.front().heap,statisticsScratch.buffer,
                         statisticsDraw,lifetime->orderingFence,true))return {SubmissionStatus::MetalFailure,0};
+                    const auto geometryMode=(logicalStatistics.pipelineFlags&NativeCullDistanceGeometry)?GeometryStatisticsMode::CullDistance:
+                        syntheticTessellationStatistics||domainCapture||(logicalStatistics.pipelineFlags&NativeTessellationPointOutput)||(directCapture&&projectedStreamOutput)?GeometryStatisticsMode::Synthetic:
+                        geometryStatistics||rasterGeometryStatistics?GeometryStatisticsMode::Emissions:GeometryStatisticsMode::None;
                     for(const auto &active:statistics)
                         if(!accumulateStatistics(submission,*active.heap,active.index,statisticsScratch.buffer,
-                            lifetime->orderingFence,true,geometryStatistics||rasterGeometryStatistics,syntheticTessellationStatistics))return {SubmissionStatus::MetalFailure,0};
+                            lifetime->orderingFence,true,geometryMode))return {SubmissionStatus::MetalFailure,0};
                 }
                 if(streamQueryDraw){
                     const auto &declaration=logicalStreamOutput;
                     const auto primitiveVertices=streamPrimitiveVertices;
-                    if(!primitiveVertices||primitiveVertices>3)return {SubmissionStatus::InvalidRecording,0};
+                    if(!primitiveVertices||primitiveVertices>32)return {SubmissionStatus::InvalidRecording,0};
                     for(const auto &active:streamQueries){
                         StreamOutputAccounting accounting{};
                         accounting.stream=active.type-4;
@@ -7007,7 +7524,7 @@ SubmissionResult SubmissionQueue::prepareRecording(PreparedRecording &work,Prepa
                         accounting.boundMask=streamState.boundMask;
                         for(unsigned i=0;i<4;++i)accounting.counterAddresses[i]=streamState.arguments.counters[i];
                         for(unsigned n=0;n<declaration.count;++n){
-                            const auto &entry=declaration.entries[n];
+                            const auto entry=declaration.entry(n);
                             if(entry.stream!=accounting.stream)continue;
                             if(entry.slot>=4||entry.slot>=declaration.strideCount||
                                 declaration.strides[entry.slot]>UINT32_MAX/primitiveVertices)

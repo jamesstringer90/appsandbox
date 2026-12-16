@@ -76,11 +76,13 @@ struct PrivateHeapSpan {
     bool everSparse=false;
     ~PrivateHeapSpan(){if(arena&&reserved)arena->releaseSpan(offset,reserved);}
 };
-struct NativeSharedHeap {
+struct NativeSharedAllocation {
     std::shared_ptr<PrivateHeapSpan> span;
     id<MTLHeap> heap = nil;
     NativeMemoryLease memory;
-    ~NativeSharedHeap(){[heap release];}
+    NativeTextureStorage texture;
+    TextureDescription description{};
+    ~NativeSharedAllocation(){texture.release();[heap release];}
 };
 struct ExternalHeapBacking {
     std::shared_ptr<void> lease;
@@ -396,7 +398,7 @@ void DeviceService::releaseAll()
     textures_.clear();
     for (auto &entry : heaps_)
         [entry.second.native release];
-    heaps_.clear();sharedNativeHeaps_.clear();
+    heaps_.clear();sharedNativeAllocations_.clear();
     for(auto &entry:retiredSparseHeaps_)[entry.second.backing.native release];
     retiredSparseHeaps_.clear();
     externalHeaps_.clear();
@@ -447,11 +449,17 @@ id<MTLAllocation> DeviceService::backingAllocation(std::uint64_t resource,Native
     return query->second->allocation();
 }
 
-std::shared_ptr<NativeSharedHeap> DeviceService::shareNativeHeap(std::uint64_t object,std::uint64_t bytes)
+std::shared_ptr<NativeSharedAllocation> DeviceService::shareNativeAllocation(std::uint64_t object,std::uint64_t bytes,
+    const void *input,std::size_t inputBytes)
 {
     if(!device_||!object||!bytes)return {};
-    auto result=std::make_shared<NativeSharedHeap>();
-    if(const auto found=privateHeaps_.find(object);found!=privateHeaps_.end()){
+    auto result=std::make_shared<NativeSharedAllocation>();
+    if(inputBytes){
+        const auto found=textures_.find(object);
+        if(found==textures_.end()||!decodeTextureDescription(input,inputBytes,result->description))return {};
+        result->texture=found->second;
+        result->texture.retain();
+    }else if(const auto found=privateHeaps_.find(object);found!=privateHeaps_.end()){
         if(found->second->bytes!=bytes)return {};
         result->span=found->second;
     }else if(const auto found=heaps_.find(object);found!=heaps_.end()){
@@ -459,23 +467,34 @@ std::shared_ptr<NativeSharedHeap> DeviceService::shareNativeHeap(std::uint64_t o
         result->heap=[found->second.native retain];
         result->memory=found->second.memory;
     }else return {};
-    sharedNativeHeaps_.emplace(object,false);
+    sharedNativeAllocations_.emplace(object,false);
     return result;
 }
 
-void DeviceService::markNativeHeapShared(std::uint64_t object)
+void DeviceService::markNativeAllocationShared(std::uint64_t object)
 {
-    const auto found=sharedNativeHeaps_.find(object);
-    if(found!=sharedNativeHeaps_.end())found->second=true;
+    const auto found=sharedNativeAllocations_.find(object);
+    if(found!=sharedNativeAllocations_.end())found->second=true;
 }
 
-DeviceReply DeviceService::importNativeHeap(const std::shared_ptr<NativeSharedHeap> &backing)
+DeviceReply DeviceService::importNativeAllocation(const std::shared_ptr<NativeSharedAllocation> &backing)
 {
     if(!device_||!backing)return failure(invalidArgument);
+    if(backing->texture.primary){
+        if(backing->texture.primary.device!=device_->native())return failure(invalidArgument);
+        const auto identity=allocateObjectId();
+        sharedNativeAllocations_.emplace(identity,true);
+        backing->texture.retain();
+        try{registerTexture(identity,backing->texture,backing->description);}
+        catch(...){backing->texture.release();sharedNativeAllocations_.erase(identity);throw;}
+        updateResidency(backingAllocation(identity),true);
+        invalidateSubmissionInputs(SubmissionChange::Textures);
+        DeviceReply reply{};reply.values[0]=identity;return reply;
+    }
     const auto native=backing->span?backing->span->arena->heap:backing->heap;
     if(!native||native.device!=device_->native())return failure(invalidArgument);
     const auto identity=allocateObjectId();
-    sharedNativeHeaps_.emplace(identity,true);
+    sharedNativeAllocations_.emplace(identity,true);
     try {
         if(backing->span)privateHeaps_.emplace(identity,backing->span);
         else{
@@ -483,7 +502,7 @@ DeviceReply DeviceService::importNativeHeap(const std::shared_ptr<NativeSharedHe
             try{heaps_.emplace(identity,HeapResource{heap,backing->memory});}
             catch(...){[heap release];throw;}
         }
-    }catch(...){sharedNativeHeaps_.erase(identity);throw;}
+    }catch(...){sharedNativeAllocations_.erase(identity);throw;}
     updateResidency(native,true);
     DeviceReply reply{};reply.values[0]=identity;return reply;
 }
@@ -499,8 +518,8 @@ void DeviceService::updateResidency(id<MTLAllocation> allocation, bool resident)
 bool DeviceService::sharedHeapSlice(std::uint64_t id) const
 {
     if(privateHeaps_.count(id))return true;
-    const auto shared=sharedNativeHeaps_.find(id);
-    if(shared!=sharedNativeHeaps_.end()&&shared->second)return true;
+    const auto shared=sharedNativeAllocations_.find(id);
+    if(shared!=sharedNativeAllocations_.end()&&shared->second)return true;
     const auto buffer=buffers_.find(id);
     return buffer!=buffers_.end()&&buffer->second.sliceLifetime&&!buffer->second.ownsAllocation;
 }
@@ -776,16 +795,92 @@ void DeviceService::registerTexture(std::uint64_t identity,const NativeTextureSt
     }
 }
 
+bool DeviceService::makeResourceBufferView(const BufferResource &buffer,const BufferResource *counter,NativeView &view)
+{
+    const auto &d=view.description;
+    if(d.kind!=ViewKind::RenderTarget)return makeBufferView(buffer,counter,view);
+    if(counter||d.flags||!d.elementCount||!(buffer.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+        return false;
+    const auto &row=formatRecord(static_cast<DXGI_FORMAT>(d.format));
+    const auto stride=row.ordinaryCastClass;
+    if(!stride||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)
+        return false;
+    const auto first=d.firstElement*stride,bytes=std::uint64_t(d.elementCount)*stride;
+    if(first>buffer.length||bytes>buffer.length-first||first>UINT64_MAX-buffer.baseOffset)
+        return false;
+    const auto offset=buffer.baseOffset+first;
+    if(!buffer.native||offset>buffer.native.length||bytes>buffer.native.length-offset)
+        return false;
+    const bool rgb96=rgb96TextureFormat(d.format);
+    if(rgb96&&stride!=12)return false;
+    TextureDescription ordinary{};
+    ordinary.format=d.format;
+    const bool packed4444=nativePacked4444(ordinary);
+    if(!rgb96&&!packed4444&&buffer.native.sparseBufferTier==MTLBufferSparseTierNone){
+        const auto alignment=[buffer.native.device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
+        if(!alignment||(alignment&(alignment-1))||bytes>UINT64_MAX-(alignment-1))return false;
+        const auto pitch=(bytes+alignment-1)&-std::uint64_t(alignment);
+        if(!(offset%alignment)&&pitch<=buffer.native.length-offset){
+            auto descriptor=[MTLTextureDescriptor new];
+            descriptor.textureType=MTLTextureType2D;descriptor.pixelFormat=row.primaryPixelFormat;
+            descriptor.width=d.elementCount;descriptor.height=1;descriptor.resourceOptions=buffer.native.resourceOptions;
+            descriptor.usage=MTLTextureUsageRenderTarget;descriptor.allowGPUOptimizedContents=NO;
+            view.texture=[buffer.native newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
+            [descriptor release];
+            if(!view.texture)return false;
+            view.record[0]=view.identity;view.record[1]=d.resource;view.record[2]=d.flags;
+            return true;
+        }
+    }
+    if(bytes>UINT32_MAX)return false;
+    const auto key=std::make_tuple(d.resource,static_cast<std::uint32_t>(d.firstElement),
+        static_cast<std::uint32_t>(d.firstElement>>32),d.elementCount,d.format);
+    auto found=viewBackings_.find(key);
+    if(found==viewBackings_.end()){
+        auto backing=std::make_shared<TextureViewBacking>();
+        backing->baseBuffer=[buffer.native retain];
+        backing->bufferOffset=offset;
+        backing->bufferBytes=bytes;
+        backing->bufferSlice=buffer.sliceLifetime;
+        backing->bufferMemory=buffer.memory;
+        backing->packed4444=packed4444;
+        backing->baseFormat=backing->ordinaryFormat=d.format;
+        backing->resource=d.resource;
+        ordinary.width=d.elementCount;
+        ordinary.height=1;
+        ordinary.dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        ordinary.depthOrArraySize=ordinary.mipLevels=1;
+        ordinary.sampleCount=1;
+        ordinary.flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        auto *descriptor=newTextureDescriptor(device_->native(),ordinary);
+        if(!descriptor)return false;
+        backing->ordinary=device_->newTexture(descriptor,backing->memory);
+        [descriptor release];
+        if(!backing->ordinary)return false;
+        found=viewBackings_.emplace(key,std::move(backing)).first;
+        submissionMemory_.views.reset();
+        updateResidency(found->second->ordinary,true);
+    }
+    view.backing=found->second;
+    view.texture=[view.backing->ordinary retain];
+    view.record[0]=view.identity;
+    view.record[1]=d.resource;
+    view.record[2]=d.flags;
+    return true;
+}
+
 bool DeviceService::makeResourceTextureView(id<MTLTexture> texture,NativeView &view)
 {
     const auto original=view.description;
     const auto resource=textures_.find(original.resource);
     if(resource!=textures_.end()&&packedVideoStorageFormat(resource->second.format)){
         const auto format=resource->second.format;
+        if(palettizedVideoFormat(format))return false;
         const auto typed=packedVideoStorageFormat(format);
         const auto integer=format==DXGI_FORMAT_AYUV||format==DXGI_FORMAT_YUY2?DXGI_FORMAT_R8G8B8A8_UINT:
             format==DXGI_FORMAT_Y410?DXGI_FORMAT_R10G10B10A2_UINT:DXGI_FORMAT_R16G16B16A16_UINT;
-        if(original.kind!=ViewKind::ShaderResource||original.plane||
+        const bool renderTarget=format==DXGI_FORMAT_AYUV&&original.kind==ViewKind::RenderTarget;
+        if((original.kind!=ViewKind::ShaderResource&&!renderTarget)||original.plane||
             (original.format!=typed&&original.format!=integer))return false;
         return makeTextureView(texture,view);
     }
@@ -975,8 +1070,9 @@ DeviceReply DeviceService::importSharedBuffer(std::uint64_t device, void *storag
     try {
         BufferResource resource{buffer, offset, logicalLength};
         resource.poolBacking = true;
-        resource.transportAnchor = alignmentAnchor;
-        if (!alignmentAnchor) resource.sliceLifetime = std::make_shared<std::uint8_t>(0);
+        if (alignmentAnchor)
+            resource.transportAnchor = std::make_shared<BufferResource::TransportSlices>(logicalLength / 65536);
+        else resource.sliceLifetime = std::make_shared<std::uint8_t>(0);
         buffers_.emplace(identity, std::move(resource));
     } catch (...) {
         [buffer release];
@@ -1008,17 +1104,21 @@ DeviceReply DeviceService::importSharedBufferSlice(std::uint64_t device, std::ui
         ((offset - base.baseOffset) & 65535) ||
         ((base.native.gpuAddress + offset) & 65535))
         return failure(invalidArgument);
-    for (const auto &entry : buffers_)
-        if (entry.second.native == base.native && entry.second.sliceLifetime &&
-            entry.second.baseOffset < offset + length && offset < entry.second.baseOffset + entry.second.length)
-            return failure(invalidArgument);
+    auto &slices = *base.transportAnchor;
+    const auto first = (offset - base.baseOffset) / 65536;
+    const auto count = length / 65536;
+    if (first > slices.size() || count > slices.size() - first)
+        return failure(invalidArgument);
+    for (NSUInteger i = first; i < first + count; ++i)
+        if (!slices[i].expired()) return failure(invalidArgument);
     const auto identity = allocateObjectId();
     BufferResource slice{[base.native retain], offset, length};
     slice.ownsAllocation = false;
     slice.poolBacking = true;
     try {
         slice.sliceLifetime = std::make_shared<std::uint8_t>(0);
-        buffers_.emplace(identity, std::move(slice));
+        const auto inserted = buffers_.emplace(identity, std::move(slice));
+        std::fill_n(slices.begin() + first, count, inserted.first->second.sliceLifetime);
     } catch (...) { [slice.native release]; throw; }
     invalidateSubmissionInputs(SubmissionChange::Buffers);
     DeviceReply result{};
@@ -1195,9 +1295,7 @@ std::uint32_t DeviceService::publishTypedBufferViews(std::uint64_t buffer,std::u
         const auto publishRecord=[&](const std::uint64_t *record){
             std::memcpy(destination+i*24,record,24);
             DescriptorViewMetadata metadata{};
-            if(view.reserved==StructuredSrvTripleProjection&&record[1]){
-                metadata.mip.mipCount=static_cast<std::uint32_t>(record[2])/12;metadata.format=DescriptorViewStructuredTriple;
-            }
+            const bool triple=extendedViewMetadataStride(heap.descriptorMetadataStride)&&bufferTripleMetadata(view,record,metadata);
             auto *storage=static_cast<std::byte *>(heap.native.contents)+heap.baseOffset;
             const auto slot=first+i,heapCount=std::uint64_t(heap.descriptorCount);
             if(sparseHeap){
@@ -1206,7 +1304,7 @@ std::uint32_t DeviceService::publishTypedBufferViews(std::uint64_t buffer,std::u
                     sparseRecord.residency[0]?SparseViewResidentMap:0u};
                 std::memcpy(storage+heapCount*24+slot*sizeof(sparse),&sparse,sizeof(sparse));
                 if(sparseTable)std::memcpy(sparseTable+slot*24,sparseRecord.residency,sizeof(sparseRecord.residency));
-            }else if(view.reserved==StructuredSrvTripleProjection)
+            }else if(triple||view.reserved==StructuredSrvTripleProjection)
                 std::memcpy(storage+heapCount*24+slot*sizeof(metadata),&metadata,sizeof(metadata));
         };
         ViewKey key{};std::memcpy(key.data(),&view,sizeof(view));
@@ -1373,7 +1471,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
     case DeviceOperation::CreateStateObject:
     case DeviceOperation::CreateComputePipeline:
     case DeviceOperation::CreateGraphicsPipeline:
-    case DeviceOperation::SetGraphicsPatchVariant:
+    case DeviceOperation::SetGraphicsTopologyVariant:
         invalidateSubmissionInputs(SubmissionChange::Pipelines);
         break;
     case DeviceOperation::CreateQueryHeap:
@@ -1417,6 +1515,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             deviceId_ = allocateObjectId();
             reply.values[0] = deviceId_;
             reply.values[1] = RequiredTransportFeatures&~(TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2);
+            reply.values[5]|=ExtendedTransportFeatureColorBlit|ExtendedTransportFeatureFramebufferLogic|
+                ExtendedTransportFeatureMaskedDepthFragment|ExtendedTransportFeatureVertexRasterDisabled|ExtendedTransportFeatureAsyncRenderPipeline;
             if(nativeAtomicCopy32Supported(device_->native()))reply.values[5]|=ExtendedTransportFeatureAtomicCopy32;
             const auto alpha=queryFormatInfo(device_->native(),DXGI_FORMAT_A8_UNORM);
             if(alpha.pixelFormat==MTLPixelFormatA8Unorm&&[device_->native() supportsFamily:MTLGPUFamilyApple7]){
@@ -1490,8 +1590,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             if((reply.values[1]&TransportFeatureInterface110)&&device_->workGraphsSupported())
                 reply.values[1]|=TransportFeatureWorkGraphs;
-            reply.values[5]|=RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping;
-            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture;
+            reply.values[5]|=(RequiredExtendedTransportFeatures&~ExtendedTransportFeatureWriteCombineMapping)|ExtendedTransportFeatureVertexFetch;
+            if([device_->native() supportsFamily:MTLGPUFamilyApple7])reply.values[5]|=ExtendedTransportFeatureMeshStatisticsCapture|ExtendedTransportFeatureGeometryStatisticsCapture|ExtendedTransportFeatureCullDistanceStatistics|ExtendedTransportFeatureGeometryClipStatistics|ExtendedTransportFeatureTessellationPointOutput|ExtendedTransportFeatureDomainStreamCapture|ExtendedTransportFeatureStreamOutputCapture|ExtendedTransportFeatureMeshCullStatistics|ExtendedTransportFeatureTessellationStatisticsCapture|ExtendedTransportFeatureRasterizedStreamOutputCapture|ExtendedTransportFeatureListPrimitiveRestart|ExtendedTransportFeatureWideStreamOutput|ExtendedTransportFeatureTriangleAdjacencyProjection|ExtendedTransportFeatureGeometryPatchProjection|ExtendedTransportFeatureInstancedStreamOutputCapture;
             break;
         }
         case DeviceOperation::CreateQueue: {
@@ -1539,7 +1639,15 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         }
         case DeviceOperation::CreateTexture: {
             TextureDescription description{};
-            if (!device_ || args[0] != deviceId_ || !decodeTextureDescription(input,inputBytes,description))
+            if (!device_ || args[0] != deviceId_ || args[7]>1 || !decodeTextureDescription(input,inputBytes,description))
+                return failure(invalidArgument);
+            std::uint64_t registeredBytes=0,alignment=0;
+            if(args[7]&&(description.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||description.width>UINT32_MAX||
+                description.sampleCount!=1||description.sampleQuality||description.layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
+                description.castableCount||samplerFeedbackFormat(description.format)||
+                !asb_native_texture_shape(static_cast<std::uint32_t>(description.width),description.height,description.format,
+                    std::uint32_t(description.depthOrArraySize)<<16|description.mipLevels,description.flags)||
+                !resourceAllocation(device_->native(),description,0,registeredBytes,alignment)))
                 return failure(invalidArgument);
             const auto identity = allocateObjectId();
             NativeTextureStorage texture;
@@ -1554,6 +1662,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             catch(...){texture.release();throw;}
             updateResidency(backingAllocation(identity),true);
             reply.values[0] = identity;
+            reply.values[1] = registeredBytes;
             break;
         }
         case DeviceOperation::QueryLinearTextureLayout: {
@@ -1571,7 +1680,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
         case DeviceOperation::CreateLinearTexture: {
             const auto parent=buffers_.find(args[0]);
             TextureDescription description{};
-            if(!device_||parent==buffers_.end()||!decodeTextureDescription(input,inputBytes,description))
+            if(!device_||parent==buffers_.end()||!decodeTextureDescription(input,inputBytes,description)||
+                linearDepthFormat(description.format))
                 return failure(invalidArgument);
             const auto &base=parent->second;
             LinearTextureLayout layout{};LinearSubresourceLayout first{};std::uint64_t bytes=0;
@@ -1670,6 +1780,23 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 packed=args[2]>=2&&packedBorderCompanions(description,flags,packedTransparent,companion);
                 custom=packed||(args[2]&&customBorderCompanion(description,flags,primary,companion,metadata));
                 if(packed)metadata=SamplerMetadataCustomBorder|SamplerMetadataPackedOpaqueBlack;
+                if(!custom&&args[2]==3&&!flags&&(std::uint32_t(description.Filter)&~0x15u)==0x80u){
+                    companion.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;
+                    companion.AddressU=companion.AddressV=companion.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    companion.MaxAnisotropy=1;companion.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
+                    companion.MaxLOD=std::numeric_limits<float>::max();
+                    metadata|=SamplerMetadataUnclampedMip;
+                    custom=true;
+                }else if(!custom&&args[2]==3&&!flags&&((std::uint32_t(description.Filter)&~0x14u)==0||
+                    description.Filter==D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT||description.Filter==D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_POINT||
+                    description.Filter==D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR||description.Filter==D3D12_FILTER_MIN_MAG_MIP_LINEAR)){
+                    metadata=SamplerMetadataUnclampedMip;
+                    if(description.MipLODBias!=0||description.MinLOD>0||description.MaxLOD<D3D12_REQ_MIP_LEVELS){
+                        companion=description;
+                        companion.MipLODBias=0;companion.MinLOD=0;companion.MaxLOD=std::numeric_limits<float>::max();
+                        custom=true;
+                    }
+                }
             }
             const auto sampler=getSampler(primary);
             if(!sampler)return failure(notImplemented);
@@ -1713,7 +1840,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     auto counter = buffers_.find(d.counter);
                     if (buffer == buffers_.end() || (d.counter && counter == buffers_.end()))
                         return failure(invalidArgument);
-                    if (!makeBufferView(buffer->second, d.counter ? &counter->second : nullptr, *view)) {
+                    if (!makeResourceBufferView(buffer->second, d.counter ? &counter->second : nullptr, *view)) {
                         const auto &base=buffer->second;
                         std::fprintf(stderr,"Native buffer view failed: kind=%u format=%u flags=%u resourceFlags=%u resource=%llu first=%llu count=%u stride=%u counter=%llu counterOffset=%llu length=%llu nativeLength=%llu sparseTier=%ld\n",
                             static_cast<unsigned>(d.kind),d.format,d.flags,base.resourceFlags,
@@ -1989,6 +2116,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             reply.values[4] = info.sampleCounts;
             reply.values[5] = info.tiled;
             reply.values[6] = info.vertexFormat;
+            reply.values[7] = info.vertexFormatBytes;
             break;
         }
         case DeviceOperation::CreateRootSignature: {
@@ -2094,11 +2222,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 bool(flags&QueryVariantMeshNoCull)==meshCull||!(flags&QueryVariantMeshPrimitiveCounts)))return failure(invalidArgument);
             if(meshCull&&!(flags&QueryVariantMeshCapture))return failure(invalidArgument);
             if(stage==ShaderStage::Geometry){
-                constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask;
+                constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask|QueryVariantGeometryClipMask;
+                const auto clips=(flags&QueryVariantGeometryClipMask)>>QueryVariantGeometryClipShift;
                 const auto maximum=(flags&QueryVariantGeometryMaximumMask)>>QueryVariantGeometryMaximumShift;
                 const auto positions=(flags&QueryVariantGeometryPositionMask)>>QueryVariantGeometryPositionShift;
                 if((flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~geometryFlags)||
-                    bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return failure(invalidArgument);
+                    clips>QueryGeometryMaxClipDistances||(clips&&!positions)||bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return failure(invalidArgument);
             }else if(stage==ShaderStage::Mesh){
                 if(flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~QueryVariantMeshCullCapture)
                     return failure(invalidArgument);
@@ -2161,9 +2290,10 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     const auto &child=graphicsPipelines_.lookup(request.pipelines[i]);
                     if(!child||child->viewInstancing.count||
                         !(child->description.pipelineFlags&NativeViewMapping))return failure(invalidArgument);
-                    if(!i){group->root=child->root;group->description=child->description;group->mode=child->mode;
+                    const auto &layout=child->root->vertexFetch.original?child->root->vertexFetch.original:child->root;
+                    if(!i){group->root=layout;group->description=child->description;group->mode=child->mode;
                         group->vertexPassthrough=child->vertexPassthrough;}
-                    else if(group->root!=child->root||group->mode!=child->mode||group->vertexPassthrough!=child->vertexPassthrough||
+                    else if(group->root!=layout||group->mode!=child->mode||group->vertexPassthrough!=child->vertexPassthrough||
                         std::memcmp(reinterpret_cast<const std::byte *>(&group->description)+offsetof(GraphicsPipelineDescription,topology),
                             reinterpret_cast<const std::byte *>(&child->description)+offsetof(GraphicsPipelineDescription,topology),
                             sizeof(GraphicsPipelineDescription)-offsetof(GraphicsPipelineDescription,topology)))return failure(invalidArgument);
@@ -2176,6 +2306,15 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 return failure(invalidArgument);
             GraphicsPipelineDescription d{};
             std::memcpy(&d, input, std::min(inputBytes,sizeof(d)));
+            if(d.streamOutput.wide()){
+                StreamOutputCaptureLayout layout{};
+                if(!streamOutputCaptureLayout(d.streamOutput,layout))return failure(invalidArgument);
+                if(usesDomainStreamCapture(d)){
+                    if(args[1]||args[2]||args[3]||args[5])return failure(invalidArgument);
+                    for(auto stream:layout.slotStreams)if(stream&&stream!=UINT32_MAX)return failure(invalidArgument);
+                }else if(!args[1]||args[2]||!args[5]||args[5]>1024||!d.geometry||((d.hull||d.domain)&&!requiresPatchStreamCapture(d)))
+                    return failure(invalidArgument);
+            }
             if(!validGraphicsPipelineFlags(d)||!validDualSourceTargets(d)||invalidIntegerBlendTargets(d)||
                 ((d.pipelineFlags&NativeViewMapping)&&!(d.pipelineFlags&NativeViewShaderRouting)&&![device_->native() supportsVertexAmplificationCount:2]))return failure(invalidArgument);
             const auto &root = roots_.lookup(d.root);
@@ -2212,11 +2351,17 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 (hasReplay&&(!replayVertex||replayVertex->stage!=ShaderStage::Vertex||
                     !replay.elementCount||replay.elementCount>VertexInputElements||replay.recordStride%4||
                     (bool(replay.recordStride)!=bool(d.pipelineFlags&NativeConservativeSidecar)))))return failure(invalidArgument);
-            auto work=[owner=device_,deviceId=deviceId_,d,stages,rootObject=root,marked,instanceVertex,
+            auto work=[owner=device_,deviceId=deviceId_,d,stages,baseRoot=root,marked,instanceVertex,
                 markedId=args[1],packedMarker=args[2],instanceVertexId=args[3],streamCaptureVertices=args[5],guard,alternate,hasGuard,replay,replayVertex,hasReplay]{
                 PipelineResult result{owner,deviceId,{},{},{},{}};
                 std::uint32_t error = 0;
-                auto pipeline = createGraphicsPipeline(*owner, d, stages, rootObject, error);
+                const auto captureSources=!packedMarker&&streamCaptureVertices<=1024?
+                    StreamOutputCaptureSources{marked,instanceVertex,markedId,instanceVertexId,static_cast<std::uint32_t>(streamCaptureVertices)}:
+                    StreamOutputCaptureSources{};
+                const auto rootObject=(d.pipelineFlags&NativeVertexFetch)?
+                    createVertexFetchRoot(*owner,baseRoot,d):baseRoot;
+                if(!rootObject){result.reply=failure(notImplemented);return result;}
+                auto pipeline = createGraphicsPipeline(*owner, d, stages, rootObject, error,false,captureSources);
                 if (!pipeline) {
                     std::fprintf(stderr,"Native graphics PSO failed: converter=0x%x topology=%u strip=%u samples=%u quality=%u forced=%u colorCount=%u color0=%u depthFormat=%u elements=%u conservative=%u depthBounds=%u\n",
                         error,d.topology,d.stripCut,d.sampleCount,d.sampleQuality,d.raster.forcedSamples,
@@ -2229,37 +2374,6 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                     pipeline->conservativeRecordStride=replay.recordStride;
                     pipeline->conservativeReplay=createConservativeReplayPipeline(*owner,*pipeline,replay,replayVertex,stages.fragment,error);
                     if(!pipeline->conservativeReplay){result.reply=failure(notImplemented);result.reply.values[0]=error;return result;}
-                }
-                if(streamCaptureVertices&&streamCaptureVertices<=1024&&marked&&marked->stage==ShaderStage::Geometry&&
-                    !packedMarker&&!instanceVertexId&&!d.hull&&!d.domain&&d.geometry&&stages.vertex&&
-                    rootObject->queryRoot&&pipeline->streamOutputPrimitiveVertices==1){
-                    StreamOutputCaptureLayout layout{};
-                    if(streamOutputCaptureLayout(d.streamOutput,layout)){
-                        auto variantDescription=d;
-                        variantDescription.geometry=markedId;
-                        auto variantStages=stages;variantStages.geometry=marked;
-                        std::uint32_t variantError=0;
-                        auto capture=createGraphicsPipeline(*owner,variantDescription,variantStages,rootObject->queryRoot,variantError,true);
-                        if(capture&&capture->mode==GraphicsMode::Geometry&&capture->meshDescriptor&&
-                            !capture->meshDescriptor.rasterizationEnabled){
-                            pipeline->streamCaptureVertices=static_cast<std::uint32_t>(streamCaptureVertices);
-                            pipeline->streamOutputCapture=std::move(capture);
-                            if(!stages.vertex->queryBytecode.empty()){
-                                auto countedVertex=std::make_shared<ShaderSource>(*stages.vertex);
-                                countedVertex->bytecode=countedVertex->queryBytecode;
-                                countedVertex->queryBytecode.clear();countedVertex->queryFlags=0;
-                                variantStages.vertex=std::move(countedVertex);
-                                auto counted=createGraphicsPipeline(*owner,variantDescription,variantStages,rootObject->queryRoot,variantError,true);
-                                if(counted){
-                                    counted->queryGeometryPrimitiveVertices=1;
-                                    counted->queryCapturesGeometryPrimitives=true;
-                                    counted->queryCapturesPosition=(stages.vertex->queryFlags&QueryVariantCapturesPosition)!=0;
-                                    counted->queryCapturesIndexedPosition=(stages.vertex->queryFlags&QueryVariantIndexedCapture)!=0;
-                                    pipeline->streamOutputCaptureStatistics=std::move(counted);
-                                }
-                            }
-                        }
-                    }
                 }
                 if(markedId&&!streamCaptureVertices&&d.hull&&d.domain&&d.geometry&&d.streamOutput.count&&d.streamOutput.count<31&&
                     d.streamOutput.signatureCount<128&&d.streamOutput.strideCount<=4){
@@ -2318,14 +2432,38 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(defer){defer(std::move(work));return {};}
             return publishPipeline(work());
         }
-        case DeviceOperation::SetGraphicsPatchVariant: {
+        case DeviceOperation::SetGraphicsTopologyVariant: {
             const auto &p=graphicsPipelines_.lookup(args[1]);
-            if(!device_||args[0]!=deviceId_||!p||!args[3]||args[3]>32)
-                return failure(invalidArgument);
-            const auto count=static_cast<std::uint32_t>(args[3]);
+            if(!device_||args[0]!=deviceId_||!p)return failure(invalidArgument);
             auto base=p;
             const auto views=base->viewInstancing.count;
             const auto childCount=views?views:1u;
+            const auto kind=static_cast<GraphicsTopologyVariant>(args[4]);
+            if(kind==GraphicsTopologyVariant::VertexAdjacency){
+                const auto &variant=graphicsPipelines_.lookup(args[2]);
+                if(!variant||variant==base||inputBytes||args[3]||
+                    std::memcmp(&variant->viewInstancing,&base->viewInstancing,sizeof(base->viewInstancing)))
+                    return failure(invalidArgument);
+                for(std::uint32_t i=0;i<childCount;++i){
+                    const auto &original=views?base->viewPipelines[i]:base;
+                    const auto &projected=views?variant->viewPipelines[i]:variant;
+                    if(!original||!projected||original==projected||projected->mode!=GraphicsMode::Geometry||
+                        !(projected->description.pipelineFlags&NativeVertexPassthroughGeometry)||
+                        ((original->description.pipelineFlags&NativeVertexPassthroughGeometry)&&
+                            !(original->requiresStreamOutputCapture&&projected->requiresStreamOutputCapture))||
+                        original->description.topology!=projected->description.topology)
+                        return failure(invalidArgument);
+                }
+                for(std::uint32_t i=0;i<childCount;++i){
+                    const auto &original=views?base->viewPipelines[i]:base;
+                    const auto &projected=views?variant->viewPipelines[i]:variant;
+                    std::lock_guard<std::mutex> lock(original->companionMutex);
+                    original->topologyVariants.emplace(VertexAdjacencyVariantKey,projected);
+                }
+                break;
+            }
+            if(kind!=GraphicsTopologyVariant::HullInputCount||!args[3]||args[3]>32)return failure(invalidArgument);
+            const auto count=static_cast<std::uint32_t>(args[3]);
             std::array<std::uint64_t,MaxViewInstances> hulls{};
             if(views){
                 if(args[2]||inputBytes!=views*sizeof(hulls[0]))return failure(invalidArgument);
@@ -2341,7 +2479,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 if(!bases[i]||!bases[i]->patchVariantFactory||h==shaders_.end()||h->second->stage!=ShaderStage::Hull)
                     return failure(invalidArgument);
                 auto &child=bases[i];
-                if((variants[i]=child->patchVariant(count)))continue;
+                if((variants[i]=child->topologyVariant(count)))continue;
                 auto variant=child->patchVariantFactory(hulls[i],h->second);
                 if(!variant||variant->mode!=GraphicsMode::Tessellation||variant->tessellation.hsInputControlPointCount!=count)
                     return failure(notImplemented);
@@ -2359,7 +2497,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             }
             for(std::uint32_t i=0;i<childCount;++i){
                 std::lock_guard<std::mutex> lock(bases[i]->companionMutex);
-                bases[i]->patchVariants.emplace(count,std::move(variants[i]));
+                bases[i]->topologyVariants.emplace(count,std::move(variants[i]));
             }
             break;
         }
@@ -2584,6 +2722,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             // membership (the D3D12 logical-residency contract), not a
             // fabricated physical VRAM measurement.
             reply.values[0]=[residency_ containsAllocation:allocation]?1u:3u;
+            if(args[2] && heaps_.count(args[1]))reply.values[1]=sparseHeapUsed(args[1])?1u:2u;
             break;
         }
         case DeviceOperation::SetObjectPriority: {
@@ -2794,6 +2933,8 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             try {
                 const bool explicitAS=(resource.resourceFlags&D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE)!=0;
                 const bool nativePlacement=resource.native.heap&&resource.native.storageMode==MTLStorageModePrivate;
+                if(nativePlacement&&(resource.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    resource.restartFreeVersion=std::make_shared<std::atomic<std::uint32_t>>(0);
                 if(explicitAS&&!nativePlacement){
                     [resource.native release];return failure(notImplemented);
                 }
@@ -3027,8 +3168,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
                 auto nativeBuffer=texture->second.primary.buffer;
                 const bool borrowedBuffer=nativeBuffer&&std::any_of(buffers_.begin(),buffers_.end(),
                     [nativeBuffer](const auto &entry){return entry.second.native==nativeBuffer;});
-                if ((texture->second.ownedHeap||!texture->second.primary.heap)&&!borrowedBuffer)
-                    updateResidency(backingAllocation(args[0]),false);
+                const bool shared=sharedNativeAllocations_.erase(args[0])!=0;
+                const auto native=backingAllocation(args[0]);
+                const bool otherView=shared&&std::any_of(textures_.begin(),textures_.end(),
+                    [&](const auto &entry){return entry.first!=args[0]&&entry.second.primary==texture->second.primary;});
+                if ((texture->second.ownedHeap||!texture->second.primary.heap)&&!borrowedBuffer&&!otherView)
+                    updateResidency(native,false);
                 texture->second.release();
                 textures_.erase(texture);
                 if(auto sparse=sparseResources_.find(args[0]);sparse!=sparseResources_.end()){
@@ -3042,12 +3187,12 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if (heap != heaps_.end()) {
                 if(heap->second.everSparse||externalHeaps_.count(args[0])){
                     retiredSparseHeaps_.emplace(args[0],RetiredHeap<HeapResource>{heap->second,{}});
-                    heaps_.erase(heap);sharedNativeHeaps_.erase(args[0]);
+                    heaps_.erase(heap);sharedNativeAllocations_.erase(args[0]);
                     collectRetiredSparseHeaps();
                 }else{
                     updateResidency(heap->second.native,false);
                     [heap->second.native release];
-                    heaps_.erase(heap);sharedNativeHeaps_.erase(args[0]);
+                    heaps_.erase(heap);sharedNativeAllocations_.erase(args[0]);
                 }
                 break;
             }
@@ -3055,7 +3200,7 @@ DeviceReply DeviceService::dispatch(const DeviceRequest &request,std::vector<std
             if(privateHeap!=privateHeaps_.end()){
                 if(privateHeap->second->everSparse)retiredPrivateHeaps_.emplace(args[0],
                     RetiredHeap<std::shared_ptr<PrivateHeapSpan>>{privateHeap->second,{}});
-                privateHeaps_.erase(privateHeap);sharedNativeHeaps_.erase(args[0]);collectRetiredSparseHeaps();collectPrivateArenas();break;
+                privateHeaps_.erase(privateHeap);sharedNativeAllocations_.erase(args[0]);collectRetiredSparseHeaps();collectPrivateArenas();break;
             }
             if (args[0] == deviceId_ && device_) {
                 if (!recordings_.empty() || !queues_.empty() || !buffers_.empty() || !textures_.empty() || !heaps_.empty() ||

@@ -45,6 +45,7 @@
 #define ASB_GPU_CONTROL_NATIVE_SHARE_OPEN 39u
 #define ASB_GPU_CONTROL_NATIVE_SHARE_RESULT 40u
 #define ASB_GPU_CONTROL_NATIVE_SHARE_DROP_VIEW 41u
+#define ASB_GPU_CONTROL_DISPLAY_MODE 42u
 #define ASB_GPU_CONTROL_FEATURE_MEMORY_INFO (UINT64_C(1) << 21)
 #define ASB_GPU_CONTROL_FEATURE_BLIT (UINT64_C(1) << 25)
 #define ASB_GPU_CONTROL_FEATURE_CLOCK (UINT64_C(1) << 32)
@@ -87,6 +88,15 @@ typedef struct AsbGpuControlMessage {
     uint32_t status, reserved;
     uint64_t object, value;
 } AsbGpuControlMessage;
+typedef struct AsbGpuDisplayModeInfo {
+    uint32_t source, width, height, format;
+    uint32_t integer_refresh, refresh_numerator, refresh_denominator;
+    uint32_t scanline, rotation, fixed_output, flags[2];
+} AsbGpuDisplayModeInfo;
+typedef struct AsbGpuDisplayMode {
+    AsbGpuControlMessage control;
+    AsbGpuDisplayModeInfo mode;
+} AsbGpuDisplayMode;
 typedef struct AsbGpuClockAnchor {
     AsbGpuControlMessage control;
     uint64_t qpc, counter;
@@ -115,12 +125,14 @@ typedef struct AsbGpuQueueBinding {
 } AsbGpuQueueBinding;
 #ifdef __cplusplus
 static_assert(sizeof(AsbGpuControlMessage) == 64, "GPU control ABI");
+static_assert(sizeof(AsbGpuDisplayModeInfo) == 48 && sizeof(AsbGpuDisplayMode) == 112, "GPU display mode ABI");
 static_assert(sizeof(AsbGpuClockAnchor) == 96, "GPU clock anchor ABI");
 static_assert(sizeof(AsbGpuBlit) == 200 && sizeof(AsbGpuRect) == 16, "GPU blit ABI");
 static_assert(sizeof(AsbGpuSurfaceAdmission) == 128, "GPU admission ABI");
 static_assert(sizeof(AsbGpuQueueBinding) == 40, "GPU queue binding ABI");
 #else
 _Static_assert(sizeof(AsbGpuControlMessage) == 64, "GPU control ABI");
+_Static_assert(sizeof(AsbGpuDisplayModeInfo) == 48 && sizeof(AsbGpuDisplayMode) == 112, "GPU display mode ABI");
 _Static_assert(sizeof(AsbGpuClockAnchor) == 96, "GPU clock anchor ABI");
 _Static_assert(sizeof(AsbGpuBlit) == 200 && sizeof(AsbGpuRect) == 16, "GPU blit ABI");
 _Static_assert(sizeof(AsbGpuSurfaceAdmission) == 128, "GPU admission ABI");

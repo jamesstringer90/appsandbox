@@ -3,6 +3,9 @@
 #include "native-utility-library.h"
 #include "resource-views.h"
 #include "texture-resources.h"
+#define BOOL ASBWindowsBOOL
+#include "../transport/command-stream.h"
+#undef BOOL
 #include <cstring>
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +28,7 @@ struct OwnedTexture { id<MTLTexture> value=nil; ~OwnedTexture(){[value release];
 ResolvePipelines::~ResolvePipelines()
 {
     for(const auto &entry:pipeline_){[entry.second.pipeline release];[entry.second.arguments release];}
+    for(const auto &entry:colorBlits_){[entry.second.pipeline release];[entry.second.arguments release];}
     for(const auto &entry:depth_)[entry.second release];
     [library_ release];
     [feedbackPipeline_ release];
@@ -362,6 +366,93 @@ id<MTLDepthStencilState> ResolvePipelines::depthStencil(std::uint32_t plane)
     }
     auto state=[device_ newDepthStencilStateWithDescriptor:desc];
     [desc release];if(state)depth_.emplace(plane,state);return state;
+}
+
+bool ResolvePipelines::supportsColorBlit(id<MTLTexture> source,id<MTLTexture> destination)
+{
+    const auto supported=[](id<MTLTexture> texture) {
+        return texture&&texture.sampleCount==1&&
+            (texture.textureType==MTLTextureType2D||texture.textureType==MTLTextureType2DArray)&&
+            !depthFormat(texture.pixelFormat)&&!stencilFormat(texture.pixelFormat)&&floatFormat(texture.pixelFormat);
+    };
+    return supported(source)&&supported(destination)&&source!=destination&&
+        (source.usage&MTLTextureUsageShaderRead)&&(destination.usage&MTLTextureUsageRenderTarget);
+}
+
+bool ResolvePipelines::blitColor(id<MTLCommandBuffer> submission,id<MTLTexture> source,NSUInteger sourceLevel,
+    NSUInteger sourceSlice,id<MTLTexture> destination,NSUInteger destinationLevel,NSUInteger destinationSlice,
+    const D3D12_BOX &sourceBox,const D3D12_BOX &destinationBox,bool opaque,
+    id<MTLFence> fence,bool wait,id<MTLBuffer> predicate,NativeTransientStorage &storage)
+{
+    if(!supportsColorBlit(source,destination)||sourceLevel>=source.mipmapLevelCount||sourceSlice>=source.arrayLength||
+        destinationLevel>=destination.mipmapLevelCount||destinationSlice>=destination.arrayLength)return false;
+    auto extent=[](NSUInteger value,NSUInteger mip){return std::max<NSUInteger>(1,value>>mip);};
+    const auto valid=[&](const D3D12_BOX &box,id<MTLTexture> texture,NSUInteger level){
+        return box.front==0&&box.back==1&&box.left<box.right&&box.top<box.bottom&&
+            box.right<=extent(texture.width,level)&&box.bottom<=extent(texture.height,level);
+    };
+    if(!valid(sourceBox,source,sourceLevel)||!valid(destinationBox,destination,destinationLevel))return false;
+    OwnedTexture src{source.textureType==MTLTextureType2D&&source.mipmapLevelCount==1?
+        [source retain]:newNativeTextureView(source,source.pixelFormat,MTLTextureType2D,
+            NSMakeRange(sourceLevel,1),NSMakeRange(sourceSlice,1),MTLTextureSwizzleChannelsDefault)};
+    if(!src.value)return false;
+    const auto key=std::make_pair(destination.pixelFormat,predicate!=nil);
+    auto found=colorBlits_.find(key);
+    if(found==colorBlits_.end()){
+        if(!library_)library_=newNativeUtilityLibrary(device_);
+        if(!library_)return false;
+        const BOOL predicated=predicate!=nil;
+        auto constants=[MTLFunctionConstantValues new];
+        [constants setConstantValue:&predicated type:MTLDataTypeBool atIndex:27];
+        NSError *error=nil;
+        auto vertex=[library_ newFunctionWithName:@"fullscreenVertex"];
+        auto fragment=[library_ newFunctionWithName:@"blitColor" constantValues:constants error:&error];
+        [constants release];
+        auto desc=[MTLRenderPipelineDescriptor new];
+        desc.vertexFunction=vertex;desc.fragmentFunction=fragment;
+        desc.colorAttachments[0].pixelFormat=destination.pixelFormat;
+        desc.inputPrimitiveTopology=MTLPrimitiveTopologyClassTriangle;
+        auto pipeline=vertex&&fragment?[device_ newRenderPipelineStateWithDescriptor:desc error:&error]:nil;
+        auto arguments=[fragment newArgumentEncoderWithBufferIndex:0];
+        [vertex release];[fragment release];[desc release];
+        if(!pipeline||!arguments){
+            [pipeline release];[arguments release];
+            if(error)NSLog(@"ASB color blit pipeline: %@",error);
+            return false;
+        }
+        found=colorBlits_.emplace(key,State{pipeline,arguments}).first;
+    }
+    const auto &state=found->second;
+    const auto params=storage.allocate(device_,state.arguments.encodedLength,state.arguments.alignment);
+    if(!params.buffer)return false;
+    [state.arguments setArgumentBuffer:params.buffer offset:params.offset];
+    const float sx=float(sourceBox.right-sourceBox.left)/float(destinationBox.right-destinationBox.left);
+    const float sy=float(sourceBox.bottom-sourceBox.top)/float(destinationBox.bottom-destinationBox.top);
+    const float mapping[4]={sx/float(src.value.width),sy/float(src.value.height),
+        (float(sourceBox.left)-float(destinationBox.left)*sx)/float(src.value.width),
+        (float(sourceBox.top)-float(destinationBox.top)*sy)/float(src.value.height)};
+    const std::uint32_t alpha=opaque;
+    std::memcpy([state.arguments constantDataAtIndex:0],mapping,sizeof(mapping));
+    std::memcpy([state.arguments constantDataAtIndex:1],&alpha,sizeof(alpha));
+    if(predicate)[state.arguments setBuffer:predicate offset:0 atIndex:2];
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    auto attachment=pass.colorAttachments[0];
+    attachment.texture=destination;attachment.level=destinationLevel;attachment.slice=destinationSlice;
+    attachment.loadAction=MTLLoadActionLoad;attachment.storeAction=MTLStoreActionStore;
+    auto encoder=[submission renderCommandEncoderWithDescriptor:pass];
+    if(!encoder)return false;
+    if(wait)[encoder waitForFence:fence beforeStages:MTLRenderStageVertex];
+    [encoder setRenderPipelineState:state.pipeline];
+    [encoder setCullMode:MTLCullModeNone];
+    [encoder setFragmentTexture:src.value atIndex:0];
+    [encoder setFragmentBuffer:params.buffer offset:params.offset atIndex:0];
+    if(predicate)[encoder useResource:predicate usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    const auto w=destinationBox.right-destinationBox.left,h=destinationBox.bottom-destinationBox.top;
+    [encoder setViewport:MTLViewport{double(destinationBox.left),double(destinationBox.top),double(w),double(h),0,1}];
+    [encoder setScissorRect:MTLScissorRect{destinationBox.left,destinationBox.top,w,h}];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [encoder updateFence:fence afterStages:MTLRenderStageFragment];[encoder endEncoding];
+    return true;
 }
 
 bool ResolvePipelines::encode(id<MTLCommandBuffer> submission,id<MTLTexture> source,

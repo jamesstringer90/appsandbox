@@ -3,6 +3,7 @@
 #include "texture-resources.h"
 #include <algorithm>
 #include <cstddef>
+#include <tuple>
 
 namespace asb {
 namespace {
@@ -204,9 +205,16 @@ bool buildSparseCopies(const SparseTileLayout &destination,const SparseTileLayou
     if(destination.buffer!=source.buffer)return false;
     std::vector<SparseTileRun> src,dst;
     if(!expandSparseRegion(source,copy.source,copy.size,src)||!expandSparseRegion(destination,copy.destination,copy.size,dst))return false;
+    const bool same=&destination==&source;
+    const auto position=[](const SparseTileRun &run){return std::tie(run.slice,run.level,run.z,run.y,run.x);};
+    if(same&&!src.empty()&&!dst.empty()&&position(src.front())==position(dst.front()))return true;
     std::size_t s=0,d=0;std::uint32_t so=0,doff=0;
     while(s<src.size()&&d<dst.size()){
-        const auto &a=src[s],&b=dst[d];const auto count=std::min(a.count-so,b.count-doff);
+        const auto &a=src[s],&b=dst[d];auto count=std::min(a.count-so,b.count-doff);
+        if(same&&a.slice==b.slice&&a.level==b.level&&a.z==b.z&&a.y==b.y){
+            const auto x=a.x+so,y=b.x+doff;
+            if(x!=y)count=std::min(count,x<y?y-x:x-y);
+        }
         if(destination.buffer)buffer.push_back({NSMakeRange(std::uint64_t(a.x)+so,count),std::uint64_t(b.x)+doff});
         else{
             const bool aTail=source.firstPacked<source.mipLevels&&a.level==source.firstPacked;
@@ -218,7 +226,12 @@ bool buildSparseCopies(const SparseTileLayout &destination,const SparseTileLayou
         so+=count;doff+=count;
         if(so==a.count){++s;so=0;}if(doff==b.count){++d;doff=0;}
     }
-    return s==src.size()&&d==dst.size();
+    if(s!=src.size()||d!=dst.size())return false;
+    if(same&&!src.empty()&&position(src.front())<position(dst.front())){
+        std::reverse(buffer.begin(),buffer.end());
+        std::reverse(texture.begin(),texture.end());
+    }
+    return true;
 }
 
 namespace {
@@ -276,6 +289,16 @@ void copyBacking(SparseBackingMap &destination,const SparseBackingMap &source,
         if(first<last)replaceBacking(destination,dst+first-src,last-first,it->second.heap);
     }
 }
+}
+
+bool unmappedSparseTile(const SparseTileLayout &layout,const SparseTileRun &run,std::uint32_t offset)
+{
+    std::uint64_t first=0;
+    if(!layout.residency||offset>=run.count||
+        !flatTile(layout,run.level,run.slice,MTLOriginMake(run.x,run.y,run.z),run.count,first))return false;
+    const auto &spans=layout.backingSpans();
+    const auto next=spans.upper_bound(first+offset);
+    return next==spans.begin()||std::prev(next)->second.end<=first+offset;
 }
 
 bool stageSparseBackingUpdate(const SparseTileLayout &layout,std::uint64_t heap,

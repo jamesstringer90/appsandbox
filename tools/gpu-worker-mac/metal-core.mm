@@ -191,9 +191,10 @@ bool setNativeColorAttachmentMapping(id descriptor,bool enabled)
     return true;
 }
 
-bool nativeSampleQuality(std::uint32_t count,std::uint32_t quality)
+bool nativeSampleQuality(id<MTLDevice> device,std::uint32_t count,std::uint32_t quality)
 {
-    return quality==0||(count>1&&quality==DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN);
+    return quality==0||(count>1&&(quality==DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN||
+        (quality==DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN&&count<=16&&device.areProgrammableSamplePositionsSupported)));
 }
 
 bool nativeFamily10Features(id<MTLDevice> device)
@@ -350,6 +351,7 @@ void MetalDevice::returnCommandPair(NativeMetal4CommandPair pair) const noexcept
 
 MetalDevice::~MetalDevice()
 {
+    while(transientCount_)[transientBuffers_[--transientCount_] release];
     commandPairs_.clear();
     presentCommandPairs_.clear();
     flushEventCommandPairs_.clear();
@@ -459,6 +461,15 @@ id<MTL4Compiler> MetalDevice::modernCompiler() const
 
 NativeTransientStorage::~NativeTransientStorage()
 {
+    if(owner_&&!blocks_.empty()){
+        std::lock_guard<std::mutex> lock(owner_->transientMutex_);
+        for(auto &block:blocks_){
+            if(owner_->transientCount_==owner_->transientBuffers_.size())break;
+            if(block.storage!=MTLStorageModeShared||block.capacity!=BlockSize)continue;
+            owner_->transientBuffers_[owner_->transientCount_++]=block.buffer;
+            block.buffer=nil;
+        }
+    }
     for(const auto &block:blocks_)[block.buffer release];
 }
 
@@ -471,21 +482,28 @@ NativeTransientStorage::Allocation NativeTransientStorage::allocate(id<MTLDevice
     const auto maximum=std::numeric_limits<NSUInteger>::max();
     if(!length||length>maximum-15)return {};
     const auto rounded=(length+15)&~NSUInteger(15);
-    for(auto &block:blocks_){
+    for(auto it=blocks_.rbegin();it!=blocks_.rend();++it){
+        auto &block=*it;
         if(block.storage!=storage)continue;
         const auto remainder=block.used%alignment;
         const auto padding=remainder?alignment-remainder:0;
-        const auto capacity=block.buffer.length;
-        if(block.used>capacity||padding>capacity-block.used||rounded>capacity-block.used-padding)continue;
+        if(padding>block.capacity-block.used||rounded>block.capacity-block.used-padding)continue;
         const auto offset=block.used+padding;
         if(cpuVisible)std::memset(static_cast<std::byte *>(block.buffer.contents)+offset,0,rounded);
         block.used=offset+rounded;
         return {block.buffer,offset};
     }
-    const auto buffer=[device newBufferWithLength:std::max<NSUInteger>(0x4000,rounded)
+    const auto capacity=std::max<NSUInteger>(BlockSize,rounded);
+    id<MTLBuffer> buffer=nil;
+    if(cpuVisible&&capacity==BlockSize&&owner_){
+        if(owner_->native()!=device)return {};
+        std::lock_guard<std::mutex> lock(owner_->transientMutex_);
+        if(owner_->transientCount_)buffer=owner_->transientBuffers_[--owner_->transientCount_];
+    }
+    if(!buffer)buffer=[device newBufferWithLength:capacity
         options:cpuVisible?(MTLResourceStorageModeShared|MTLResourceCPUCacheModeWriteCombined):MTLResourceStorageModePrivate];
     if(!buffer||(cpuVisible&&!buffer.contents)){[buffer release];return {};}
-    try{blocks_.push_back({buffer,rounded,storage});}
+    try{blocks_.push_back({buffer,rounded,capacity,storage});}
     catch(const std::bad_alloc &){[buffer release];return {};}
     if(cpuVisible)std::memset(buffer.contents,0,rounded);
     return {buffer,0};
@@ -871,15 +889,32 @@ static bool applyBlendStateImpl(Descriptor *pipeline,const D3D12_BLEND_DESC &des
             (source.blendEnable||decoded.independentBlend||!nativeLogicOperations()))return false;
         auto &target=policy.targets[i];
         target.blend=source.blendEnable;target.logic=source.logicOpEnable;
-        target.sourceRGB=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.srcBlend),false));
-        target.destRGB=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.destBlend),false));
+        const auto format=pipeline.colorAttachments[i].pixelFormat;
+        const bool opaque=(opaqueAlphaTargets&(1u<<i))!=0;
+        const bool opaqueUnorm=opaque&&(format==MTLPixelFormatBGRA8Unorm||format==MTLPixelFormatBGRA8Unorm_sRGB);
+        const auto rgbFactor=[&](std::uint32_t factor){
+            if(opaqueUnorm){
+                if(factor==D3D12_BLEND_DEST_ALPHA)return MTLBlendFactorOne;
+                if(factor==D3D12_BLEND_INV_DEST_ALPHA||factor==D3D12_BLEND_SRC_ALPHA_SAT)return MTLBlendFactorZero;
+            }
+            return metalBlendFactor(factor,false);
+        };
+        target.sourceRGB=static_cast<std::uint8_t>(rgbFactor(source.srcBlend));
+        target.destRGB=static_cast<std::uint8_t>(rgbFactor(source.destBlend));
         target.rgbOperation=static_cast<std::uint8_t>(metalBlendOperation(static_cast<std::uint32_t>(source.blendOp)));
         target.sourceAlpha=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.srcBlendAlpha),true));
         target.destAlpha=static_cast<std::uint8_t>(metalBlendFactor(static_cast<std::uint32_t>(source.destBlendAlpha),true));
         target.alphaOperation=static_cast<std::uint8_t>(metalBlendOperation(static_cast<std::uint32_t>(source.blendOpAlpha)));
         if(source.logicOpEnable)target.logicOperation=static_cast<std::uint8_t>(metalLogicOperation(static_cast<std::uint32_t>(source.logicOp)));
         target.writeMask=static_cast<std::uint8_t>(metalColorWriteMask(static_cast<std::uint32_t>(source.renderTargetWriteMask)));
-        if(opaqueAlphaTargets&(1u<<i))target.writeMask&=~static_cast<std::uint8_t>(MTLColorWriteMaskAlpha);
+        if(opaque)target.writeMask&=~static_cast<std::uint8_t>(MTLColorWriteMaskAlpha);
+        if(format==MTLPixelFormatBGR5A1Unorm&&target.blend){
+            const auto readsAlpha=[](std::uint8_t factor){
+                return factor==MTLBlendFactorDestinationAlpha||factor==MTLBlendFactorOneMinusDestinationAlpha||
+                    factor==MTLBlendFactorSourceAlphaSaturated;
+            };
+            policy.requiresStoredAlpha|=readsAlpha(target.sourceRGB)||readsAlpha(target.destRGB);
+        }
     }
     pipeline.alphaToCoverageEnabled=decoded.alphaToCoverage;
     return applyAttachmentPolicyImpl(pipeline,policy);

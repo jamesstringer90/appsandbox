@@ -245,19 +245,14 @@ struct VertexCapture {
 };
 
 struct GeometryStreamCapture {
-    std::uint32_t verticesPerPrimitive=0,streamMask=0,maxVertices=0,rasterMask=0,instances=0;
+    std::uint32_t verticesPerPrimitive=0,streamMask=0,maxVertices=0,rasterMask=0,instances=0,clipCount=0;
     bool payload=false;
     std::map<std::size_t,std::string> operations;
     std::map<std::size_t,std::uint32_t> emissions;
     std::string rasterAllocations,rasterHeader;
 };
 
-// DXIL GS state and stream instructions use Microsoft's actual metadata
-// layout (DxilMetadataHelper::kDxilGSStateTag / fields and opcodes 97-99).
-// Count complete primitives as they are emitted, including those that
-// cannot fit in the bound native stream-output storage.
-bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+bool geometryStreamState(const ModuleText &doc,const Fields &entry,GeometryStreamCapture &capture)
 {
     Fields properties,state;
     if(entry[4]=="null"||!doc.get(entry[4],properties)||properties.size()%2)return false;
@@ -279,6 +274,17 @@ bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
     case 5:capture.verticesPerPrimitive=3;break;
     default:return false;
     }
+    return true;
+}
+
+// DXIL GS state and stream instructions use Microsoft's actual metadata
+// layout (DxilMetadataHelper::kDxilGSStateTag / fields and opcodes 97-99).
+// Count complete primitives as they are emitted, including those that
+// cannot fit in the bound native stream-output storage.
+bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
+    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+{
+    if(!geometryStreamState(doc,entry,capture))return false;
     bool inEntry=true;
     for(std::size_t i=insertion;i<declaration;++i){
         const auto line=trim(doc.lines[i]);
@@ -324,12 +330,46 @@ bool captureGeometryStreams(const ModuleText &doc,const Fields &entry,
     return true;
 }
 
-bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture)
+bool appendStreamLink(ModuleText &doc,Fields &entry,bool output,std::uint32_t &id,bool location=false)
+{
+    const std::string semantic=location?"!\"ASB_TESS_LOCATION\"":"!\"ASB_STREAM_OUTPUT_INSTANCE\"";
+    Fields signatures,rows;
+    if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+    auto &signature=signatures[output?1:0];
+    if(signature!="null"&&!doc.get(signature,rows))return false;
+    std::uint32_t nextId=0,nextRow=0;
+    for(const auto &ref:rows){
+        Fields row;std::uint32_t element=0,start=0,count=0;
+        if(!doc.get(ref,row)||row.size()!=11||row[1]==semantic||
+            !value32(row[0],element)||element==UINT32_MAX||!value32(row[6],count)||!value32(row[8],start))return false;
+        nextId=std::max(nextId,element+1);
+        if(start<32){
+            if(count>32-start)return false;
+            nextRow=std::max(nextRow,start+count);
+        }
+    }
+    if(nextRow>=32||nextId==UINT32_MAX)return false;
+    id=nextId;
+    rows.push_back(doc.add({"i32 "+std::to_string(id),semantic,location?"i8 9":"i8 5","i8 0",
+        doc.add({"i32 0"}),"i8 0","i32 1",location?"i8 2":"i8 1","i32 "+std::to_string(nextRow),"i8 0","null"}));
+    signature=doc.add(rows);
+    doc.set(entry[2],signatures);
+    return true;
+}
+
+bool captureStreamPayload(ModuleText &doc,const Fields &entry,
+    std::size_t insertion,std::size_t declaration,const StreamOutputWire &wire,GeometryStreamCapture &capture,
+    std::uint32_t drawInstanceInput,bool domain)
 {
     StreamOutputCaptureLayout layout{};
-    if(capture.verticesPerPrimitive!=1||capture.instances!=1||!capture.maxVertices||
-        !(capture.streamMask&(capture.streamMask-1))||!streamOutputCaptureLayout(wire,layout))return false;
+    const bool rasterized=wire.rasterizedStream!=UINT32_MAX;
+    if(domain){
+        if(rasterized||drawInstanceInput!=UINT32_MAX)return false;
+        capture.instances=capture.maxVertices=capture.verticesPerPrimitive=capture.streamMask=1;
+    }
+    if(!capture.instances||!capture.maxVertices||
+        (capture.verticesPerPrimitive!=1&&(capture.streamMask&(capture.streamMask-1)))||
+        !streamOutputCaptureLayout(wire,layout))return false;
     Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||
         signatures[1]=="null"||!doc.get(signatures[1],outputs))return false;
@@ -354,21 +394,40 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
     std::array<std::uint32_t,4> sizes{};
     std::vector<Component> components;
     for(std::uint32_t i=0;i<wire.count;++i){
-        const auto &d=wire.entries[i];
+        const auto d=wire.entry(i);
         if(!(capture.streamMask&(1u<<d.stream)))return false;
         for(unsigned c=0;c<4;++c)if(d.mask&(1u<<c)){
+            const auto offset=sizes[d.slot];
+            sizes[d.slot]+=4;
+            if(d.reg==UINT32_MAX)continue;
             const Element *found=nullptr;
             for(const auto &e:elements)if(e.stream==d.stream&&d.reg>=e.start&&
                 d.reg-e.start<e.rows&&c>=e.column&&c-e.column<e.columns){
                 if(found)return false;found=&e;
             }
-            if(!found||sizes[d.slot]>UINT32_MAX-4)return false;
-            components.push_back({found->id,d.reg-found->start,c-found->column,d.stream,d.slot,sizes[d.slot]});
-            sizes[d.slot]+=4;
+            if(!found)return false;
+            components.push_back({found->id,d.reg-found->start,c-found->column,d.stream,d.slot,offset});
         }
     }
     const auto stride=layout.stride;
-    if(components.empty())return false;
+    const bool projectOutputs=!rasterized&&wire.requiresCapture()&&outputs.size()>1&&
+        !(capture.streamMask&(capture.streamMask-1));
+    if(domain||projectOutputs){
+        const auto output=domain?doc.add({"i32 0","!\"ASB_STREAM_RECORD\"","i8 5","i8 0",doc.add({"i32 0"}),
+            "i8 0","i32 1","i8 1","i32 0","i8 0","null"}):outputs.front();
+        signatures[1]=doc.add({output});
+        doc.set(entry[2],signatures);
+        for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    }
+    const std::string handle=rasterized?"%asb.query.so.handle":"%asb.query.handle";
+    const auto write=[&](std::string &op,const std::string &stem,std::uint32_t offset,const std::string &value,
+        const std::string &suffix={}){
+        const auto address=stem+".address."+std::to_string(offset)+suffix;
+        op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+offset)+"\n";
+        op+="  "+address+" = select i1 "+stem+".valid, i32 "+address+".raw, i32 "+std::to_string(QueryCaptureSinkOffset)+"\n";
+        op+="  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle "+handle+", i32 "+address+
+            ", i32 undef, i32 "+value+", i32 undef, i32 undef, i32 undef, i8 1)\n";
+    };
     auto name=[](std::size_t i){return "%asb.query.so.payload."+std::to_string(i);};
     std::map<std::size_t,std::string> operations;
     for(std::size_t i=insertion;i<declaration;++i){
@@ -381,6 +440,7 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
         if(nesting||end>=line.size()||!tuple("!{"+std::string(line.substr(open+1,end-open-1))+"}",args)||
             args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
+        if(domain||(projectOutputs&&id!=elements.front().id))doc.lines[i].clear();
         bool used=false;for(const auto &c:components)used|=c.id==id;
         if(!used)continue;
         if(!value32(args[2],row)||!value8(args[3],column)||column>=4)return false;
@@ -396,10 +456,28 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         for(std::size_t j=0;j<components.size();++j){
             const auto &c=components[j];
             if(c.id!=id||c.row!=row||c.column!=column)continue;
-            op+="  store i32 "+value+", i32* "+name(j)+", align 4\n";
+            if(domain)write(op,"%asb.query.so",layout.payloadOffsets[c.slot]+c.offset,value,"."+std::to_string(i));
+            else op+="  store i32 "+value+", i32* "+name(j)+", align 4\n";
             selected=true;
         }
         if(selected)operations[i]+=op;
+    }
+    std::string header="  %asb.query.so.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle "+handle+", i32 "+
+        std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
+        "  %asb.query.so.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 1\n"+
+        "  %asb.query.so.stride = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 2\n"+
+        "  %asb.query.so.layout = icmp eq i32 %asb.query.so.stride, "+std::to_string(stride)+"\n";
+    if(domain){
+        capture.rasterHeader=header+
+            "  %asb.query.so.indexValid = icmp ult i32 %asb.query.low, %asb.query.so.capacity\n"
+            "  %asb.query.so.valid = and i1 %asb.query.so.indexValid, %asb.query.so.layout\n"
+            "  %asb.query.so.bytes = mul i32 %asb.query.low, "+std::to_string(stride)+"\n"
+            "  %asb.query.so.next = add i32 %asb.query.low, 1\n"
+            "  %asb.query.so.token = select i1 %asb.query.so.valid, i32 %asb.query.so.next, i32 0\n"
+            "  call void @dx.op.storeOutput.i32(i32 5, i32 0, i32 0, i8 0, i32 %asb.query.so.token)\n";
+        capture.operations=std::move(operations);
+        capture.payload=true;
+        return true;
     }
     std::string allocations="  %asb.query.so.emission = alloca i32, align 4\n";
     std::string init="  store i32 0, i32* %asb.query.so.emission, align 4\n";
@@ -408,17 +486,41 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         init+="  store i32 0, i32* "+name(j)+", align 4\n";
     }
     const auto maximum=std::to_string(capture.maxVertices);
-    std::string header="  %asb.query.so.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
-        std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
-        "  %asb.query.so.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 1\n"+
-        "  %asb.query.so.stride = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 2\n"+
-        "  %asb.query.so.layout = icmp eq i32 %asb.query.so.stride, "+std::to_string(stride)+"\n"+
-        "  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n"+
-        "  %asb.query.so.primitives = udiv i32 %asb.query.so.capacity, "+maximum+"\n"+
+    const bool instanced=capture.instances>1;
+    const std::string primitiveRange=instanced?"%asb.query.so.primitiveInRange":"%asb.query.so.inRange";
+    header+="  %asb.query.so.primitive = call i32 @dx.op.primitiveID.i32(i32 108)\n";
+    const bool drawInstanced=drawInstanceInput!=UINT32_MAX;
+    if(drawInstanced){
+        header+="  %asb.query.so.perDrawInstance = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 0\n"
+            "  %asb.query.so.drawInstances = extractvalue %dx.types.ResRet.i32 %asb.query.so.header, 3\n"
+            "  %asb.query.so.drawInstance = call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(drawInstanceInput)+
+            ", i32 0, i8 0, i32 0)\n"
+            "  %asb.query.so.drawValid = icmp ult i32 %asb.query.so.drawInstance, %asb.query.so.drawInstances\n"
+            "  %asb.query.so.drawLayout = and i1 %asb.query.so.drawValid, %asb.query.so.layout\n"
+            "  %asb.query.so.safeDraw = select i1 %asb.query.so.drawValid, i32 %asb.query.so.drawInstance, i32 0\n"
+            "  %asb.query.so.drawBase = mul i32 %asb.query.so.safeDraw, %asb.query.so.perDrawInstance\n"
+            "  %asb.query.so.remaining = sub i32 %asb.query.so.capacity, %asb.query.so.drawBase\n"
+            "  %asb.query.so.partial = icmp ult i32 %asb.query.so.remaining, %asb.query.so.perDrawInstance\n"
+            "  %asb.query.so.drawLimit = select i1 %asb.query.so.partial, i32 %asb.query.so.remaining, i32 %asb.query.so.perDrawInstance\n";
+    }
+    header+="  %asb.query.so.primitives = udiv i32 "+std::string(drawInstanced?"%asb.query.so.drawLimit":"%asb.query.so.capacity")+", "+
+            std::to_string(std::uint64_t(capture.instances)*capture.maxVertices)+"\n"+
         "  %asb.query.so.indexValid = icmp ult i32 %asb.query.so.primitive, %asb.query.so.primitives\n"+
-        "  %asb.query.so.inRange = and i1 %asb.query.so.indexValid, %asb.query.so.layout\n"+
-        "  %asb.query.so.safePrimitive = select i1 %asb.query.so.inRange, i32 %asb.query.so.primitive, i32 0\n"+
-        "  %asb.query.so.base = mul i32 %asb.query.so.safePrimitive, "+maximum+"\n";
+        "  "+primitiveRange+" = and i1 %asb.query.so.indexValid, "+
+            (drawInstanced?"%asb.query.so.drawLayout":"%asb.query.so.layout")+"\n"+
+        "  %asb.query.so.safePrimitive = select i1 "+primitiveRange+", i32 %asb.query.so.primitive, i32 0\n";
+    if(instanced){
+        const auto instances=std::to_string(capture.instances);
+        header+="  %asb.query.so.instance = call i32 @dx.op.gsInstanceID.i32(i32 100)\n"
+            "  %asb.query.so.instanceValid = icmp ult i32 %asb.query.so.instance, "+instances+"\n"+
+            "  %asb.query.so.inRange = and i1 %asb.query.so.primitiveInRange, %asb.query.so.instanceValid\n"+
+            "  %asb.query.so.safeInstance = select i1 %asb.query.so.instanceValid, i32 %asb.query.so.instance, i32 0\n"+
+            "  %asb.query.so.firstInvocation = mul i32 %asb.query.so.safePrimitive, "+instances+"\n"+
+            "  %asb.query.so.invocation = add i32 %asb.query.so.firstInvocation, %asb.query.so.safeInstance\n"+
+            "  %asb.query.so.base = mul i32 %asb.query.so.invocation, "+maximum+"\n";
+    }else{
+        header+="  %asb.query.so.base = mul i32 %asb.query.so.safePrimitive, "+maximum+"\n";
+    }
     for(const auto &[line,stream]:capture.emissions){
         const auto stem="%asb.query.so.record."+std::to_string(line);
         auto &op=operations[line];
@@ -428,38 +530,39 @@ bool captureGeometryStreamPayload(const ModuleText &doc,const Fields &entry,
         op+="  "+stem+".bounded = icmp ult i32 "+stem+".emit, "+maximum+"\n";
         op+="  "+stem+".valid = and i1 "+stem+".bounded, %asb.query.so.inRange\n";
         op+="  "+stem+".safeEmit = select i1 "+stem+".valid, i32 "+stem+".emit, i32 0\n";
-        op+="  "+stem+".index = add i32 %asb.query.so.base, "+stem+".safeEmit\n";
-        op+="  "+stem+".bytes = mul i32 "+stem+".index, "+std::to_string(stride)+"\n";
-        const auto write=[&](std::uint32_t offset,const std::string &value){
-            const auto address=stem+".address."+std::to_string(offset);
-            op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+offset)+"\n";
-            op+="  "+address+" = select i1 "+stem+".valid, i32 "+address+".raw, i32 "+std::to_string(QueryCaptureSinkOffset)+"\n";
-            op+="  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %asb.query.handle, i32 "+address+
-                ", i32 undef, i32 "+value+", i32 undef, i32 undef, i32 undef, i8 1)\n";
-        };
+        op+="  "+stem+".local = add i32 %asb.query.so.base, "+stem+".safeEmit\n";
+        if(drawInstanced)op+="  "+stem+".index = add i32 "+stem+".local, %asb.query.so.drawBase\n";
+        op+="  "+stem+".bytes = mul i32 "+stem+(drawInstanced?".index":".local")+", "+std::to_string(stride)+"\n";
         for(std::size_t j=0;j<components.size();++j){
             const auto &c=components[j];if(c.stream!=stream)continue;
             const auto value=stem+".value."+std::to_string(j);
             op+="  "+value+" = load i32, i32* "+name(j)+", align 4\n";
-            write(layout.payloadOffsets[c.slot]+c.offset,value);
+            write(op,stem,layout.payloadOffsets[c.slot]+c.offset,value);
         }
-        write(0,std::to_string(stream+1));
+        if(capture.verticesPerPrimitive==1)write(op,stem,0,std::to_string(stream+1));
+        else{
+            op+="  "+stem+".strip = shl i32 %asb.query.so."+std::to_string(line)+".next, 3\n";
+            op+="  "+stem+".marker = or i32 "+stem+".strip, "+std::to_string(stream+1)+"\n";
+            write(op,stem,0,stem+".marker");
+        }
     }
     for(auto &[line,op]:operations)capture.operations[line]+=std::move(op);
-    capture.rasterAllocations=allocations+init;
-    capture.rasterHeader=std::move(header);
+    capture.rasterAllocations+=allocations+init;
+    capture.rasterHeader+=header;
     capture.payload=true;
     return true;
 }
 
 bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
-    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture)
+    std::size_t insertion,std::size_t declaration,GeometryStreamCapture &capture,bool geometryClip)
 {
     if(!capture.maxVertices||capture.maxVertices>1024)return false;
     Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||signatures[1]=="null"||
         !doc.get(signatures[1],outputs))return false;
-    std::array<std::uint32_t,4> ids{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX},masks{};
+    struct Output {std::uint32_t stream,first,rows,columns;};
+    std::map<std::uint32_t,Output> fields;
+    std::array<std::uint32_t,4> clips{},masks{};
     std::uint32_t rasterMask=0,unsupported=0;
     for(const auto &ref:outputs){
         Fields row;std::uint32_t kind=0,id=0,stream=0;
@@ -473,11 +576,16 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
             }
         }
         if(stream>=4||!(capture.streamMask&(1u<<stream)))return false;
-        if(kind==6||kind==7){unsupported|=1u<<stream;continue;}
         std::uint32_t component=0,rows=0,columns=0;
-        if(ids[stream]!=UINT32_MAX||!value8(row[2],component)||component!=9||!value32(row[6],rows)||rows!=1||
-            !value8(row[7],columns)||columns!=4){unsupported|=1u<<stream;continue;}
-        ids[stream]=id;rasterMask|=1u<<stream;
+        if(kind==7||(kind==6&&!geometryClip)||!value8(row[2],component)||component!=9||
+            !value32(row[6],rows)||!rows||!value8(row[7],columns)||!columns||columns>4||
+            (kind==3&&((rasterMask&(1u<<stream))||rows!=1||columns!=4))||
+            (kind==6&&rows>(QueryGeometryMaxClipDistances-clips[stream])/columns)){
+            unsupported|=1u<<stream;continue;
+        }
+        if(!fields.emplace(id,Output{stream,kind==3?0u:4+clips[stream],rows,columns}).second)return false;
+        if(kind==3)rasterMask|=1u<<stream;
+        else clips[stream]+=rows*columns;
     }
     rasterMask&=~unsupported;
     if(!rasterMask)return false;
@@ -494,25 +602,28 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
         Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
         if(nesting||end>=line.size()||!tuple("!{"+std::string(line.substr(open+1,end-open-1))+"}",args)||
             args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
-        unsigned stream=0;while(stream<4&&(!(rasterMask&(1u<<stream))||ids[stream]!=id))++stream;
-        if(stream==4)continue;
-        if(!value32(args[2],row)||row||!value8(args[3],column)||column>=4||!begins(args[4],"float ")){
+        const auto field=fields.find(id);if(field==fields.end())continue;
+        const auto &[stream,first,rows,columns]=field->second;
+        if(!value32(args[2],row)||row>=rows||!value8(args[3],column)||column>=columns||!begins(args[4],"float ")){
             unsupported|=1u<<stream;continue;
         }
+        column+=first+row*columns;
         const auto name="%asb.query.gs.bits."+std::to_string(i);
         stores.emplace(i,std::make_pair(stream,"  "+name+" = bitcast "+args[4]+" to i32\n  store i32 "+name+", i32* "+slotName(stream,0,column)+", align 4\n"));
         masks[stream]|=1u<<column;
     }
-    for(unsigned stream=0;stream<4;++stream)if(masks[stream]!=15)unsupported|=1u<<stream;
+    for(unsigned stream=0;stream<4;++stream)if(masks[stream]!=(1u<<(4+clips[stream]))-1)unsupported|=1u<<stream;
     rasterMask&=~unsupported;if(!rasterMask)return false;
+    for(unsigned stream=0;stream<4;++stream)if(rasterMask&(1u<<stream))
+        capture.clipCount=std::max(capture.clipCount,clips[stream]);
     std::string allocas,initializers;
     for(unsigned stream=0;stream<4;++stream)if(rasterMask&(1u<<stream))
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c){
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c){
             const auto name=slotName(stream,v,c);allocas+="  "+name+" = alloca i32, align 4\n";
             initializers+="  store i32 0, i32* "+name+", align 4\n";
         }
-    capture.rasterAllocations=allocas+initializers;
-    capture.rasterHeader="  %asb.query.gs.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
+    capture.rasterAllocations+=allocas+initializers;
+    capture.rasterHeader+="  %asb.query.gs.header = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %asb.query.handle, i32 "+
         std::to_string(QueryCaptureHeaderOffset)+", i32 undef)\n"+
         "  %asb.query.gs.capacity = extractvalue %dx.types.ResRet.i32 %asb.query.gs.header, 1\n"
         "  %asb.query.gs.stream = extractvalue %dx.types.ResRet.i32 %asb.query.gs.header, 2\n"
@@ -534,7 +645,7 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
         op+="  "+stem+".inRange = icmp ult i32 "+stem+".slot, %asb.query.gs.capacity\n";
         op+="  "+stem+".valid = and i1 "+stem+".eligible, "+stem+".inRange\n";
         op+="  "+stem+".safe = select i1 "+stem+".valid, i32 "+stem+".slot, i32 0\n";
-        op+="  "+stem+".bytes = mul i32 "+stem+".safe, "+std::to_string(QueryGeometryRecordStride)+"\n";
+        op+="  "+stem+".bytes = mul i32 "+stem+".safe, "+std::to_string(queryGeometryRecordStride(capture.clipCount))+"\n";
         auto write=[&](unsigned relative,unsigned mask,const std::array<std::string,4> &values){
             const auto address=stem+".address."+std::to_string(relative);
             op+="  "+address+".raw = add i32 "+stem+".bytes, "+std::to_string(QueryCaptureDataOffset+relative)+"\n";
@@ -544,15 +655,23 @@ bool captureGeometryRasterPositions(const ModuleText &doc,const Fields &entry,
             op+=", i8 "+std::to_string(mask)+")\n";
         };
         write(0,15,{std::to_string(capture.verticesPerPrimitive),"1","0","0"});
-        std::array<std::array<std::string,4>,3> prior{};
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c){
+        std::array<std::array<std::string,4+QueryGeometryMaxClipDistances>,3> prior{};
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c){
             prior[v][c]=stem+".value."+std::to_string(v)+"."+std::to_string(c);
             op+="  "+prior[v][c]+" = load i32, i32* "+slotName(stream,v,c)+", align 4\n";
         }
-        for(unsigned v=0;v<capture.verticesPerPrimitive;++v)
-            write(QueryMeshRecordHeaderBytes+v*QueryMeshVertexBytes,15,prior[capture.verticesPerPrimitive-1-v]);
+        for(unsigned v=0;v<capture.verticesPerPrimitive;++v){
+            const auto &p=prior[capture.verticesPerPrimitive-1-v];
+            write(QueryMeshRecordHeaderBytes+v*QueryMeshVertexBytes,15,{p[0],p[1],p[2],p[3]});
+        }
         write(QueryMeshRecordHeaderBytes+3*QueryMeshVertexBytes,7,{"0","1","2","undef"});
-        for(unsigned v=1;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4;++c)
+        for(unsigned plane=0;plane<capture.clipCount;++plane){
+            std::array<std::string,4> distances{"0","0","0","0"};
+            if(plane<clips[stream])for(unsigned v=0;v<capture.verticesPerPrimitive;++v)
+                distances[v]=prior[capture.verticesPerPrimitive-1-v][4+plane];
+            write(queryGeometryRecordStride(plane),15,distances);
+        }
+        for(unsigned v=1;v<capture.verticesPerPrimitive;++v)for(unsigned c=0;c<4+clips[stream];++c)
             op+="  store i32 "+prior[v-1][c]+", i32* "+slotName(stream,v,c)+", align 4\n";
     }
     capture.rasterMask=rasterMask;return true;
@@ -583,9 +702,50 @@ bool extendViewState(ModuleText &doc,std::uint32_t newInputs)
     packed+="]";doc.set(refs[0],{packed});return true;
 }
 
+bool findOrAddVertexSystemInputs(ModuleText &doc,Fields &entry,std::uint32_t *vertexId,std::uint32_t *instanceId)
+{
+    Fields signatures,inputs;
+    if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+    if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
+    std::uint32_t nextId=0,nextRow=0;
+    bool normalized=false;
+    for(auto &ref:inputs){
+        Fields row;std::uint32_t semantic=0,id=0,rows=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||
+            !value8(row[3],semantic)||!value32(row[6],rows)||!value32(row[8],start))return false;
+        nextId=std::max(nextId,id+1);
+        if(start<=UINT32_MAX-rows&&start<32)nextRow=std::max(nextRow,start+rows);
+        auto *system=semantic==1?vertexId:semantic==2?instanceId:nullptr;
+        if(system){
+            *system=id;
+            if(row[5]!="i8 0"){
+                row[5]="i8 0";
+                ref=doc.add(row);normalized=true;
+            }
+        }
+    }
+    bool added=false;
+    auto addSystem=[&](std::uint32_t &id,const char *name,std::uint32_t semantic){
+        if(id!=UINT32_MAX)return true;
+        if(nextRow>=32||nextId==UINT32_MAX)return false;
+        id=nextId++;const auto index=doc.add({"i32 0"});
+        inputs.push_back(doc.add({"i32 "+std::to_string(id),"!\""+std::string(name)+"\"","i8 5",
+            "i8 "+std::to_string(semantic),index,"i8 0","i32 1","i8 1","i32 "+std::to_string(nextRow++),"i8 0","null"}));
+        added=true;return true;
+    };
+    if((vertexId&&!addSystem(*vertexId,"SV_VertexID",1))||
+        (instanceId&&!addSystem(*instanceId,"SV_InstanceID",2)))return false;
+    if(added&&!extendViewState(doc,(nextRow-1)*4+1))return false;
+    if(added||normalized){
+        signatures[0]=doc.add(inputs);
+        doc.set(entry[2],signatures);
+    }
+    return true;
+}
+
 bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size_t declaration,VertexCapture &capture)
 {
-    Fields signatures,inputs,outputs;
+    Fields signatures,outputs;
     if(entry[2]=="null"||!doc.get(entry[2],signatures)||signatures.size()!=3||signatures[1]=="null"||
         !doc.get(signatures[1],outputs))return false;
     for(const auto &ref:outputs){
@@ -597,35 +757,8 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
         if(semantic==6||semantic==7)return false;
         if(semantic==3){if(rows!=1||cols!=4||capture.positionId!=UINT32_MAX)return false;capture.positionId=id;}
     }
-    if(capture.positionId==UINT32_MAX)return false;
-    if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
-    std::uint32_t nextId=0,nextRow=0;
-    for(const auto &ref:inputs){
-        Fields row;std::uint32_t semantic=0,id=0,rows=0,start=0;
-        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||
-            !value8(row[3],semantic)||!value32(row[6],rows)||!value32(row[8],start))return false;
-        nextId=std::max(nextId,id+1);
-        if(start<=UINT32_MAX-rows&&start<32)nextRow=std::max(nextRow,start+rows);
-        if(semantic==1)capture.vertexId=id;
-        if(semantic==2)capture.instanceId=id;
-    }
-    bool added=false;
-    auto addSystem=[&](std::uint32_t &id,const char *name,std::uint32_t semantic){
-        if(id!=UINT32_MAX)return true;
-        if(nextRow>=32||nextId==UINT32_MAX)return false;
-        id=nextId++;const auto index=doc.add({"i32 0"});
-        // Original Microsoft PIX FindOrAddVSInSignatureElementForInstanceOrVertexID:
-        // U32, constant interpolation, one row/column at next free row.
-        inputs.push_back(doc.add({"i32 "+std::to_string(id),"!\""+std::string(name)+"\"","i8 5",
-            "i8 "+std::to_string(semantic),index,"i8 1","i32 1","i8 1","i32 "+std::to_string(nextRow++),"i8 0","null"}));
-        added=true;return true;
-    };
-    if(!addSystem(capture.vertexId,"SV_VertexID",1)||!addSystem(capture.instanceId,"SV_InstanceID",2))return false;
-    if(added){
-        if(!extendViewState(doc,(nextRow-1)*4+1))return false;
-        if(signatures[0]=="null")signatures[0]=doc.add(inputs);else doc.set(signatures[0],inputs);
-        doc.set(entry[2],signatures);
-    }
+    if(capture.positionId==UINT32_MAX||
+        !findOrAddVertexSystemInputs(doc,entry,&capture.vertexId,&capture.instanceId))return false;
     // Preserve original stores and capture the actual homogeneous
     // SV_Position values alongside them. No synthetic vertex positions.
     unsigned mask=0;
@@ -659,16 +792,49 @@ bool captureVertex(ModuleText &doc,Fields &entry,std::size_t insertion,std::size
 }
 }
 
-static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
-    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects)
+static bool pruneShaderOutputModule(std::string_view original,bool dualSource,
+    std::uint32_t omitted,std::string &variant,std::uint32_t &removedAspects,bool *earlyDepthRequired=nullptr,
+    ShaderStage stage=ShaderStage::Fragment,std::uint32_t retainedRows=0,std::uint32_t stream=UINT32_MAX)
 {
     removedAspects=0;
+    if(earlyDepthRequired)*earlyDepthRequired=false;
+    const bool vertex=stage==ShaderStage::Vertex;
+    const auto shader=vertex?"!\"vs\"":stage==ShaderStage::Geometry?"!\"gs\"":stage==ShaderStage::Hull?"!\"hs\"":stage==ShaderStage::Domain?"!\"ds\"":"!\"ps\"";
+    if(stage==ShaderStage::Hull&&original.find("@dx.op.loadOutputControlPoint.")!=std::string_view::npos)return false;
     ModuleText doc(original);Fields modelName,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
-       !doc.get(modelName[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+       !doc.get(modelName[0],model)||model.size()!=3||model[0]!=shader||
        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
        signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
+    if(earlyDepthRequired){
+        Fields properties;
+        if(entry[4]=="null"||!doc.get(entry[4],properties)||properties.size()%2)return false;
+        bool early=false;
+        for(std::size_t i=0;i<properties.size();i+=2){
+            std::uint32_t tag=0;if(!value32(properties[i],tag))return false;
+            if(tag==0){
+                std::uint64_t flags=0;if(!value64(properties[i+1],flags))return false;
+                early=(flags&8u)!=0;break;
+            }
+        }
+        if(!early)return false;
+    }
+    const bool selectStream=stream!=UINT32_MAX;
+    if(selectStream){
+        GeometryStreamCapture capture;
+        if(stage!=ShaderStage::Geometry||stream>=4||!geometryStreamState(doc,entry,capture)||
+            !(capture.streamMask&(1u<<stream))||capture.verticesPerPrimitive!=1)return false;
+        Fields props;
+        if(!doc.get(entry[4],props)||props.size()%2)return false;
+        for(std::size_t i=0;i<props.size();i+=2){
+            if(props[i]!="i32 1")continue;
+            Fields state;
+            if(!doc.get(props[i+1],state)||state.size()!=5)return false;
+            state[2]="i32 1";
+            doc.set(props[i+1],state);
+        }
+    }
     struct Mapping{std::uint32_t id;bool removed;};
     std::map<std::uint32_t,Mapping> outputIds;Fields retained;
     std::uint32_t oldScalars=0,newScalars=0;std::array<std::uint32_t,8> active{};
@@ -680,15 +846,30 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
             !value32(element[8],startRow)||
             (!value8(element[9],startCol)&&!(startRow==UINT32_MAX&&element[9]=="i8 -1"))||
             !rows||!cols||cols>4)return false;
-        bool drop=false;
+        bool drop=retainedRows?(!kind&&startRow>=retainedRows):vertex;
+        if(selectStream){
+            std::uint32_t source=0;
+            if(element[10]!="null"){
+                Fields attributes;
+                if(!doc.get(element[10],attributes)||attributes.size()%2)return false;
+                for(std::size_t n=0;n<attributes.size();n+=2){
+                    if(attributes[n]!="i32 0")continue;
+                    if(!value32(attributes[n+1],source)||source>=4)return false;
+                    attributes.erase(attributes.begin()+n,attributes.begin()+n+2);
+                    element[10]=attributes.empty()?"null":doc.add(attributes);
+                    break;
+                }
+            }
+            drop|=source!=stream;
+        }
         // SemanticKind::Target is 16 in Microsoft's DXIL metadata.
-        if(dualSource&&kind==16){
+        if(!vertex&&dualSource&&kind==16){
             Fields indices;std::uint32_t slot=0;
             if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
             drop=slot>=2;
-        }else if((omitted&FragmentOmitDepth)&&kind>=17&&kind<=19){
+        }else if(!vertex&&(omitted&FragmentOmitDepth)&&kind>=17&&kind<=19){
             drop=true;removedAspects|=FragmentOmitDepth;
-        }else if((omitted&FragmentOmitStencil)&&kind==20){
+        }else if(!vertex&&(omitted&FragmentOmitStencil)&&kind==20){
             drop=true;removedAspects|=FragmentOmitStencil;
         }
         if(startRow!=UINT32_MAX){
@@ -705,10 +886,10 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
             }
         }
         if(!outputIds.emplace(id,Mapping{static_cast<std::uint32_t>(retained.size()),drop}).second)return false;
-        if(drop){removed=true;continue;}
+        if(drop){removed=true;if(earlyDepthRequired)*earlyDepthRequired=true;continue;}
         element[0]="i32 "+std::to_string(retained.size());doc.set(ref,element);retained.push_back(ref);
     }
-    if(!removed||(dualSource&&retained.empty()))return false;
+    if(!removed||((dualSource||selectStream)&&retained.empty()))return false;
     if(retained.empty()){
         signatures[1]="null";
         if(signatures[0]=="null"&&signatures[2]=="null"){
@@ -728,6 +909,16 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
     }
     for(auto &line:doc.lines){
         const auto view=trim(line);
+        if(selectStream&&!begins(view,"declare ")&&(view.find("@dx.op.emitStream(")!=std::string_view::npos||
+            view.find("@dx.op.cutStream(")!=std::string_view::npos||view.find("@dx.op.emitThenCutStream(")!=std::string_view::npos)){
+            const auto begin=line.find(", i8 "),end=line.find(')',begin);
+            std::uint32_t source=0;
+            if(begin==std::string::npos||end==std::string::npos||
+                !value8(std::string_view(line).substr(begin+1,end-begin-1),source))return false;
+            if(source!=stream)line.clear();
+            else line.replace(begin+1,end-begin-1," i8 0");
+            continue;
+        }
         if(!begins(view,"call void @dx.op.storeOutput.")&&!begins(view,"tail call void @dx.op.storeOutput."))continue;
         const auto open=line.find('('),first=line.find(',',open),next=line.find(',',first+1);
         if(open==std::string::npos||first==std::string::npos||next==std::string::npos)return false;
@@ -738,10 +929,9 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
         if(it->second.removed)line.clear();
         else if(it->second.id!=id)line.replace(first+1,next-first-1," i32 "+std::to_string(it->second.id));
     }
-    // ComputeViewIdState.cpp serializes PS state as input/output scalar
-    // counts followed by one output bit-vector per input and optionally
-    // one for ViewID. Preserve every dependency bit on a retained scalar.
-    if(packedRemoved&&doc.has("!dx.viewIdState")){
+    if(retainedRows||selectStream){
+        for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    }else if(packedRemoved&&doc.has("!dx.viewIdState")){
         Fields viewNames,node;
         if(!doc.get("!dx.viewIdState",viewNames)||viewNames.size()!=1||!doc.get(viewNames[0],node)||node.size()!=1)return false;
         auto data=std::string_view(node[0]);const auto typeEnd=data.find(']');
@@ -784,45 +974,317 @@ static bool pruneFragmentOutputModule(std::string_view original,bool dualSource,
 
 bool pruneDualSourceModule(std::string_view original,std::string &variant)
 {
-    std::uint32_t removed=0;return pruneFragmentOutputModule(original,true,0,variant,removed);
+    std::uint32_t removed=0;return pruneShaderOutputModule(original,true,0,variant,removed);
 }
 
 bool pruneAttachmentOutputModule(std::string_view original,std::uint32_t omitted,std::string &variant,std::uint32_t &removed)
 {
-    return omitted&&!(omitted&~FragmentOmitMask)&&pruneFragmentOutputModule(original,false,omitted,variant,removed);
+    return omitted&&!(omitted&~FragmentOmitMask)&&pruneShaderOutputModule(original,false,omitted,variant,removed);
 }
 
-bool projectIntegerAttachmentModule(std::string_view original,std::uint32_t signedness,std::string &variant)
+bool pruneEarlyDepthOutputModule(std::string_view original,std::string &variant,bool &required)
+{
+    std::uint32_t removed=0;
+    return pruneShaderOutputModule(original,false,FragmentOmitMask,variant,removed,&required);
+}
+
+bool pruneStageOutputModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t retainedRows,std::uint32_t stream)
+{
+    std::uint32_t removed=0;
+    return (stage==ShaderStage::Vertex||(stage==ShaderStage::Hull&&retainedRows)||(stage==ShaderStage::Geometry&&(stream<4||retainedRows)))&&
+        pruneShaderOutputModule(original,false,0,variant,removed,nullptr,stage,retainedRows,stream);
+}
+
+bool projectOutputComponentModule(std::string_view original,std::uint32_t projection,std::string_view registers,std::string &variant)
 {
     variant.clear();
+    const bool vertex=!registers.empty();
+    if(vertex&&(registers.size()!=128||projection))return false;
+    const auto signedness=projection&0xffffu,widths=projection>>16;
     ModuleText doc(original);Fields models,model,entries,entry,signatures,outputs;
     if(!doc.get("!dx.shaderModel",models)||models.size()!=1||
-        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!=(vertex?"!\"vs\"":"!\"ps\"")||
         !doc.get("!dx.entryPoints",entries)||entries.size()!=1||
         !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[2],signatures)||
         signatures.size()!=3||!doc.get(signatures[1],outputs))return false;
-    std::uint32_t changed=0;
+    std::uint32_t changed=0,projectedWidths=0;
+    std::set<std::uint32_t> floatOutputs,integerOutputs;
+    std::map<std::uint32_t,unsigned> signedOutputs;
     for(const auto &ref:outputs){
         Fields element,indices;
         std::uint32_t kind=0,component=0,slot=0;
         if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind)||!value8(element[2],component))return false;
-        if(kind!=16)continue;
-        if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
-        const auto target=(signedness>>(2*slot))&3u;
+        if(kind!=(vertex?0u:16u))continue;
+        std::uint32_t target=0,width=0;
+        if(vertex){
+            std::uint32_t reg=0,col=0,rows=0;
+            if(!value32(element[8],reg)||!value8(element[9],col)||reg>=32||col>=4||!value32(element[6],rows))return false;
+            slot=4*reg+col;
+            target=static_cast<unsigned char>(registers[slot]);
+            if(target&&rows!=1)return false;
+        }else{
+            if(!doc.get(element[4],indices)||indices.size()!=1||!value32(indices[0],slot)||slot>=8)return false;
+            target=(signedness>>(2*slot))&3u;
+            width=(widths>>(2*slot))&3u;
+        }
+        if(!target&&!width)continue;
+        if(target>(vertex?3u:2u)||width>2||(component!=4&&component!=5&&component!=9))return false;
+        const auto type=target?(target==1?5u:target==2?4u:9u):component;
+        std::uint32_t id=0;
+        if(!value32(element[0],id))return false;
+        if(width){
+            if(type!=4||!signedOutputs.emplace(id,width==1?8u:16u).second)return false;
+            projectedWidths|=width<<(2*slot);
+        }
         if(!target)continue;
-        if(target>2||(component!=4&&component!=5))return false;
-        const auto type=target==1?5u:4u;
         if(type==component)return false;
+        if(component==9&&!floatOutputs.insert(id).second)return false;
+        if(type==9&&!integerOutputs.insert(id).second)return false;
         element[2]="i8 "+std::to_string(type);doc.set(ref,element);
-        changed|=target<<(2*slot);
+        if(vertex)++changed;
+        else changed|=target<<(2*slot);
     }
-    if(changed!=signedness)return false;
-    for(const auto &line:doc.lines){variant+=line;variant+='\n';}
-    return true;
+    if(vertex){
+        if(changed!=std::count_if(registers.begin(),registers.end(),[](char type){return type!=0;}))return false;
+    }else if(changed!=signedness||projectedWidths!=widths)return false;
+    if(!floatOutputs.empty()||!integerOutputs.empty()||!signedOutputs.empty()){
+        if(original.find("%asb.integer.output.")!=std::string_view::npos)return false;
+        for(std::size_t i=0;i<doc.lines.size();++i){
+            auto &line=doc.lines[i];
+            const auto code=trim(line);
+            const bool floating=begins(code,"call void @dx.op.storeOutput.f32(");
+            if(!floating&&!begins(code,"call void @dx.op.storeOutput.i32("))continue;
+            const auto open=line.find('('),end=line.find(')',open);
+            Fields args;std::uint32_t opcode=0,id=0;
+            if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
+                args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id))return false;
+            const bool bitcast=floatOutputs.count(id)!=0;
+            const bool toFloat=integerOutputs.count(id)!=0;
+            const auto clamp=signedOutputs.find(id);
+            if(!bitcast&&!toFloat&&clamp==signedOutputs.end())continue;
+            if(floating!=bitcast||!begins(args[4],bitcast?"float ":"i32 "))return false;
+            const auto name="%asb.integer.output."+std::to_string(i);
+            if(toFloat){
+                line="  "+name+" = bitcast "+args[4]+" to float\n  call void @dx.op.storeOutput.f32("+
+                    args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", float "+name+")";
+                continue;
+            }
+            std::string prefix,value=args[4];
+            if(bitcast){
+                prefix="  "+name+" = bitcast "+value+" to i32\n";
+                value="i32 "+name;
+            }
+            if(clamp!=signedOutputs.end()){
+                const auto bound=1u<<(clamp->second-1);
+                prefix+="  "+name+".lower = call i32 @dx.op.binary.i32(i32 37, "+value+", i32 -"+std::to_string(bound)+")\n"+
+                    "  "+name+".upper = call i32 @dx.op.binary.i32(i32 38, i32 "+name+".lower, i32 "+std::to_string(bound-1)+")\n";
+                value="i32 "+name+".upper";
+            }
+            line=prefix+"  call void @dx.op.storeOutput.i32("+args[0]+", "+args[1]+", "+args[2]+", "+args[3]+", "+value+")";
+        }
+    }
+    bool binaryDeclaration=signedOutputs.empty()||original.find("declare i32 @dx.op.binary.i32(")!=std::string_view::npos;
+    bool declaration=floatOutputs.empty()||original.find("declare void @dx.op.storeOutput.i32(")!=std::string_view::npos;
+    bool floatDeclaration=integerOutputs.empty()||original.find("declare void @dx.op.storeOutput.f32(")!=std::string_view::npos;
+    for(const auto &line:doc.lines){
+        const auto code=trim(line);
+        if(!floatDeclaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind\n";
+            floatDeclaration=true;
+        }
+        if(!binaryDeclaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone\n";
+            binaryDeclaration=true;
+        }
+        if(!declaration&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind\n";
+            declaration=true;
+        }
+        variant+=line;variant+='\n';
+    }
+    return declaration&&binaryDeclaration&&floatDeclaration;
+}
+
+bool projectFramebufferLogicModule(std::string_view original,std::uint32_t operation,
+    std::string_view widths,std::string &variant)
+{
+    variant.clear();
+    if(widths.size()!=32||operation>15||original.find("%asb.logic.")!=std::string_view::npos)return false;
+    for(const auto width:widths)if(static_cast<unsigned char>(width)>32)return false;
+    ModuleText doc(original);
+    Fields models,model,entries,entry,signatures,outputs;
+    std::uint32_t major=0,minor=0;
+    if(doc.next>UINT32_MAX-64||!doc.get("!dx.shaderModel",models)||models.size()!=1||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !value32(model[1],major)||major!=6||!value32(model[2],minor)||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
+        entry.size()!=5||!doc.get(entry[2],signatures)||signatures.size()!=3||
+        !doc.get(signatures[1],outputs))return false;
+    struct Output {std::vector<std::uint32_t> slots;std::uint32_t column,columns;};
+    std::map<std::uint32_t,Output> targets;
+    std::array<bool,8> active{};
+    for(const auto &ref:outputs){
+        Fields element,indices;
+        std::uint32_t id=0,kind=0,type=0,rows=0,columns=0,column=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind))return false;
+        if(kind!=16)continue;
+        if(!value32(element[0],id)||!value8(element[2],type)||
+            !value32(element[6],rows)||!value8(element[7],columns)||!value8(element[9],column)||
+            !rows||rows>8||!columns||column>=4||columns>4-column||
+            !doc.get(element[4],indices)||indices.size()!=rows)return false;
+        Output output{{},column,columns};
+        bool required=false;
+        for(const auto &index:indices){
+            std::uint32_t slot=0;
+            if(!value32(index,slot)||slot>=8)return false;
+            output.slots.push_back(slot);
+            for(unsigned c=column;c<column+columns;++c)if(widths[slot*4+c]){
+                active[slot]=true;required=true;
+            }
+        }
+        if(required){
+            if(type!=4&&type!=5)return false;
+            if(!targets.emplace(id,std::move(output)).second)return false;
+        }
+    }
+    if(targets.empty())return false;
+    const bool fetch=operation>=4;
+    const auto space=std::to_string(static_cast<std::int32_t>(framebufferFetchSpace));
+    std::array<std::uint32_t,8> resourceIds{};
+    std::string typeText,declText;
+    const auto addType=[&](std::string_view name,std::string_view body){
+        if(original.find(std::string(name)+" = type")==std::string_view::npos)
+            typeText+=std::string(name)+" = type "+std::string(body)+"\n";
+    };
+    const auto declare=[&](std::string_view name,std::string_view signature){
+        if(original.find(std::string(name)+"(")==std::string_view::npos)
+            declText+="declare "+std::string(signature)+"\n";
+    };
+    if(fetch){
+        Fields resourceNames,resources={"null","null","null","null"},srvs;
+        std::string resourceNode;
+        if(doc.has("!dx.resources")){
+            if(!doc.get("!dx.resources",resourceNames)||resourceNames.size()!=1||
+                !doc.get(resourceNames[0],resources)||resources.size()!=4||entry[3]!=resourceNames[0])return false;
+            resourceNode=resourceNames[0];
+        }else if(entry[3]!="null")return false;
+        if(resources[0]!="null"&&!doc.get(resources[0],srvs))return false;
+        std::uint32_t id=0;
+        for(const auto &ref:srvs){
+            Fields row;std::uint32_t existing=0,bindingSpace=0;
+            if(!doc.get(ref,row)||row.size()!=9||!value32(row[0],existing)||
+                !value32(row[3],bindingSpace)||existing>=UINT32_MAX-8||bindingSpace==framebufferFetchSpace)return false;
+            id=std::max(id,existing+1);
+        }
+        const std::string type="%\"class.Texture2D<vector<unsigned int, 4> >\"";
+        addType(type,"{ <4 x i32> }");
+        const auto properties=doc.add({"i32 0","i32 5"});
+        for(unsigned slot=0;slot<8;++slot)if(active[slot]){
+            resourceIds[slot]=id++;
+            srvs.push_back(doc.add({"i32 "+std::to_string(resourceIds[slot]),type+"* undef",
+                "!\"ASB_Framebuffer\"","i32 "+space,"i32 "+std::to_string(slot),
+                "i32 1","i32 2","i32 0",properties}));
+        }
+        if(resources[0]=="null")resources[0]=doc.add(srvs);else doc.set(resources[0],srvs);
+        if(resourceNode.empty()){resourceNode=doc.add(resources);doc.set("!dx.resources",{resourceNode});}
+        else doc.set(resourceNode,resources);
+        entry[3]=resourceNode;doc.set(entries[0],entry);
+        addType("%dx.types.Handle","{ i8* }");
+        addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
+        declare("@dx.op.textureLoad.i32","%dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) nounwind readonly");
+        if(minor>=6){
+            addType("%dx.types.ResBind","{ i32, i32, i32, i8 }");
+            addType("%dx.types.ResourceProperties","{ i32, i32 }");
+            declare("@dx.op.createHandleFromBinding","%dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)");
+            declare("@dx.op.annotateHandle","%dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)");
+        }else declare("@dx.op.createHandle","%dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)");
+    }
+    std::uint32_t serial=0;
+    bool changed=false;
+    for(auto &line:doc.lines){
+        const auto text=trim(line);
+        if(!begins(text,"call void @dx.op.storeOutput.i32(")&&
+            !begins(text,"tail call void @dx.op.storeOutput.i32("))continue;
+        const auto open=line.find('('),end=line.find(')',open);
+        Fields args;std::uint32_t opcode=0,id=0,row=0,column=0;
+        if(end==std::string::npos||!tuple("!{"+line.substr(open+1,end-open-1)+"}",args)||
+            args.size()!=5||!value32(args[0],opcode)||opcode!=5||!value32(args[1],id)||
+            !value32(args[2],row)||!value8(args[3],column)||!begins(args[4],"i32 "))return false;
+        const auto found=targets.find(id);
+        if(found==targets.end())continue;
+        const auto &output=found->second;
+        if(row>=output.slots.size()||column>=output.columns)return false;
+        const auto slot=output.slots[row],component=column+output.column;
+        const auto width=static_cast<unsigned char>(widths[slot*4+component]);
+        if(!width)continue;
+        changed=true;
+        std::string replacement;
+        auto emit=[&](std::string value){
+            const auto name="%asb.logic."+std::to_string(serial++);
+            replacement+="  "+name+" = "+value+"\n";
+            return name;
+        };
+        const auto mask=width==32?UINT32_MAX:(1u<<width)-1;
+        const auto src=args[4].substr(4);
+        std::string dst;
+        if(fetch){
+            const auto reg=std::to_string(slot);
+            std::string handle;
+            if(minor>=6){
+                const auto raw=emit("call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 "+
+                    reg+", i32 "+reg+", i32 "+space+", i8 0 }, i32 "+reg+", i1 false)");
+                handle=emit("call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle "+raw+
+                    ", %dx.types.ResourceProperties { i32 2, i32 1029 })");
+            }else handle=emit("call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 "+
+                std::to_string(resourceIds[slot])+", i32 "+reg+", i1 false)");
+            const auto loaded=emit("call %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32 66, %dx.types.Handle "+
+                handle+", i32 0, i32 0, i32 0, i32 undef, i32 0, i32 0, i32 undef)");
+            dst=emit("extractvalue %dx.types.ResRet.i32 "+loaded+", "+std::to_string(component));
+        }
+        const auto op=[&](std::string_view name,const std::string &a,const std::string &b){
+            return emit(std::string(name)+" i32 "+a+", "+b);
+        };
+        const auto invert=[&](const std::string &a){return op("xor",a,"-1");};
+        std::string result;
+        switch(operation){
+        case 0:result="0";break;
+        case 1:result="-1";break;
+        case 2:result=src;break;
+        case 3:result=invert(src);break;
+        case 4:result=dst;break;
+        case 5:result=invert(dst);break;
+        case 6:result=op("and",src,dst);break;
+        case 7:result=invert(op("and",src,dst));break;
+        case 8:result=op("or",src,dst);break;
+        case 9:result=invert(op("or",src,dst));break;
+        case 10:result=op("xor",src,dst);break;
+        case 11:result=invert(op("xor",src,dst));break;
+        case 12:result=op("and",src,invert(dst));break;
+        case 13:result=op("and",invert(src),dst);break;
+        case 14:result=op("or",src,invert(dst));break;
+        case 15:result=op("or",invert(src),dst);break;
+        }
+        if(width!=32)result=op("and",result,std::to_string(mask));
+        line=replacement+"  call void @dx.op.storeOutput.i32("+args[0]+", "+args[1]+", "+args[2]+", "+
+            args[3]+", i32 "+result+")";
+    }
+    if(!changed)return false;
+    bool types=typeText.empty(),declared=declText.empty();
+    for(const auto &line:doc.lines){
+        const auto text=trim(line);
+        if(!types&&(begins(text,"define ")||begins(text,"declare ")||begins(text,"@"))){
+            variant+=typeText;types=true;
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            variant+=declText;declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return types&&declared;
 }
 
 bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::string &instrumented,std::uint32_t *variantFlags,
-    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture)
+    bool afterCoverage,bool capturePosition,std::string_view logicalMask,std::string_view logicalVisibleSlot,std::string_view logicalAliveSlot,bool indexedCapture,bool meshCapture,bool geometryCapture,const StreamOutputWire *streamOutput,bool meshCullCapture,bool captureDrawInstance,bool geometryClip)
 {
     instrumented.clear();
     if(!logicalMask.empty()&&(stage!=ShaderStage::Fragment||!afterCoverage))return false;
@@ -831,6 +1293,10 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
     if(variantFlags)*variantFlags=0;
     const auto stageIndex=static_cast<std::uint32_t>(stage);
     if(stageIndex>=stageInfo.size()||original.empty()||original.find("%asb.query.")!=std::string_view::npos)return false;
+    const bool rasterizedStreamOutput=streamOutput&&streamOutput->rasterizedStream!=UINT32_MAX;
+    std::string limited;
+    const bool domainCapture=streamOutput&&stage==ShaderStage::Domain;
+    if(streamOutput&&!domainCapture&&limitGeometryEmissionsModule(original,limited))original=limited;
     ModuleText doc(original);Fields modelName,model,entryNames,entry;
     if(doc.next>UINT32_MAX-32||!doc.get("!dx.shaderModel",modelName)||modelName.size()!=1||
         !doc.get(modelName[0],model)||model.size()!=3||model[0]!="!\""+std::string(stageInfo[stageIndex].name)+"\"")return false;
@@ -897,6 +1363,10 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         uavs.push_back(doc.add({"i32 "+std::to_string(id+1),"%struct.RWByteAddressBuffer* undef",
             "!\"ASB_LogicalVisibility\"","i32 -14","i32 0","i32 1","i32 11","i1 false","i1 false","i1 false","null"}));
         if(variantFlags)*variantFlags|=QueryVariantLogicalVisibility;
+    }else if(rasterizedStreamOutput){
+        if(id==UINT32_MAX)return false;
+        uavs.push_back(doc.add({"i32 "+std::to_string(id+1),"%struct.RWByteAddressBuffer* undef",
+            "!\"ASB_StreamOutputCapture\"","i32 -2","i32 1","i32 1","i32 11","i1 false","i1 false","i1 false","null"}));
     }
     if(resources[1]=="null")resources[1]=doc.add(uavs);else doc.set(resources[1],uavs);
     if(resourceNode.empty()){resourceNode=doc.add(resources);doc.set("!dx.resources",{resourceNode});}
@@ -917,6 +1387,8 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         if(!found){props.insert(props.begin(),{"i32 0","i64 "+std::to_string(requiredFlags)});}
         if(entry[4]=="null")entry[4]=doc.add(props);else doc.set(entry[4],props);
     }
+    std::uint32_t drawInstanceInput=UINT32_MAX;
+    if((rasterizedStreamOutput||captureDrawInstance)&&!appendStreamLink(doc,entry,false,drawInstanceInput))return false;
     doc.set(entryNames[0],entry);
 
     VertexCapture capture;
@@ -931,15 +1403,18 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
             doc=std::move(captureDoc);captured=true;
             if(variantFlags)*variantFlags|=QueryVariantCapturesPosition|(indexedCapture?QueryVariantIndexedCapture:0u);
         }
-    }else if(stage==ShaderStage::Geometry){
-        capturedStreams=captureGeometryStreams(doc,entry,insertion,declaration,streamCapture);
+    }else if(stage==ShaderStage::Geometry||domainCapture){
+        capturedStreams=domainCapture||captureGeometryStreams(doc,entry,insertion,declaration,streamCapture);
         if(streamOutput){
-            if(!capturedStreams||!captureGeometryStreamPayload(doc,entry,insertion,declaration,*streamOutput,streamCapture))return false;
+            if(!capturedStreams||!captureStreamPayload(doc,entry,insertion,declaration,*streamOutput,streamCapture,drawInstanceInput,domainCapture))return false;
+            if(rasterizedStreamOutput&&(!captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture,false)||
+                !(streamCapture.rasterMask&(1u<<streamOutput->rasterizedStream))))return false;
             if(variantFlags)*variantFlags=streamCapture.maxVertices;
         }else if(capturedStreams&&variantFlags){
             *variantFlags|=streamCapture.verticesPerPrimitive<<QueryVariantStreamPrimitiveShift;
-            if(geometryCapture&&captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture))
-                *variantFlags|=(streamCapture.maxVertices<<QueryVariantGeometryMaximumShift)|(streamCapture.rasterMask<<QueryVariantGeometryPositionShift);
+            if(geometryCapture&&captureGeometryRasterPositions(doc,entry,insertion,declaration,streamCapture,geometryClip))
+                *variantFlags|=(streamCapture.maxVertices<<QueryVariantGeometryMaximumShift)|(streamCapture.rasterMask<<QueryVariantGeometryPositionShift)|
+                    (streamCapture.clipCount<<QueryVariantGeometryClipShift);
         }
     }
 
@@ -968,7 +1443,7 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
     }
 
     std::string typeText,declText,prolog;
-    if(capturedStreams){
+    if(capturedStreams&&!domainCapture){
         for(unsigned i=0;i<4;++i)if(streamCapture.streamMask&(1u<<i))
             prolog+="  %asb.query.so.strip."+std::to_string(i)+" = alloca i32, align 4\n";
         for(unsigned i=0;i<4;++i)if(streamCapture.streamMask&(1u<<i))
@@ -1002,14 +1477,24 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
             prolog+="  %asb.query.visibility = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %asb.query.visibility.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })\n";
         }else prolog+="  %asb.query.visibility = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 "+std::to_string(id+1)+", i32 0, i1 false)\n";
         declare("@dx.op.unaryBits.i32","i32 @dx.op.unaryBits.i32(i32, i32)");
+    }else if(rasterizedStreamOutput){
+        if(minor>=6){
+            prolog+="  %asb.query.so.raw = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 1, i32 1, i32 -2, i8 1 }, i32 1, i1 false)\n"
+                "  %asb.query.so.handle = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %asb.query.so.raw, %dx.types.ResourceProperties { i32 4107, i32 0 })\n";
+        }else prolog+="  %asb.query.so.handle = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 "+std::to_string(id+1)+", i32 1, i1 false)\n";
     }
     declare("@dx.op.atomicBinOp.i32","i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)");
     if(streamCapture.rasterMask||streamCapture.payload){
-        if(streamCapture.payload)declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
+        if(streamCapture.payload){
+            if(domainCapture)declare("@dx.op.storeOutput.i32","void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32)");
+            else declare("@dx.op.primitiveID.i32","i32 @dx.op.primitiveID.i32(i32)");
+            if(streamCapture.instances>1)declare("@dx.op.gsInstanceID.i32","i32 @dx.op.gsInstanceID.i32(i32)");
+            if(drawInstanceInput!=UINT32_MAX)declare("@dx.op.loadInput.i32","i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)");
+        }
         addType("%dx.types.ResRet.i32","{ i32, i32, i32, i32, i32 }");
         declare("@dx.op.bufferLoad.i32","%dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)");
         declare("@dx.op.bufferStore.i32","void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)");
-        prolog+=streamCapture.rasterHeader;
+        if(!domainCapture)prolog+=streamCapture.rasterHeader;
     }
     // Two real 32-bit GPU atomics form a 64-bit invocation counter even
     // for SM 6.0. The second adds only carry from wraparound. Resolve is
@@ -1046,6 +1531,7 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
         addCounter(counter,"%asb.query.logical",0,"%asb.query.logical.count","%asb.query.visibility");
     }
     if(!afterCoverage)prolog+=counter;
+    if(domainCapture)prolog+=streamCapture.rasterHeader;
     std::map<std::size_t,std::string> meshCounters;
     std::uint32_t meshCullId=UINT32_MAX;
     if(stage==ShaderStage::Mesh){
@@ -1354,6 +1840,20 @@ bool instrumentQueryModule(std::string_view original,ShaderStage stage,std::stri
 // 68/69, rawBufferLoad/Store 139/140, annotateHandle 216. ResourceKind 11
 // is RawBuffer (DxilConstants.h / DxilResourceProperties.h).
 namespace {
+bool rawFloatingBits(std::string_view source,std::uint64_t &bits)
+{
+    const auto end=source.data()+source.size();
+    if(begins(source,"0x")){
+        const auto parsed=std::from_chars(source.data()+2,end,bits,16);
+        return parsed.ec==std::errc()&&parsed.ptr==end;
+    }
+    double value=0;
+    const auto parsed=std::from_chars(source.data(),end,value);
+    if(parsed.ec!=std::errc()||parsed.ptr!=end)return false;
+    std::memcpy(&bits,&value,sizeof(bits));
+    return true;
+}
+
 struct RawCall {
     std::string result, type, name, suffix;
     Fields args;
@@ -1363,6 +1863,21 @@ std::string_view rawCode(std::string_view line)
 {
     const auto comment=line.find(';');
     return trim(line.substr(0,comment));
+}
+bool rawBlockLabel(std::string_view line,std::string &block)
+{
+    const auto code=rawCode(line);
+    if(!code.empty()&&code.back()==':'){
+        block="%"+std::string(trim(code.substr(0,code.size()-1)));
+        return true;
+    }
+    const auto label=trim(line);
+    if(!begins(label,"; <label>:"))return false;
+    const auto id=label.substr(10);
+    const auto digits=id.substr(0,id.find_first_not_of("0123456789"));
+    if(digits.empty())return false;
+    block="%"+std::string(digits);
+    return true;
 }
 bool rawCall(std::string_view text,RawCall &out,bool library=false)
 {
@@ -1641,7 +2156,75 @@ void rawEmitLane(const RawCall &c,const RawOperation &op,unsigned lane,const std
 }
 } // namespace
 
-bool projectLineCoverageModule(std::string_view original,std::string_view lineSemantic,bool maskArea,bool modulateAlpha,std::string &variant)
+template<class Emit,class Load>
+static std::string aliasedLineMiss(Emit emit,Load load,std::uint32_t position,std::uint32_t endpoints)
+{
+    const auto op=[&](const char *instruction,const std::string &a,const std::string &b){
+        return emit(std::string(instruction)+" "+a+", "+b);
+    };
+    const auto select=[&](const char *type,const std::string &condition,const std::string &a,const std::string &b){
+        return emit("select i1 "+condition+", "+type+" "+a+", "+type+" "+b);
+    };
+    std::string valid="true";
+    const auto fixed=[&](const std::string &value){
+        const auto inRange=op("and i1",op("fcmp oge float",value,"-1.048576e+06"),op("fcmp ole float",value,"1.048576e+06"));
+        valid=op("and i1",valid,inRange);
+        const auto scaled=op("fmul float",select("float",inRange,value,"0.000000e+00"),"2.560000e+02");
+        const auto rounded=emit("call float @dx.op.unary.f32(i32 26, float "+scaled+")");
+        return emit("sext i32 "+emit("fptosi float "+rounded+" to i32")+" to i64");
+    };
+    const auto x=fixed(load(position,0)),y=fixed(load(position,1));
+    const auto ax=op("sub i64",fixed(load(endpoints,0)),x),ay=op("sub i64",fixed(load(endpoints,1)),y);
+    const auto bx=op("sub i64",fixed(load(endpoints,2)),x),by=op("sub i64",fixed(load(endpoints,3)),y);
+    const auto dx=op("sub i64",bx,ax),dy=op("sub i64",by,ay);
+    const auto abs=[&](const std::string &value){
+        return select("i64",op("icmp slt i64",value,"0"),op("sub i64","0",value),value);
+    };
+    const auto yMajor=op("icmp sgt i64",abs(dy),abs(dx));
+    const auto au=op("add i64",ax,ay),av=op("sub i64",ax,ay);
+    const auto bu=op("add i64",bx,by),bv=op("sub i64",bx,by);
+    const auto du=op("sub i64",bu,au),dv=op("sub i64",bv,av);
+    struct Fraction {std::string n,d;};
+    Fraction enter{"0","1"},exit{"1","1"};
+    const auto compare=[&](const char *predicate,const Fraction &a,const Fraction &b){
+        return op(predicate,op("mul i64",a.n,b.d),op("mul i64",b.n,a.d));
+    };
+    const auto restrictToAxis=[&](const std::string &origin,const std::string &delta,bool openLow){
+        const auto parallel=op("icmp eq i64",delta,"0");
+        const auto reversed=op("icmp slt i64",delta,"0");
+        const auto parallelInside=op("and i1",op(openLow?"icmp sgt i64":"icmp sge i64",origin,"-128"),
+            op(openLow?"icmp sle i64":"icmp slt i64",origin,"128"));
+        valid=op("and i1",valid,select("i1",parallel,parallelInside,"true"));
+        const auto denominator=abs(delta);
+        const Fraction first{select("i64",reversed,op("sub i64",origin,"128"),op("sub i64","-128",origin)),denominator};
+        const Fraction last{select("i64",reversed,op("add i64",origin,"128"),op("sub i64","128",origin)),denominator};
+        const auto takeFirst=select("i1",parallel,"false",compare("icmp sgt i64",first,enter));
+        const auto takeLast=select("i1",parallel,"false",compare("icmp slt i64",last,exit));
+        enter={select("i64",takeFirst,first.n,enter.n),select("i64",takeFirst,first.d,enter.d)};
+        exit={select("i64",takeLast,last.n,exit.n),select("i64",takeLast,last.d,exit.d)};
+    };
+    restrictToAxis(au,du,true);
+    restrictToAxis(av,dv,false);
+    const auto inDiamond=[&](const std::string &u,const std::string &v,const std::string &half){
+        const auto negativeHalf=op("sub i64","0",half);
+        const auto innerU=op("and i1",op("icmp sgt i64",u,negativeHalf),op("icmp sle i64",u,half));
+        const auto innerV=op("and i1",op("icmp sge i64",v,negativeHalf),op("icmp slt i64",v,half));
+        const auto rightCorner=op("and i1",op("icmp eq i64",u,half),op("icmp eq i64",v,half));
+        return op("or i1",op("and i1",innerU,innerV),op("and i1",rightCorner,yMajor));
+    };
+    const auto atEnter=[&](const std::string &origin,const std::string &delta){
+        return op("add i64",op("mul i64",origin,enter.d),op("mul i64",delta,enter.n));
+    };
+    const auto contact=inDiamond(atEnter(au,du),atEnter(av,dv),op("mul i64","128",enter.d));
+    const auto interval=compare("icmp slt i64",enter,exit);
+    const auto point=op("and i1",compare("icmp eq i64",enter,exit),contact);
+    const auto intersects=op("or i1",interval,point);
+    const auto stopsInside=inDiamond(bu,bv,"128");
+    const auto exits=op("and i1",op("and i1",valid,intersects),op("xor i1",stopsInside,"true"));
+    return op("xor i1",exits,"true");
+}
+
+bool projectLineCoverageModule(std::string_view original,std::string_view lineSemantic,bool maskArea,bool modulateAlpha,bool aliased,std::string &variant)
 {
     variant.clear();
     if(lineSemantic.empty())return false;
@@ -1650,6 +2233,10 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
     if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||
         model[0]!="!\"ps\""||!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
         entry.size()!=5)return false;
+    if(aliased&&entry[3]!="null"){
+        Fields resources;
+        if(!doc.get(entry[3],resources)||resources.size()!=4||resources[1]!="null")return false;
+    }
     if(entry[2]=="null")signatures={"null","null","null"};
     else if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     if((signatures[0]!="null"&&!doc.get(signatures[0],inputs))||
@@ -1659,7 +2246,7 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
         Fields row;std::uint32_t id=0,kind=0,interpolation=0,start=0,rows=0;
         if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id==UINT32_MAX||!value8(row[3],kind)||
             !value8(row[5],interpolation)||!value32(row[8],start)||!value32(row[6],rows))return false;
-        if(kind==12||kind==15||interpolation==6||interpolation==7)return false;
+        if(kind==12||kind==15||(aliased&&kind==13)||interpolation==6||interpolation==7)return false;
         inputId=std::max(inputId,id+1);
         if(start!=UINT32_MAX){if(start>=32||rows>32-start)return false;inputReg=std::max(inputReg,start+rows);}
         if(kind==3){
@@ -1721,49 +2308,53 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
         return emit("call float @dx.op.loadInput.f32(i32 4, i32 "+std::to_string(id)+", i32 0, i8 "+
             std::to_string(column)+", i32 undef)");
     };
-    const std::string zero="0.000000e+00",one="1.000000e+00",half="5.000000e-01";
-    const auto clamp=[&](const std::string &v){return nativeBinary(36,one,nativeBinary(35,zero,v));};
-    const auto divide=[&](const std::string &a,const std::string &b,const std::string &fallback){
-        const auto valid=emit("fcmp one float "+b+", "+zero);
-        const auto denominator=emit("select i1 "+valid+", float "+b+", float "+one);
-        return emit("select i1 "+valid+", float "+binary("fdiv",a,denominator)+", float "+fallback);
-    };
-    const auto x=binary("fsub",load(position,0),half),y=binary("fsub",load(position,1),half);
-    const auto ax=binary("fsub",load(endpoints,0),x),ay=binary("fsub",load(endpoints,1),y);
-    const auto bx=binary("fsub",load(endpoints,2),x),by=binary("fsub",load(endpoints,3),y);
-    const auto dx=binary("fsub",bx,ax),dy=binary("fsub",by,ay);
-    const auto length2=binary("fadd",binary("fmul",dx,dx),binary("fmul",dy,dy));
-    const auto positive=emit("fcmp ogt float "+length2+", "+zero);
-    const auto safeLength=emit("select i1 "+positive+", float "+length2+", float "+one);
-    const auto scale=binary("fmul",half,nativeUnary(25,safeLength));
-    const auto nx=binary("fsub",zero,binary("fmul",dy,scale)),ny=binary("fmul",dx,scale);
-    struct Point {std::string x,y;};
-    const std::array<Point,4> quad{{
-        {binary("fadd",ax,nx),binary("fadd",ay,ny)},
-        {binary("fadd",bx,nx),binary("fadd",by,ny)},
-        {binary("fsub",bx,nx),binary("fsub",by,ny)},
-        {binary("fsub",ax,nx),binary("fsub",ay,ny)}
-    }};
-    std::string integral=zero;
-    for(unsigned edge=0;edge<quad.size();++edge){
-        const auto &a=quad[edge],&b=quad[(edge+1)%quad.size()];
-        const auto edgeX=binary("fsub",b.x,a.x),edgeY=binary("fsub",b.y,a.y);
-        const auto ya=clamp(a.y),yb=clamp(b.y),clippedY=binary("fsub",yb,ya);
-        const auto ta=divide(binary("fsub",ya,a.y),edgeY,zero);
-        const auto tb=divide(binary("fsub",yb,a.y),edgeY,zero);
-        const auto xa=binary("fadd",a.x,binary("fmul",edgeX,ta));
-        const auto xb=binary("fadd",a.x,binary("fmul",edgeX,tb));
-        const auto lo=nativeBinary(36,xa,xb),hi=nativeBinary(35,xa,xb);
-        const auto ca=clamp(lo),cb=clamp(hi);
-        const auto trapezoid=binary("fmul",half,binary("fmul",binary("fadd",ca,cb),binary("fsub",cb,ca)));
-        const auto upper=nativeBinary(35,zero,binary("fsub",hi,nativeBinary(35,lo,one)));
-        const auto average=divide(binary("fadd",trapezoid,upper),binary("fsub",hi,lo),ca);
-        const auto active=emit("fcmp one float "+clippedY+", "+zero);
-        const auto contribution=emit("select i1 "+active+", float "+binary("fmul",clippedY,average)+", float "+zero);
-        integral=binary("fadd",integral,contribution);
+    std::string coverage,absent;
+    if(aliased)absent=aliasedLineMiss(emit,load,position,endpoints);
+    else {
+        const std::string zero="0.000000e+00",one="1.000000e+00",half="5.000000e-01";
+        const auto clamp=[&](const std::string &v){return nativeBinary(36,one,nativeBinary(35,zero,v));};
+        const auto divide=[&](const std::string &a,const std::string &b,const std::string &fallback){
+            const auto valid=emit("fcmp one float "+b+", "+zero);
+            const auto denominator=emit("select i1 "+valid+", float "+b+", float "+one);
+            return emit("select i1 "+valid+", float "+binary("fdiv",a,denominator)+", float "+fallback);
+        };
+        const auto x=binary("fsub",load(position,0),half),y=binary("fsub",load(position,1),half);
+        const auto ax=binary("fsub",load(endpoints,0),x),ay=binary("fsub",load(endpoints,1),y);
+        const auto bx=binary("fsub",load(endpoints,2),x),by=binary("fsub",load(endpoints,3),y);
+        const auto dx=binary("fsub",bx,ax),dy=binary("fsub",by,ay);
+        const auto length2=binary("fadd",binary("fmul",dx,dx),binary("fmul",dy,dy));
+        const auto positive=emit("fcmp ogt float "+length2+", "+zero);
+        const auto safeLength=emit("select i1 "+positive+", float "+length2+", float "+one);
+        const auto scale=binary("fmul",half,nativeUnary(25,safeLength));
+        const auto nx=binary("fsub",zero,binary("fmul",dy,scale)),ny=binary("fmul",dx,scale);
+        struct Point {std::string x,y;};
+        const std::array<Point,4> quad{{
+            {binary("fadd",ax,nx),binary("fadd",ay,ny)},
+            {binary("fadd",bx,nx),binary("fadd",by,ny)},
+            {binary("fsub",bx,nx),binary("fsub",by,ny)},
+            {binary("fsub",ax,nx),binary("fsub",ay,ny)}
+        }};
+        std::string integral=zero;
+        for(unsigned edge=0;edge<quad.size();++edge){
+            const auto &a=quad[edge],&b=quad[(edge+1)%quad.size()];
+            const auto edgeX=binary("fsub",b.x,a.x),edgeY=binary("fsub",b.y,a.y);
+            const auto ya=clamp(a.y),yb=clamp(b.y),clippedY=binary("fsub",yb,ya);
+            const auto ta=divide(binary("fsub",ya,a.y),edgeY,zero);
+            const auto tb=divide(binary("fsub",yb,a.y),edgeY,zero);
+            const auto xa=binary("fadd",a.x,binary("fmul",edgeX,ta));
+            const auto xb=binary("fadd",a.x,binary("fmul",edgeX,tb));
+            const auto lo=nativeBinary(36,xa,xb),hi=nativeBinary(35,xa,xb);
+            const auto ca=clamp(lo),cb=clamp(hi);
+            const auto trapezoid=binary("fmul",half,binary("fmul",binary("fadd",ca,cb),binary("fsub",cb,ca)));
+            const auto upper=nativeBinary(35,zero,binary("fsub",hi,nativeBinary(35,lo,one)));
+            const auto average=divide(binary("fadd",trapezoid,upper),binary("fsub",hi,lo),ca);
+            const auto active=emit("fcmp one float "+clippedY+", "+zero);
+            const auto contribution=emit("select i1 "+active+", float "+binary("fmul",clippedY,average)+", float "+zero);
+            integral=binary("fadd",integral,contribution);
+        }
+        coverage=emit("select i1 "+positive+", float "+clamp(nativeUnary(6,integral))+", float "+zero);
+        absent=emit("fcmp ole float "+coverage+", "+zero);
     }
-    const auto coverage=emit("select i1 "+positive+", float "+clamp(nativeUnary(6,integral))+", float "+zero);
-    const auto absent=emit("fcmp ole float "+coverage+", "+zero);
     prolog+="  call void @dx.op.discard(i32 82, i1 "+absent+")\n";
     const auto entryStart=entry[0].find('@');if(entryStart==std::string::npos)return false;
     const auto entryName=entry[0].substr(entryStart);
@@ -1805,7 +2396,7 @@ bool projectLineCoverageModule(std::string_view original,std::string_view lineSe
                 if(original.find(name)==std::string_view::npos)variant+="declare "+std::string(declaration)+"\n";
             };
             declare("@dx.op.loadInput.f32(","float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) nounwind readnone");
-            declare("@dx.op.binary.f32(","float @dx.op.binary.f32(i32, float, float) nounwind readnone");
+            if(!aliased)declare("@dx.op.binary.f32(","float @dx.op.binary.f32(i32, float, float) nounwind readnone");
             declare("@dx.op.unary.f32(","float @dx.op.unary.f32(i32, float) nounwind readnone");
             declare("@dx.op.discard(","void @dx.op.discard(i32, i1) nounwind");
             declared=true;
@@ -1819,9 +2410,254 @@ static bool driverConstantLoad(ModuleText &doc,Fields &entry,std::string_view or
     std::string_view name,std::uint32_t space,std::uint32_t dwords,std::uint32_t minor,
     std::string &types,std::string &declarations,std::string &prolog,std::string &data,std::uint32_t registerRow=0);
 
+static bool pruneShaderInputs(ModuleText &doc,Fields &inputs,bool conservative,bool trailingOnly=false)
+{
+    const auto inputReference=[](const RawCall &call){
+        return begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+            begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+            begins(call.name,"@dx.op.attributeAtVertex.");
+    };
+    std::set<std::uint32_t> used;
+    for(const auto &line:doc.lines){
+        RawCall call;std::uint32_t id=0;
+        if(!rawCall(line,call)||!inputReference(call)){
+            if(!conservative){
+                const auto code=rawCode(line);
+                if(!begins(code,"declare ")&&code.find("dx.op.loadInput.")!=std::string_view::npos)return false;
+            }
+            continue;
+        }
+        if(call.args.size()<2||!value32(call.args[1],id))return false;
+        used.insert(id);
+    }
+    std::uint32_t retainedRows=0;
+    if(trailingOnly){
+        for(const auto &ref:inputs){
+            Fields row;std::uint32_t id=0,kind=0,start=0,rows=0;
+            if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
+                !value32(row[6],rows)||!value32(row[8],start)||start>=32||!rows||rows>32-start)return false;
+            if(kind||used.count(id))retainedRows=std::max(retainedRows,start+rows);
+        }
+        if(!retainedRows||retainedRows>=32)return false;
+    }
+    struct RetainedInput {std::string ref;Fields row;std::uint32_t start;};
+    std::vector<RetainedInput> retained;
+    std::map<std::uint32_t,std::uint32_t> remapped;
+    std::array<bool,32> occupied{};
+    for(const auto &ref:inputs){
+        Fields row;std::uint32_t id=0,kind=0,mode=0,start=0,rows=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
+            !value8(row[5],mode)||!value32(row[6],rows)||!value32(row[8],start))return false;
+        if((conservative&&kind==15)||(!kind&&!used.count(id)&&mode!=6&&mode!=7&&start>=retainedRows))continue;
+        const auto next=static_cast<std::uint32_t>(retained.size());
+        if(!remapped.emplace(id,next).second)return false;
+        row[0]="i32 "+std::to_string(next);
+        if(start!=UINT32_MAX){
+            if(start>=occupied.size()||rows>occupied.size()-start)return false;
+            for(unsigned i=0;i<rows;++i)occupied[start+i]=true;
+        }
+        retained.push_back({ref,std::move(row),start});
+    }
+    std::array<unsigned,32> registers{};
+    unsigned next=0;
+    for(unsigned i=0;i<occupied.size();++i)if(occupied[i])registers[i]=next++;
+    inputs.clear();
+    for(auto &item:retained){
+        if(conservative&&item.start!=UINT32_MAX)item.row[8]="i32 "+std::to_string(registers[item.start]);
+        if(conservative){doc.set(item.ref,item.row);inputs.push_back(item.ref);}
+        else inputs.push_back(doc.add(item.row));
+    }
+    for(auto &line:doc.lines){
+        RawCall call;std::uint32_t id=0;
+        if(!rawCall(line,call)||!inputReference(call))continue;
+        if(call.args.size()<2||!value32(call.args[1],id))return false;
+        const auto found=remapped.find(id);if(found==remapped.end())return false;
+        if(id!=found->second){
+            call.args[1]="i32 "+std::to_string(found->second);
+            line=rawRender(call,call.args,call.result,true);
+        }
+    }
+    return true;
+}
+
+bool projectVertexFetchModule(std::string_view original,std::uint32_t layout,std::string &variant)
+{
+    variant.clear();
+    const auto reg=layout&31u,lanes=(layout>>5)&7u,offset=(layout&0x7fffffffu)>>9;
+    const bool instance=(layout&256u)!=0,second=(layout>>31)!=0;
+    const auto vertexFetchSpace=vertexFetchSpaces[second?1:0];
+    ModuleText doc(original);
+    Fields models,model,entries,entry,signatures,inputs;
+    std::uint32_t minor=0;
+    if(!lanes||lanes>4||!doc.get("!dx.shaderModel",models)||models.size()!=1||
+        !doc.get(models[0],model)||model.size()!=3||model[0]!="!\"vs\""||!value32(model[2],minor)||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+        inputs.size()!=VertexInputElements)return false;
+    std::uint32_t inputId=UINT32_MAX,vertexId=UINT32_MAX;
+    for(auto &ref:inputs){
+        Fields row;std::uint32_t kind=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value8(row[3],kind)||!value32(row[8],start))return false;
+        if(kind){
+            if(!second||kind!=1||vertexId!=UINT32_MAX||!value32(row[0],vertexId))return false;
+            continue;
+        }
+        if(start!=reg)continue;
+        if(inputId!=UINT32_MAX||!value32(row[0],inputId)||row[6]!="i32 1"||row[9]!="i8 0")return false;
+        const bool instanceId=instance||second;
+        ref=doc.add({row[0],instanceId?"!\"SV_InstanceID\"":"!\"SV_VertexID\"","i8 5",instanceId?"i8 2":"i8 1",
+            doc.add({"i32 0"}),"i8 0","i32 1","i8 1",row[8],"i8 0","null"});
+    }
+    const auto at=entry[0].find('@');
+    if(inputId==UINT32_MAX||at==std::string::npos||(second&&(instance||vertexId==UINT32_MAX)))return false;
+    signatures[0]=doc.add(inputs);doc.set(entry[2],signatures);
+    std::string prefix="asb.fetch.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    const auto var="%"+prefix;
+    std::string types,declarations,prolog,data;
+    if(!driverConstantLoad(doc,entry,original,prefix,second?"ASB_VertexFetch1":"ASB_VertexFetch",vertexFetchSpace,4,minor,
+        types,declarations,prolog,data))return false;
+    Fields resources,srvs,properties;
+    if(!doc.get(entry[3],resources)||resources.size()!=4||(resources[0]!="null"&&!doc.get(resources[0],srvs)))return false;
+    std::uint32_t srv=0;
+    for(const auto &ref:srvs){
+        Fields row;std::uint32_t id=0,space=0;
+        if(!doc.get(ref,row)||row.size()!=9||!value32(row[0],id)||id==UINT32_MAX||
+            !value32(row[3],space)||space==vertexFetchSpace)return false;
+        srv=std::max(srv,id+1);
+    }
+    const auto space=std::to_string(static_cast<std::int32_t>(vertexFetchSpace));
+    srvs.push_back(doc.add({"i32 "+std::to_string(srv),"%struct.ByteAddressBuffer* undef",second?"!\"ASB_VertexBuffer1\"":"!\"ASB_VertexBuffer\"",
+        "i32 "+space,"i32 0","i32 1","i32 11","i32 0","null"}));
+    resources[0]=doc.add(srvs);doc.set(entry[3],resources);
+    if(entry[4]!="null"&&!doc.get(entry[4],properties))return false;
+    if(properties.size()%2)return false;
+    bool hasFlags=false;
+    for(std::size_t i=0;i<properties.size();i+=2){
+        if(properties[i]!="i32 0")continue;
+        std::uint64_t flags=0;
+        if(!value64(properties[i+1],flags))return false;
+        properties[i+1]="i64 "+std::to_string(flags|16u);hasFlags=true;
+    }
+    if(!hasFlags)properties.insert(properties.begin(),{"i32 0","i64 16"});
+    entry[4]=doc.add(properties);doc.set(entries[0],entry);
+    const auto symbol=entry[0].substr(at)+"(";
+    std::size_t insertion=SIZE_MAX;
+    bool inEntry=false;
+    unsigned used=0;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        auto &line=doc.lines[i];
+        const auto code=rawCode(line);
+        if(begins(code,"!dx.viewIdState = ")){line.clear();continue;}
+        if(begins(code,"define ")){
+            inEntry=code.find(symbol)!=std::string_view::npos;
+            if(inEntry)insertion=i+1;
+            continue;
+        }
+        if(code=="}"){inEntry=false;continue;}
+        RawCall call;
+        if(!rawCall(line,call)||!begins(call.name,"@dx.op.loadInput."))continue;
+        std::uint32_t id=0,col=0;
+        if(call.args.size()!=5||!value32(call.args[1],id))return false;
+        if(id!=inputId)continue;
+        if(!inEntry||call.result.empty()||call.args[2]!="i32 0"||!value8(call.args[3],col)||col>=4||
+            (call.type!="i32"&&call.type!="float"))return false;
+        used|=1u<<col;
+        const auto value=col<lanes?var+"value"+std::to_string(col):col!=3?"0":call.type=="float"?"1065353216":"1";
+        line="  "+call.result+(call.type=="float"?" = bitcast i32 "+value+" to float":" = add i32 "+value+", 0");
+    }
+    if(!used||insertion>=doc.lines.size())return false;
+    if(original.find("%struct.ByteAddressBuffer = type")==std::string_view::npos)
+        types+="%struct.ByteAddressBuffer = type { i32 }\n";
+    if(original.find("%dx.types.ResRet.i32 = type")==std::string_view::npos)
+        types+="%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }\n";
+    if(original.find("@dx.op.loadInput.i32(")==std::string_view::npos)
+        declarations+="declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)\n";
+    if(minor>=2&&original.find("@dx.op.rawBufferLoad.i32(")==std::string_view::npos)
+        declarations+="declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32)\n";
+    if(minor<2&&original.find("@dx.op.bufferLoad.i32(")==std::string_view::npos)
+        declarations+="declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)\n";
+    const auto emit=[&](const std::string &name,const std::string &operation){
+        prolog+="  "+var+name+" = "+operation+"\n";return var+name;
+    };
+    const auto size=emit("size","extractvalue %dx.types.CBufRet.i32 "+data+", 0");
+    const auto stride=emit("stride","extractvalue %dx.types.CBufRet.i32 "+data+", 1");
+    const auto base=emit("base","extractvalue %dx.types.CBufRet.i32 "+data+", 2");
+    auto index=emit("id","call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(second?vertexId:inputId)+", i32 0, i8 0, i32 undef)");
+    if(instance){
+        const auto step=emit("step","extractvalue %dx.types.CBufRet.i32 "+data+", 3");
+        const auto fixed=emit("fixed","icmp eq i32 "+step+", 0");
+        const auto divisor=emit("divisor","select i1 "+fixed+", i32 1, i32 "+step);
+        const auto quotient=emit("instance","udiv i32 "+index+", "+divisor);
+        index=emit("relative","select i1 "+fixed+", i32 0, i32 "+quotient);
+    }
+    const auto vertex=emit("vertex","add i32 "+index+", "+base);
+    const auto extent=std::to_string(offset+lanes*4);
+    const auto enough=emit("enough","icmp uge i32 "+size+", "+extent);
+    const auto remain=emit("remaining","sub i32 "+size+", "+extent);
+    const auto fixed=emit("constant","icmp eq i32 "+stride+", 0");
+    const auto divisor=emit("divisor.stride","select i1 "+fixed+", i32 1, i32 "+stride);
+    const auto last=emit("last","udiv i32 "+remain+", "+divisor);
+    const auto fits=emit("fits","icmp ule i32 "+vertex+", "+last);
+    const auto validIndex=emit("in.range","or i1 "+fixed+", "+fits);
+    const auto valid=emit("valid","and i1 "+enough+", "+validIndex);
+    prolog+="  br i1 "+valid+", label "+var+"read, label "+var+"join\n"+prefix+"read:\n";
+    std::string buffer;
+    if(minor>=6){
+        const auto handle=emit("binding","call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 "+space+", i8 0 }, i32 0, i1 false)");
+        buffer=emit("buffer","call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle "+handle+", %dx.types.ResourceProperties { i32 11, i32 0 })");
+    }else buffer=emit("buffer","call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 "+std::to_string(srv)+", i32 0, i1 false)");
+    const auto start=emit("start","mul i32 "+vertex+", "+stride);
+    std::string merges;
+    for(unsigned c=0;c<lanes;++c){
+        if(!(used&(1u<<c)))continue;
+        const auto n=std::to_string(c);
+        const auto address=emit("address"+n,"add i32 "+start+", "+std::to_string(offset+4*c));
+        const auto loaded=emit("load"+n,minor>=2?
+            "call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "+buffer+", i32 "+address+", i32 undef, i8 1, i32 4)":
+            "call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle "+buffer+", i32 "+address+", i32 undef)");
+        const auto bits=emit("bits"+n,"extractvalue %dx.types.ResRet.i32 "+loaded+", 0");
+        merges+="  "+var+"value"+n+" = phi i32 [ 0, "+var+"begin ], [ "+bits+", "+var+"read ]\n";
+    }
+    while(insertion<doc.lines.size()&&rawCode(doc.lines[insertion]).empty())++insertion;
+    if(insertion==doc.lines.size())return false;
+    auto &first=doc.lines[insertion];
+    const auto label=rawCode(first);
+    if(label.back()!=':'&&!begins(entry[0],"void ()* @"))return false;
+    const auto target=label.back()==':'?std::string(label.substr(0,label.size()-1)):"0";
+    first=prefix+"begin:\n"+prolog+"  br label "+var+"join\n"+prefix+"join:\n"+merges+"  br label %"+target+"\n"+first;
+    if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+    bool typesWritten=false,declarationsWritten=false;
+    for(const auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(!typesWritten&&(begins(code,"define ")||begins(code,"declare ")||begins(code,"@"))){variant+=types;typesWritten=true;}
+        if(!declarationsWritten&&(begins(code,"attributes ")||begins(code,"!"))){variant+=declarations;declarationsWritten=true;}
+        variant+=line+"\n";
+    }
+    return typesWritten&&declarationsWritten;
+}
+
+bool pruneVertexInputModule(std::string_view original,std::string &variant,bool trailingOnly)
+{
+    variant.clear();
+    ModuleText doc(original);
+    Fields entries,entry,signatures,inputs;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+        inputs.size()<VertexInputElements)return false;
+    const auto declared=inputs.size();
+    if(!pruneShaderInputs(doc,inputs,false,trailingOnly)||inputs.size()==declared)return false;
+    signatures[0]=inputs.empty()?"null":doc.add(inputs);
+    doc.set(entry[2],signatures);
+    for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+    if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+    for(const auto &line:doc.lines)variant+=line+"\n";
+    return true;
+}
+
 bool projectForcedTriangleCoverageModule(std::string_view original,std::string_view triangleSemantic,bool allowSampleFrequency,
     unsigned applicationClipPlanes,bool fourSided,bool dynamicPattern,bool polygonFacing,std::string &variant,bool &sampleFrequency,
-    bool singleSampleBroadcast,bool suppressFragments,bool conservative,unsigned conservativeSamples,bool logicalVisibility,bool logicalVisibilityAvailable,
+    unsigned rasterSamples,bool singleSampleBroadcast,bool suppressFragments,bool conservative,bool logicalVisibility,bool logicalVisibilityAvailable,
     bool earlyLogicalVisibility,const RasterSidecarPlan *sidecar)
 {
     variant.clear();sampleFrequency=original.find("@dx.op.sampleIndex.i32(")!=std::string_view::npos;
@@ -1830,18 +2666,20 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     if(suppressFragments&&!singleSampleBroadcast)return false;
     const bool conservativeProjected=conservative&&dynamicPattern;
     if(sidecar&&(!conservative||conservativeProjected||sidecar->keySemantic.empty()||!sidecar->replay.recordStride))return false;
-    const bool conservativeOutputless=conservativeProjected&&allowSampleFrequency&&conservativeSamples==projectedRasterSamples;
-    const bool conservativeBroadcast=conservativeProjected&&!allowSampleFrequency&&conservativeSamples==1u;
+    const bool conservativeOutputless=conservativeProjected&&allowSampleFrequency&&rasterSamples==projectedRasterSamples;
+    const bool conservativeBroadcast=conservativeProjected&&!allowSampleFrequency&&rasterSamples==1u;
     if(conservativeBroadcast&&!logicalVisibilityAvailable)return false;
     if(earlyLogicalVisibility&&(!logicalVisibility||!conservativeBroadcast))return false;
     if(conservative&&(nativeAliasedLine||fourSided||singleSampleBroadcast||suppressFragments||
-        (conservativeProjected&&(conservativeSamples>projectedRasterSamples||
+        (conservativeProjected&&(rasterSamples>projectedRasterSamples||
             (!conservativeOutputless&&allowSampleFrequency)))))return false;
     if(logicalVisibility&&(!conservativeProjected||!logicalVisibilityAvailable))return false;
-    const auto logicalSamples=singleSampleBroadcast?1u:conservative?conservativeSamples:projectedRasterSamples;
+    const auto logicalSamples=singleSampleBroadcast?1u:rasterSamples;
+    if(!conservative&&!singleSampleBroadcast&&logicalSamples!=projectedRasterSamples&&
+        (!dynamicPattern||(logicalSamples!=4u&&logicalSamples!=8u)))return false;
     if(!conservative&&original.find("@dx.op.innerCoverage.")!=std::string_view::npos)return false;
     if(applicationClipPlanes>ForcedRasterMaxApplicationPlanes||
-        (conservative&&(!conservativeSamples||conservativeSamples>32||(conservativeSamples&(conservativeSamples-1)))))return false;
+        (conservative&&(!rasterSamples||rasterSamples>32||(rasterSamples&(rasterSamples-1)))))return false;
     const bool clipCoverage=conservative&&applicationClipPlanes!=0;
     const unsigned clipRows=clipCoverage?(3*applicationClipPlanes+3)/4:0;
     const ForcedRasterClipLayout layout(conservative?0u:applicationClipPlanes,fourSided);
@@ -1871,55 +2709,8 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     else if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     if(signatures[0]!="null"&&!doc.get(signatures[0],inputs))return false;
     if(conservative&&!inputs.empty()){
-        const auto inputReference=[](const RawCall &call){
-            return begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
-                begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
-                begins(call.name,"@dx.op.attributeAtVertex.");
-        };
-        std::set<std::uint32_t> used;
-        for(const auto &line:doc.lines){
-            RawCall call;std::uint32_t id=0;
-            if(!rawCall(line,call)||!inputReference(call))continue;
-            if(call.args.size()<2||!value32(call.args[1],id))return false;
-            used.insert(id);
-        }
-        struct RetainedInput {std::string ref;Fields row;std::uint32_t start;};
-        std::vector<RetainedInput> retained;
-        std::map<std::uint32_t,std::uint32_t> remapped;
-        std::array<bool,32> occupied{};
-        for(const auto &ref:inputs){
-            Fields row;std::uint32_t id=0,kind=0,mode=0,start=0,rows=0;
-            if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||!value8(row[3],kind)||
-                !value8(row[5],mode)||!value32(row[6],rows)||!value32(row[8],start))return false;
-            if(kind==15||(!kind&&!used.count(id)&&mode!=6&&mode!=7))continue;
-            const auto next=static_cast<std::uint32_t>(retained.size());
-            if(!remapped.emplace(id,next).second)return false;
-            row[0]="i32 "+std::to_string(next);
-            if(start!=UINT32_MAX){
-                if(start>=occupied.size()||rows>occupied.size()-start)return false;
-                for(unsigned i=0;i<rows;++i)occupied[start+i]=true;
-            }
-            retained.push_back({ref,std::move(row),start});
-        }
-        std::array<unsigned,32> registers{};
-        unsigned next=0;
-        for(unsigned i=0;i<occupied.size();++i)if(occupied[i])registers[i]=next++;
-        inputs.clear();
-        for(auto &item:retained){
-            if(item.start!=UINT32_MAX)item.row[8]="i32 "+std::to_string(registers[item.start]);
-            doc.set(item.ref,item.row);inputs.push_back(item.ref);
-        }
+        if(!pruneShaderInputs(doc,inputs,true))return false;
         doc.set(signatures[0],inputs);
-        for(auto &line:doc.lines){
-            RawCall call;std::uint32_t id=0;
-            if(!rawCall(line,call)||!inputReference(call))continue;
-            if(call.args.size()<2||!value32(call.args[1],id))return false;
-            const auto found=remapped.find(id);if(found==remapped.end())return false;
-            if(id!=found->second){
-                call.args[1]="i32 "+std::to_string(found->second);
-                line=rawRender(call,call.args,call.result,true);
-            }
-        }
     }
     std::uint32_t position=UINT32_MAX,positionMode=4,sampleIndexId=UINT32_MAX,frontFace=UINT32_MAX,inputId=0,inputReg=0;
     std::map<std::uint32_t,std::uint32_t> interpolants;
@@ -1940,13 +2731,17 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             std::uint32_t type=0,columns=0,column=0;
             if(position!=UINT32_MAX||!value8(row[2],type)||type!=9||!value8(row[7],columns)||
                 !value8(row[9],column)||column||!columns||start==UINT32_MAX)return false;
-            if(mode==0&&!nativeAliasedLine&&original.find("!\"dxbc2dxil ")!=std::string_view::npos){
+            if(mode==0){
                 for(const auto &line:doc.lines){
                     RawCall call;std::uint32_t input=0;
-                    if(rawCall(line,call)&&begins(call.name,"@dx.op.loadInput.")&&call.args.size()==5&&
-                        value32(call.args[1],input)&&input==id)return false;
+                    if(rawCall(line,call)&&call.args.size()>=2&&
+                        (begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+                         begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+                         begins(call.name,"@dx.op.attributeAtVertex."))&&value32(call.args[1],input)&&input==id)return false;
                 }
                 mode=4;
+                row[5]="i8 4";
+                doc.set(ref,row);
             }
             if(mode!=4&&mode!=5&&mode!=7)return false;
             position=id;positionMode=mode;centroid|=mode==5;
@@ -2292,7 +3087,7 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
                     const auto margin=op("fmul float",op("fadd float",dx,dy),"5.0390625e-01");
                     inner=op("and i1",inner,op("fcmp ogt float",planeAt(plane,centerOffset),margin));
                 }
-                for(unsigned sample=0;sample<conservativeSamples;++sample){
+                for(unsigned sample=0;sample<rasterSamples;++sample){
                     const auto offset=sampleAt(std::to_string(sample));
                     auto covered=op("fcmp ogt float",planeAt(reciprocalPlane,offset),"0.000000e+00");
                     for(const auto &plane:clipPlanes)
@@ -2329,7 +3124,7 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             }
             prolog+="  call void @dx.op.discard(i32 82, i1 "+kill+")\n";
         }else{
-        for(unsigned i=0;i<projectedRasterSamples;++i){
+        for(unsigned i=0;i<logicalSamples;++i){
             const auto shift=std::to_string((i%8)*4);
             const auto fixedOffset=[&](unsigned axis){
                 if(!dynamicPattern)return std::to_string(projectedRasterSampleOffsets[i][axis]*16);
@@ -2353,10 +3148,10 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
             const auto bank=load("i32","i32",first+element/4,element%4);
             const auto native=emit("call i32 @dx.op.sampleIndex.i32(i32 90)");
             logicalSample=op("add i32",bank,native);
-            const auto index=op("and i32",logicalSample,std::to_string(projectedRasterSamples-1));
+            const auto index=op("and i32",logicalSample,std::to_string(logicalSamples-1));
             const auto bit=op("and i32",mask,op("shl i32","1",index));
             const auto kill=op("or i1",op("icmp eq i32",bit,"0"),
-                op("icmp uge i32",logicalSample,std::to_string(projectedRasterSamples)));
+                op("icmp uge i32",logicalSample,std::to_string(logicalSamples)));
             prolog+="  call void @dx.op.discard(i32 82, i1 "+kill+")\n";
         }else prolog+="  call void @dx.op.discard(i32 82, i1 "+empty+")\n";
         }
@@ -2366,8 +3161,8 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
     if(centroid&&!nativeAliasedLine&&!conservative){
         const auto firstSample=emit("call i32 @dx.op.unaryBits.i32(i32 32, i32 "+mask+")");
         const auto partial=op("and i1",op("xor i1",empty,"true"),
-            op("icmp ne i32",mask,std::to_string((1u<<projectedRasterSamples)-1)));
-        const auto index=emit("select i1 "+partial+", i32 "+firstSample+", i32 "+std::to_string(projectedRasterSamples));
+            op("icmp ne i32",mask,std::to_string((1u<<logicalSamples)-1)));
+        const auto index=emit("select i1 "+partial+", i32 "+firstSample+", i32 "+std::to_string(logicalSamples));
         centroidOffset=sampleAt(index);
     }
     bool needsSnapped=false,needsHalfSnapped=false,needsHalfLoad=false,needsFloatLoad=!nativeAliasedLine;
@@ -2651,6 +3446,80 @@ bool projectForcedTriangleCoverageModule(std::string_view original,std::string_v
         variant=std::move(counted);
     }
     return true;
+}
+
+bool projectEarlyTypedUavStoresModule(std::string_view original,std::uint64_t slots,std::string &variant)
+{
+    variant.clear();
+    if(!slots||(original.find("@dx.op.bufferStore.i32")==std::string_view::npos&&
+        original.find("@dx.op.textureStore.i32")==std::string_view::npos))return false;
+    ModuleText doc(original);
+    Fields models,model,entries,entry,properties,signatures,inputs,resources,uavs;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],properties)||properties.size()%2||!doc.get(entry[2],signatures)||signatures.size()!=3||
+        !doc.get(signatures[0],inputs)||!doc.get(entry[3],resources)||resources.size()!=4||!doc.get(resources[1],uavs))return false;
+    std::uint64_t shaderFlags=0;
+    for(std::size_t i=0;i<properties.size();i+=2)
+        if(properties[i]=="i32 0"&&!value64(properties[i+1],shaderFlags))return false;
+    if(!(shaderFlags&8u))return false;
+    bool sampleFrequency=false;
+    for(const auto &ref:inputs){
+        Fields input;std::uint32_t kind=0,interpolation=0;
+        if(!doc.get(ref,input)||input.size()!=11||!value8(input[3],kind)||!value8(input[5],interpolation))return false;
+        sampleFrequency|=kind==12||interpolation==6||interpolation==7;
+    }
+    if(!sampleFrequency)return false;
+    struct Range { std::uint32_t base,count,kind; };
+    std::map<std::uint32_t,Range> ranges;
+    for(const auto &ref:uavs){
+        Fields element;std::uint32_t id=0,space=0,base=0,count=0,kind=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value32(element[0],id)||!value32(element[3],space)||
+            !value32(element[4],base)||!value32(element[5],count)||!value32(element[6],kind))return false;
+        if(!space&&count&&element[7]=="i1 false"&&element[8]=="i1 false"&&element[9]=="i1 false"&&
+            (kind==1||kind==2||kind==4||kind==6||kind==7||kind==10))ranges.emplace(id,Range{base,count,kind});
+    }
+    if(ranges.empty())return false;
+    std::map<std::string,std::uint32_t,std::less<>> handles;
+    std::string prefix="asb.earlystore.";while(original.find(prefix)!=std::string_view::npos)prefix+="x";
+    unsigned serial=0;
+    for(auto &line:doc.lines){
+        if(begins(rawCode(line),"define "))handles.clear();
+        RawCall call;std::uint32_t opcode=0;
+        if(!rawCall(line,call)||call.args.empty()||!value32(call.args[0],opcode))continue;
+        const auto &args=call.args;
+        if(opcode==57&&call.name=="@dx.op.createHandle"&&args.size()==5&&args[1]=="i8 1"&&args[4]=="i1 false"){
+            std::uint32_t range=0,slot=0;
+            if(call.result.empty()||!value32(args[2],range)||!value32(args[3],slot)||slot>=64||!(slots&(UINT64_C(1)<<slot)))continue;
+            const auto found=ranges.find(range);
+            if(found!=ranges.end()&&slot>=found->second.base&&slot-found->second.base<found->second.count)
+                handles.emplace(call.result,found->second.kind);
+        }
+        const bool texture=opcode==67&&call.name=="@dx.op.textureStore.i32";
+        const bool buffer=opcode==69&&call.name=="@dx.op.bufferStore.i32";
+        constexpr std::string_view handleType="%dx.types.Handle ";
+        if((!texture&&!buffer)||call.type!="void"||args.size()!=(texture?10u:9u)||args.back()!="i8 15"||
+            !begins(args[1],handleType))continue;
+        const auto handle=handles.find(std::string_view(args[1]).substr(handleType.size()));
+        if(handle==handles.end()||(handle->second==10)!=buffer)continue;
+        const auto component=texture?5u:4u;
+        if(!begins(args[component],"i32 ")||!begins(args[2],"i32 ")||!begins(args[3],"i32 ")||
+            (texture&&!begins(args[4],"i32 ")))return false;
+        line="  %"+prefix+std::to_string(serial++)+
+            " = call i32 @dx.op.atomicBinOp.i32(i32 78, "+args[1]+", i32 8, "+args[2]+", "+
+            args[3]+", "+(texture?args[4]:"i32 undef")+", "+args[component]+")";
+    }
+    if(!serial)return false;
+    bool declared=original.find("declare i32 @dx.op.atomicBinOp.i32(")!=std::string_view::npos;
+    for(const auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(!declared&&(begins(code,"attributes ")||begins(code,"!"))){
+            variant+="declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) nounwind\n";
+            declared=true;
+        }
+        variant+=line+'\n';
+    }
+    return declared;
 }
 
 bool specializeRasterSampleCountModule(std::string_view original,std::uint32_t samples,std::string &variant)
@@ -4704,15 +5573,7 @@ bool legalizeDoubleArithmeticModule(std::string_view original,std::string &varia
         if(source.empty())return false;
         if(source.front()=='%'||source=="undef"){bits=std::string(source);return true;}
         std::uint64_t value=0;
-        if(begins(source,"0x")){
-            const auto parsed=std::from_chars(source.data()+2,source.data()+source.size(),value,16);
-            if(parsed.ec!=std::errc()||parsed.ptr!=source.data()+source.size())return false;
-        }else{
-            double fp=0;
-            const auto parsed=std::from_chars(source.data(),source.data()+source.size(),fp);
-            if(parsed.ec!=std::errc()||parsed.ptr!=source.data()+source.size())return false;
-            std::memcpy(&value,&fp,sizeof(value));
-        }
+        if(!rawFloatingBits(source,value))return false;
         bits=std::to_string(value);return true;
     };
     const auto projectTypes=[&](std::string_view code,std::string &output){
@@ -5660,6 +6521,97 @@ bool legalizeEmptyWaveReadFirstModule(std::string_view original,std::string &var
     return typeAdded&&declarationAdded;
 }
 
+bool legalizeDiscardedUavModule(std::string_view original,std::string &variant,bool &required)
+{
+    variant.clear();required=false;
+    if(original.find("@dx.op.discard(")==std::string_view::npos)return false;
+    ModuleText doc(original);Fields models,model,entries,entry,signatures,inputs;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"ps\""||
+       !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+       !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs))return false;
+    bool sampleFrequency=false;
+    for(const auto &ref:inputs){
+        Fields element;std::uint32_t kind=0,interpolation=0;
+        if(!doc.get(ref,element)||element.size()!=11||!value8(element[3],kind)||!value8(element[5],interpolation))return false;
+        sampleFrequency|=kind==12||interpolation==6||interpolation==7;
+    }
+    if(!sampleFrequency)return false;
+    const auto mutation=[](std::uint32_t opcode){
+        return opcode==67||opcode==69||opcode==70||opcode==78||opcode==79||opcode==140||
+            (opcode>=174&&opcode<=177)||opcode==225||opcode==304;
+    };
+    const auto at=entry[0].find('@');if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at);
+    std::size_t first=doc.lines.size(),end=doc.lines.size(),declarations=doc.lines.size(),functions=0;
+    bool writes=false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto line=rawCode(doc.lines[i]);
+        if(begins(line,"define ")){
+            ++functions;
+            if(line.find(symbol+"(")!=std::string_view::npos&&!line.empty()&&line.back()=='{')first=i+1;
+        }
+        if(first<i&&end==doc.lines.size()&&line=="}")end=i;
+        if(declarations==doc.lines.size()&&(begins(line,"attributes ")||begins(line,"!")))declarations=i;
+        RawCall call;std::uint32_t opcode=0;
+        if(rawCall(line,call)&&!call.args.empty()&&value32(call.args[0],opcode)&&mutation(opcode))writes=true;
+    }
+    if(!writes)return false;
+    required=true;
+    if(functions!=1||first>=end||end>=declarations)return false;
+    while(first<end){
+        const auto line=rawCode(doc.lines[first]);
+        if(line.empty()||line.back()==':'||line.find(" = alloca ")!=std::string_view::npos)++first;
+        else break;
+    }
+    if(first>=end)return false;
+    std::string prefix="asb.discard.";while(original.find(prefix)!=std::string_view::npos)prefix+="x";
+    const auto state="%"+prefix+"state";
+    std::map<std::size_t,std::string> edits;
+    std::string definitions;
+    unsigned serial=0;
+    for(std::size_t i=first;i<end;++i){
+        RawCall call;std::uint32_t opcode=0;
+        if(!rawCall(doc.lines[i],call)||call.args.empty()||!value32(call.args[0],opcode))continue;
+        const auto tag="%"+prefix+std::to_string(serial);
+        if(opcode==82&&call.name=="@dx.op.discard"){
+            if(call.args.size()!=2||!begins(call.args[1],"i1 ")||call.type!="void")return false;
+            edits[i]="  "+tag+".old = load i1, i1* "+state+"\n  "+tag+".next = or i1 "+tag+".old, "+
+                call.args[1].substr(3)+"\n  store i1 "+tag+".next, i1* "+state+"\n"+doc.lines[i]+"\n";
+            ++serial;continue;
+        }
+        if(!mutation(opcode))continue;
+        const auto helper="@"+prefix+std::to_string(serial++);
+        std::string parameters="i1 %active",arguments="i1 "+tag+".active";
+        auto operands=call.args;
+        for(std::size_t n=1;n<operands.size();++n){
+            const auto split=operands[n].rfind(' ');
+            if(split==std::string::npos||split+1>=operands[n].size())return false;
+            if(operands[n][split+1]!='%')continue;
+            const auto parameter="%arg"+std::to_string(n);
+            parameters+=", "+operands[n].substr(0,split)+" "+parameter;
+            arguments+=", "+operands[n];
+            operands[n]=operands[n].substr(0,split+1)+parameter;
+        }
+        const bool returns=call.type!="void";
+        if(returns==call.result.empty())return false;
+        definitions+="define internal "+call.type+" "+helper+"("+parameters+") alwaysinline {\nentry:\n"
+            "  br i1 %active, label %write, label %skip\nwrite:\n"+
+            rawRender(call,operands,returns?"%value":"",true)+
+            (returns?"  ret "+call.type+" %value\n":"  ret void\n")+
+            "skip:\n"+(returns?"  ret "+call.type+" undef\n":"  ret void\n")+"}\n";
+        edits[i]="  "+tag+".discarded = load i1, i1* "+state+"\n  "+tag+".active = xor i1 "+tag+".discarded, true\n  "+
+            (returns?call.result+" = ":"")+"call "+call.type+" "+helper+"("+arguments+")\n";
+    }
+    if(definitions.empty())return false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        if(i==first)variant+="  "+state+" = alloca i1\n  store i1 false, i1* "+state+"\n";
+        if(i==declarations)variant+=definitions;
+        const auto edit=edits.find(i);
+        if(edit!=edits.end())variant+=edit->second;else variant+=doc.lines[i]+"\n";
+    }
+    return true;
+}
+
 bool legalizeSampleHelperModule(std::string_view original,std::string &variant)
 {
     variant.clear();
@@ -5828,11 +6780,11 @@ static bool refreshViewArrayIndexFlag(ModuleText &doc,Fields &entry,const Fields
     return true;
 }
 
-bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices,
-    const std::vector<std::uint32_t> *outputOrder)
+bool projectSystemLinkageModule(std::string_view original,std::uint32_t linkage,std::string_view semantic,std::string &variant,std::uint32_t *indices,
+    const std::vector<std::uint32_t> *outputOrder,bool primitiveId,std::uint32_t rasterStream)
 {
     variant.clear();if(indices)*indices=0;
-    if(!linkage||linkage&~3u||semantic.empty())return false;
+    if(!linkage||linkage&~3u||semantic.empty()||(primitiveId&&(indices||outputOrder||rasterStream>3)))return false;
     ModuleText doc(original);
     Fields entries,entry,signature;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
@@ -5846,9 +6798,47 @@ bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,st
         for(auto &ref:rows){
             Fields row;std::uint32_t kind=0;
             if(!doc.get(ref,row)||row.size()!=11||!value8(row[3],kind))return false;
-            if(kind!=4&&kind!=5)continue;
-            if(indices)*indices|=1u<<(kind-4);
-            row[1]="!\""+std::string(semantic)+(kind==4?"_LAYER":"_VIEWPORT")+"\"";
+            if(primitiveId?kind!=10:(kind!=4&&kind!=5))continue;
+            if(primitiveId){
+                if(i==1){
+                    std::uint32_t stream=0;
+                    if(row[10]!="null"){
+                        Fields properties;
+                        if(!doc.get(row[10],properties)||properties.size()%2)return false;
+                        for(std::size_t p=0;p<properties.size();p+=2){
+                            std::uint32_t tag=0;
+                            if(!value32(properties[p],tag)||(!tag&&!value32(properties[p+1],stream)))return false;
+                        }
+                    }
+                    if(stream!=rasterStream)continue;
+                }
+                std::uint32_t component=0,count=0,columns=0,start=0;
+                if(!value8(row[2],component)||component!=5||!value32(row[6],count)||count!=1||
+                    !value8(row[7],columns)||columns!=1||!value32(row[8],start))return false;
+                if(start==UINT32_MAX){
+                    std::array<unsigned,32> occupied{},interpolation{};
+                    for(const auto &other:rows){
+                        Fields field;std::uint32_t first=0,n=0,width=0,column=0,mode=0;
+                        if(!doc.get(other,field)||field.size()!=11||!value32(field[8],first))return false;
+                        if(first==UINT32_MAX)continue;
+                        if(!value32(field[6],n)||!value8(field[7],width)||!value8(field[9],column)||!value8(field[5],mode)||
+                            first>=32||!n||n>32-first||!width||column>=4||width>4-column)return false;
+                        for(unsigned r=first;r<first+n;++r){
+                            if(occupied[r]&&interpolation[r]!=mode)interpolation[r]=UINT32_MAX;
+                            else interpolation[r]=mode;
+                            occupied[r]|=((1u<<width)-1u)<<column;
+                        }
+                    }
+                    unsigned r=0;while(r<32&&(occupied[r]==15||(occupied[r]&&interpolation[r]!=1)))++r;
+                    if(r==32)return false;
+                    unsigned column=0;while(occupied[r]&(1u<<column))++column;
+                    row[8]="i32 "+std::to_string(r);row[9]="i8 "+std::to_string(column);
+                }
+                row[1]="!\""+std::string(semantic)+"\"";row[5]="i8 1";
+            }else{
+                if(indices)*indices|=1u<<(kind-4);
+                row[1]="!\""+std::string(semantic)+(kind==4?"_LAYER":"_VIEWPORT")+"\"";
+            }
             row[3]="i8 0";ref=doc.add(row);projected=true;
         }
         if(i==1&&outputOrder){
@@ -5892,7 +6882,7 @@ bool projectViewLinkageModule(std::string_view original,std::uint32_t linkage,st
     }
     if(!changed)return true;
     doc.set(entry[2],signature);
-    if(!refreshViewArrayIndexFlag(doc,entry,signature))return false;
+    if(!primitiveId&&!refreshViewArrayIndexFlag(doc,entry,signature))return false;
     doc.set(entries[0],entry);
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;
@@ -6006,7 +6996,7 @@ bool projectViewRoutingModule(std::string_view original,ShaderStage stage,const 
             ids[i]=rasterIds[i]=id;
             if(streamOutput&&streamOutput->count&&mask){
                 for(std::uint32_t j=0;j<streamOutput->count;++j){
-                    const auto &so=streamOutput->entries[j];
+                    const auto so=streamOutput->entry(j);
                     if(so.stream==stream&&so.reg==start&&(so.mask&mask)){preserveStream[i]=true;break;}
                 }
             }
@@ -6256,6 +7246,449 @@ bool shaderEntryPointName(std::string_view original,std::string &name)
     return !name.empty();
 }
 
+static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage);
+
+namespace {
+bool combineLegacyTailDispatch(ModuleText &doc)
+{
+    constexpr std::string_view definition="define internal void @dx.fb.";
+    constexpr std::string_view suffix="() alwaysinline {";
+    constexpr std::string_view dispatcher="@asb.interface.tail.dispatch";
+    constexpr std::size_t subroutineNestingLimit=32;
+    struct Body {
+        std::size_t begin=0,end=0;
+        std::map<std::string,std::string,std::less<>> locals;
+        std::set<std::string,std::less<>> returnBlocks;
+        std::map<std::size_t,std::size_t> calls;
+        std::set<std::size_t> terminators;
+    };
+    std::vector<Body> bodies;
+    std::map<std::string,std::size_t,std::less<>> names;
+    std::set<std::string,std::less<>> types;
+    const auto identifier=[](std::string_view name){
+        return !name.empty()&&std::all_of(name.begin(),name.end(),rawIdentifierChar);
+    };
+    if(std::any_of(doc.lines.begin(),doc.lines.end(),[&](const auto &line){return rawCode(line).find(dispatcher)!=std::string_view::npos;}))return false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto line=rawCode(doc.lines[i]);
+        const auto type=line.find(" = type ");
+        if(begins(line,"%")&&type!=std::string_view::npos)types.emplace(line.substr(0,type));
+        if(!begins(line,definition))continue;
+        if(line.size()<=definition.size()+suffix.size()||line.substr(line.size()-suffix.size())!=suffix)return false;
+        const auto name=line.substr(sizeof("define internal void ")-1,line.size()-(sizeof("define internal void ")-1)-suffix.size());
+        if(!identifier(name.substr(1))||!names.emplace(std::string(name),bodies.size()).second)return false;
+        Body body;body.begin=i;
+        while(++i<doc.lines.size()&&rawCode(doc.lines[i])!="}"){}
+        if(i==doc.lines.size())return false;
+        body.end=i;bodies.push_back(std::move(body));
+    }
+    if(bodies.size()<2)return false;
+    const auto localPrefix=[](std::size_t index){return "%asb.iface."+std::to_string(index)+".";};
+    const auto nextInstruction=[&](std::size_t line,std::size_t end){
+        while(++line<end&&rawCode(doc.lines[line]).empty()){}
+        return line;
+    };
+    for(std::size_t index=0;index<bodies.size();++index){
+        auto &body=bodies[index];
+        for(std::size_t i=body.begin+1;i<body.end;++i){
+            const auto line=rawCode(doc.lines[i]);
+            if(line.empty())continue;
+            if(line.find(" alloca ")!=std::string_view::npos||line.find("blockaddress(")!=std::string_view::npos||
+                line.find("%\"")!=std::string_view::npos)return false;
+            if(line.find("call ")!=std::string_view::npos&&!begins(line,"call void @dx.fb.")){
+                RawCall call;if(!rawCall(line,call))return false;
+            }
+            std::string name;
+            if(line.back()==':'){
+                name="%"+std::string(line.substr(0,line.size()-1));
+                const auto next=nextInstruction(i,body.end);
+                if(next<body.end&&rawCode(doc.lines[next])=="ret void")body.returnBlocks.insert(name);
+            }else if(begins(line,"%")){
+                const auto eq=line.find(" = ");
+                if(eq==std::string_view::npos)return false;
+                name=std::string(line.substr(0,eq));
+            }
+            if(!name.empty()&&(!identifier(std::string_view(name).substr(1))||types.count(name)||
+                !body.locals.emplace(name,localPrefix(index)+name.substr(1)).second))return false;
+        }
+        if(!body.locals.count("%entry"))return false;
+    }
+    std::vector<std::size_t> incoming(bodies.size());
+    std::map<std::size_t,std::size_t> entries;
+    std::size_t bodyIndex=0;bool sourceSubroutine=false;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        while(bodyIndex<bodies.size()&&i>bodies[bodyIndex].end)++bodyIndex;
+        const bool inside=bodyIndex<bodies.size()&&i>=bodies[bodyIndex].begin&&i<=bodies[bodyIndex].end;
+        const auto line=rawCode(doc.lines[i]);
+        if(begins(line,"define "))sourceSubroutine=line.find("@dx.label.")!=std::string_view::npos;
+        if(inside&&(i==bodies[bodyIndex].begin||i==bodies[bodyIndex].end))continue;
+        if(line.find("@dx.fb.")==std::string_view::npos)continue;
+        if(!begins(line,"call void @dx.fb.")||line.size()<2||line.substr(line.size()-2)!="()")return false;
+        const auto found=names.find(line.substr(sizeof("call void ")-1,line.size()-(sizeof("call void ")-1)-2));
+        if(found==names.end())return false;
+        if(!inside){if(sourceSubroutine)return false;entries.emplace(i,found->second);continue;}
+        auto &body=bodies[bodyIndex];
+        const auto next=nextInstruction(i,body.end);
+        if(next==body.end)return false;
+        const auto after=rawCode(doc.lines[next]);
+        if(after!="ret void"&&(!begins(after,"br label ")||!body.returnBlocks.count(after.substr(sizeof("br label ")-1))))return false;
+        const auto end=nextInstruction(next,body.end);
+        if(end<body.end&&rawCode(doc.lines[end]).back()!=':')return false;
+        body.calls.emplace(i,found->second);body.terminators.insert(next);++incoming[found->second];
+    }
+    if(entries.empty())return false;
+    const bool shared=std::any_of(incoming.begin(),incoming.end(),[](auto count){return count>1;});
+    std::vector<std::size_t> ready;
+    for(std::size_t i=0;i<incoming.size();++i)if(!incoming[i])ready.push_back(i);
+    for(std::size_t i=0;i<ready.size();++i)
+        for(const auto &[line,target]:bodies[ready[i]].calls)if(!--incoming[target])ready.push_back(target);
+    if(ready.size()!=bodies.size())return false;
+    std::vector<std::size_t> minimum(bodies.size(),SIZE_MAX),maximum(bodies.size());
+    for(const auto &[line,target]:entries)minimum[target]=maximum[target]=1;
+    for(const auto index:ready){
+        if(!maximum[index])continue;
+        for(const auto &[line,target]:bodies[index].calls){
+            minimum[target]=std::min(minimum[target],minimum[index]+1);
+            maximum[target]=std::max(maximum[target],maximum[index]+1);
+        }
+    }
+    const bool deep=*std::max_element(maximum.begin(),maximum.end())>subroutineNestingLimit;
+    if(!shared&&!deep)return false;
+    bool variableDepth=false;
+    if(deep)for(std::size_t i=0;i<maximum.size();++i)
+        if(maximum[i]&&minimum[i]!=maximum[i]){variableDepth=true;break;}
+    std::string combined="define internal void "+std::string(dispatcher)+"(i32 %asb.iface.selector) alwaysinline {\nentry:\n";
+    if(variableDepth)combined+="  %asb.iface.depth = alloca i32\n  store i32 1, i32* %asb.iface.depth\n";
+    combined+="  switch i32 %asb.iface.selector, label %asb.iface.default [\n";
+    for(std::size_t i=0;i<bodies.size();++i)
+        combined+="    i32 "+std::to_string(i)+", label "+localPrefix(i)+"entry\n";
+    combined+="  ]\nasb.iface.default:\n  ret void\n";
+    for(std::size_t index=0;index<bodies.size();++index){
+        const auto &body=bodies[index];
+        for(std::size_t i=body.begin+1;i<body.end;++i){
+            const auto line=rawCode(doc.lines[i]);
+            if(line.empty()||body.terminators.count(i))continue;
+            if(const auto call=body.calls.find(i);call!=body.calls.end()){
+                if(variableDepth){
+                    const auto depth="%asb.iface.current."+std::to_string(i),allowed="%asb.iface.allowed."+std::to_string(i),
+                        next="%asb.iface.next."+std::to_string(i);
+                    combined+="  "+depth+" = load i32, i32* %asb.iface.depth\n";
+                    combined+="  "+allowed+" = icmp ult i32 "+depth+", "+std::to_string(subroutineNestingLimit)+"\n";
+                    combined+="  "+next+" = add i32 "+depth+", 1\n  store i32 "+next+", i32* %asb.iface.depth\n";
+                    combined+="  br i1 "+allowed+", label "+localPrefix(call->second)+"entry, label %asb.iface.default\n";
+                }else if(maximum[index]>=subroutineNestingLimit)combined+="  ret void\n";
+                else combined+="  br label "+localPrefix(call->second)+"entry\n";
+                continue;
+            }
+            if(line.back()==':'){
+                const auto label=body.locals.find("%"+std::string(line.substr(0,line.size()-1)));
+                if(label==body.locals.end())return false;
+                combined+=label->second.substr(1)+":\n";continue;
+            }
+            combined+="  ";
+            for(std::size_t offset=0;offset<line.size();){
+                if(line[offset]=='%'){
+                    auto end=offset+1;while(end<line.size()&&rawIdentifierChar(line[end]))++end;
+                    const auto token=line.substr(offset,end-offset);const auto found=body.locals.find(token);
+                    if(found!=body.locals.end())combined+=found->second;else combined.append(token);
+                    offset=end;
+                }else combined+=line[offset++];
+            }
+            combined+="\n";
+        }
+    }
+    combined+="}";
+    for(const auto &[line,target]:entries)
+        doc.lines[line]="  call void "+std::string(dispatcher)+"(i32 "+std::to_string(target)+")";
+    for(const auto &body:bodies)
+        for(std::size_t i=body.begin;i<=body.end;++i)doc.lines[i].clear();
+    doc.lines[bodies.front().begin]=std::move(combined);
+    return true;
+}
+
+bool widenLegacyFloatTemporaries(ModuleText &doc)
+{
+    struct Conversion {std::size_t index,uses=0,extension=0;};
+    constexpr std::string_view narrow=" = fptrunc float ",suffix=" to half";
+    std::map<std::string,Conversion,std::less<>> conversions;
+    bool changed=false;
+    std::size_t begin=0;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto code=rawCode(doc.lines[i]);
+        if(begins(code,"define ")){begin=i+1;conversions.clear();continue;}
+        const auto at=code.find(narrow);
+        if(at!=std::string_view::npos&&code.substr(code.size()-suffix.size())==suffix)
+            conversions.emplace(std::string(code.substr(0,at)),Conversion{i});
+        if(code!="}"||conversions.empty())continue;
+        for(auto j=begin;j<i;++j){
+            const auto line=rawCode(doc.lines[j]);
+            const auto eq=line.find(" = ");
+            const auto op=eq==std::string_view::npos?line:line.substr(eq+3);
+            rawReferences(op,[&](std::string_view ref){
+                const auto found=conversions.find(ref);
+                if(found==conversions.end())return;
+                ++found->second.uses;
+                if(eq!=std::string_view::npos&&op=="fpext half "+found->first+" to float")found->second.extension=j;
+            });
+        }
+        for(const auto &[name,conversion]:conversions){
+            if(conversion.uses!=1||!conversion.extension)continue;
+            const auto source=rawCode(doc.lines[conversion.index]);
+            const auto operand=name.size()+narrow.size();
+            const auto value=source.substr(operand,source.size()-operand-suffix.size());
+            const auto destination=rawCode(doc.lines[conversion.extension]);
+            doc.lines[conversion.index]="  "+name+" = bitcast float "+std::string(value)+" to i32";
+            doc.lines[conversion.extension]="  "+std::string(destination.substr(0,destination.find(" = ")))+" = bitcast i32 "+name+" to float";
+            changed=true;
+        }
+        conversions.clear();
+    }
+    return changed;
+}
+
+bool normalizeLegacyTextureAccess(ModuleText &doc,const Fields &resources,bool &changed)
+{
+    std::map<std::pair<unsigned,unsigned>,unsigned> kinds;
+    for(unsigned cls=0;cls<2;++cls){
+        if(resources[cls]=="null")continue;
+        Fields ranges;
+        if(!doc.get(resources[cls],ranges))return false;
+        for(const auto &ref:ranges){
+            Fields row;std::uint32_t id=0,kind=0;
+            if(!doc.get(ref,row)||row.size()<7||!value32(row[0],id)||!value32(row[6],kind))return false;
+            if(kind>=1&&kind<=9)kinds[{cls,id}]=kind;
+        }
+    }
+    if(kinds.empty())return true;
+    std::map<std::string,unsigned,std::less<>> handles,dimensions;
+    for(auto &line:doc.lines){
+        const auto code=rawCode(line);
+        if(begins(code,"define ")){handles.clear();dimensions.clear();continue;}
+        constexpr std::string_view extract=" = extractvalue %dx.types.Dimensions ";
+        const auto at=code.find(extract);
+        if(at!=std::string_view::npos){
+            const auto args=code.substr(at+extract.size());
+            const auto comma=args.find(',');
+            const auto found=dimensions.find(trim(args.substr(0,comma)));
+            std::uint32_t lane=0;
+            if(found!=dimensions.end()&&comma!=std::string_view::npos&&
+                number(args.substr(comma+1),lane)&&lane>=found->second&&lane<3){
+                line="  "+std::string(code.substr(0,at))+" = add i32 0, 0";
+                changed=true;
+            }
+            continue;
+        }
+        RawCall call;
+        if(!rawCall(line,call)||call.result.empty()||call.args.size()<2)continue;
+        if(call.name=="@dx.op.createHandle"&&call.args.size()==5){
+            std::uint32_t cls=0,id=0;
+            if(!value8(call.args[1],cls)||!value32(call.args[2],id))return false;
+            const auto found=kinds.find({cls,id});
+            if(found!=kinds.end())handles["%dx.types.Handle "+call.result]=found->second;
+            continue;
+        }
+        const auto found=handles.find(call.args[1]);
+        if(found==handles.end())continue;
+        const auto kind=found->second;
+        if(call.name=="@dx.op.getDimensions"){
+            if(kind==1)dimensions[call.result]=1;
+            else if(kind==2||kind==3||kind==5||kind==6)dimensions[call.result]=2;
+        }else if((kind==5||kind==9)&&begins(call.name,"@dx.op.sample")&&call.args.size()>=10){
+            bool rewrite=false;
+            for(unsigned i=7;i<10;++i){
+                if(call.args[i]!="i32 0")continue;
+                call.args[i]="i32 undef";rewrite=true;
+            }
+            if(rewrite){line=rawRender(call,call.args,call.result,true);changed=true;}
+        }
+    }
+    return true;
+}
+}
+
+bool projectLegacyRegisterLinkageModule(std::string_view original,ShaderStage stage,std::string &variant,std::uint32_t &interfaceLayout)
+{
+    variant.clear();interfaceLayout=0;ModuleText doc(original);Fields entries,entry,signatures,elements;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5)return false;
+    const auto arrayType=[](Fields &field,std::uint32_t count,std::string_view suffix){
+        const std::string_view type=field[1];
+        if(type.size()<=suffix.size()||type.substr(type.size()-suffix.size())!=suffix)return false;
+        const auto element=type.substr(0,type.size()-suffix.size());
+        if(begins(element,"["))return true;
+        if(!begins(element,"%"))return false;
+        field[1]="["+std::to_string(count)+" x "+std::string(element)+"]"+std::string(suffix);
+        return true;
+    };
+    bool textureAccess=false;
+    if(entry[3]!="null"){
+        Fields resources,cbuffers;
+        if(!doc.get(entry[3],resources)||resources.size()!=4)return false;
+        if((original.find("@dx.op.getDimensions(")!=std::string_view::npos||original.find("@dx.op.sample")!=std::string_view::npos)&&
+            !normalizeLegacyTextureAccess(doc,resources,textureAccess))return false;
+        if(resources[2]!="null"){
+            if(!doc.get(resources[2],cbuffers))return false;
+            for(const auto &ref:cbuffers){
+                Fields field;std::uint32_t space=0,reg=0,count=0,bytes=0;
+                if(!doc.get(ref,field)||field.size()!=8||!value32(field[3],space)||!value32(field[4],reg)||
+                    !value32(field[5],count)||!value32(field[6],bytes))return false;
+                if(!space&&reg==14&&count==1&&bytes==253u*32u)interfaceLayout=1;
+            }
+            if(interfaceLayout){
+                for(const auto &ref:cbuffers){
+                    Fields field;std::uint32_t space=0,reg=0,count=0;
+                    if(!doc.get(ref,field)||!value32(field[3],space)||!value32(field[4],reg)||
+                        !value32(field[5],count))return false;
+                    if(space!=1)continue;
+                    if(reg||count!=14)return false;
+                    if(!arrayType(field,count," addrspace(2)* undef"))return false;
+                    doc.set(ref,field);
+                }
+            }
+        }
+        if(interfaceLayout&&resources[0]!="null"){
+            Fields srvs;std::vector<std::uint32_t> spaces;
+            if(!doc.get(resources[0],srvs))return false;
+            for(const auto &ref:srvs){
+                Fields field;std::uint32_t space=0,reg=0,count=0;
+                if(!doc.get(ref,field)||field.size()<6||!value32(field[3],space)||
+                    !value32(field[4],reg)||!value32(field[5],count))return false;
+                if(space){
+                    if(reg||count!=128||!arrayType(field,count," addrspace(1)* undef"))return false;
+                    doc.set(ref,field);
+                    spaces.push_back(space);
+                }
+            }
+            std::sort(spaces.begin(),spaces.end());
+            for(std::size_t i=0;i<spaces.size();++i)
+                if(spaces[i]!=i+1)return false;
+            if(spaces.size()>=UINT32_MAX)return false;
+            interfaceLayout+=static_cast<std::uint32_t>(spaces.size());
+        }
+        if(interfaceLayout&&resources[3]!="null"){
+            Fields samplers;
+            if(!doc.get(resources[3],samplers))return false;
+            for(const auto &ref:samplers){
+                Fields field;std::uint32_t space=0,reg=0,count=0;
+                if(!doc.get(ref,field)||field.size()!=8||!value32(field[3],space)||
+                    !value32(field[4],reg)||!value32(field[5],count))return false;
+                if(!space)continue;
+                if(space>2||reg||count!=16||!arrayType(field,count," addrspace(1)* undef"))return false;
+                doc.set(ref,field);
+            }
+        }
+    }
+    const bool widened=original.find("fptrunc float ")!=std::string_view::npos&&widenLegacyFloatTemporaries(doc);
+    if(stage==ShaderStage::Compute&&!interfaceLayout&&!textureAccess&&!widened)return true;
+    if(interfaceLayout){
+        for(auto &line:doc.lines){
+            if(!begins(line,"define internal void @dx.fb.")&&!begins(line,"define internal void @dx.label."))continue;
+            const auto brace=line.rfind('{');
+            if(brace==std::string::npos)return false;
+            line.insert(brace,"alwaysinline ");
+        }
+    }
+    if(entry[4]!="null"){
+        Fields props;
+        if(!doc.get(entry[4],props)||props.size()%2)return false;
+        for(std::size_t i=0;i<props.size();i+=2){
+            if(props[i]!="i32 0")continue;
+            std::uint64_t flags=0;
+            if(!value64(props[i+1],flags))return false;
+            constexpr auto lowPrecisionPresent=UINT64_C(1)<<5;
+            if(flags&lowPrecisionPresent){
+                props[i+1]="i64 "+std::to_string(flags&~lowPrecisionPresent);
+                doc.set(entry[4],props);
+            }
+            break;
+        }
+    }
+    bool frontFace=false;
+    if(entry[2]!="null"){
+        if(!doc.get(entry[2],signatures)||signatures.size()!=3)return false;
+        for(unsigned slot=0;slot<signatures.size();++slot){
+            if((slot==0&&stage==ShaderStage::Vertex)||signatures[slot]=="null")continue;
+            if(!doc.get(signatures[slot],elements))return false;
+            std::array<std::uint32_t,32> rowInterpolation{};
+            if(slot==0&&stage==ShaderStage::Fragment){
+                for(const auto &ref:elements){
+                    Fields field;std::uint32_t rows=0,reg=0,mode=0;
+                    if(!doc.get(ref,field)||field.size()!=11||!value8(field[5],mode)||
+                        !value32(field[6],rows)||!value32(field[8],reg))return false;
+                    if(!mode||reg==UINT32_MAX)continue;
+                    if(!rows||reg>=32||rows>32-reg)return false;
+                    for(unsigned i=0;i<rows;++i){
+                        if(rowInterpolation[reg+i]&&rowInterpolation[reg+i]!=mode)return false;
+                        rowInterpolation[reg+i]=mode;
+                    }
+                }
+            }
+            for(const auto &ref:elements){
+                Fields field;std::uint32_t kind=0,rows=0,cols=0,reg=0,col=0;
+                if(!doc.get(ref,field)||field.size()!=11||!value8(field[3],kind))return false;
+                frontFace|=kind==13;
+                if(slot==1&&stage==ShaderStage::Fragment){
+                    if(kind==14||kind==17||kind==18||kind==19){
+                        Fields indices;std::uint32_t index=0;
+                        if(!doc.get(field[4],indices)||indices.size()!=1||!value32(indices[0],index))return false;
+                        if(index==UINT32_MAX){
+                            field[4]=doc.add({"i32 0"});
+                            doc.set(ref,field);
+                        }
+                    }
+                    continue;
+                }
+                if(kind&&kind!=6&&kind!=7)continue;
+                if(!value32(field[6],rows)||!value8(field[7],cols)||!value32(field[8],reg)||!value8(field[9],col)||
+                    !rows||reg>=32||rows>32-reg||col>=4||!cols||cols>4-col)return false;
+                if(slot==0&&stage==ShaderStage::Fragment&&!kind){
+                    std::uint32_t mode=0,id=0,type=0;
+                    if(!value8(field[5],mode)||!value32(field[0],id)||!value8(field[2],type))return false;
+                    if(!mode){
+                        for(const auto &line:doc.lines){
+                            RawCall call;std::uint32_t input=0;
+                            if(rawCall(line,call)&&call.args.size()>1&&
+                                (begins(call.name,"@dx.op.loadInput.")||begins(call.name,"@dx.op.evalSnapped.")||
+                                 begins(call.name,"@dx.op.evalCentroid.")||begins(call.name,"@dx.op.evalSampleIndex.")||
+                                 begins(call.name,"@dx.op.attributeAtVertex."))&&value32(call.args[1],input)&&input==id)return false;
+                        }
+                        for(unsigned i=0;i<rows;++i){
+                            const auto existing=rowInterpolation[reg+i];
+                            if(existing&&mode&&existing!=mode)return false;
+                            if(existing)mode=existing;
+                        }
+                        if(!mode)mode=type==8||type==9||type==10?2u:1u;
+                        field[5]="i8 "+std::to_string(mode);
+                    }
+                }
+                Fields indices;
+                for(unsigned i=0;i<rows;++i)
+                    indices.push_back("i32 "+std::to_string(kind?(reg+i)*4+col:reg+i));
+                if(!kind)field[1]="!\"ASB_REGISTER_"+std::string(1,static_cast<char>('A'+col))+"\"";
+                field[4]=doc.add(indices);
+                doc.set(ref,field);
+            }
+        }
+    }
+    if((stage==ShaderStage::Hull||stage==ShaderStage::Domain)&&!normalizeLegacyTessellationStage(doc,entry,stage))return false;
+    if(frontFace){
+        Fields validator,version;std::uint32_t major=0,minor=0;
+        if(!doc.get("!dx.valver",validator)||validator.size()!=1||!doc.get(validator[0],version)||
+            version.size()!=2||!value32(version[0],major)||!value32(version[1],minor))return false;
+        if(major==1&&minor<2)doc.set("!dx.valver",{doc.add({"i32 1","i32 2"})});
+    }
+    if(original.find("@dx.icb = internal addrspace(5) constant ")!=std::string_view::npos){
+        constexpr std::string_view space=" addrspace(5)";
+        for(auto &line:doc.lines){
+            if(begins(line,"!")||begins(line,";"))continue;
+            for(auto pos=line.find(space);pos!=std::string::npos;pos=line.find(space,pos))
+                line.erase(pos,space.size());
+        }
+    }
+    if(interfaceLayout)combineLegacyTailDispatch(doc);
+    for(const auto &line:doc.lines)variant+=line+"\n";
+    return true;
+}
+
 bool shaderSignatureOrder(std::string_view original,bool output,std::vector<std::uint32_t> &order)
 {
     order.clear();ModuleText doc(original);Fields entries,entry,signatures,elements;
@@ -6322,41 +7755,45 @@ bool rasterInputProjectionPlan(std::string_view original,std::vector<RasterInput
     return acceptEither||(interpolationOnly?projections.empty():!projections.empty());
 }
 
-bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &locations,std::string &variant)
+bool rebindRasterInputModule(std::string_view original,const std::vector<RasterInputProjection> &locations,std::string &variant,bool passthrough)
 {
     variant.clear();if(locations.empty())return false;
-    ModuleText doc(original);Fields entries,entry,signatures,elements;
+    ModuleText doc(original);Fields entries,entry,signatures;
     if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
-        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],elements))return false;
+        !doc.get(entry[2],signatures)||signatures.size()!=3)return false;
     const auto equalName=[](std::string_view a,std::string_view b){
         const auto lower=[](char c){return c>='A'&&c<='Z'?char(c-'A'+'a'):c;};
         return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[&](char x,char y){return lower(x)==lower(y);});
     };
-    std::vector<bool> found(locations.size());
-    for(const auto &ref:elements){
-        Fields row,indices;std::uint32_t start=0,rows=0,cols=0;
-        if(!doc.get(ref,row)||row.size()!=11||!value32(row[8],start))return false;
-        if(start==UINT32_MAX)continue;
-        if(!value32(row[6],rows)||!value8(row[7],cols)||!doc.get(row[4],indices)||
-            !rows||rows!=indices.size()||!cols||cols>4||!begins(row[1],"!\"")||row[1].size()<3||row[1].back()!='"')return false;
-        const auto name=std::string_view(row[1]).substr(2,row[1].size()-3);
-        std::uint32_t firstReg=0,firstCol=0;
-        for(unsigned r=0;r<rows;++r){
-            std::uint32_t index=0;if(!value32(indices[r],index))return false;
-            const auto it=std::find_if(locations.begin(),locations.end(),[&](const auto &v){
-                return v.sourceIndex==index&&equalName(v.sourceName,name);
-            });
-            if(it==locations.end()||it->reg>=32||!it->mask||found[it-locations.begin()])return false;
-            unsigned col=0;while(col<4&&!(it->mask&(1u<<col)))++col;
-            if(col>=4||cols>4-col||it->mask!=((1u<<cols)-1)<<col)return false;
-            if(!r){firstReg=it->reg;firstCol=col;}
-            else if(it->reg!=firstReg+r||col!=firstCol)return false;
-            found[it-locations.begin()]=true;
+    for(unsigned slot=0;slot<(passthrough?2u:1u);++slot){
+        Fields elements;
+        if(!doc.get(signatures[slot],elements))return false;
+        std::vector<bool> found(locations.size());
+        for(const auto &ref:elements){
+            Fields row,indices;std::uint32_t start=0,rows=0,cols=0;
+            if(!doc.get(ref,row)||row.size()!=11||!value32(row[8],start))return false;
+            if(start==UINT32_MAX)continue;
+            if(!value32(row[6],rows)||!value8(row[7],cols)||!doc.get(row[4],indices)||
+                !rows||rows!=indices.size()||!cols||cols>4||!begins(row[1],"!\"")||row[1].size()<3||row[1].back()!='"')return false;
+            const auto name=std::string_view(row[1]).substr(2,row[1].size()-3);
+            std::uint32_t firstReg=0,firstCol=0;
+            for(unsigned r=0;r<rows;++r){
+                std::uint32_t index=0;if(!value32(indices[r],index))return false;
+                const auto it=std::find_if(locations.begin(),locations.end(),[&](const auto &v){
+                    return v.sourceIndex==index&&equalName(v.sourceName,name);
+                });
+                if(it==locations.end()||it->reg>=32||!it->mask||found[it-locations.begin()])return false;
+                unsigned col=0;while(col<4&&!(it->mask&(1u<<col)))++col;
+                if(col>=4||cols>4-col||it->mask!=((1u<<cols)-1)<<col)return false;
+                if(!r){firstReg=it->reg;firstCol=col;}
+                else if(it->reg!=firstReg+r||col!=firstCol)return false;
+                found[it-locations.begin()]=true;
+            }
+            row[8]="i32 "+std::to_string(firstReg);row[9]="i8 "+std::to_string(firstCol);
+            doc.set(ref,row);
         }
-        row[8]="i32 "+std::to_string(firstReg);row[9]="i8 "+std::to_string(firstCol);
-        doc.set(ref,row);
+        if(std::find(found.begin(),found.end(),false)!=found.end())return false;
     }
-    if(std::find(found.begin(),found.end(),false)!=found.end())return false;
     for(const auto &line:doc.lines)variant+=line+"\n";
     return true;
 }
@@ -6473,24 +7910,34 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
     std::array<std::size_t,2> leaders{SIZE_MAX,SIZE_MAX};
     for(unsigned n=0;n<2;++n){
         const auto &group=tessFactors[n];
-        if(expected[n]==0){if(!group.empty())return false;continue;}
-        if(domainShader&&group.empty())continue;
-        if(group.size()==1&&original[group.front()].rows==expected[n]&&original[group.front()].cols==1)continue;
-        if(group.size()!=expected[n])return false;
-        const auto leader=std::find_if(group.begin(),group.end(),[&](auto index){return original[index].semanticIndex==0;});
-        if(leader==group.end())return false;
+        if(group.empty()){
+            if(expected[n]&&!domainShader)return false;
+            continue;
+        }
+        if(!expected[n])return false;
+        const auto leader=std::min_element(group.begin(),group.end(),[&](auto a,auto b){return original[a].reg<original[b].reg;});
         leaders[n]=*leader;
         const auto &base=original[*leader];
+        const bool reversed=domain==1&&base.semanticIndex==1;
         std::uint32_t seen=0;
         for(auto index:group){
             const auto &e=original[index];
-            if(e.rows!=1||e.cols!=1||e.semanticIndex>=expected[n]||(seen&(1u<<e.semanticIndex))||
-                e.reg!=base.reg+e.semanticIndex||e.col!=base.col||e.fields[1]!=base.fields[1]||
-                e.fields[2]!=base.fields[2]||e.fields[5]!=base.fields[5]||e.fields[10]!=base.fields[10])return false;
-            seen|=1u<<e.semanticIndex;
+            Fields indices;
+            if(!e.rows||e.rows>expected[n]||e.cols!=1||e.col!=base.col||
+                e.fields[1]!=base.fields[1]||e.fields[2]!=base.fields[2]||e.fields[5]!=base.fields[5]||
+                e.fields[10]!=base.fields[10]||!doc.get(e.fields[4],indices)||indices.size()!=e.rows||
+                e.reg-base.reg>expected[n]-e.rows)return false;
+            for(unsigned row=0;row<e.rows;++row){
+                std::uint32_t semantic=0;
+                const auto offset=e.reg-base.reg+row;
+                if(!value32(indices[row],semantic)||semantic!=(reversed?1u-offset:offset)||
+                    (seen&(1u<<semantic)))return false;
+                seen|=1u<<semantic;
+            }
         }
+        if(seen!=(1u<<expected[n])-1u)return false;
     }
-    struct Remap {std::uint32_t id,row;};
+    struct Remap {std::uint32_t id,row;bool reverse=false;std::uint32_t fourth=UINT32_MAX;};
     std::map<std::uint32_t,Remap> remap;
     Fields packed;
     for(std::size_t n=0;n<original.size();++n){
@@ -6502,26 +7949,159 @@ static bool normalizeLegacyTessellationPatchSignature(ModuleText &doc,const Fiel
             Fields indices;
             for(std::uint32_t row=0;row<expected[group];++row)indices.push_back("i32 "+std::to_string(row));
             e.fields[4]=doc.add(indices);e.fields[6]="i32 "+std::to_string(expected[group]);
-            for(auto index:tessFactors[group])
-                if(!remap.emplace(original[index].id,Remap{id,original[index].semanticIndex}).second)return false;
+            e.fields[8]="i32 "+std::to_string(group?expected[0]:0u);
+            e.fields[9]="i8 0";
+            for(auto index:tessFactors[group]){
+                const auto &factor=original[index];
+                const bool reverse=domain==1&&factor.rows==2&&factor.semanticIndex==1;
+                if(!remap.emplace(factor.id,Remap{id,factor.semanticIndex,reverse}).second)return false;
+            }
         }else if(!remap.emplace(e.id,Remap{id,0}).second)return false;
         e.fields[0]="i32 "+std::to_string(id);doc.set(e.ref,e.fields);packed.push_back(e.ref);
     }
+    if(std::any_of(original.begin(),original.end(),[](const auto &e){return !e.kind;})){
+        bool native16=false;
+        if(!shaderNativeLowPrecision(doc,entry,native16))return false;
+        if(!repackProjectedInputSignature(doc,packed,native16)){
+            std::size_t fullRows=0;
+            for(auto leader:leaders)if(leader!=SIZE_MAX){
+                auto &factor=original[leader];
+                factor.fields[9]="i8 3";
+                doc.set(factor.ref,factor.fields);
+                fullRows+=expected[factor.kind-25];
+            }
+            for(const auto &e:original)if(!e.kind&&e.cols==4)fullRows+=e.rows;
+            for(auto &e:original){
+                if(fullRows<=32)break;
+                if(e.kind||e.cols!=4||e.rows!=1||e.col||e.fields[10]!="null")continue;
+                auto tail=e.fields;
+                auto &fourth=remap.at(e.id).fourth;
+                fourth=static_cast<std::uint32_t>(packed.size());
+                tail[0]="i32 "+std::to_string(fourth);
+                tail[1]="!\"ASB_REGISTER_D\"";
+                tail[7]="i8 1";tail[9]="i8 3";
+                packed.push_back(doc.add(tail));
+                e.fields[7]="i8 3";
+                doc.set(e.ref,e.fields);
+                --fullRows;
+            }
+            if(!repackProjectedInputSignature(doc,packed,native16))return false;
+        }
+    }
     doc.set(signatures[2],packed);
+    unsigned serial=0;
     for(auto &line:doc.lines){
         RawCall call;
         if(!rawCall(line,call)||(!begins(call.name,"@dx.op.storePatchConstant.")&&!begins(call.name,"@dx.op.loadPatchConstant.")))continue;
         std::uint32_t id=0,row=0;if(call.args.size()<4||!value32(call.args[1],id))return false;
         const auto it=remap.find(id);if(it==remap.end())return false;
-        call.args[1]="i32 "+std::to_string(it->second.id);
-        if(it->second.row){
-            if(!value32(call.args[2],row)||row>UINT32_MAX-it->second.row)return false;
-            call.args[2]="i32 "+std::to_string(row+it->second.row);
+        if(!domainShader&&call.name=="@dx.op.storePatchConstant.f32"&&call.args.size()==5&&begins(call.args[4],"float 0x")){
+            const auto &literal=call.args[4];
+            std::uint64_t bits=0;
+            const auto parsed=std::from_chars(literal.data()+8,literal.data()+literal.size(),bits,16);
+            if(parsed.ec==std::errc()&&parsed.ptr==literal.data()+literal.size()&&
+                (bits&0x7fffffffffffffffull)>0x7ff0000000000000ull){
+                for(auto leader:leaders)if(leader!=SIZE_MAX&&remap.at(original[leader].id).id==it->second.id)
+                    call.args[4]="float 0.000000e+00";
+            }
         }
-        line=rawRender(call,call.args,call.result,true);
+        call.args[1]="i32 "+std::to_string(it->second.id);
+        if(it->second.fourth!=UINT32_MAX){
+            std::uint32_t column=0;
+            if(!value8(call.args[3],column)||column>3)return false;
+            if(column==3){
+                call.args[1]="i32 "+std::to_string(it->second.fourth);
+                call.args[3]="i8 0";
+            }
+        }
+        std::string prefix;
+        if(it->second.row){
+            const auto offset=it->second.row;
+            if(value32(call.args[2],row)){
+                if(it->second.reverse?row>offset:row>UINT32_MAX-offset)return false;
+                call.args[2]="i32 "+std::to_string(it->second.reverse?offset-row:row+offset);
+            }else{
+                if(!begins(call.args[2],"i32 %"))return false;
+                const auto name="%asb.patch.row."+std::to_string(serial++);
+                prefix="  "+name+(it->second.reverse?" = sub i32 1, "+call.args[2].substr(4):
+                    " = add "+call.args[2]+", "+std::to_string(offset))+"\n";
+                call.args[2]="i32 "+name;
+            }
+        }
+        line=prefix+rawRender(call,call.args,call.result,true);
         if(!line.empty()&&line.back()=='\n')line.pop_back();
     }
     return true;
+}
+
+static bool materializeLegacyHullControlPoints(ModuleText &doc,Fields entry,const Fields &state)
+{
+    Fields entries,signature,inputs,outputs;
+    std::uint32_t inCount=0,outCount=0;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entry[2],signature)||signature.size()!=3||
+        !value32(state[1],inCount)||!value32(state[2],outCount)||inCount>32||(outCount&&inCount!=outCount)||
+        (signature[1]!="null"&&!doc.get(signature[1],outputs))||(!outCount&&!outputs.empty())||
+        (!outputs.empty()&&!doc.get(signature[0],inputs)))return false;
+    std::string body="define void @asb.hull.main() {\n";
+    const auto declare=[&](const std::string &name,const std::string &args){
+        const auto prefix="declare "+name+"(";
+        if(std::none_of(doc.lines.begin(),doc.lines.end(),[&](const auto &line){return begins(line,prefix);}))
+            doc.lines.push_back(prefix+args);
+    };
+    if(!outputs.empty()){
+        declare("i32 @dx.op.outputControlPointID.i32","i32) nounwind readnone");
+        body+="  %cp = call i32 @dx.op.outputControlPointID.i32(i32 107)\n";
+    }
+    unsigned serial=0;
+    for(const auto &ref:outputs){
+        Fields output,input;
+        std::uint32_t component=0,rows=0,cols=0;
+        if(!doc.get(ref,output)||output.size()!=11||!value8(output[2],component)||
+            !value32(output[6],rows)||!rows||rows>32||!value8(output[7],cols)||!cols||cols>4)return false;
+        if(std::none_of(inputs.begin(),inputs.end(),[&](const auto &source){
+            return doc.get(source,input)&&input.size()==11&&input[2]==output[2]&&
+                std::equal(input.begin()+6,input.begin()+10,output.begin()+6);
+        }))return false;
+        std::string type,suffix;
+        switch(component){
+        case 2:case 3:type=suffix="i16";break;
+        case 4:case 5:type=suffix="i32";break;
+        case 8:type="half";suffix="f16";break;
+        case 9:type="float";suffix="f32";break;
+        default:return false;
+        }
+        declare(type+" @dx.op.loadInput."+suffix,"i32, i32, i32, i8, i32) nounwind readonly");
+        declare("void @dx.op.storeOutput."+suffix,"i32, i32, i32, i8, "+type+") nounwind");
+        for(unsigned r=0;r<rows;++r)for(unsigned c=0;c<cols;++c){
+            const auto value="%cp."+std::to_string(serial++);
+            const auto index=", i32 "+std::to_string(r)+", i8 "+std::to_string(c)+", ";
+            body+="  "+value+" = call "+type+" @dx.op.loadInput."+suffix+"(i32 4, "+input[0]+index+"i32 %cp)\n";
+            body+="  call void @dx.op.storeOutput."+suffix+"(i32 5, "+output[0]+index+type+" "+value+")\n";
+        }
+    }
+    doc.lines.push_back(body+"  ret void\n}");
+    entry[0]="void ()* @asb.hull.main";entry[1]="!\"asb.hull.main\"";
+    doc.set(entries[0],entry);
+    return true;
+}
+
+static bool normalizeLegacyTessellationStage(ModuleText &doc,const Fields &entry,ShaderStage stage)
+{
+    Fields props,state;std::uint32_t domain=0;
+    const bool ds=stage==ShaderStage::Domain;
+    if(!doc.get(entry[4],props)||props.size()%2)return false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=(ds?2u:3u))continue;
+        if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
+        if(!ds){
+            if(entry[0]=="null"&&!materializeLegacyHullControlPoints(doc,entry,state))return false;
+            if(state[4]=="i32 2")state[4]="i32 1";
+            if(state[6]=="float 0.000000e+00")state[6]="float 6.400000e+01";
+            doc.set(props[i+1],state);
+        }
+    }
+    return normalizeLegacyTessellationPatchSignature(doc,entry,domain,ds);
 }
 
 bool projectDomainInputRowsModule(std::string_view original,std::string &variant)
@@ -6682,6 +8262,356 @@ bool projectMeshOutputRowsModule(std::string_view original,std::string &variant,
     }
     if(!inserted)variant+=definitions;
     return true;
+}
+
+bool projectGeometryPatchInputModule(std::string_view original,std::uint32_t endpointField,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);Fields models,model,entries,entry,props;
+    if(!doc.get("!dx.shaderModel",models)||models.size()!=1||!doc.get(models[0],model)||model.size()!=3||model[0]!="!\"gs\""||
+        !doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],props)||props.size()%2)return false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=1)continue;
+        Fields geometry;std::uint32_t primitive=0;
+        constexpr std::uint32_t firstPatch=8;
+        if(!doc.get(props[i+1],geometry)||geometry.size()!=5||!value32(geometry[0],primitive)||primitive<firstPatch)
+            return false;
+        const auto width=primitive-firstPatch+1;
+        if(!endpointField){
+            if(width>=geometryPatchInputPrimitives.size()||!geometryPatchInputPrimitives[width])return false;
+            geometry[0]="i32 "+std::to_string(geometryPatchInputPrimitives[width]);
+        }else{
+            Fields signatures,inputs;
+            if(width>32||!doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[0],inputs)||
+                endpointField>inputs.size())return false;
+            const auto rows=(width+1)/2,endpoint=endpointField-1;
+            if(inputs.size()>32/rows)return false;
+            std::vector<Fields> fields(inputs.size());
+            std::vector<std::uint32_t> columns(inputs.size()),dynamic(inputs.size());
+            for(unsigned j=0;j<inputs.size();++j){
+                auto &field=fields[j];std::uint32_t id=0,count=0,start=0,column=0;
+                if(!doc.get(inputs[j],field)||field.size()!=11||!value32(field[0],id)||id!=j||
+                    !value32(field[6],count)||count!=1||!value8(field[7],columns[j])||!columns[j]||
+                    columns[j]+(j==endpoint)>4||!value32(field[8],start)||start!=j||!value8(field[9],column)||column)return false;
+            }
+            std::uint32_t tagType=0;
+            if(!value8(fields[endpoint][2],tagType)||(tagType!=4&&tagType!=5&&tagType!=9))return false;
+            const bool floating=tagType==9;
+            const std::string tagFunction=floating?"float @dx.op.loadInput.f32":"i32 @dx.op.loadInput.i32";
+            if(original.find(tagFunction+"(")==std::string_view::npos)
+                doc.lines.push_back("declare "+tagFunction+"(i32, i32, i32, i8, i32) nounwind readnone");
+            const auto tagLoad=tagFunction+
+                "(i32 4, i32 "+std::to_string(endpoint)+", i32 0, i8 "+std::to_string(columns[endpoint])+", i32 0)";
+            for(std::size_t line=0;line<doc.lines.size();++line){
+                RawCall call;
+                if(!rawCall(doc.lines[line],call)||!begins(call.name,"@dx.op.loadInput."))continue;
+                std::uint32_t id=0,column=0,cp=0;
+                if(call.args.size()!=5||!value32(call.args[1],id)||id>=inputs.size()||call.args[2]!="i32 0"||
+                    !value8(call.args[3],column)||column>=columns[id]||!begins(call.args[4],"i32 "))return false;
+                const auto stem="%asb.patch."+std::to_string(line);
+                std::string code="  "+stem+".tag = call "+tagLoad+"\n";
+                if(floating)code+="  "+stem+".first = fptoui float "+stem+".tag to i32\n";
+                std::string side;
+                if(value32(call.args[4],cp)){
+                    if(cp>=width)return false;
+                    call.args[2]="i32 "+std::to_string(cp/2);
+                    side=std::to_string(cp&1u);
+                }else{
+                    dynamic[id]|=1u<<column;
+                    code+="  "+stem+".row = lshr "+call.args[4]+", 1\n  "+stem+".side = and "+call.args[4]+", 1\n";
+                    call.args[2]="i32 "+stem+".row";side=stem+".side";
+                }
+                code+="  "+stem+".axis = xor i32 "+stem+(floating?".first, ":".tag, ")+side+"\n";
+                call.args[4]="i32 "+stem+".axis";
+                doc.lines[line]=code+rawRender(call,call.args,call.result,true);
+            }
+            for(unsigned j=0;j<inputs.size();++j){
+                auto &field=fields[j];Fields indices;
+                for(unsigned r=0;r<rows;++r)indices.push_back("i32 "+std::to_string(j*rows+r));
+                field[1]="!\"ASB_PATCH\"";field[4]=doc.add(indices);field[6]="i32 "+std::to_string(rows);
+                field[7]="i8 "+std::to_string(columns[j]+(j==endpoint));field[8]=indices.front();
+                field[10]=dynamic[j]?doc.add({"i32 2","i32 "+std::to_string(dynamic[j])}):"null";
+                inputs[j]=doc.add(field);
+            }
+            signatures[0]=doc.add(inputs);doc.set(entry[2],signatures);
+            for(auto &line:doc.lines)if(begins(trim(line),"!dx.viewIdState = "))line.clear();
+            geometry[0]="i32 2";
+        }
+        doc.set(props[i+1],geometry);
+        if(original.find("!\"dxbc2dxil ")!=std::string_view::npos&&!normalizeLegacyModule(doc))return false;
+        for(const auto &line:doc.lines)variant+=line+"\n";
+        return true;
+    }
+    return false;
+}
+
+bool projectIsolineModule(std::string_view original,ShaderStage stage,std::uint32_t partition,
+    std::string &variant,std::uint32_t &flags)
+{
+    variant.clear();
+    const bool hull=stage==ShaderStage::Hull;
+    ModuleText doc(original);Fields entries,entry,props,signatures,fields;
+    if((!hull&&stage!=ShaderStage::Domain)||!doc.get("!dx.entryPoints",entries)||entries.size()!=1||
+        !doc.get(entries[0],entry)||entry.size()!=5||!doc.get(entry[4],props)||props.size()%2||
+        !doc.get(entry[2],signatures)||signatures.size()!=3||!doc.get(signatures[2],fields))return false;
+    std::string stateId;Fields state;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0,domain=0;
+        if(!value32(props[i],tag))return false;
+        if(tag!=(hull?3u:2u))continue;
+        if(!stateId.empty()||!doc.get(props[i+1],state)||state.size()!=(hull?7u:2u)||
+            !value32(state[hull?3:0],domain)||domain!=1)return false;
+        stateId=props[i+1];
+    }
+    std::uint32_t constantDetail=!hull&&partition>4?partition>>1:0;
+    if(constantDetail)partition=(partition&1u)?3u:4u;
+    if(stateId.empty()||(hull&&!value32(state[4],partition))||!partition||partition>4)return false;
+    const bool fractional=partition>=3,odd=partition==3;
+    if(hull){
+        flags=partition;
+        if(!fractional)return true;
+        if(entry[0]=="null"&&!materializeLegacyHullControlPoints(doc,entry,state))return false;
+        state[4]="i32 1";
+        doc.set(stateId,state);
+    }
+    std::uint32_t factors=UINT32_MAX,next=0,reg=0;
+    for(const auto &ref:fields){
+        Fields row;std::uint32_t id=0,kind=0,rows=0,start=0;
+        if(!doc.get(ref,row)||row.size()!=11||!value32(row[0],id)||id>=128||!value8(row[3],kind)||
+            !value32(row[6],rows)||!value32(row[8],start)||start>=32||rows>32-start||
+            row[1]=="!\"ASB_ISOLINE_DETAIL\"")return false;
+        if(kind==25){
+            if(factors!=UINT32_MAX||rows!=2||row[2]!="i8 9"||row[7]!="i8 1")return false;
+            factors=id;
+        }
+        reg=std::max(reg,start+rows);next=std::max(next,id+1);
+    }
+    if(factors==UINT32_MAX)return false;
+    if(fractional&&hull&&(reg>=32||next>=128)){
+        for(const auto &line:doc.lines){
+            RawCall call;
+            if(!rawCall(line,call)||call.name!="@dx.op.storePatchConstant.f32")continue;
+            std::uint32_t id=0,row=0;
+            if(call.args.size()!=5||!value32(call.args[1],id))return false;
+            if(id!=factors)continue;
+            if(!value32(call.args[2],row))return false;
+            if(row)continue;
+            std::uint64_t bits=0;
+            if(!begins(call.args[4],"float ")||!rawFloatingBits(std::string_view(call.args[4]).substr(6),bits))return false;
+            double value=0;
+            std::memcpy(&value,&bits,sizeof(value));
+            const auto detail=static_cast<float>(value);
+            std::uint32_t literal=0;
+            std::memcpy(&literal,&detail,sizeof(literal));
+            if(literal<0x00800000u||literal>=0x7f800000u||(constantDetail&&constantDetail!=literal))return false;
+            constantDetail=literal;
+        }
+        if(!constantDetail)return false;
+        flags=(constantDetail<<1)|(partition&1u);
+    }
+    if(fractional&&!constantDetail){
+        if(reg>=32||next>=128)return false;
+        fields.push_back(doc.add({"i32 "+std::to_string(next),"!\"ASB_ISOLINE_DETAIL\"","i8 9","i8 0",
+            doc.add({"i32 0"}),"i8 0","i32 1","i8 1","i32 "+std::to_string(reg),"i8 0","null"}));
+        signatures[2]=doc.add(fields);doc.set(entry[2],signatures);
+    }
+    std::string prefix="%asb.iso.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    unsigned serial=0;
+    bool changed=false,declared=false,integerUnary=false;
+    std::string code;
+    const auto emit=[&](const std::string &expression){
+        const auto id=prefix+std::to_string(serial++);
+        code+="  "+id+" = "+expression+"\n";return id;
+    };
+    const auto unary=[&](unsigned op,const std::string &operand){
+        return emit("call float @dx.op.unary.f32(i32 "+std::to_string(op)+", float "+operand+")");
+    };
+    const auto load=[&](unsigned id,unsigned row){
+        return emit("call float @dx.op.loadPatchConstant.f32(i32 104, i32 "+std::to_string(id)+
+            ", i32 "+std::to_string(row)+", i8 0)");
+    };
+    const auto clamp=[&](const std::string &value,bool detail){
+        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+value+
+            (detail&&!odd?", float 2.000000e+00)":", float 1.000000e+00)"));
+        return emit("call float @dx.op.binary.f32(i32 36, float "+low+
+            (detail&&odd?", float 6.300000e+01)":", float 6.400000e+01)"));
+    };
+    const auto location=[&](const std::string &coord,unsigned axis){
+        const auto count=unary(28,clamp(load(factors,axis),false));
+        const auto segments=emit("fptoui float "+count+" to i32");
+        const auto index=emit("fptoui float "+unary(26,emit("fmul float "+coord+", "+count))+" to i32");
+        const auto back=emit("sub i32 "+segments+", "+index);
+        const auto flip=emit("icmp ugt i32 "+index+", "+back);
+        const auto half=emit("select i1 "+flip+", i32 "+back+", i32 "+index);
+        const auto step=[&](const std::string &n){
+            const auto bias=emit("lshr i32 "+n+", 1");
+            const auto numerator=emit("add i32 "+bias+", 65536");
+            return emit("udiv i32 "+numerator+", "+n);
+        };
+        auto fixed=emit("mul i32 "+half+", "+step(segments));
+        if(fractional&&!axis){
+            const auto originalDetail=clamp(constantDetail?
+                emit("bitcast i32 "+std::to_string(constantDetail)+" to float"):load(next,0),true);
+            const auto scaled=emit("fmul float "+originalDetail+", 6.553600e+04");
+            const auto detail=emit("fptoui float "+unary(26,scaled)+" to i32");
+            const auto rounded=emit("add i32 "+detail+(odd?", 65537":", 1"));
+            const auto halfFactor=emit("lshr i32 "+rounded+", 1");
+            const auto weight=emit("and i32 "+halfFactor+", 65535");
+            const auto whole=emit("lshr i32 "+halfFactor+", 16");
+            const auto floorCount=emit("shl i32 "+whole+", 1");
+            const auto floorSegments=odd?emit("sub i32 "+floorCount+", 1"):floorCount;
+            const auto base=odd?emit("sub i32 "+whole+", 1"):whole;
+            const auto zero=emit("icmp eq i32 "+base+", 0");
+            const auto safe=emit("select i1 "+zero+", i32 1, i32 "+base);
+            integerUnary=true;
+            const auto leading=emit("call i32 @dx.op.unaryBits.i32(i32 33, i32 "+safe+")");
+            const auto msb=emit("lshr i32 -2147483648, "+leading);
+            const auto tail=emit("xor i32 "+safe+", "+msb);
+            const auto twice=emit("shl i32 "+tail+", 1");
+            const auto split=emit("or i32 "+twice+", 1");
+            const auto threshold=odd?emit("select i1 "+zero+", i32 0, i32 "+split):split;
+            const auto after=emit("icmp ugt i32 "+half+", "+threshold);
+            const auto earlier=emit("and i1 "+after+", "+emit("icmp ne i32 "+weight+", 0"));
+            const auto floorIndex=emit("add i32 "+half+", "+emit("sext i1 "+earlier+" to i32"));
+            const auto lower=emit("mul i32 "+floorIndex+", "+step(floorSegments));
+            const auto difference=emit("sub i32 "+fixed+", "+lower);
+            const auto blend=emit("mul i32 "+difference+", "+weight);
+            const auto delta=emit("ashr i32 "+emit("add i32 "+blend+", 32768")+", 16");
+            fixed=emit("add i32 "+lower+", "+delta);
+        }
+        const auto middle=emit("icmp eq i32 "+index+", "+back);
+        const auto mirror=emit("sub i32 65536, "+fixed);
+        const auto position=emit("select i1 "+flip+", i32 "+mirror+", i32 "+fixed);
+        const auto value=emit("select i1 "+middle+", i32 32768, i32 "+position);
+        return emit("uitofp i32 "+value+" to float");
+    };
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"!dx.viewIdState ="))continue;
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            const bool coordinates=hull||serial!=0;
+            if(coordinates&&original.find("@dx.op.unary.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.unary.f32(i32, float) nounwind readnone\n";
+            if(integerUnary&&original.find("@dx.op.unaryBits.i32(")==std::string_view::npos)
+                variant+="declare i32 @dx.op.unaryBits.i32(i32, i32) nounwind readnone\n";
+            if(coordinates&&original.find("@dx.op.binary.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.binary.f32(i32, float, float) nounwind readnone\n";
+            if(!hull&&original.find("@dx.op.loadPatchConstant.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.loadPatchConstant.f32(i32, i32, i32, i8) nounwind readnone\n";
+            declared=true;
+        }
+        RawCall call;
+        if(!rawCall(line,call)){variant+=line+"\n";continue;}
+        code.clear();
+        if(!hull&&call.name=="@dx.op.domainLocation.f32"){
+            std::uint32_t axis=0;
+            if(call.args.size()!=2||!value8(call.args[1],axis)||axis>1||call.result.empty())return false;
+            const auto input=prefix+std::to_string(serial++);
+            code+=rawRender(call,call.args,input,true);
+            const auto value=location(input,axis);
+            variant+=code+"  "+call.result+" = fmul float "+value+", 0x3EF0000000000000\n";
+            changed=true;continue;
+        }
+        std::uint32_t id=0,row=0;
+        if(fractional&&call.name==(hull?"@dx.op.storePatchConstant.f32":"@dx.op.loadPatchConstant.f32")&&
+            call.args.size()==(hull?5u:4u)&&value32(call.args[1],id)&&id==factors){
+            if(!value32(call.args[2],row))return false;
+            if(!row){
+                if(!constantDetail){
+                    call.args[1]="i32 "+std::to_string(next);call.args[2]="i32 0";
+                    variant+=rawRender(call,call.args,call.result,true);
+                }else if(!hull){
+                    variant+="  "+call.result+" = bitcast i32 "+std::to_string(constantDetail)+" to float\n";
+                }
+                if(hull){
+                    if(!begins(call.args[4],"float "))return false;
+                    const auto originalValue=call.args[4].substr(6);
+                    const auto positive=emit("fcmp ogt float "+originalValue+", 0.000000e+00");
+                    const auto scaled=emit("fmul float "+clamp(originalValue,true)+", 6.553600e+04");
+                    const auto detail=emit("fptoui float "+unary(26,scaled)+" to i32");
+                    const auto rounded=emit("add i32 "+detail+(odd?", 196607":", 131071"));
+                    const auto whole=emit("lshr i32 "+rounded+", 17");
+                    const auto twice=emit("shl i32 "+whole+", 1");
+                    const auto segments=odd?emit("sub i32 "+twice+", 1"):twice;
+                    const auto count=emit("uitofp i32 "+segments+" to float");
+                    const auto value=emit("select i1 "+positive+", float "+count+", float 0.000000e+00");
+                    call.args[1]="i32 "+std::to_string(id);call.args[4]="float "+value;
+                    variant+=code+rawRender(call,call.args,call.result,true);
+                }
+                changed=true;continue;
+            }
+        }
+        variant+=line+"\n";
+    }
+    return declared&&changed;
+}
+
+bool projectTessellationPointsModule(std::string_view original,ShaderStage stage,std::uint32_t domain,
+    std::uint32_t capturedRows,std::string &variant)
+{
+    variant.clear();
+    const bool hull=stage==ShaderStage::Hull;
+    if((!hull&&stage!=ShaderStage::Domain)||domain<1||domain>3||capturedRows>32)return false;
+    std::string pruned;
+    std::uint32_t removed=0;
+    if(!hull&&capturedRows&&capturedRows<32&&pruneShaderOutputModule(original,false,0,pruned,removed,nullptr,stage,capturedRows))
+        original=pruned;
+    ModuleText doc(original);Fields entries,entry,props;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !doc.get(entry[4],props)||props.size()%2)return false;
+    const bool legacy=original.find("!\"dxbc2dxil ")!=std::string_view::npos;
+    bool found=false;
+    for(std::size_t i=0;i<props.size();i+=2){
+        std::uint32_t tag=0;if(!value32(props[i],tag))return false;
+        if(tag!=(hull?3u:2u))continue;
+        Fields state;std::uint32_t kind=0;
+        if(found||!doc.get(props[i+1],state)||state.size()!=(hull?7u:2u)||
+            !value32(state[hull?3:0],kind)||kind!=domain)return false;
+        if(hull){
+            if(state[5]!="i32 1")return false;
+            state[5]=domain==1?"i32 2":"i32 3";
+            doc.set(props[i+1],state);
+        }
+        found=true;
+    }
+    if(!found||(legacy&&!normalizeLegacyTessellationStage(doc,entry,stage)))return false;
+    std::uint32_t output=0;
+    if(!hull&&!appendStreamLink(doc,entry,true,output,true))return false;
+    if(legacy&&!normalizeLegacyModule(doc))return false;
+    if(hull){
+        for(const auto &line:doc.lines)variant+=line+"\n";
+        return true;
+    }
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    std::string prefix="asb.tess.coord.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    bool inEntry=false,declared=false;
+    std::size_t serial=0;
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"!dx.viewIdState ="))continue;
+        if(begins(text,"define "))inEntry=text.find(symbol)!=std::string_view::npos;
+        if(text=="}")inEntry=false;
+        if(inEntry&&text=="ret void")for(unsigned i=0;i<2;++i){
+            const auto value="%"+prefix+std::to_string(serial++),col=std::to_string(i);
+            variant+="  "+value+" = call float @dx.op.domainLocation.f32(i32 105, i8 "+col+")\n"
+                "  call void @dx.op.storeOutput.f32(i32 5, i32 "+std::to_string(output)+", i32 0, i8 "+col+", float "+value+")\n";
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            if(original.find("@dx.op.domainLocation.f32(")==std::string_view::npos)
+                variant+="declare float @dx.op.domainLocation.f32(i32, i8) nounwind readnone\n";
+            if(original.find("@dx.op.storeOutput.f32(")==std::string_view::npos)
+                variant+="declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind\n";
+            declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return serial&&declared;
 }
 
 bool projectHullInputCountModule(std::string_view original,std::uint32_t count,std::string &variant)
@@ -6990,18 +8920,7 @@ bool projectCullDistanceModule(std::string_view original,ShaderStage stage,std::
     if(!refreshViewArrayIndexFlag(doc,entry,signatures))return false;
     doc.set(entries[0],entry);
     if(legacy){
-        if(stage==ShaderStage::Hull||stage==ShaderStage::Domain){
-            Fields props,state;std::uint32_t domain=0;
-            const bool ds=stage==ShaderStage::Domain;
-            if(!doc.get(entry[4],props)||props.size()%2)return false;
-            for(std::size_t i=0;i<props.size();i+=2){
-                std::uint32_t tag=0;if(!value32(props[i],tag))return false;
-                if(tag!=(ds?2u:3u))continue;
-                if(domain||!doc.get(props[i+1],state)||state.size()!=(ds?2u:7u)||!value32(state[ds?0:3],domain))return false;
-                if(!ds&&state[6]=="float 0.000000e+00"){state[6]="float 6.400000e+01";doc.set(props[i+1],state);}
-            }
-            if(!normalizeLegacyTessellationPatchSignature(doc,entry,domain,ds))return false;
-        }
+        if((stage==ShaderStage::Hull||stage==ShaderStage::Domain)&&!normalizeLegacyTessellationStage(doc,entry,stage))return false;
         if(!normalizeLegacyModule(doc))return false;
     }
     for(const auto &line:doc.lines)variant+=line+"\n";
@@ -7233,6 +9152,133 @@ bool projectStreamOutputInstanceModule(std::string_view original,std::string &va
         variant+=line+"\n";
     }
     return typesWritten&&declarationsWritten;
+}
+
+bool forwardStreamOutputInstanceModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    ModuleText doc(original);
+    Fields entries,entry;
+    std::uint32_t instance=UINT32_MAX,output=0;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||entry.size()!=5||
+        !findOrAddVertexSystemInputs(doc,entry,nullptr,&instance)||!appendStreamLink(doc,entry,true,output))return false;
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    std::string prefix="asb.so.instance.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    std::string declarations;
+    if(original.find("@dx.op.loadInput.i32(")==std::string_view::npos)
+        declarations+="declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)\n";
+    if(original.find("@dx.op.storeOutput.i32(")==std::string_view::npos)
+        declarations+="declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32)\n";
+    bool inEntry=false,declared=false,changed=false;
+    std::size_t serial=0;
+    for(const auto &line:doc.lines){
+        const auto text=rawCode(line);
+        if(begins(text,"define "))inEntry=text.find(symbol)!=std::string_view::npos;
+        if(text=="}")inEntry=false;
+        if(inEntry&&text=="ret void"){
+            const auto value="%"+prefix+std::to_string(serial++);
+            variant+="  "+value+" = call i32 @dx.op.loadInput.i32(i32 4, i32 "+std::to_string(instance)+
+                ", i32 0, i8 0, i32 undef)\n  call void @dx.op.storeOutput.i32(i32 5, i32 "+std::to_string(output)+
+                ", i32 0, i8 0, i32 "+value+")\n";
+            changed=true;
+        }
+        if(!declared&&(begins(text,"attributes ")||begins(text,"!"))){
+            variant+=declarations;declared=true;
+        }
+        variant+=line+"\n";
+    }
+    return changed&&declared;
+}
+
+bool limitGeometryEmissionsModule(std::string_view original,std::string &variant)
+{
+    variant.clear();
+    if(original.find("%asb.gs.limit.")!=std::string_view::npos||original.find("%asb.query.")!=std::string_view::npos)return false;
+    ModuleText doc(original);
+    Fields entries,entry;
+    GeometryStreamCapture capture;
+    if(!doc.get("!dx.entryPoints",entries)||entries.size()!=1||!doc.get(entries[0],entry)||
+        entry.size()!=5||!begins(entry[0],"void ()* @")||!geometryStreamState(doc,entry,capture)||!capture.maxVertices)return false;
+    const auto at=entry[0].find('@');
+    if(at==std::string::npos)return false;
+    const auto symbol=entry[0].substr(at)+"(";
+    auto begin=doc.lines.size(),end=begin;
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        const auto text=rawCode(doc.lines[i]);
+        if(begins(text,"define ")&&text.find(symbol)!=std::string_view::npos)begin=i+1;
+        if(i>=begin&&text=="}"){end=i;break;}
+    }
+    if(begin>=end)return false;
+
+    std::map<std::size_t,std::string> emissions;
+    std::set<std::string,std::less<>> visitedBlocks;
+    std::string block="%0";
+    bool backwardBranch=false;
+    for(std::size_t i=begin;i<end;++i){
+        const auto code=rawCode(doc.lines[i]);
+        if(rawBlockLabel(doc.lines[i],block))visitedBlocks.insert(block);
+        rawReferences(code,[&](std::string_view ref){
+            const auto before=trim(code.substr(0,ref.data()-code.data()));
+            if(before.size()>=5&&before.substr(before.size()-5)=="label"&&visitedBlocks.find(ref)!=visitedBlocks.end())
+                backwardBranch=true;
+        });
+        RawCall call;
+        if(rawCall(code,call)&&(call.name=="@dx.op.emitStream"||call.name=="@dx.op.emitThenCutStream"))
+            emissions.emplace(i,block);
+    }
+    if(emissions.empty()||(!backwardBranch&&emissions.size()<capture.maxVertices))return false;
+    while(begin<end){
+        const auto code=rawCode(doc.lines[begin]);
+        if(!code.empty()&&code.back()!=':'&&code.find(" = alloca ")==std::string_view::npos)break;
+        ++begin;
+    }
+    if(begin>=end)return false;
+    if(!backwardBranch&&emissions.size()==capture.maxVertices){
+        auto after=emissions.rbegin()->first+1;
+        while(after<end&&rawCode(doc.lines[after]).empty())++after;
+        if(after+1==end&&rawCode(doc.lines[after])=="ret void")return false;
+    }
+
+    std::string prefix="asb.gs.limit.";
+    while(original.find(prefix)!=std::string_view::npos)prefix+='x';
+    const auto counter="%"+prefix+"vertices";
+    const auto finish=prefix+"end";
+    std::map<std::string,std::string,std::less<>> outgoing;
+    for(const auto &[site,source]:emissions)
+        outgoing[source]="%"+prefix+"resume."+std::to_string(site);
+    for(std::size_t i=0;i<doc.lines.size();++i){
+        if(i==begin)variant+="  "+counter+" = alloca i32, align 4\n  store i32 0, i32* "+counter+", align 4\n";
+        if(i==end)variant+=finish+":\n  ret void\n";
+        if(i>=begin&&i<end&&rawCode(doc.lines[i]).find(" = phi ")!=std::string_view::npos){
+            const auto line=std::string_view(doc.lines[i]);
+            std::size_t consumed=0;
+            rawReferences(line,[&](std::string_view ref){
+                const auto start=static_cast<std::size_t>(ref.data()-line.data());
+                const auto stop=start+ref.size();
+                const auto target=outgoing.find(ref);
+                const auto before=trim(line.substr(0,start));
+                if(target==outgoing.end()||before.empty()||before.back()!=','||
+                    !begins(trim(line.substr(stop)),"]"))return;
+                variant+=line.substr(consumed,start-consumed);
+                variant+=target->second;
+                consumed=stop;
+            });
+            variant+=line.substr(consumed);
+            variant+='\n';
+        }else variant+=doc.lines[i]+"\n";
+        if(emissions.find(i)==emissions.end())continue;
+        const auto id=std::to_string(i);
+        const auto stem="%"+prefix+id;
+        const auto resume=prefix+"resume."+id;
+        variant+="  "+stem+".old = load i32, i32* "+counter+", align 4\n  "+stem+".next = add i32 "+stem+
+            ".old, 1\n  store i32 "+stem+".next, i32* "+counter+", align 4\n  "+stem+".done = icmp eq i32 "+
+            stem+".next, "+std::to_string(capture.maxVertices)+"\n  br i1 "+stem+".done, label %"+finish+
+            ", label %"+resume+"\n"+resume+":\n";
+    }
+    return true;
 }
 
 bool markStreamOutputModule(std::string_view original,std::string &variant,std::uint32_t &marker)
@@ -7472,13 +9518,20 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
     const bool packedStaticBorder=feedbackSamplers&&std::any_of(feedbackSamplers->begin(),feedbackSamplers->end(),
         [](const auto &sampler){return sampler.packedStaticRegister!=UINT32_MAX;});
     const bool packedBorder=packedStaticBorder||std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.packedBorder;});
+    const bool sampleLevel=original.find("@dx.op.sampleLevel.")!=std::string_view::npos;
+    const bool comparisonSample=original.find("@dx.op.sampleCmp.")!=std::string_view::npos||
+        original.find("@dx.op.sampleCmpLevelZero.")!=std::string_view::npos;
     const bool packedSample=packedBorder&&(original.find("@dx.op.sample.")!=std::string_view::npos||
-        original.find("@dx.op.sampleLevel.")!=std::string_view::npos||original.find("@dx.op.sampleCmpLevelZero.")!=std::string_view::npos||
+        sampleLevel||comparisonSample||
         original.find("@dx.op.sampleBias.")!=std::string_view::npos||
         original.find("@dx.op.sampleGrad.")!=std::string_view::npos||original.find("@dx.op.textureGather.")!=std::string_view::npos);
     const bool structuredTriple=std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.structuredTriple;})&&
         (original.find("@dx.op.bufferLoad.")!=std::string_view::npos||original.find("@dx.op.getDimensions(")!=std::string_view::npos);
-    const bool direct=(feedback||sparse||multisample||packedSample||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
+    const bool sampleCounts=original.find("@dx.op.getDimensions(")!=std::string_view::npos&&
+        std::any_of(ranges.begin(),ranges.end(),[](const auto &r){
+            return !r.sampler&&!r.root&&(!r.uav||r.space==directDescriptorMetadataBinding)&&extendedViewMetadataStride(r.stride);
+        });
+    const bool direct=(feedback||sparse||multisample||sampleCounts||packedSample||sampleLevel||structuredTriple||expandedComparison||lodQueries||std::any_of(integerSampling.begin(),integerSampling.end(),[&](auto name){return original.find(name)!=std::string_view::npos;}))&&
         std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.space==directDescriptorMetadataBinding;});
     const bool border=packedStaticBorder||std::any_of(ranges.begin(),ranges.end(),[](const auto &r){return r.border;});
     std::string directSamplerType="%struct.ASB_DirectSampler";
@@ -7492,13 +9545,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
     const auto ordinarySample=[&](const RawCall &call){
         return begins(call.name,"@dx.op.sample.")||begins(call.name,"@dx.op.sampleLevel.")||
             begins(call.name,"@dx.op.sampleBias.")||begins(call.name,"@dx.op.sampleGrad.")||
-            begins(call.name,"@dx.op.sampleCmpLevelZero.")||gather(call);
+            begins(call.name,"@dx.op.sampleCmpLevelZero.")||begins(call.name,"@dx.op.sampleCmp.")||gather(call);
     };
-    if(ranges.empty()||(!feedback&&!sparse&&!multisample&&!packedSample&&!structuredTriple&&!expandedComparison&&!lodQueries&&original.find("@dx.op.textureLoad.")==std::string_view::npos&&
-        original.find("@dx.op.sampleLevel.")==std::string_view::npos&&
+    if(ranges.empty()||(!feedback&&!sparse&&!multisample&&!sampleCounts&&!packedSample&&!structuredTriple&&!expandedComparison&&!lodQueries&&original.find("@dx.op.textureLoad.")==std::string_view::npos&&
+        !sampleLevel&&
         (!border||(original.find("@dx.op.sample.")==std::string_view::npos&&
             original.find("@dx.op.sampleBias.")==std::string_view::npos&&original.find("@dx.op.sampleGrad.")==std::string_view::npos&&
-            original.find("@dx.op.sampleCmpLevelZero.")==std::string_view::npos&&original.find("@dx.op.textureGather.i32")==std::string_view::npos&&original.find("@dx.op.textureGather.i16")==std::string_view::npos))))return false;
+            !comparisonSample&&original.find("@dx.op.textureGather.i32")==std::string_view::npos&&original.find("@dx.op.textureGather.i16")==std::string_view::npos))))return false;
     ModuleText doc(original);
     Fields names,resources,srvs,uavs,samplers,cbvs,models,model,entries,entry;
     std::uint32_t major=0,minor=0;
@@ -7686,7 +9739,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         declarations.insert("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32)");
         return emit("extractvalue %dx.types.CBufRet.i32 "+data+", "+std::to_string(lane));
     };
-    if(!unclampedSamplers.empty()||border||feedback||structuredTriple||sparse||expandedComparison){
+    if(sampleLevel||border||feedback||structuredTriple||sampleCounts||sparse||expandedComparison){
         for(std::size_t begin=0;begin<doc.lines.size();++begin){
             if(!begins(trim(doc.lines[begin]),"define "))continue;
             std::size_t end=begin+1;
@@ -7697,18 +9750,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             rawReferences(doc.lines[begin],[&](std::string_view token){
                 std::uint32_t id=0;if(token.size()>1&&number(token.substr(1),id)&&id<UINT32_MAX)entrySlot=std::max(entrySlot,id+1);
             });
-            std::string block=(feedback||direct||border||structuredTriple||sparse||expandedComparison)?"%"+std::to_string(entrySlot):std::string{};
+            std::string block="%"+std::to_string(entrySlot);
             for(std::size_t i=begin+1;i<end;++i){
                 auto text=rawCode(doc.lines[i]);
-                if(!text.empty()&&text.back()==':')block="%"+std::string(trim(text.substr(0,text.size()-1)));
-                else if(begins(trim(doc.lines[i]),"; <label>:")){
-                    auto label=trim(doc.lines[i]);label.remove_prefix(10);
-                    block="%"+std::string(label.substr(0,label.find_first_of(" 	")));
-                }
+                rawBlockLabel(doc.lines[i],block);
                 RawCall call;
                 if(rawCall(doc.lines[i],call)&&!call.result.empty()&&
                     (begins(call.name,"@dx.op.sampleLevel.")||(border&&ordinarySample(call))||
                         (expandedComparison&&(begins(call.name,"@dx.op.sampleCmpGrad.")||begins(call.name,"@dx.op.sampleCmpBias.")))||
+                        (sampleCounts&&call.name=="@dx.op.getDimensions")||
                         (structuredTriple&&begins(call.name,"@dx.op.bufferLoad.")))){
                     if(!block.empty())blocks.emplace(i,std::make_pair(begin,block));
                     auto name=call.result;
@@ -7905,7 +9955,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
     };
     struct FilterFootprint {
         std::array<std::string,2> direction;
-        std::string tapCount,firstMip,highMip,mipCount,linear,filterCount,tapStride,total,sampleLod,rawLod;
+        std::string tapCount,firstMip,highMip,mipCount,linear,filterCount,tapStride,total,sampleLod,rawLod,fixedLod;
     };
     const std::string sparseZero="0.000000e+00",sparseOne="1.000000e+00",sparseHalf="5.000000e-01";
     auto filterFootprint=[&](auto &emit,const SamplingState &sampler,const std::array<std::string,2> &dimensions,
@@ -7932,7 +9982,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         auto testBit=[&](const std::string &value,unsigned bit){return op("icmp ne","i32",op("and","i32",value,std::to_string(bit)),"0");};
         FilterFootprint f;
         if(gatherStatus){
-            f={{sparseZero,sparseZero},"1","0","0","1","true","4","4","4",sparseZero,sparseZero};
+            f={{sparseZero,sparseZero},"1","0","0","1","true","4","4","4",sparseZero,sparseZero,sparseZero};
         }else{
             const auto anisotropic=testBit(sampler.filter,64);
             const auto maxAniso=imax("1",op("and","i32",op("lshr","i32",sampler.filter,"15"),"31"));
@@ -7957,13 +10007,23 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(!clamp.empty())actual=binary(35,actual,clamp);
             if(!resourceMin.empty()&&!comparisonLevelZero)actual=binary(35,actual,resourceMin);
             f.sampleLod=actual;
+            const auto roundedLod=op("fmul","float",unary(26,op("fmul","float",actual,"2.560000e+02")),"3.906250e-03");
             f.linear=op("or","i1",anisotropic,
-                select(op("fcmp ogt","float",actual,sparseZero),"i1",testBit(sampler.filter,16),testBit(sampler.filter,4)));
-            actual=fclamp(actual,sparseZero,fi(maxLevel));
+                select(op("fcmp ogt","float",comparisonPrecision?roundedLod:actual,sparseZero),"i1",testBit(sampler.filter,16),testBit(sampler.filter,4)));
             const auto idealLevel=fclamp(ideal,sparseZero,fi(maxLevel));
-            const auto fixed=op("fmul","float",unary(26,op("fmul","float",actual,"2.560000e+02")),"3.906250e-03");
-            const auto low=uf(unary(27,fixed));
-            f.highMip=imin(uf(unary(28,fixed)),maxLevel);
+            const auto fixed=fclamp(roundedLod,sparseZero,fi(maxLevel));
+            f.fixedLod=fixed;
+            auto linearLod=fixed;
+            if(!comparisonPrecision&&!clamp.empty()){
+                const auto bounded=fclamp(actual,sparseZero,fi(maxLevel));
+                const auto bits=emit("bitcast float "+bounded+" to i32");
+                const auto halfLsb=op("and","i32",op("lshr","i32",bits,"13"),"1");
+                const auto rounded=op("add","i32",bits,op("add","i32",halfLsb,"4095"));
+                const auto halfLod=emit("bitcast i32 "+op("and","i32",rounded,"-8192")+" to float");
+                linearLod=op("fmul","float",unary(27,op("fmul","float",halfLod,"6.400000e+01")),"1.562500e-02");
+            }
+            const auto low=uf(unary(27,linearLod));
+            f.highMip=imin(uf(unary(28,linearLod)),maxLevel);
             const auto nearest=imin(uf(unary(27,op("fadd","float",fixed,sparseHalf))),maxLevel);
             f.firstMip=minMap?uf(unary(27,idealLevel)):select(mipLinear,"i32",low,nearest);
             f.mipCount=minMap?"1":select(op("and","i1",mipLinear,op("icmp ne","i32",low,f.highMip)),"i32","2","1");
@@ -8012,23 +10072,25 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         declarations.insert("declare float @dx.op.unary.f32(i32, float)");
         return c;
     };
-    auto cubeVector=[&](auto &emit,const std::string &face,const std::string &u,const std::string &v){
+    auto cubeVector=[&](auto &emit,const std::string &face,const std::string &u,const std::string &v,const std::string &major=std::string{}){
         auto neg=[&](const std::string &x){return emit("fsub float -0.000000e+00, "+x);};
         auto choose=[&](unsigned i,const std::string &a,const std::string &b){
             return emit("select i1 "+emit("icmp eq i32 "+face+", "+std::to_string(i))+", float "+a+", float "+b);
         };
         const auto nu=neg(u),nv=neg(v);
-        const std::string minusOne="-1.000000e+00";
+        const auto &axis=major.empty()?sparseOne:major;
+        const auto negative=major.empty()?std::string("-1.000000e+00"):neg(major);
         return std::array<std::string,3>{
-            choose(0,sparseOne,choose(1,minusOne,choose(5,nu,u))),
-            choose(2,sparseOne,choose(3,minusOne,nv)),
-            choose(0,nu,choose(1,u,choose(2,v,choose(3,nv,choose(4,sparseOne,minusOne)))))};
+            choose(0,axis,choose(1,negative,choose(5,nu,u))),
+            choose(2,axis,choose(3,negative,nv)),
+            choose(0,nu,choose(1,u,choose(2,v,choose(3,nv,choose(4,axis,negative)))))};
     };
-    auto comparisonGradients=[&](auto &emit,const Fields &args,std::uint32_t opcode,std::uint32_t kind,
+    auto samplingGradients=[&](auto &emit,const Fields &args,std::uint32_t opcode,std::uint32_t kind,
         std::array<std::string,2> &uv,std::array<std::string,2> &dx,std::array<std::string,2> &dy,
         CubeFaceProjection &cubeState){
         const bool cube=kind==5||kind==9,oneD=kind==1||kind==6;
-        if(args.size()!=(opcode==254?18u:opcode==81?7u:13u)||
+        const auto count=opcode==254?18u:opcode==81?7u:opcode==60?11u:opcode==63?17u:opcode==61||opcode==64?12u:13u;
+        if(args.size()!=count||
             !(kind==1||kind==2||kind==5||kind==6||kind==7||kind==9||(opcode==81&&kind==4))||
             (opcode==254&&kind==9))return false;
         const auto farg=[&](std::size_t i){return args[i].substr(6);};
@@ -8040,8 +10102,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;
             std::array<std::string,3> gx,gy;
             for(unsigned i=0;i<3;++i){
-                gx[i]=opcode==254?farg(11+i):unary(83,farg(3+i));
-                gy[i]=opcode==254?farg(14+i):unary(84,farg(3+i));
+                gx[i]=opcode==254?farg(11+i):opcode==63?farg(10+i):unary(83,farg(3+i));
+                gy[i]=opcode==254?farg(14+i):opcode==63?farg(13+i):unary(84,farg(3+i));
             }
             const auto x=cubeAxes(emit,cubeState.face,gx),y=cubeAxes(emit,cubeState.face,gy);
             const auto square=emit("fmul float "+cubeState.major+", "+cubeState.major);
@@ -8061,7 +10123,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         return true;
     };
     auto comparisonClamp=[&](auto &emit,const Fields &args,std::uint32_t opcode){
-        const auto &arg=args[opcode==254?17:12];
+        const auto &arg=args[opcode==254?17:opcode==64?11:12];
         if(arg=="float undef")return std::string{};
         const auto clamp=arg.substr(6);
         const auto enabled=emit("fcmp one float "+clamp+", "+sparseZero);
@@ -8073,13 +10135,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         return emit("call float @dx.op.binary.f32(i32 36, float "+low+", float 0x402FFAE140000000)");
     };
     struct FilterTap {
-        std::string mip,valid="true",face;
+        std::string mip,valid="true",face,weight;
         std::array<std::string,2> coordinate,extent;
     };
     auto filterTap=[&](auto &emit,const SamplingState &sampler,const FilterFootprint &f,
         const std::array<std::string,2> &dimensions,const std::array<std::string,2> &uv,
         const std::array<std::string,2> &offset,
-        const std::string &iterator,bool allCorners,const std::string &cubeFace=std::string{}){
+        const std::string &iterator,bool allCorners,const std::string &cubeFace=std::string{},bool weighted=false){
         auto op=[&](std::string_view name,std::string_view type,const std::string &a,const std::string &b){
             return emit(std::string(name)+" "+std::string(type)+" "+a+", "+b);
         };
@@ -8096,6 +10158,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         auto fclamp=[&](const std::string &x,const std::string &lo,const std::string &hi){return binary(36,binary(35,x,lo),hi);};
         auto imin=[&](const std::string &a,const std::string &b){return select(op("icmp ult","i32",a,b),"i32",a,b);};
         FilterTap t;
+        std::string missingWeight,outside;
         t.mip=select(op("icmp eq","i32",op("udiv","i32",iterator,f.tapStride),"0"),"i32",f.firstMip,f.highMip);
         const auto tap=op("udiv","i32",op("urem","i32",iterator,f.tapStride),f.filterCount);
         const auto corner=op("urem","i32",iterator,f.filterCount);
@@ -8144,13 +10207,31 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto mirrorPeriod=select(op("icmp slt","i32",mirrorModulo,"0"),"i32",op("add","i32",mirrorModulo,doubleSize),mirrorModulo);
             const auto reflected=select(op("icmp ult","i32",mirrorPeriod,size),"i32",mirrorPeriod,
                 op("sub","i32",op("sub","i32",doubleSize,"1"),mirrorPeriod));
-            t.coordinate[q]=cubeFace.empty()?select(wrap,"i32",wrapped,select(mirror,"i32",reflected,safeClamp)):position;
+            t.coordinate[q]=cubeFace.empty()?select(wrap,"i32",wrapped,select(mirror,"i32",reflected,safeClamp)):select(f.linear,"i32",position,safeClamp);
             if(cubeFace.empty())t.valid=op("and","i1",t.valid,op("or","i1",op("xor","i1",borderMode,"true"),within));
             if(!allCorners){
                 const auto fraction=op("fsub","float",centered,floor);
-                const auto contributes=op("or","i1",op("icmp eq","i32",cornerOffset,"0"),op("fcmp ogt","float",fraction,sparseZero));
+                const auto lower=op("icmp eq","i32",cornerOffset,"0");
+                if(weighted){
+                    const auto weight=select(lower,"float",op("fsub","float",sparseOne,fraction),fraction);
+                    t.weight=q?op("fmul","float",t.weight,weight):weight;
+                    if(!cubeFace.empty()){
+                        const auto low=op("icmp slt","i32",texel,"0");
+                        const auto high=op("icmp sge","i32",op("add","i32",texel,"1"),size);
+                        const auto spill=select(low,"float",op("fsub","float",sparseOne,fraction),
+                            select(high,"float",fraction,sparseZero));
+                        missingWeight=q?op("fmul","float",missingWeight,spill):spill;
+                        const auto beyond=op("xor","i1",within,"true");
+                        outside=q?op("and","i1",outside,beyond):beyond;
+                    }
+                }
+                const auto contributes=op("or","i1",lower,op("fcmp ogt","float",fraction,sparseZero));
                 t.valid=op("and","i1",t.valid,contributes);
             }
+        }
+        if(!missingWeight.empty()){
+            const auto share=op("fdiv","float",missingWeight,"3.000000e+00");
+            t.weight=select(outside,"float",sparseZero,op("fadd","float",t.weight,share));
         }
         return t;
     };
@@ -8322,7 +10403,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         }
         if(opcode==217&&call.name=="@dx.op.createHandleFromBinding"&&args.size()==4){
             Fields fields;std::uint32_t lower=0,upper=0,space=0,cls=0;
-            const bool zeroBinding=(feedback||sparse||direct||multisample||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
+            const bool zeroBinding=(feedback||sparse||direct||sampleLevel||multisample||sampleCounts||structuredTriple||expandedComparison||comparisonLodQuery||computeLodQuery)&&args[1]=="%dx.types.ResBind zeroinitializer";
             if((zeroBinding||(dataFields(args[1],"%dx.types.ResBind ",fields)&&fields.size()==4&&
                 value32(fields[0],lower)&&value32(fields[1],upper)&&value32(fields[2],space)&&
                 value8(fields[3],cls)))&&begins(args[2],"i32 ")){
@@ -8590,7 +10671,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 };
                 auto uv=std::array<std::string,2>{farg(3),farg(4)};
                 CubeFaceProjection cubeState;
-                if(cube&&!comparison){cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;}
+                if(cube&&!comparison&&(explicitLevel||gatherStatus)){cubeState=cubeProjection(emit,{farg(3),farg(4),farg(5)});uv=cubeState.uv;}
                 const auto dims=dimensions("0");
                 const auto extents=std::array<std::string,2>{dim(dims,0),dim(dims,1)};
                 const auto levels=dim(dims,3);
@@ -8601,24 +10682,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto floorMin=unary(27,resourceMin);
                 active=op("and","i1",active,op("fcmp ole","float",gatherStatus||opcode==65?floorMin:resourceMin,gatherStatus||opcode==65?sparseZero:maxLevel));
                 std::array<std::string,2> dx{sparseZero,sparseZero},dy{sparseZero,sparseZero};
-                if(comparison){
-                    if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+                if(comparison||(cube&&!explicitLevel&&!gatherStatus)){
+                    if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
                 }else if(!explicitLevel&&!gatherStatus){
-                    if(cube){
-                        std::array<std::string,3> gradientX,gradientY;
-                        for(unsigned q=0;q<3;++q){
-                            gradientX[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
-                            gradientY[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
-                        }
-                        const auto gx=cubeAxes(emit,cubeState.face,gradientX),gy=cubeAxes(emit,cubeState.face,gradientY);
-                        const auto square=op("fmul","float",cubeState.major,cubeState.major);
-                        auto transform=[&](const std::array<std::string,3> &g,unsigned q){
-                            const auto numerator=op("fsub","float",op("fmul","float",cubeState.major,g[q]),
-                                op("fmul","float",cubeState.numerator[q],g[2]));
-                            return op("fmul","float",op("fdiv","float",numerator,square),sparseHalf);
-                        };
-                        for(unsigned q=0;q<2;++q){dx[q]=transform(gx,q);dy[q]=transform(gy,q);}
-                    }else if(opcode==63){dx={farg(10),farg(11)};dy={farg(13),farg(14)};}
+                    if(opcode==63){dx={farg(10),farg(11)};dy={farg(13),farg(14)};}
                     else{
                         dx={unary(83,uv[0]),unary(83,uv[1])};
                         dy={unary(84,uv[0]),unary(84,uv[1])};
@@ -8759,7 +10826,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto levels=dim(3);
                 std::array<std::string,2> uv,dx,dy;
                 CubeFaceProjection cubeState;
-                if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+                if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
                 if(kind==4){
                     const auto depth=fi(dim(2));
                     std::array<std::string,3> x{op("fmul","float",dx[0],fi(extents[0])),op("fmul","float",dx[1],fi(extents[1])),
@@ -8844,7 +10911,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             std::array<std::string,2> uv,dx,dy;
             CubeFaceProjection cubeState;
-            if(!comparisonGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
+            if(!samplingGradients(emit,args,opcode,kind,uv,dx,dy,cubeState))return false;
             const auto clamp=comparisonClamp(emit,args,opcode);
             const auto maxMip=fi(op("sub","i32",levels,"1"));
             auto active=op("and","i1",state.valid,op("icmp ne","i32",levels,"0"));
@@ -8905,17 +10972,20 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             line=std::move(replacement);
             continue;
         }
-        if(structuredTriple&&args.size()>1&&!call.result.empty()){
+        if((structuredTriple||sampleCounts)&&args.size()>1&&!call.result.empty()){
             const auto bound=handles.find(handle(args[1]));
-            if(bound!=handles.end()&&bound->second.resource.kind==10&&!bound->second.resource.uav){
+            if(bound!=handles.end()&&!bound->second.resource.uav){
+                const auto kind=bound->second.resource.kind;
                 const auto *range=findRange(bound->second);
                 const bool dimensions=opcode==72&&call.name=="@dx.op.getDimensions"&&args.size()==3;
                 const bool load=opcode==68&&begins(call.name,"@dx.op.bufferLoad.")&&args.size()==4&&begins(args[2],"i32 ");
                 const auto uses=sampleUses.find(lineIndex);
                 const auto nameSuffix=call.name.substr(call.name.rfind('.')+1);
                 const std::string component=nameSuffix=="i32"?"i32":nameSuffix=="f32"?"float":nameSuffix=="i16"?"i16":nameSuffix=="f16"?"half":"";
-                if(range&&range->structuredTriple&&(dimensions||(load&&!component.empty()&&uses!=sampleUses.end()&&
-                    !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex)))){
+                const bool sampleCount=sampleCounts&&dimensions&&(kind==3||kind==8)&&range&&extendedViewMetadataStride(range->stride)&&
+                    uses!=sampleUses.end()&&std::any_of(uses->second.begin(),uses->second.end(),[](const auto &use){return use.lane==3;});
+                if(sampleCount||(kind==10&&range&&range->structuredTriple&&(dimensions||(load&&!component.empty()&&uses!=sampleUses.end()&&
+                    !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex))))){
                     const auto base="%"+prefix+std::to_string(serial++)+".";
                     std::string replacement=std::move(statusPrelude);
                     unsigned n=0;
@@ -8926,7 +10996,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     MetadataAccess metadata;
                     if(!access(emit,bound->second,*range,metadata))return false;
                     const auto data=read(emit,metadata,metadata.address,15);
-                    const auto triple=emit("icmp eq i32 "+extract(emit,data,3)+", "+std::to_string(DescriptorViewStructuredTriple));
+                    if(sampleCount){
+                        const auto count=emit("lshr i32 "+extract(emit,data,2)+", "+std::to_string(DescriptorViewSampleShift));
+                        for(const auto &use:uses->second)if(use.lane==3)
+                            doc.lines[use.line]="  "+use.result+" = select i1 "+metadata.valid+", i32 "+count+", i32 0";
+                        line=replacement+rawRender(call,args,call.result,true);
+                        continue;
+                    }
+                    const auto triple=emit(std::string(dimensions?"icmp uge i32 ":"icmp eq i32 ")+extract(emit,data,3)+", "+
+                        std::to_string(dimensions?DescriptorViewTypedTriple:DescriptorViewStructuredTriple));
                     const auto count=extract(emit,data,1);
                     if(dimensions){
                         replacement+=rawRender(call,args,call.result,true);
@@ -9249,6 +11327,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         const bool load=opcode==66&&begins(call.name,"@dx.op.textureLoad.")&&args.size()==9&&begins(args[2],"i32 ");
         const bool explicitLod=opcode==62&&begins(call.name,"@dx.op.sampleLevel.")&&args.size()==11&&begins(args[10],"float ");
         const bool comparisonZero=opcode==65&&begins(call.name,"@dx.op.sampleCmpLevelZero.")&&args.size()==11&&begins(args[10],"float ");
+        const bool comparisonImplicit=opcode==64&&begins(call.name,"@dx.op.sampleCmp.")&&args.size()==12&&begins(args[10],"float ");
         const bool sample=explicitLod||(border&&args.size()>=3&&ordinarySample(call));
         if(!load&&!sample)continue;
         const auto bound=handles.find(handle(args[1]));
@@ -9260,7 +11339,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
         const auto *range=(load?mipResource:sampledTexture)?findRange(bound->second):nullptr;
         const Binding *sampleBinding=nullptr;
         const MipDescriptorRange *sampleRange=nullptr;
-        bool customBorder=false,staticLodFallback=false,pointReduction=false;
+        bool customBorder=false,clampSample=false,pointReduction=false;
         const FeedbackStaticSampler *packedStatic=nullptr,*staticReduction=nullptr;
         std::string component,loadName;
         if(sample){
@@ -9268,6 +11347,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             if(sampler==handles.end()||sampler->second.resource.kind!=14)continue;
             sampleBinding=&sampler->second;
             sampleRange=findRange(*sampleBinding);
+            const bool nativeSample=sampleRange&&sampleRange->nativeSampling&&mipResource&&
+                (gather(call)||(opcode>=60&&opcode<=65&&args.size()>=11&&
+                    std::all_of(args.begin()+7,args.begin()+10,[](const auto &arg){return arg=="i32 undef"||arg=="i32 0";})&&
+                    (opcode!=60||!begins(args[10],"float %"))));
             const auto uses=sampleUses.find(lineIndex);
             const bool borderType=call.type=="%dx.types.ResRet.f32"||
                 (sampleRange&&sampleRange->packedBorder&&call.type=="%dx.types.ResRet.f16")||
@@ -9275,7 +11358,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             pointReduction=sampleRange&&sampleRange->pointReduction&&sampledTexture&&range&&
                 sampleRange->stride==sizeof(DescriptorFeedbackSamplerMetadata)&&
                 (call.type=="%dx.types.ResRet.f32"||call.type=="%dx.types.ResRet.f16")&&!gather(call);
-            customBorder=sampleRange&&sampleRange->border&&range&&extendedViewMetadataStride(range->stride)&&
+            customBorder=!nativeSample&&sampleRange&&sampleRange->border&&range&&extendedViewMetadataStride(range->stride)&&
                 borderType&&uses!=sampleUses.end()&&!uses->second.empty()&&
                 !opaqueSamples.count(lineIndex)&&blocks.count(lineIndex)&&
                 (pointReduction||std::any_of(uses->second.begin(),uses->second.end(),[](const auto &use){return use.lane<4;}));
@@ -9284,7 +11367,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 if(!range||uses==sampleUses.end()||uses->second.empty()||opaqueSamples.count(lineIndex)||
                     !number(sampleBinding->index,reg))continue;
                 const auto key=(std::uint64_t(sampleBinding->resource.space)<<32)|reg;
-                staticLodFallback=explicitLod&&mipResource&&
+                clampSample=explicitLod&&mipResource&&
                     std::find(unclampedSamplers.begin(),unclampedSamplers.end(),key)!=unclampedSamplers.end();
                 if(packedStaticBorder&&extendedViewMetadataStride(range->stride)&&blocks.count(lineIndex)&&
                     (call.type=="%dx.types.ResRet.f32"||call.type=="%dx.types.ResRet.f16")){
@@ -9295,16 +11378,25 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         if((found->aliasFlags&SamplerMetadataPointMipReduction)&&sampledTexture&&!gather(call))staticReduction=&*found;
                     }
                 }
-                if(!staticLodFallback&&!packedStatic&&!staticReduction)continue;
+                if(!clampSample&&!packedStatic&&!staticReduction)continue;
+            }else{
+                if(!explicitLod&&!customBorder)continue;
+                clampSample=!nativeSample&&explicitLod&&mipResource&&range&&uses!=sampleUses.end()&&
+                    !uses->second.empty()&&!opaqueSamples.count(lineIndex);
+            }
+            if(!sampleRange||clampSample||customBorder){
                 const auto suffix=call.name.substr(call.name.rfind('.')+1);
                 component=suffix=="f32"?"float":suffix=="f16"?"half":suffix=="i32"?"i32":suffix=="i16"?"i16":"";
                 if(component.empty()||call.type!="%dx.types.ResRet."+suffix)continue;
                 loadName="@dx.op.textureLoad."+suffix;
-            }else if(!explicitLod&&!customBorder)continue;
+            }
         }else if(!range)continue;
-        if(comparisonZero&&(!customBorder||!sampleBinding->resource.comparisonSampler||
+        const bool cube=(resource.kind==5||resource.kind==9);
+        const bool cubeSample=cube&&opcode>=60&&opcode<=65&&customBorder&&pointReduction&&
+            range->unclampedViewSpace!=UINT32_MAX&&sampleRange->packedBorder&&companionCount;
+        if((comparisonZero||comparisonImplicit)&&(!customBorder||!sampleBinding->resource.comparisonSampler||
             sampleRange->stride!=sizeof(DescriptorFeedbackSamplerMetadata)||
-            (resource.kind!=1&&resource.kind!=2&&resource.kind!=6&&resource.kind!=7)||
+            (!cubeSample&&resource.kind!=1&&resource.kind!=2&&resource.kind!=6&&resource.kind!=7)||
             (call.type!="%dx.types.ResRet.f32"&&call.type!="%dx.types.ResRet.f16")))continue;
         const auto *metadataRange=sampleRange?sampleRange:range;
         const auto base="%"+prefix+std::to_string(serial++)+".";
@@ -9344,120 +11436,424 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 ", "+type+" "+(integer?"1":"1.000000e+00")+", "+type+" "+(integer?"0":"0.000000e+00"));
             return emit("select i1 "+emit("icmp ult i32 "+channel+", 4")+", "+type+" "+mapped+", "+type+" "+constant);
         };
-        if(comparisonZero){
+        const auto requestedLod=explicitLod?args[10].substr(6):std::string{};
+        auto compareDepth=[&](const std::string &function,const std::string &reference,const std::string &color){
+            std::string result=emit("icmp eq i32 "+function+", 8");
+            constexpr const char *operations[]={"fcmp olt","fcmp oeq","fcmp ole","fcmp ogt","fcmp une","fcmp oge"};
+            for(unsigned i=0;i<6;++i){
+                const auto match=emit("icmp eq i32 "+function+", "+std::to_string(i+2));
+                const auto test=emit(std::string(operations[i])+" float "+reference+", "+color);
+                result=emit("or i1 "+result+", "+emit("and i1 "+match+", "+test));
+            }
+            return emit("uitofp i1 "+result+" to float");
+        };
+        auto op=[&](std::string_view operation,std::string_view type,const std::string &a,const std::string &b){
+            return emit(std::string(operation)+" "+std::string(type)+" "+a+", "+b);
+        };
+        auto select=[&](const std::string &test,std::string_view type,const std::string &yes,const std::string &no){
+            return emit("select i1 "+test+", "+std::string(type)+" "+yes+", "+std::string(type)+" "+no);
+        };
+        auto unary=[&](unsigned operation,const std::string &a){
+            return emit("call float @dx.op.unary.f32(i32 "+std::to_string(operation)+", float "+a+")");
+        };
+        auto binary=[&](unsigned operation,const std::string &a,const std::string &b){
+            return emit("call float @dx.op.binary.f32(i32 "+std::to_string(operation)+", float "+a+", float "+b+")");
+        };
+        auto axisInterior=[&](const SamplingState &state,unsigned axis,const std::string &extent,
+            const std::string &coords,const std::string &linear){
+            const auto size=emit("uitofp i32 "+extent+" to float");
+            const auto offset=args[7+axis]=="i32 undef"?std::string("0"):args[7+axis].substr(4);
+            const auto offsetFloat=emit("sitofp i32 "+offset+" to float");
+            const auto scaled=op("fmul","float",coords,size);
+            const auto rounded=op("fmul","float",unary(26,op("fmul","float",scaled,"2.560000e+02")),"3.906250e-03");
+            const auto centered=select(linear,"float",op("fsub","float",rounded,sparseHalf),scaled);
+            const auto floor=unary(27,centered),fraction=op("fsub","float",centered,floor);
+            const auto lower=op("fadd","float",floor,offsetFloat),upper=op("fadd","float",lower,sparseOne);
+            auto inside=[&](const std::string &coordinate){
+                return op("and","i1",op("fcmp oge","float",coordinate,sparseZero),op("fcmp olt","float",coordinate,size));
+            };
+            const auto first=select(inside(lower),"float",select(linear,"float",op("fsub","float",sparseOne,fraction),sparseOne),sparseZero);
+            const auto second=select(op("and","i1",linear,inside(upper)),"float",fraction,sparseZero);
+            const auto addressMode=op("and","i32",op("lshr","i32",state.filter,std::to_string(9+axis*3)),"7");
+            const auto weight=select(op("icmp eq","i32",addressMode,"4"),"float",op("fadd","float",first,second),sparseOne);
+            return weight;
+        };
+        const bool oneD=resource.kind==1||resource.kind==6;
+        const bool planarSample=customBorder&&sampleRange->stride==sizeof(DescriptorFeedbackSamplerMetadata)&&
+            (oneD||resource.kind==2||resource.kind==7)&&opcode>=60&&opcode<=65&&
+            (component=="float"||component=="half");
+        const auto farg=[&](unsigned i){return args[i].substr(6);};
+        const auto clampIndex=opcode==60?10u:opcode==61||opcode==64?11u:opcode==63?16u:0u;
+        const auto sampleClamp=(planarSample||cubeSample)&&clampIndex&&args[clampIndex]!="float undef"?farg(clampIndex):std::string{};
+        std::array<std::string,2> uv,dx{sparseZero,sparseZero},dy=dx;
+        CubeFaceProjection projectedCube;
+        if(cube&&(cubeSample||staticReduction||(pointReduction&&customBorder))){
+            if(comparisonZero||explicitLod){
+                projectedCube=cubeProjection(emit,{farg(3),farg(4),farg(5)});
+                uv=projectedCube.uv;
+            }else{
+                if(!samplingGradients(emit,args,opcode,resource.kind,uv,dx,dy,projectedCube))return false;
+                comparisonDerivativeLayout|=threadedDerivatives&&opcode!=63;
+            }
+        }else if(planarSample){
+            uv={farg(3),oneD?sparseHalf:farg(4)};
+            if(!explicitLod&&!comparisonZero){
+                for(unsigned q=0;q<(oneD?1u:2u);++q){
+                    dx[q]=opcode==63?farg(10+q):unary(83,uv[q]);
+                    dy[q]=opcode==63?farg(13+q):unary(84,uv[q]);
+                }
+                comparisonDerivativeLayout|=threadedDerivatives&&opcode!=63;
+            }
+        }
+        auto filteredMipSample=[&](std::map<unsigned,std::string> &values,const std::string &function={},
+            const std::string &reference={},const std::string &border={},const std::string &samplerFlags={},const std::string &customBorderColor={}){
+            const bool array=resource.kind==6||resource.kind==7;
+            if((!planarSample&&!cubeSample)||values.empty())return true;
+            const auto offset=[&](unsigned q){return args[7+q]=="i32 undef"?std::string("0"):args[7+q].substr(4);};
+            const std::array<std::string,2> offsets{offset(0),oneD?"0":offset(1)};
+            const bool hasOffset=offsets[0]!="0"||offsets[1]!="0";
+            const bool comparison=comparisonZero||comparisonImplicit;
+            const bool borderOffset=comparisonImplicit&&hasOffset;
+            SamplingState state;
+            MetadataAccess view;
+            if(!samplingState(emit,*sampleBinding,sampleRange,state)||!access(emit,bound->second,*range,view))return false;
+            const auto vm=read(emit,view,view.address,15);
+            const auto minimum=emit("bitcast i32 "+extract(emit,vm,0)+" to float");
+            const auto levels=extract(emit,vm,1);
+            const auto maxMip=emit("uitofp i32 "+emit("sub i32 "+levels+", 1")+" to float");
+            const auto addressMask=(7u<<9)|(oneD?0u:7u<<12);
+            const auto mask=0x1feu|addressMask|(1u<<20);
+            const auto wrap=(1u<<9)|(oneD?0u:1u<<12)|(comparison?0x80u:0u);
+            std::string active,reduce,reduceMax;
+            if(cubeSample){
+                const auto flags=comparison?samplerFlags:extract(emit,read(emit,metadata,metadata.address,1),0);
+                active=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataUnclampedMip)),"0");
+                if(!comparison){
+                    const auto ordinary=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(0x1eau|(1u<<20))),"0");
+                    const auto linear=op("icmp ne","i32",op("and","i32",state.filter,"20"),"0");
+                    auto unrestricted=op("and","i1",op("fcmp ole","float",state.minLod,sparseZero),op("fcmp oge","float",state.maxLod,maxMip));
+                    unrestricted=op("and","i1",unrestricted,op("fcmp oeq","float",state.bias,sparseZero));
+                    active=op("and","i1",op("and","i1",ordinary,linear),op("or","i1",active,unrestricted));
+                }
+                active=op("and","i1",active,op("icmp ult","i32",metadata.slot,std::to_string(companionCount)));
+            }else{
+                const auto wrappedMask=hasOffset?mask&~0x14u:mask;
+                active=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(wrappedMask)),std::to_string(wrap));
+                if(!hasOffset){
+                    const auto trilinear=op("icmp eq","i32",op("and","i32",state.filter,std::to_string(mask|1u)),std::to_string(wrap|0x15u));
+                    active=op("or","i1",active,trilinear);
+                }
+                if(!comparison){
+                    const auto reductionMask=(wrappedMask&~0x80u)|(hasOffset?0u:1u);
+                    const auto reduction=op("and","i32",state.filter,std::to_string(reductionMask));
+                    const auto enabled=op("icmp eq","i32",reduction,std::to_string(wrap|0x100u));
+                    active=op("or","i1",active,enabled);
+                    if(hasOffset){
+                        reduce=enabled;
+                        reduceMax=op("icmp ne","i32",op("and","i32",state.filter,"128"),"0");
+                    }
+                }
+                if(borderOffset){
+                    auto usesBorder=[&](unsigned shift){
+                        return emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(7u<<shift))+", "+std::to_string(4u<<shift));
+                    };
+                    auto address=usesBorder(9);
+                    if(!oneD)address=emit("or i1 "+address+", "+usesBorder(12));
+                    const auto point=emit("icmp eq i32 "+emit("and i32 "+state.filter+", "+std::to_string(mask&~addressMask))+", 128");
+                    active=emit("or i1 "+active+", "+emit("and i1 "+address+", "+point));
+                }
+            }
+            if(!hasOffset&&!cubeSample)active=emit("and i1 "+active+", "+emit("fcmp ogt float "+minimum+", "+sparseZero));
+            if(comparisonImplicit&&!cubeSample){
+                const auto modes=op("and","i32",state.filter,"20");
+                const auto mixed=op("or","i1",op("icmp eq","i32",modes,"4"),op("icmp eq","i32",modes,"16"));
+                active=op("or","i1",active,op("and","i1",customBorderColor,mixed));
+            }
+            active=emit("and i1 "+active+", "+emit("and i1 "+state.valid+", "+view.valid));
+            active=emit("and i1 "+active+", "+emit("icmp ne i32 "+levels+", 0"));
+            active=emit("and i1 "+active+", "+emit("fcmp ole float "+minimum+", "+maxMip));
+            const auto start=base+"point",done=base+"point.done";
+            replacement+="  br i1 "+active+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
+            const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
+            auto dim=[&](unsigned i){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(i));};
+            const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
+            state.filter=op("and","i32",state.filter,std::to_string(addressMask|0x15u));
+            const auto lod=explicitLod?op("fadd","float",requestedLod,state.bias):comparisonZero?state.bias:std::string{};
+            auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,lod,opcode==61?farg(10):"",
+                sampleClamp,minimum,false,false,false,true);
+            footprint.direction={sparseZero,sparseZero};
+            if(oneD){
+                footprint.filterCount=footprint.tapStride=select(footprint.linear,"i32","2","1");
+                footprint.total=op("mul","i32",footprint.tapStride,footprint.mipCount);
+            }
+            std::string cubeView,cubeSampler;
+            auto tapStart=start;
+            if(cubeSample){
+                const auto last=select(op("icmp eq","i32",footprint.mipCount,"2"),"i32",footprint.highMip,footprint.firstMip);
+                const auto extent=emit("uitofp i32 "+op("lshr","i32",extents[0],last)+" to float");
+                auto margin=[&](const std::string &coord){return binary(36,coord,op("fsub","float",sparseOne,coord));};
+                const auto distance=op("fmul","float",extent,binary(36,margin(uv[0]),margin(uv[1])));
+                const auto edge=op("fcmp olt","float",distance,sparseHalf);
+                const auto correct=comparison?op("or","i1",op("fcmp ogt","float",minimum,sparseZero),
+                    op("and","i1",edge,op("icmp ne","i32",op("and","i32",state.filter,"20"),"0"))):edge;
+                tapStart=base+"cube.taps";
+                replacement+="  br i1 "+correct+", label "+tapStart+", label "+done+"\n"+tapStart.substr(1)+":\n";
+                cubeView=unclampedHandle(emit,bound->second,*range);
+                const auto reg=sampleRange->table*companionCount;
+                cubeSampler=companionHandle(emit,samplerCompanionSpace,reg,companionCount,
+                    op("add","i32",metadata.slot,std::to_string(reg)),sampleBinding->resource.samplerType,true);
+                if(cubeView.empty()||cubeSampler.empty())return false;
+            }
+            const auto loop=base+"tap",iterator=base+"tap.index",next=base+"tap.next";
+            const auto mipFraction=unary(22,footprint.fixedLod);
+            replacement+="  br label "+loop+"\n"+loop.substr(1)+":\n";
+            replacement+="  "+iterator+" = phi i32 [ 0, "+tapStart+" ], [ "+next+", "+loop+" ]\n";
+            std::map<unsigned,std::string> accum,projected;
+            for(const auto &item:values){
+                const auto lane=item.first;
+                const auto stem=base+"tap."+std::to_string(lane);
+                accum[lane]=stem+".accum";projected[lane]=stem+".value";
+                const auto initial=lane==4?std::string("i1 [ true"):"float [ "+sparseZero;
+                replacement+="  "+accum[lane]+" = phi "+initial+", "+tapStart+" ], [ "+projected[lane]+", "+loop+" ]\n";
+            }
+            const auto tap=filterTap(emit,state,footprint,extents,uv,offsets,iterator,false,projectedCube.face,true);
+            const auto upper=op("icmp uge","i32",iterator,footprint.tapStride);
+            const auto blend=op("icmp eq","i32",footprint.mipCount,"2");
+            auto weight=select(blend,"float",select(upper,"float",mipFraction,
+                op("fsub","float",sparseOne,mipFraction)),sparseOne);
+            weight=op("fmul","float",weight,select(footprint.linear,"float",tap.weight,sparseOne));
+            const auto contributes=op("fcmp ogt","float",weight,sparseZero);
+            const auto first=reduce.empty()?std::string{}:op("icmp eq","i32",iterator,"0");
+            const auto loaded=base+"texel";
+            RawCall fetch=call;
+            if(cubeSample){
+                std::array<std::string,2> center;
+                const auto extent=emit("uitofp i32 "+tap.extent[0]+" to float");
+                const auto inner=op("fsub","float",sparseOne,op("fdiv","float",sparseOne,extent));
+                auto major=sparseOne;
+                for(unsigned q=0;q<2;++q){
+                    const auto texel=op("fadd","float",emit("sitofp i32 "+tap.coordinate[q]+" to float"),sparseHalf);
+                    const auto position=op("fsub","float",op("fdiv","float",op("fmul","float",texel,"2.000000e+00"),extent),sparseOne);
+                    center[q]=binary(36,sparseOne,binary(35,"-1.000000e+00",position));
+                    major=select(op("icmp uge","i32",tap.coordinate[q],tap.extent[q]),"float",inner,major);
+                }
+                const auto direction=cubeVector(emit,tap.face,center[0],center[1],major);
+                fetch.name=component=="half"?"@dx.op.sampleLevel.f16":"@dx.op.sampleLevel.f32";
+                Fields tapArgs={"i32 62","%dx.types.Handle "+cubeView,"%dx.types.Handle "+cubeSampler,
+                    "float "+direction[0],"float "+direction[1],"float "+direction[2],args[6],
+                    "i32 undef","i32 undef","i32 undef","float "+emit("uitofp i32 "+tap.mip+" to float")};
+                replacement+=rawRender(fetch,tapArgs,loaded,false);
+                declarations.insert("declare "+call.type+" "+fetch.name+
+                    "(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, float, i32, i32, i32, float)");
+            }else{
+                Fields loadArgs={"i32 66",args[1],"i32 "+tap.mip,"i32 "+tap.coordinate[0],oneD?"i32 undef":"i32 "+tap.coordinate[1],
+                    "i32 undef","i32 0",oneD?"i32 undef":"i32 0","i32 undef"};
+                if(array){
+                    const auto axis=oneD?1u:2u;
+                    const auto maximum=emit("uitofp i32 "+emit("sub i32 "+dim(axis)+", 1")+" to float");
+                    const auto slice=binary(36,maximum,binary(35,sparseZero,unary(26,farg(3+axis))));
+                    loadArgs[3+axis]="i32 "+emit("fptoui float "+slice+" to i32");
+                }
+                fetch.name=loadName;
+                replacement+=rawRender(fetch,loadArgs,loaded,false);
+                declarations.insert("declare "+call.type+" "+loadName+
+                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+            }
+            declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
+            for(const auto &item:values){
+                const auto lane=item.first;
+                auto value=sampleComponent(loaded,lane);
+                if(lane==4){
+                    const auto resident=select(contributes,"i1",value,"true");
+                    replacement+="  "+projected[lane]+" = and i1 "+accum[lane]+", "+resident+"\n";
+                    continue;
+                }
+                if(component=="half")value=emit("fpext half "+value+" to float");
+                if(comparison){
+                    if(comparisonImplicit&&!cubeSample)value=select(tap.valid,"float",value,border);
+                    value=compareDepth(function,reference,value);
+                }
+                const auto weighted=select(contributes,"float",op("fmul","float",value,weight),sparseZero);
+                if(reduce.empty())replacement+="  "+projected[lane]+" = fadd float "+accum[lane]+", "+weighted+"\n";
+                else{
+                    const auto &prior=accum[lane];
+                    const auto extreme=select(reduceMax,"float",binary(35,prior,value),binary(36,prior,value));
+                    const auto reduced=select(first,"float",value,select(contributes,"float",extreme,prior));
+                    const auto sum=op("fadd","float",prior,weighted);
+                    replacement+="  "+projected[lane]+" = select i1 "+reduce+", float "+reduced+", float "+sum+"\n";
+                }
+            }
+            replacement+="  "+next+" = add i32 "+iterator+", 1\n";
+            const auto more=op("icmp ult","i32",next,footprint.total);
+            const auto finish=base+"tap.finish";
+            replacement+="  br i1 "+more+", label "+loop+", label "+finish+"\n"+finish.substr(1)+":\n";
+            if(component=="half")for(auto &item:projected)if(item.first!=4)
+                item.second=emit("fptrunc float "+item.second+" to half");
+            replacement+="  br label "+done+"\n"+done.substr(1)+":\n";
+            auto &block=finalBlocks.at(blocks.at(lineIndex));
+            for(auto &item:values){
+                const auto type=item.first==4?std::string("i1"):component;
+                const auto interior=cubeSample?"[ "+item.second+", "+start+" ], ":std::string{};
+                item.second=emit("phi "+type+" [ "+item.second+", "+block+" ], "+interior+"[ "+projected.at(item.first)+", "+finish+" ]");
+            }
+            block=done;
+            return true;
+        };
+        if(comparisonZero||comparisonImplicit){
             const bool halfResult=call.type=="%dx.types.ResRet.f16";
-            auto op=[&](std::string_view operation,std::string_view type,const std::string &a,const std::string &b){
-                return emit(std::string(operation)+" "+std::string(type)+" "+a+", "+b);
-            };
-            auto select=[&](const std::string &test,std::string_view type,const std::string &yes,const std::string &no){
-                return emit("select i1 "+test+", "+std::string(type)+" "+yes+", "+std::string(type)+" "+no);
-            };
-            auto unary=[&](unsigned operation,const std::string &a){
-                return emit("call float @dx.op.unary.f32(i32 "+std::to_string(operation)+", float "+a+")");
-            };
-            auto binary=[&](unsigned operation,const std::string &a,const std::string &b){
-                return emit("call float @dx.op.binary.f32(i32 "+std::to_string(operation)+", float "+a+", float "+b+")");
-            };
-            const auto flags=extract(emit,read(emit,metadata,metadata.address,1),0);
+            const auto samplerData=read(emit,metadata,metadata.address,7);
+            const auto flags=extract(emit,samplerData,0);
             const auto custom=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataComparisonBorder)),"0");
             replacement+=rawRender(call,args,call.result,true);
             auto native=emit("extractvalue "+call.type+" "+call.result+", 0");
             if(halfResult)native=emit("fpext half "+native+" to float");
-            const auto normal=base+"comparison.normal",adjust=base+"comparison.adjust",join=base+"comparison.join";
-            const auto active=op("and","i1",custom,metadata.valid);
-            replacement+="  br i1 "+active+", label "+adjust+", label "+normal+"\n"+adjust.substr(1)+":\n";
-            const auto nativeWhite=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataWhiteBorder)),"0");
             const auto compareFunction=op("and","i32",op("lshr","i32",flags,std::to_string(SamplerMetadataComparisonShift)),"15");
-            const auto colorAddress=select(metadata.valid,"i32",op("add","i32",metadata.address,"8"),"-1");
-            auto borderColor=emit("bitcast i32 "+extract(emit,read(emit,metadata,colorAddress,1),0)+" to float");
-            SamplingState state;
-            if(!samplingState(emit,*sampleBinding,sampleRange,state))return false;
+            auto borderColor=emit("bitcast i32 "+extract(emit,samplerData,2)+" to float");
             MetadataAccess view;
             if(!access(emit,bound->second,*range,view))return false;
             const auto viewData=read(emit,view,view.address,15);
             const auto present=op("icmp ne","i32",extract(emit,viewData,1),"0");
-            const auto format=extract(emit,viewData,3);
-            auto normalized=op("or","i1",op("icmp eq","i32",format,"56"),op("icmp eq","i32",format,"46"));
+            const auto normalized=op("icmp ne","i32",op("and","i32",extract(emit,viewData,2),std::to_string(DescriptorViewUNorm)),"0");
             auto clampUnit=[&](const std::string &value){return binary(36,sparseOne,binary(35,sparseZero,value));};
             const auto referenceValue=args[10].substr(6);
             const auto reference=select(normalized,"float",clampUnit(referenceValue),referenceValue);
             borderColor=select(normalized,"float",clampUnit(borderColor),borderColor);
-            const auto nativeColor=select(nativeWhite,"float",sparseOne,sparseZero);
-            auto compare=[&](const std::string &color){
-                std::string result=op("icmp eq","i32",compareFunction,"8");
-                constexpr const char *operations[]={"fcmp olt","fcmp oeq","fcmp ole","fcmp ogt","fcmp une","fcmp oge"};
-                for(unsigned i=0;i<6;++i)
-                    result=op("or","i1",result,op("and","i1",op("icmp eq","i32",compareFunction,std::to_string(i+2)),
-                        op(operations[i],"float",reference,color)));
-                return emit("uitofp i1 "+result+" to float");
-            };
-            const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
-            const auto linear=op("icmp ne","i32",op("and","i32",state.filter,"68"),"0");
-            std::string interior=sparseOne;
-            const unsigned axes=(resource.kind==1||resource.kind==6)?1u:2u;
-            for(unsigned axis=0;axis<axes;++axis){
-                const auto size=emit("uitofp i32 "+emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(axis))+" to float");
-                const auto coords=args[3+axis].substr(6);
-                const auto offset=args[7+axis]=="i32 undef"?std::string("0"):args[7+axis].substr(4);
-                const auto offsetFloat=emit("sitofp i32 "+offset+" to float");
-                const auto scaled=op("fmul","float",coords,size);
-                const auto rounded=op("fmul","float",unary(26,op("fmul","float",scaled,"2.560000e+02")),"3.906250e-03");
-                const auto centered=op("fsub","float",rounded,select(linear,"float",sparseHalf,sparseZero));
-                const auto floor=unary(27,centered),fraction=op("fsub","float",centered,floor);
-                const auto lower=op("fadd","float",floor,offsetFloat),upper=op("fadd","float",lower,sparseOne);
-                auto inside=[&](const std::string &coordinate){
-                    return op("and","i1",op("fcmp oge","float",coordinate,sparseZero),op("fcmp olt","float",coordinate,size));
-                };
-                const auto first=select(inside(lower),"float",select(linear,"float",op("fsub","float",sparseOne,fraction),sparseOne),sparseZero);
-                const auto second=select(op("and","i1",linear,inside(upper)),"float",fraction,sparseZero);
-                const auto addressMode=op("and","i32",op("lshr","i32",state.filter,std::to_string(9+axis*3)),"7");
-                const auto weight=select(op("icmp eq","i32",addressMode,"4"),"float",op("fadd","float",first,second),sparseOne);
-                interior=op("fmul","float",interior,weight);
+            auto result=native;
+            const auto &sourceBlock=blocks.at(lineIndex);
+            if(cubeSample){
+                finalBlocks.try_emplace(sourceBlock,sourceBlock.second);
+            }else{
+                const auto normal=base+"comparison.normal",adjust=base+"comparison.adjust",join=base+"comparison.join";
+                const auto active=op("and","i1",custom,metadata.valid);
+                replacement+="  br i1 "+active+", label "+adjust+", label "+normal+"\n"+adjust.substr(1)+":\n";
+                const auto nativeWhite=op("icmp ne","i32",op("and","i32",flags,std::to_string(SamplerMetadataWhiteBorder)),"0");
+                SamplingState state;
+                if(!samplingState(emit,*sampleBinding,sampleRange,state))return false;
+                const auto nativeColor=select(nativeWhite,"float",sparseOne,sparseZero);
+                auto compare=[&](const std::string &color){return compareDepth(compareFunction,reference,color);};
+                const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
+                const unsigned axes=(resource.kind==1||resource.kind==6)?1u:2u;
+                auto dim=[&](unsigned lane){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(lane));};
+                const std::array<std::string,2> extents{dim(0),axes==1?"1":dim(1)};
+                const auto loop=base+"comparison.tap",done=base+"comparison.done",iterator=base+"comparison.index";
+                const auto sum=base+"comparison.sum",updated=base+"comparison.updated",next=base+"comparison.next";
+                std::string linear,mip,distance,mipWeight,count,taps;
+                FilterFootprint footprint;
+                if(comparisonImplicit){
+                    if(axes==1)state.filter=op("and","i32",state.filter,"-65");
+                    const auto levels=dim(3);
+                    const auto minimum=emit("bitcast i32 "+extract(emit,viewData,0)+" to float");
+                    footprint=filterFootprint(emit,state,extents,dx,dy,select(op("icmp ne","i32",levels,"0"),"i32",levels,"1"),
+                        "","",comparisonClamp(emit,args,opcode),minimum,false,false,false,true);
+                    linear=footprint.linear;
+                    taps=emit("uitofp i32 "+footprint.tapCount+" to float");
+                    count=op("mul","i32",footprint.tapCount,footprint.mipCount);
+                    replacement+="  br label "+loop+"\n"+loop.substr(1)+":\n";
+                    replacement+="  "+iterator+" = phi i32 [ 0, "+adjust+" ], [ "+next+", "+loop+" ]\n";
+                    replacement+="  "+sum+" = phi float [ "+sparseZero+", "+adjust+" ], [ "+updated+", "+loop+" ]\n";
+                    const auto first=op("icmp ult","i32",iterator,footprint.tapCount);
+                    mip=select(first,"i32",footprint.firstMip,footprint.highMip);
+                    const auto blend=select(op("icmp eq","i32",footprint.mipCount,"2"),"float",unary(22,footprint.fixedLod),sparseZero);
+                    mipWeight=select(first,"float",op("fsub","float",sparseOne,blend),blend);
+                    const auto tap=emit("uitofp i32 "+op("urem","i32",iterator,footprint.tapCount)+" to float");
+                    distance=op("fsub","float",op("fdiv","float",op("fadd","float",tap,sparseHalf),taps),sparseHalf);
+                }else linear=op("icmp ne","i32",op("and","i32",state.filter,"68"),"0");
+                std::string interior=sparseOne;
+                for(unsigned axis=0;axis<axes;++axis){
+                    auto extent=extents[axis],coords=args[3+axis].substr(6);
+                    if(comparisonImplicit){
+                        const auto reduced=op("lshr","i32",extent,mip);
+                        extent=select(op("icmp eq","i32",reduced,"0"),"i32","1",reduced);
+                        coords=op("fadd","float",uv[axis],op("fmul","float",distance,footprint.direction[axis]));
+                    }
+                    const auto weight=axisInterior(state,axis,extent,coords,linear);
+                    interior=op("fmul","float",interior,weight);
+                }
+                if(comparisonImplicit){
+                    const auto weighted=op("fmul","float",interior,mipWeight);
+                    replacement+="  "+updated+" = fadd float "+sum+", "+weighted+"\n";
+                    replacement+="  "+next+" = add i32 "+iterator+", 1\n";
+                    const auto more=op("icmp ult","i32",next,count);
+                    replacement+="  br i1 "+more+", label "+loop+", label "+done+"\n"+done.substr(1)+":\n";
+                    interior=op("fdiv","float",updated,taps);
+                }
+                const auto borderWeight=op("fsub","float",sparseOne,interior);
+                const auto correction=op("fmul","float",borderWeight,op("fsub","float",compare(borderColor),compare(nativeColor)));
+                const auto enabled=op("and","i1",view.valid,present);
+                const auto fixed=clampUnit(op("fadd","float",native,correction));
+                const auto adjusted=select(enabled,"float",fixed,native);
+                replacement+="  br label "+join+"\n"+normal.substr(1)+":\n  br label "+join+"\n"+join.substr(1)+":\n";
+                result=emit("phi float [ "+native+", "+normal+" ], [ "+adjusted+", "+(comparisonImplicit?done:adjust)+" ]");
+                finalBlocks[sourceBlock]=join;
             }
-            const auto borderWeight=op("fsub","float",sparseOne,interior);
-            const auto correction=op("fmul","float",borderWeight,op("fsub","float",compare(borderColor),compare(nativeColor)));
-            const auto enabled=op("and","i1",view.valid,present);
-            const auto fixed=clampUnit(op("fadd","float",native,correction));
-            const auto adjusted=select(enabled,"float",fixed,native);
-            replacement+="  br label "+join+"\n"+normal.substr(1)+":\n  br label "+join+"\n"+join.substr(1)+":\n";
-            auto result=emit("phi float [ "+native+", "+normal+" ], [ "+adjusted+", "+adjust+" ]");
             const std::string type=halfResult?"half":"float";
             if(halfResult)result=emit("fptrunc float "+result+" to half");
+            std::map<unsigned,std::string> values{{0,result}};
+            if(!filteredMipSample(values,compareFunction,reference,borderColor,flags,custom))return false;
+            result=values.at(0);
             for(const auto &use:sampleUses.at(lineIndex))if(use.lane<4)
                 doc.lines[use.line]="  "+use.result+" = select i1 true, "+type+" "+result+", "+type+" "+result;
             declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
             declarations.insert("declare float @dx.op.unary.f32(i32, float)");
             declarations.insert("declare float @dx.op.binary.f32(i32, float, float)");
-            finalBlocks[blocks.at(lineIndex)]=join;
             line=std::move(replacement);
             continue;
         }
+        if(load){
+            const auto minimum=emit("bitcast i32 "+bits+" to float");
+            const auto count=extract(emit,data,1);
+            args[2]="i32 "+projectLoadMip(emit,minimum,count,args[2].substr(4));
+            line=std::move(replacement)+rawRender(call,args,call.result,true);
+            continue;
+        }
+        std::string viewPresent,empty;
+        if(!sampleRange||clampSample){
+            if(sampleRange){
+                MetadataAccess view;
+                if(!access(emit,bound->second,*range,view))return false;
+                data=read(emit,view,view.address,3);
+            }
+            const auto count=extract(emit,data,1);
+            viewPresent=emit("icmp ne i32 "+count+", 0");
+            if(clampSample){
+                const auto minimum=emit("bitcast i32 "+(sampleRange?extract(emit,data,0):bits)+" to float");
+                const auto maximum=emit("uitofp i32 "+emit("sub i32 "+count+", 1")+" to float");
+                empty=emit("and i1 "+viewPresent+", "+emit("fcmp ogt float "+minimum+", "+maximum));
+                const auto greater=emit("fcmp ogt float "+minimum+", "+requestedLod);
+                const auto active=sampleRange?emit("and i1 "+viewPresent+", "+emit("fcmp ogt float "+minimum+", 0.000000e+00")):viewPresent;
+                const auto clamp=emit("and i1 "+active+", "+greater);
+                args[10]="float "+emit("select i1 "+clamp+", float "+minimum+", "+args[10]);
+            }
+        }
+        auto loadMissing=[&](){
+            const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
+            const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
+            RawCall missing=call;missing.name=loadName;
+            Fields loadArgs={"i32 66",args[1],"i32 -1"};
+            for(unsigned i=0;i<3;++i)loadArgs.push_back(i<dimensions?"i32 0":"i32 undef");
+            for(unsigned i=0;i<3;++i)loadArgs.push_back(i<offsets?"i32 0":"i32 undef");
+            const auto result=base+"missing";
+            replacement+=rawRender(missing,loadArgs,result,false);
+            declarations.insert("declare "+call.type+" "+loadName+
+                "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+            return result;
+        };
         auto emitPointReduction=[&](const std::string &normalBlock,const std::string &flagValue,
             const FeedbackStaticSampler *staticState,std::map<unsigned,std::string> &merged,std::string &lastBlock)->bool{
             const auto prepare=base+"reduction.prepare",start=base+"reduction.start",
                 loop=base+"reduction.loop",done=base+"reduction.done";
             const bool halfResult=call.type=="%dx.types.ResRet.f16";
             const std::string resultType=halfResult?"half":"float";
-            if(staticState)replacement+="  br label "+prepare+"\n";
+            const bool explicitMip=!staticState&&(cube||resource.kind==4)&&range->unclampedViewSpace!=UINT32_MAX;
+            const auto hasOffset=[](const std::string &arg){return arg!="i32 undef"&&arg!="i32 0";};
+            const bool volumeOffset=explicitMip&&!cube&&std::any_of(args.begin()+7,args.begin()+10,hasOffset);
+            if(staticState||explicitMip)replacement+="  br label "+prepare+"\n";
             else{
                 const auto reductionActive=emit("icmp ne i32 "+emit("and i32 "+flagValue+", 4")+", 0");
                 replacement+="  br i1 "+reductionActive+", label "+prepare+", label "+done+"\n";
             }
             replacement+=prepare.substr(1)+":\n";
-            auto op=[&](const std::string &operation,const std::string &type,const std::string &a,const std::string &b){
-                return emit(operation+" "+type+" "+a+", "+b);
-            };
-            auto select=[&](const std::string &condition,const std::string &type,const std::string &a,const std::string &b){
-                return emit("select i1 "+condition+", "+type+" "+a+", "+type+" "+b);
-            };
-            auto unary=[&](unsigned code,const std::string &value){
-                return emit("call float @dx.op.unary.f32(i32 "+std::to_string(code)+", float "+value+")");
-            };
-            auto binary=[&](unsigned code,const std::string &a,const std::string &b){
-                return emit("call float @dx.op.binary.f32(i32 "+std::to_string(code)+", float "+a+", float "+b+")");
-            };
             auto fi=[&](const std::string &value){return emit("uitofp i32 "+value+" to float");};
-            auto farg=[&](unsigned index){return args[index].substr(6);};
             auto testBit=[&](const std::string &value,unsigned mask){
                 return op("icmp ne","i32",op("and","i32",value,std::to_string(mask)),"0");
             };
@@ -9491,25 +11887,24 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             const auto viewMin=emit("bitcast i32 "+extract(emit,vm,0)+" to float");
             const auto mipCount=extract(emit,vm,1),components=extract(emit,vm,2);
             const auto viewMax=fi(op("sub","i32",mipCount,"1"));
+            std::string clampedSample,blendMips;
             auto reductionEnabled=resourceMetadata.valid;
             if(!staticState){
                 reductionEnabled=op("and","i1",metadata.valid,reductionEnabled);
-                reductionEnabled=op("and","i1",reductionEnabled,testBit(stateFlags,SamplerMetadataPointMipReduction));
+                auto enabled=testBit(stateFlags,SamplerMetadataPointMipReduction);
+                if(explicitMip){
+                    clampedSample=testBit(stateFlags,SamplerMetadataUnclampedMip);
+                    if(!volumeOffset)clampedSample=op("and","i1",clampedSample,op("fcmp ogt","float",viewMin,zero));
+                    blendMips=op("and","i1",clampedSample,testBit(filter,1));
+                    enabled=op("or","i1",enabled,clampedSample);
+                }
+                reductionEnabled=op("and","i1",reductionEnabled,enabled);
             }
             reductionEnabled=op("and","i1",reductionEnabled,op("icmp ne","i32",mipCount,"0"));
             auto fallbackValues=merged;
-            if(mipResource){
+            if(mipResource&&!clampSample){
                 const auto emptyView=op("and","i1",reductionEnabled,op("fcmp ogt","float",viewMin,viewMax));
-                const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
-                const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
-                RawCall missing=call;missing.name="@dx.op.textureLoad."+call.name.substr(call.name.rfind('.')+1);
-                Fields loadArgs={"i32 66",args[1],"i32 -1"};
-                for(unsigned q=0;q<3;++q)loadArgs.push_back(q<dimensions?"i32 0":"i32 undef");
-                for(unsigned q=0;q<3;++q)loadArgs.push_back(q<offsets?"i32 0":"i32 undef");
-                const auto missingResult=base+"reduction.missing";
-                replacement+=rawRender(missing,loadArgs,missingResult,false);
-                declarations.insert("declare "+call.type+" "+missing.name+
-                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+                const auto missingResult=loadMissing();
                 for(auto &item:fallbackValues){
                     const auto type=item.first==4?std::string("i1"):resultType;
                     item.second=select(emptyView,type,sampleComponent(missingResult,item.first),item.second);
@@ -9517,44 +11912,23 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             }
             reductionEnabled=op("and","i1",reductionEnabled,op("fcmp ole","float",viewMin,viewMax));
             const bool planar=resource.kind==2||resource.kind==7;
-            const bool cube=resource.kind==5||resource.kind==9;
             const unsigned dimensions=(resource.kind==1||resource.kind==6)?1u:(planar?2u:3u);
-            std::array<std::string,3> dx{zero,zero,zero},dy{zero,zero,zero};
+            std::array<std::string,3> gradientX{zero,zero,zero},gradientY{zero,zero,zero};
             std::array<std::string,2> direction{zero,zero};
-            if(!explicitLod)for(unsigned q=0;q<dimensions;++q){
-                dx[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
-                dy[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
+            if(!explicitLod&&!cube)for(unsigned q=0;q<dimensions;++q){
+                gradientX[q]=opcode==63?farg(10+q):unary(83,farg(3+q));
+                gradientY[q]=opcode==63?farg(13+q):unary(84,farg(3+q));
             }
             replacement+="  br i1 "+reductionEnabled+", label "+start+", label "+done+"\n"+start.substr(1)+":\n";
-            std::string ideal=explicitLod?farg(10):zero,tapCount="1";
+            std::string ideal=explicitLod?requestedLod:zero,tapCount="1";
             if(!explicitLod){
                 const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
                 std::array<std::string,3> extent{one,one,one};
                 for(unsigned q=0;q<(cube?2u:dimensions);++q)
                     extent[q]=fi(emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(q)));
                 if(planar||cube){
-                    std::array<std::string,2> x{dx[0],dx[1]},y{dy[0],dy[1]};
-                    if(cube){
-                        std::array<std::string,3> coord{farg(3),farg(4),farg(5)};
-                        const auto ax=unary(6,coord[0]),ay=unary(6,coord[1]),az=unary(6,coord[2]);
-                        const auto zMajor=op("and","i1",op("fcmp oge","float",az,ax),op("fcmp oge","float",az,ay));
-                        const auto yMajor=op("fcmp oge","float",ay,ax);
-                        const auto majorMetric=select(zMajor,"float",coord[2],select(yMajor,"float",coord[1],coord[0]));
-                        const auto a=unary(6,majorMetric),safe=select(op("fcmp ogt","float",a,zero),"float",a,one);
-                        const auto negative=op("fcmp olt","float",majorMetric,zero);
-                        auto projected=[&](const std::array<std::string,3> &d){
-                            const auto dm=select(zMajor,"float",d[2],select(yMajor,"float",d[1],d[0]));
-                            const auto da=select(negative,"float",sub(zero,dm),dm);
-                            const auto u=select(zMajor,"float",coord[0],select(yMajor,"float",coord[0],coord[1]));
-                            const auto v=select(zMajor,"float",coord[1],coord[2]);
-                            const auto du=select(zMajor,"float",d[0],select(yMajor,"float",d[0],d[1]));
-                            const auto dv=select(zMajor,"float",d[1],d[2]);
-                            return std::array<std::string,2>{div(sub(mul(safe,du),mul(u,da)),mul(safe,safe)),
-                                div(sub(mul(safe,dv),mul(v,da)),mul(safe,safe))};
-                        };
-                        x=projected(dx);y=projected(dy);
-                        extent[0]=mul(extent[0],half);extent[1]=mul(extent[1],half);
-                    }
+                    const auto x=cube?dx:std::array<std::string,2>{gradientX[0],gradientX[1]};
+                    const auto y=cube?dy:std::array<std::string,2>{gradientY[0],gradientY[1]};
                     const auto maxAniso=fi(emit("call i32 @dx.op.binary.i32(i32 37, i32 1, i32 "+
                         op("and","i32",op("lshr","i32",filter,"15"),"31")+")"));
                     const auto footprint=samplingFootprint2D(emit,x,y,{extent[0],extent[1]},cube?one:maxAniso);
@@ -9566,7 +11940,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }else{
                     std::string xx=zero,yy=zero,xy=zero;
                     for(unsigned q=0;q<dimensions;++q){
-                        const auto x=mul(dx[q],extent[q]),y=mul(dy[q],extent[q]);
+                        const auto x=mul(gradientX[q],extent[q]),y=mul(gradientY[q],extent[q]);
                         xx=add(xx,mul(x,x));yy=add(yy,mul(y,y));xy=add(xy,mul(x,y));
                     }
                     auto majorMetric=binary(35,xx,yy);
@@ -9575,7 +11949,8 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         const auto eigen=mul(half,add(add(xx,yy),unary(24,add(mul(delta,delta),mul("4.000000e+00",mul(xy,xy))))));
                         const auto nondegenerate=op("fcmp ogt","float",sub(mul(xx,yy),mul(xy,xy)),zero);
                         const auto finite=emit("call i1 @dx.op.isSpecialFloat.f32(i32 10, float "+eigen+")");
-                        majorMetric=select(op("and","i1",nondegenerate,finite),"float",eigen,majorMetric);
+                        const auto useEigen=op("and","i1",nondegenerate,finite);
+                        majorMetric=select(explicitMip?op("and","i1",useEigen,emit("xor i1 "+clampedSample+", true")):useEigen,"float",eigen,majorMetric);
                     }
                     ideal=unary(23,unary(24,majorMetric));
                 }
@@ -9585,9 +11960,18 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             lod=binary(35,minimum,binary(36,maximum,lod));
             const auto clampIndex=opcode==60?10u:opcode==61?11u:opcode==63?16u:UINT32_MAX;
             if(clampIndex!=UINT32_MAX&&farg(clampIndex)!="undef")lod=binary(35,lod,farg(clampIndex));
-            lod=binary(36,viewMax,binary(35,viewMin,binary(35,zero,lod)));
+            const auto filterLod=binary(35,viewMin,binary(35,zero,lod));
+            lod=binary(36,viewMax,filterLod);
             const auto fixed=mul(unary(26,mul(lod,"2.560000e+02")),"3.906250e-03");
-            const auto selectedMip=binary(36,viewMax,unary(27,add(fixed,half)));
+            auto selectedMip=binary(36,viewMax,unary(27,add(fixed,half)));
+            std::string mipFraction;
+            if(explicitMip){
+                const auto lower=unary(27,fixed);
+                mipFraction=sub(fixed,lower);
+                selectedMip=select(blendMips,"float",lower,selectedMip);
+                const auto interpolate=op("and","i1",blendMips,op("fcmp ogt","float",mipFraction,zero));
+                tapCount=select(interpolate,"i32","2","1");
+            }
             std::string firstSampler,otherSampler;
             if(staticState){
                 const auto reg=staticState->packedStaticRegister;
@@ -9644,7 +12028,28 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             tapArgs[0]="i32 62";tapArgs[2]="%dx.types.Handle "+firstSampler;
             if(planar&&!explicitLod)for(unsigned q=0;q<2;++q)
                 tapArgs[3+q]="float "+add(farg(3+q),mul(distance,direction[q]));
-            tapArgs.push_back("float "+selectedMip);
+            const auto tapMip=explicitMip?add(selectedMip,fi(iterator)):selectedMip;
+            if(volumeOffset){
+                const auto level=emit("fptoui float "+tapMip+" to i32");
+                const auto size=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+tapResource+", i32 "+level+")");
+                const auto filterBit=select(op("fcmp ogt","float",filterLod,zero),"i32","16","4");
+                const auto point=op("icmp eq","i32",op("and","i32",filter,filterBit),"0");
+                for(unsigned axis=0;axis<3;++axis)if(hasOffset(args[7+axis])){
+                    const auto extent=fi(emit("extractvalue %dx.types.Dimensions "+size+", "+std::to_string(axis)));
+                    const auto offset=emit("sitofp "+args[7+axis]+" to float");
+                    const auto texel=mul(farg(3+axis),extent);
+                    const auto center=select(point,"float",add(unary(27,texel),half),texel);
+                    tapArgs[3+axis]="float "+div(add(center,offset),extent);
+                    tapArgs[7+axis]="i32 0";
+                }
+                declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
+            }
+            auto sampleLod=tapMip;
+            if(explicitMip&&!cube){
+                const auto mixed=op("xor","i1",testBit(filter,16),testBit(filter,4));
+                sampleLod=select(op("and","i1",clampedSample,mixed),"float",filterLod,tapMip);
+            }
+            tapArgs.push_back("float "+sampleLod);
             const auto first=base+"reduction.first",other=base+"reduction.other";
             replacement+=rawRender(tap,tapArgs,first,false);
             if(otherSampler!=firstSampler){
@@ -9658,6 +12063,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 auto value=sampleComponent(first,lane);
                 std::string reduced;
                 if(lane==4){
+                    if(explicitMip)value=select(clampedSample,type,sampleComponent(other,lane),value);
                     reduced=op("and","i1",accum[lane],value);
                 }else{
                     if(otherSampler!=firstSampler){
@@ -9673,11 +12079,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                             auto borderValue=select(op("fcmp uno","float",low,high),"float",low,clamped);
                             if(halfResult)borderValue=emit("fptrunc float "+borderValue+" to half");
                             value=select(arbitrary,type,borderValue,opaqueValue);
+                            if(explicitMip)value=select(clampedSample,type,otherValue,value);
                         }else value=opaqueValue;
                     }
                     const auto a=halfResult?emit("fpext half "+accum[lane]+" to float"):accum[lane];
                     const auto b=halfResult?emit("fpext half "+value+" to float"):value;
                     reduced=select(maximumReduction,"float",binary(35,a,b),binary(36,a,b));
+                    if(explicitMip)reduced=select(blendMips,"float",add(mul(a,sub(one,mipFraction)),mul(b,mipFraction)),reduced);
                     if(halfResult)reduced=emit("fptrunc float "+reduced+" to half");
                 }
                 replacement+="  "+values[lane]+" = select i1 "+firstIteration+", "+type+" "+value+", "+type+" "+reduced+"\n";
@@ -9687,7 +12095,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             replacement+="  br i1 "+more+", label "+loop+", label "+done+"\n"+done.substr(1)+":\n";
             for(auto &item:merged){
                 const auto type=item.first==4?std::string("i1"):resultType;
-                const auto normalIncoming=staticState?std::string{}:"[ "+item.second+", "+normalBlock+" ], ";
+                const auto normalIncoming=staticState||explicitMip?std::string{}:"[ "+item.second+", "+normalBlock+" ], ";
                 item.second=emit("phi "+type+" "+normalIncoming+"[ "+fallbackValues.at(item.first)+", "+prepare+" ], [ "+
                     values.at(item.first)+", "+loop+" ]");
             }
@@ -9703,6 +12111,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
             lastBlock=done;
             return true;
         };
+        std::map<unsigned,std::string> merged,missingValues;
+        const auto viewBlock=base+"view",emptyBlock=base+"empty",viewJoin=base+"view.join";
+        if(clampSample){
+            replacement+="  br i1 "+empty+", label "+emptyBlock+", label "+viewBlock+"\n"+emptyBlock.substr(1)+":\n";
+            const auto missing=loadMissing();
+            for(const auto &use:sampleUses.at(lineIndex))if(!missingValues.count(use.lane))
+                missingValues.emplace(use.lane,sampleComponent(missing,use.lane));
+            replacement+="  br label "+viewJoin+"\n"+viewBlock.substr(1)+":\n";
+        }
         if(sampleRange){
             if(explicitLod){
                 const auto mask=emit("and i32 "+bits+", "+std::to_string(SamplerMetadataPointMip));
@@ -9733,10 +12150,40 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     active=emit("icmp ne i32 "+emit("and i32 "+bits+", "+std::to_string(mask))+", 0");
                 }else active=emit("icmp ne i32 "+emit("and i32 "+flagValue+", 1")+", 0");
                 const auto normal=base+"normal",borderBlock=base+"border",join=base+"join";
-                std::map<unsigned,std::string> primary,normalValues,adjusted,merged;
+                std::map<unsigned,std::string> primary,normalValues,adjusted;
                 if(packedProjection){
                     replacement+="  br i1 "+active+", label "+borderBlock+", label "+normal+"\n"+normal.substr(1)+":\n";
-                    replacement+=rawRender(call,args,call.result,true);
+                    if(opcode==60&&args.size()==11&&begins(args[10],"float %")&&model[0]=="!\"ps\""&&
+                        (resource.kind==2||resource.kind==7)&&call.type=="%dx.types.ResRet.f32"&&
+                        sampleRange->stride==sizeof(DescriptorFeedbackSamplerMetadata)){
+                        const auto offset=emit("add i32 "+metadata.address+", 24");
+                        const auto address=emit("select i1 "+metadata.valid+", i32 "+offset+", i32 -1");
+                        const auto filter=extract(emit,read(emit,metadata,address,1),0);
+                        const auto linear=emit("icmp eq i32 "+emit("and i32 "+filter+", 85")+", 21");
+                        const auto positive=emit("fcmp ogt "+args[10]+", 0.000000e+00");
+                        const auto clamped=emit("and i1 "+linear+", "+positive);
+                        const auto lod=emit("call float @dx.op.calculateLOD.f32(i32 81, "+args[1]+", "+args[2]+", "+
+                            args[3]+", "+args[4]+", float undef, i1 true)");
+                        const auto level=emit("call float @dx.op.binary.f32(i32 35, float "+lod+", "+args[10]+")");
+                        const auto minimum=emit("select i1 "+clamped+", float "+level+", "+args[10]);
+                        RawCall grad=call;
+                        grad.name="@dx.op.sampleGrad.f32";
+                        Fields gradArgs(args.begin(),args.begin()+10);
+                        gradArgs[0]="i32 63";
+                        for(unsigned axis=83;axis<=84;++axis){
+                            for(unsigned q=3;q<=4;++q){
+                                const auto derivative=emit("call float @dx.op.unary.f32(i32 "+std::to_string(axis)+", "+args[q]+")");
+                                gradArgs.push_back("float "+emit("select i1 "+clamped+", float 0.000000e+00, float "+derivative));
+                            }
+                            gradArgs.push_back("float undef");
+                        }
+                        gradArgs.push_back("float "+minimum);
+                        replacement+=rawRender(grad,gradArgs,call.result,true);
+                        declarations.insert("declare float @dx.op.calculateLOD.f32(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, i1)");
+                        declarations.insert("declare float @dx.op.binary.f32(i32, float, float)");
+                        declarations.insert("declare float @dx.op.unary.f32(i32, float)");
+                        declarations.insert("declare %dx.types.ResRet.f32 @dx.op.sampleGrad.f32(i32, %dx.types.Handle, %dx.types.Handle, float, float, float, float, i32, i32, i32, float, float, float, float, float, float, float)");
+                    }else replacement+=rawRender(call,args,call.result,true);
                     for(const auto &use:sampleUses.at(lineIndex))if(!normalValues.count(use.lane))
                         normalValues.emplace(use.lane,sampleComponent(call.result,use.lane));
                     replacement+="  br label "+join+"\n"+borderBlock.substr(1)+":\n";
@@ -9771,7 +12218,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 const auto swizzle=extract(emit,viewData,2);
                 const auto correctType=integer?uintBorder:emit("xor i1 "+uintBorder+", true");
                 const auto enabled=emit("and i1 "+emit("and i1 "+custom+", "+present)+", "+correctType);
-                std::string unsigned8,unsigned16,signed8,signed16,packed,stencil;
+                std::string unsigned8,unsigned16,signed8,signed16,packed,stencil,reductionBorder;
                 if(integer){
                     const auto format=extract(emit,viewData,3);
                     auto formats=[&](std::initializer_list<unsigned> values){
@@ -9782,6 +12229,18 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     stencil=formats({22,47});
                     unsigned8=formats({30,50,62,22,47});unsigned16=formats({12,36,57});
                     signed8=formats({32,52,64});signed16=formats({14,38,59});packed=formats({25});
+                }else{
+                    reductionBorder=emit("icmp ne i32 "+emit("and i32 "+bits+", "+std::to_string(SamplerMetadataReductionBorder))+", 0");
+                    const auto rangeBits=emit("and i32 "+swizzle+", "+std::to_string(DescriptorViewUNorm|DescriptorViewSNorm));
+                    const auto normalized=emit("icmp ne i32 "+rangeBits+", 0");
+                    const auto signedRange=emit("icmp eq i32 "+rangeBits+", "+std::to_string(DescriptorViewSNorm));
+                    const auto lower=emit("select i1 "+signedRange+", float -1.000000e+00, float 0.000000e+00");
+                    for(auto &value:color){
+                        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+lower+", float "+value+")");
+                        const auto clamped=emit("call float @dx.op.binary.f32(i32 36, float 1.000000e+00, float "+low+")");
+                        value=emit("select i1 "+normalized+", float "+clamped+", float "+value);
+                    }
+                    declarations.insert("declare float @dx.op.binary.f32(i32, float, float)");
                 }
                 const auto validSlot=emit("and i1 "+metadata.valid+", "+emit("icmp ult i32 "+metadata.slot+", "+std::to_string(companionCount)));
                 const auto safeSlot=emit("select i1 "+validSlot+", i32 "+metadata.slot+", i32 0");
@@ -9805,6 +12264,33 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 auto alternateArgs=args;alternateArgs[2]="%dx.types.Handle "+alternateSampler;
                 const auto alternate=base+"alternate";
                 replacement+=rawRender(call,alternateArgs,alternate,false);
+                const auto edge=emit("icmp ne i32 "+emit("and i32 "+bits+", "+std::to_string(SamplerMetadataEdgeReduction))+", 0");
+                std::string interior,maximum,adjustBlock=borderBlock;
+                if(planarSample){
+                    const auto edgeBlock=base+"edge";
+                    adjustBlock=base+"adjust";
+                    replacement+="  br i1 "+edge+", label "+edgeBlock+", label "+adjustBlock+"\n"+edgeBlock.substr(1)+":\n";
+                    SamplingState state;
+                    if(!samplingState(emit,*sampleBinding,sampleRange,state))return false;
+                    const auto dims=emit("call %dx.types.Dimensions @dx.op.getDimensions(i32 72, "+args[1]+", i32 0)");
+                    declarations.insert("declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)");
+                    auto dim=[&](unsigned axis){return emit("extractvalue %dx.types.Dimensions "+dims+", "+std::to_string(axis));};
+                    const std::array<std::string,2> extents{dim(0),oneD?"1":dim(1)};
+                    const auto levels=select(present,"i32",extract(emit,viewData,1),"1");
+                    const auto minimum=emit("bitcast i32 "+extract(emit,viewData,0)+" to float");
+                    const auto footprint=filterFootprint(emit,state,extents,dx,dy,levels,requestedLod,opcode==61?farg(10):"",
+                        sampleClamp,minimum,false,false,false,true);
+                    std::string weight=sparseOne;
+                    for(unsigned axis=0;axis<(oneD?1u:2u);++axis){
+                        const auto reduced=op("lshr","i32",extents[axis],footprint.firstMip);
+                        const auto extent=select(op("icmp eq","i32",reduced,"0"),"i32","1",reduced);
+                        weight=op("fmul","float",weight,axisInterior(state,axis,extent,uv[axis],footprint.linear));
+                    }
+                    const auto maxFilter=op("icmp ne","i32",op("and","i32",state.filter,"128"),"0");
+                    replacement+="  br label "+adjustBlock+"\n"+adjustBlock.substr(1)+":\n";
+                    interior=emit("phi float [ "+sparseOne+", "+borderBlock+" ], [ "+weight+", "+edgeBlock+" ]");
+                    maximum=emit("phi i1 [ false, "+borderBlock+" ], [ "+maxFilter+", "+edgeBlock+" ]");
+                }
                 for(const auto &item:primary){
                     const auto lane=item.first;
                     if(lane==4){adjusted[lane]=item.second;continue;}
@@ -9819,18 +12305,15 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     const auto mapped=mappedBorderColor(color,channel,colorType);
                     std::string value;
                     if(integer){
-                        auto select=[&](const std::string &condition,const std::string &yes,const std::string &no){
-                            return emit("select i1 "+condition+", i32 "+yes+", i32 "+no);
-                        };
-                        auto upper=select(unsigned8,"255",select(unsigned16,"65535","-1"));
+                        auto upper=select(unsigned8,"i32","255",select(unsigned16,"i32","65535","-1"));
                         const auto alpha=emit("icmp eq i32 "+channel+", 3");
-                        upper=select(packed,select(alpha,"3","1023"),upper);
-                        const auto unsignedColor=select(emit("icmp ugt i32 "+mapped+", "+upper),upper,mapped);
-                        const auto signedLower=select(signed8,"-128","-32768");
-                        const auto signedUpper=select(signed8,"127","32767");
-                        const auto low=select(emit("icmp slt i32 "+mapped+", "+signedLower),signedLower,mapped);
-                        const auto high=select(emit("icmp sgt i32 "+low+", "+signedUpper),signedUpper,low);
-                        value=select(emit("or i1 "+signed8+", "+signed16),high,unsignedColor);
+                        upper=select(packed,"i32",select(alpha,"i32","3","1023"),upper);
+                        const auto unsignedColor=select(emit("icmp ugt i32 "+mapped+", "+upper),"i32",upper,mapped);
+                        const auto signedLower=select(signed8,"i32","-128","-32768");
+                        const auto signedUpper=select(signed8,"i32","127","32767");
+                        const auto low=select(emit("icmp slt i32 "+mapped+", "+signedLower),"i32",signedLower,mapped);
+                        const auto high=select(emit("icmp sgt i32 "+low+", "+signedUpper),"i32",signedUpper,low);
+                        value=select(emit("or i1 "+signed8+", "+signed16),"i32",high,unsignedColor);
                         if(resultType=="i16")value=emit("trunc i32 "+value+" to i16");
                     }else{
                         const auto first=halfResult?emit("fpext half "+item.second+" to float"):item.second;
@@ -9840,7 +12323,10 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         const auto weight=emit("select i1 "+white+", float "+negative+", float "+difference);
                         const auto fromWhite=emit("fsub float "+mapped+", 1.000000e+00");
                         const auto delta=emit("select i1 "+white+", float "+fromWhite+", float "+mapped);
-                        value=emit("fadd float "+first+", "+emit("fmul float "+weight+", "+delta));
+                        const auto weighted=emit("fadd float "+first+", "+emit("fmul float "+weight+", "+delta));
+                        const auto low=emit("call float @dx.op.binary.f32(i32 35, float "+first+", float "+mapped+")");
+                        const auto reduced=emit("call float @dx.op.binary.f32(i32 36, float "+second+", float "+low+")");
+                        value=emit("select i1 "+reductionBorder+", float "+reduced+", float "+weighted);
                         if(halfResult)value=emit("fptrunc float "+value+" to half");
                         if(packedProjection){
                             const auto chooseWhite=emit("fcmp oeq float "+mapped+", 1.000000e+00");
@@ -9849,7 +12335,18 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                         }
                     }
                     const auto correct=emit("and i1 "+enabled+", "+emit("xor i1 "+equal+", true"));
-                    adjusted[lane]=emit("select i1 "+correct+", "+resultType+" "+value+", "+resultType+" "+item.second);
+                    const auto ordinary=select(correct,resultType,value,item.second);
+                    std::string edgeValue=item.second;
+                    if(!interior.empty()){
+                        const auto clamped=halfResult?emit("fpext half "+other+" to float"):other;
+                        const auto high=binary(35,clamped,mapped);
+                        const auto low=binary(36,clamped,mapped);
+                        const auto partial=select(maximum,"float",high,low);
+                        const auto outside=select(op("fcmp oeq","float",interior,sparseZero),"float",mapped,partial);
+                        const auto result=select(op("fcmp oeq","float",interior,sparseOne),"float",clamped,outside);
+                        edgeValue=halfResult?emit("fptrunc float "+result+" to half"):result;
+                    }
+                    adjusted[lane]=select(op("and","i1",edge,enabled),resultType,edgeValue,ordinary);
                 }
                 replacement+="  br label "+join+"\n";
                 if(!packedProjection)replacement+=normal.substr(1)+":\n  br label "+join+"\n";
@@ -9857,41 +12354,13 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 for(const auto &item:normalValues){
                     const auto type=item.first==4?std::string("i1"):resultType;
                     merged[item.first]=emit("phi "+type+" [ "+item.second+", "+normal+" ], [ "+
-                        adjusted.at(item.first)+", "+borderBlock+" ]");
+                        adjusted.at(item.first)+", "+adjustBlock+" ]");
                 }
                 auto lastBlock=join;
                 if(pointReduction&&!emitPointReduction(join,flagValue,nullptr,merged,lastBlock))return false;
-                for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
-                    if(use.lane==4)rewriteStatus(use,merged.at(use.lane));
-                    else doc.lines[use.line]="  "+use.result+" = select i1 true, "+resultType+" "+merged.at(use.lane)+", "+resultType+" "+merged.at(use.lane);
-                }
                 finalBlocks[blocks.at(lineIndex)]=lastBlock;
             }
-            line=std::move(replacement);
-            continue;
-        }
-        const auto count=emit("extractvalue %dx.types.ResRet.i32 "+data+", 1");
-        const auto minimum=emit("bitcast i32 "+bits+" to float");
-        const auto present=emit("icmp ne i32 "+count+", 0");
-        const auto last=emit("sub i32 "+count+", 1");
-        const auto maximum=emit("uitofp i32 "+last+" to float");
-        const auto empty=emit("and i1 "+present+", "+emit("fcmp ogt float "+minimum+", "+maximum));
-        if(load){
-            const auto safe=emit("select i1 "+empty+", float 0.000000e+00, float "+minimum);
-            const auto floor=emit("fptosi float "+safe+" to i32");
-            const auto excluded=emit("icmp slt i32 "+args[2].substr(4)+", "+floor);
-            const auto invalid=emit("or i1 "+empty+", "+emit("and i1 "+present+", "+excluded));
-            const auto mip=emit("select i1 "+invalid+", i32 -1, "+args[2]);
-            args[2]="i32 "+mip;
-            replacement+=rawRender(call,args,call.result,true);
         }else{
-            if(staticLodFallback){
-                const auto greater=emit("fcmp ogt float "+minimum+", "+args[10].substr(6));
-                const auto clamp=emit("and i1 "+present+", "+greater);
-                const auto lod=emit("select i1 "+clamp+", float "+minimum+", "+args[10]);
-                args[10]="float "+lod;
-            }
-            std::map<unsigned,std::string> merged;
             if(staticReduction){
                 const auto normal=base+"reduction.normal";
                 replacement+="  br label "+normal+"\n"+normal.substr(1)+":\n";
@@ -9932,7 +12401,7 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                     const auto b=emit("extractvalue "+call.type+" "+white+", "+std::to_string(lane));
                     const auto shift=gather(call)?emit("mul i32 "+args.back().substr(4)+", 3"):std::to_string(lane*3);
                     const auto channel=emit("and i32 "+emit("lshr i32 "+swizzle+", "+shift)+", 7");
-                    const auto chooseWhite=emit("and i1 "+present+", "+emit("icmp eq i32 "+channel+", 3"));
+                    const auto chooseWhite=emit("and i1 "+viewPresent+", "+emit("icmp eq i32 "+channel+", 3"));
                     packedValues[lane]=emit("select i1 "+chooseWhite+", "+component+" "+b+", "+component+" "+a);
                 }
                 replacement+="  br label "+join+"\n"+join.substr(1)+":\n";
@@ -9943,42 +12412,24 @@ bool legalizeMipMetadataModule(std::string_view original,const std::vector<MipDe
                 }
                 finalBlocks[blocks.at(lineIndex)]=join;
             }else replacement+=rawRender(call,args,call.result,true);
-            std::string missingResult;
-            const bool missingFallback=staticLodFallback;
-            if(missingFallback){
-                const auto dimensions=resource.kind==1?1u:resource.kind==2||resource.kind==6?2u:3u;
-                const auto offsets=resource.kind==1||resource.kind==6?1u:resource.kind==2||resource.kind==7?2u:3u;
-                RawCall missing=call;missing.name=loadName;
-                Fields loadArgs={"i32 66",args[1],"i32 -1"};
-                for(unsigned i=0;i<3;++i)loadArgs.push_back(i<dimensions?"i32 0":"i32 undef");
-                for(unsigned i=0;i<3;++i)loadArgs.push_back(i<offsets?"i32 0":"i32 undef");
-                missingResult=base+"missing";
-                replacement+=rawRender(missing,loadArgs,missingResult,false);
-                declarations.insert("declare "+call.type+" "+loadName+
-                    "(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)");
+        }
+        if(clampSample){
+            for(const auto &item:missingValues)if(!merged.count(item.first))
+                merged.emplace(item.first,sampleComponent(call.result,item.first));
+            const auto &block=blocks.at(lineIndex);
+            const auto &incoming=customBorder||staticReduction||packedStatic?finalBlocks.at(block):viewBlock;
+            replacement+="  br label "+viewJoin+"\n"+viewJoin.substr(1)+":\n";
+            for(auto &item:merged){
+                const auto type=item.first==4?std::string("i1"):component;
+                item.second=emit("phi "+type+" [ "+item.second+", "+incoming+" ], [ "+missingValues.at(item.first)+", "+emptyBlock+" ]");
             }
-            for(const auto &use:sampleUses.at(lineIndex)){
-                if(use.lane==4){
-                    auto value=(packedStatic||staticReduction)?merged.at(4):sampleComponent(call.result,4);
-                    if(missingFallback){
-                        const auto missing=sampleComponent(missingResult,4);
-                        value=emit("select i1 "+empty+", i1 "+missing+", i1 "+value);
-                    }
-                    rewriteStatus(use,value);
-                    continue;
-                }
-                const auto &type=component;
-                const auto lane=std::to_string(use.lane);
-                const auto stem=base+"use."+std::to_string(use.line);
-                const auto normal=(packedStatic||staticReduction)?merged.at(use.lane):stem+".sample";
-                const auto missingValue=stem+".missing";
-                std::string lowered;
-                if(!packedStatic&&!staticReduction)lowered="  "+normal+" = extractvalue "+call.type+" "+call.result+", "+lane+"\n";
-                if(missingFallback)lowered+="  "+missingValue+" = extractvalue "+call.type+" "+missingResult+", "+lane+"\n"+
-                    "  "+use.result+" = select i1 "+empty+", "+type+" "+missingValue+", "+type+" "+normal;
-                else lowered+="  "+use.result+" = select i1 true, "+type+" "+normal+", "+type+" "+normal;
-                doc.lines[use.line]=std::move(lowered);
-            }
+            finalBlocks[block]=viewJoin;
+        }
+        if(!filteredMipSample(merged))return false;
+        if(!merged.empty())for(const auto &use:sampleUses.at(lineIndex))if(merged.count(use.lane)){
+            const auto &value=merged.at(use.lane);
+            if(use.lane==4)rewriteStatus(use,value);
+            else doc.lines[use.line]="  "+use.result+" = select i1 true, "+component+" "+value+", "+component+" "+value;
         }
         line=std::move(replacement);
     }

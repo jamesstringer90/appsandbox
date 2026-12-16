@@ -48,6 +48,11 @@ inline DXGI_FORMAT textureBitStorageFormat(DXGI_FORMAT format)
     return format==DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM?DXGI_FORMAT_R32_UINT:format;
 }
 
+inline bool packedRgbTextureFormat(std::uint32_t format)
+{
+    return format==DXGI_FORMAT_R8G8_B8G8_UNORM||format==DXGI_FORMAT_G8R8_G8B8_UNORM;
+}
+
 inline bool rgb96TextureFormat(std::uint32_t format)
 {
     return format>=DXGI_FORMAT_R32G32B32_TYPELESS&&format<=DXGI_FORMAT_R32G32B32_SINT;
