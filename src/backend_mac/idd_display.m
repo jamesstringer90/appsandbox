@@ -23,6 +23,7 @@
 #import "asb_gpu_display.h"
 #import "vm_dir.h"
 #import "agent_overlay.h"
+#import "vm_gamepad.h"
 #include "headless_vm.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
 #import <AudioToolbox/AudioToolbox.h>
@@ -433,6 +434,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 @end
 
 @implementation IddDisplayWindow {
+    AsbGamepads *_gamepads;
     AsbMacInput *_asbInput;
     AsbAgentOverlay *_agentOverlay;
     /* ch2 framebuffer, reconstructed from the VDD wire stream by the reader thread. The reader writes
@@ -2066,7 +2068,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
            returns EAGAIN instantly (-> drop) and only a real error/EOF triggers reconnect. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         int keyboardVersion = 1, mouseVersion = 0;
-        if (!asb_mac_input_versions(fd,idd_input_stopped,(void *)&_stop,&keyboardVersion,&mouseVersion) || _stop) {
+        if (!asb_mac_input_versions(fd,idd_input_stopped,(void *)&_stop,&keyboardVersion,&mouseVersion,NULL) || _stop) {
             close(fd);
             if (!_stop) usleep(100000);
             continue;
@@ -2761,6 +2763,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (_asbInput && !_gamepads) _gamepads = [[AsbGamepads alloc] initWithInput:_asbInput];
     (void)notification;
     [self setClipboardSyncEnabled:NSApp.isActive && !self.window.isMiniaturized];
     [self updateKeyboardCapture];
@@ -2768,6 +2771,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
+    _gamepads = nil;
     (void)notification;
     [self setClipboardSyncEnabled:NO];
     [self releaseKeyboardCapture];
@@ -2818,6 +2822,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 #pragma mark - Teardown
 
 - (void)teardown {
+    _gamepads = nil;
     [_agentOverlay invalidate];_agentOverlay=nil;
     if (_stop) return;
     atomic_fetch_add(&_clipGeneration, 1);

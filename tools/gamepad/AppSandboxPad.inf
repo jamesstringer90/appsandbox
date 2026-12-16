@@ -1,0 +1,53 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = USB
+ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
+Provider    = %ManufacturerName%
+CatalogFile = AppSandboxPad.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+AppSandboxPad.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...22000,NTARM64.10.0...22000
+
+[Standard.NTamd64.10.0...22000]
+%DeviceDesc% = ASB_Install, Root\AppSandboxPad
+
+[Standard.NTARM64.10.0...22000]
+%DeviceDesc% = ASB_Install, Root\AppSandboxPad
+
+[ASB_Install.NT]
+CopyFiles = ASB_Copy
+
+[ASB_Copy]
+AppSandboxPad.sys
+
+[ASB_Install.NT.Services]
+AddService = AppSandboxPad, 0x00000002, ASB_Service
+
+[ASB_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppSandboxPad.sys
+
+[ASB_Install.NT.Wdf]
+KmdfService = AppSandboxPad, asb_wdfsect
+
+[asb_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "AppSandbox"
+DiskName         = "App Sandbox Virtual Gamepad Install Disk"
+DeviceDesc       = "App Sandbox Virtual Gamepad"
+ServiceDesc      = "App Sandbox Virtual Gamepad Driver"

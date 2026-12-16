@@ -1,11 +1,12 @@
 #pragma once
 #include "api_json.h"
 #include <stdint.h>
-#include "protocol.h"
+#include "input_router.h"
 
 typedef struct {
     uint32_t type;
     int x,y,width,height,button,delta,scan,down,extended;
+    InputPacket pad;
     wchar_t *text;
 } AsbApiInputAction;
 
@@ -15,9 +16,11 @@ uint32_t asb_api_parse_input(const ApiJson *,AsbApiInputAction actions[128],int 
 typedef struct {
     uint32_t (*send)(void *,const InputPacket *);
     uint32_t (*text)(void *,uint32_t);
-    uint32_t (*barrier)(void *);
+    uint32_t (*barrier)(void *,int);
     void (*sleep)(unsigned);
 } AsbApiInputOps;
+uint32_t asb_api_input_devices(const AsbApiInputAction *,int);
+int asb_api_gamepads_json(const AsbGamepadStatus *,char *,size_t);
 uint32_t asb_api_perform_input(const AsbApiInputAction *,int,void *,const AsbApiInputOps *);
 
 #define ASB_API_BODY_MAX 65535

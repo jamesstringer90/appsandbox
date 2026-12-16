@@ -45,7 +45,7 @@ appsandbox-display: appsandbox-display.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) d
 	       -o $@ appsandbox-display.c display-gpu.c $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_service.c \
 	       $(TRANSPORT_SRC) $(LDFLAGS) $(shell pkg-config --libs libdrm) -ldl -lsystemd -lm
 
-appsandbox-input: appsandbox-input.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
+appsandbox-input: appsandbox-input.c $(CAPTURE_DIR)/asb_gamepad_worker.h $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Audio daemon uses libasound to talk to the kernel snd-aloop driver.

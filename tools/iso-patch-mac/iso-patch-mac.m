@@ -1888,6 +1888,7 @@ static int cmd_build_windows(int argc, char **argv) {
     /* Our signed drivers (VDD + VAD + ivshmem SHM) + their certs, from the signed payload. Existence-gated. */
     const char *drv[] = { "AppSandboxVDD.inf", "AppSandboxVDD.dll", "AppSandboxVDD.cat", "AppSandboxVDD.cer",
                           "AppSandboxVAD.inf", "AppSandboxVAD.sys", "AppSandboxVAD.cat", "AppSandboxVAD.cer",
+                          "AppSandboxPad.inf", "AppSandboxPad.sys", "AppSandboxPad.cat", "AppSandboxPad.cer",
                           "AppSandboxSHM.inf", "AppSandboxSHM.sys", "AppSandboxSHM.cat", "AppSandboxSHM.cer" };
     for (size_t i = 0; i < sizeof(drv)/sizeof(drv[0]); i++) {
         NSString *src = [drvDir stringByAppendingPathComponent:@(drv[i])];

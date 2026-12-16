@@ -8,14 +8,13 @@
 struct AsbInputSession {
     volatile LONG refs;
     SRWLOCK lock;
-    SRWLOCK actions;
     CONDITION_VARIABLE changed;
     AsbHeadlessTarget target;
     AsbInputRouter router;
     AsbInputStatus labels;
     SOCKET connection,negotiating;
     HANDLE thread,stop;
-    UINT32 keyboard,mouse,barrier_done;
+    UINT32 keyboard,mouse;
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -46,12 +45,12 @@ static int emit(void *context,const InputPacket *packet)
     if (s->connection==INVALID_SOCKET) return 0;
     int n=send(s->connection,(const char *)packet,sizeof(*packet),0);
     if (n==sizeof(*packet)) return 1;
-    if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
+    if (packet->type!=INPUT_PAD_REMOVE && n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
     shutdown(s->connection,SD_BOTH);
     return 0;
 }
 
-static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32 *mouse,InputPacket *reply,int *got)
+static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32 *mouse,UINT32 *pad,InputPacket *reply,int *got)
 {
     static volatile LONG request_id;
     UINT32 ready=0;
@@ -62,6 +61,10 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     UINT32 request=(UINT32)InterlockedIncrement(&request_id);
     InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_VERSION,request,0},
         {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,request,0}};
+    if (!_wcsicmp(session->target.os_type,L"Windows") || !_wcsicmp(session->target.os_type,L"Linux")) {
+        InputPacket query={INPUT_MAGIC,INPUT_PAD_QUERY,INPUT_PAD_VERSION,request,0};
+        if (send(fd,(const char *)&query,sizeof(query),0)!=sizeof(query)) return FALSE;
+    }
     if (send(fd,(const char *)queries,sizeof(queries),0)!=sizeof(queries)) return FALSE;
     BOOL keyboard_reply=FALSE,mouse_reply=FALSE;
     ULONGLONG deadline=GetTickCount64()+500;
@@ -79,7 +82,8 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
         *got+=n;
         if (*got!=(int)sizeof(*reply)) continue;
         if (reply->magic==INPUT_MAGIC && reply->param2==request && !reply->param3) {
-            if (reply->type==INPUT_KEYBOARD_REPLY) {
+            if (reply->type==INPUT_PAD_REPLY && reply->param1==INPUT_PAD_VERSION) *pad=reply->param1;
+            else if (reply->type==INPUT_KEYBOARD_REPLY) {
                 keyboard_reply=TRUE;
                 if (reply->param1==INPUT_KEYBOARD_VERSION) *keyboard=INPUT_KEYBOARD_VERSION;
             } else if (reply->type==INPUT_MOUSE_REPLY) {
@@ -102,15 +106,16 @@ static DWORD WINAPI worker(void *context)
         if (!needed) { WaitForSingleObject(s->stop,100);continue; }
         SOCKET fd=asb_channel_connect(&s->target,3,1000);
         InputPacket packet={0};int count=0;
-        UINT32 keyboard=1,mouse=0;
+        UINT32 keyboard=1,mouse=0,pad=0;
         if (fd==INVALID_SOCKET) goto retry;
         AcquireSRWLockExclusive(&s->lock);
         if (s->retired) { ReleaseSRWLockExclusive(&s->lock);closesocket(fd);break; }
         s->negotiating=fd;ReleaseSRWLockExclusive(&s->lock);
-        BOOL connected=negotiate(s,fd,&keyboard,&mouse,&packet,&count);
+        BOOL connected=negotiate(s,fd,&keyboard,&mouse,&pad,&packet,&count);
         AcquireSRWLockExclusive(&s->lock);s->negotiating=INVALID_SOCKET;ReleaseSRWLockExclusive(&s->lock);
         if (!connected) goto close;
         AcquireSRWLockExclusive(&s->lock);
+        s->router.gamepads.version=pad;
         s->connection=fd;s->keyboard=keyboard;s->mouse=mouse;
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
@@ -120,17 +125,19 @@ static DWORD WINAPI worker(void *context)
             ReleaseSRWLockShared(&s->lock);
             if (!needed) break;
             int n=recv(fd,(char *)&packet+count,sizeof(packet)-count,0);
-            if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) { WaitForSingleObject(s->stop,5);continue; }
+            if (n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) {
+                fd_set reads;FD_ZERO(&reads);FD_SET(fd,&reads);
+                struct timeval wait={0,50000};
+                if (select(0,&reads,NULL,NULL,&wait)==SOCKET_ERROR) break;
+                continue;
+            }
             if (n<=0) break;
             count+=n;
             if (count!=sizeof(packet)) continue;
             count=0;
             if (packet.magic!=INPUT_MAGIC) break;
             AcquireSRWLockExclusive(&s->lock);
-            asb_input_router_reply(&s->router,&packet);
-            if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
-                s->barrier_done=packet.param2;
-            } else if (s->tail-s->head<ARRAYSIZE(s->replies)) {
+            if (!asb_input_router_reply(&s->router,&packet) && s->tail-s->head<ARRAYSIZE(s->replies)) {
                 s->replies[s->tail++%ARRAYSIZE(s->replies)]=packet;
             }
             WakeAllConditionVariable(&s->changed);
@@ -170,7 +177,6 @@ ASB_API AsbInputSession *asb_input_session(const AsbHeadlessTarget *target)
             result->refs=1;
             result->connection=result->negotiating=INVALID_SOCKET;
             InitializeSRWLock(&result->lock);
-            InitializeSRWLock(&result->actions);
             InitializeConditionVariable(&result->changed);
             asb_input_router_init(&result->router,emit,result);
             result->stop=CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -204,6 +210,7 @@ ASB_API void asb_input_status(AsbInputSession *s,AsbInputStatus *out)
     out->flags=asb_input_router_flags(&s->router);
     out->generation=s->router.generation;out->work_id=s->router.work_id;
     out->x=s->router.cursor_x;out->y=s->router.cursor_y;
+    out->gamepads=s->router.gamepads;
     out->connection=s->connection;out->keyboard_version=s->keyboard;out->mouse_version=s->mouse;
     ReleaseSRWLockShared(&s->lock);
 }
@@ -284,35 +291,44 @@ ASB_API BOOL asb_input_poll(AsbInputSession *s,InputPacket *p)
     return result;
 }
 
-ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,DWORD timeout)
+ASB_API DWORD asb_input_barrier(AsbInputSession *s,UINT32 lease,UINT32 devices,DWORD timeout)
 {
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
-    DWORD error=s->retired?ERROR_NOT_READY:s->router.cancelled?ERROR_CANCELLED:
-        s->router.generation!=lease || s->router.owner!=ASB_CONTROL_AGENT?ERROR_ACCESS_DENIED:0;
-    UINT32 id=0;
+    uint32_t *pending=NULL;
+    DWORD error=s->retired?ERROR_NOT_READY:asb_input_router_barrier(&s->router,lease,devices,&pending);
     if (!error) {
-        id=(++s->router.sequence)|0x80000000u;
-        InputPacket packet={INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,id,0};
-        if (!emit(s,&packet)) error=ERROR_WRITE_FAULT;
+        ULONGLONG deadline=GetTickCount64()+timeout;
+        while (*pending && GetTickCount64()<deadline && s->router.generation==lease)
+            SleepConditionVariableSRW(&s->changed,&s->lock,50,0);
+        error=asb_input_router_result(&s->router,lease,devices,pending);
     }
-    ULONGLONG deadline=GetTickCount64()+timeout;
-    while (!error && s->barrier_done!=id && GetTickCount64()<deadline && s->router.generation==lease)
-        SleepConditionVariableSRW(&s->changed,&s->lock,50,0);
-    if (!error) error=s->router.cancelled?ERROR_CANCELLED:s->router.generation!=lease?ERROR_ACCESS_DENIED:
-        s->barrier_done==id?0:ERROR_TIMEOUT;
     ReleaseSRWLockExclusive(&s->lock);
     return error;
 }
 
-ASB_API DWORD asb_input_begin_batch(AsbInputSession *s)
+ASB_API DWORD asb_input_begin_batch(AsbInputSession *s,UINT32 lease,UINT32 devices)
 {
-    return s && TryAcquireSRWLockExclusive(&s->actions)?0:ERROR_BUSY;
+    if (!s) return ERROR_INVALID_HANDLE;
+    AcquireSRWLockExclusive(&s->lock);
+    ULONGLONG deadline=GetTickCount64()+10000;
+    DWORD error;
+    while ((error=s->retired?ASB_NOT_READY:asb_input_router_begin_batch(&s->router,lease,devices))==ASB_BUSY &&
+           devices!=ASB_BATCH_DESKTOP) {
+        ULONGLONG now=GetTickCount64();
+        if (now>=deadline) { error=ASB_TIMEOUT;break; }
+        SleepConditionVariableSRW(&s->changed,&s->lock,(DWORD)(deadline-now),0);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    return error;
 }
 
-ASB_API void asb_input_end_batch(AsbInputSession *s)
+ASB_API void asb_input_end_batch(AsbInputSession *s,UINT32 devices)
 {
-    ReleaseSRWLockExclusive(&s->actions);
+    AcquireSRWLockExclusive(&s->lock);
+    s->router.batches&=~devices;
+    WakeAllConditionVariable(&s->changed);
+    ReleaseSRWLockExclusive(&s->lock);
 }
 
 ASB_API void asb_input_context(AsbVmId id,AsbInputStatus *context)
