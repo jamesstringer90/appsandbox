@@ -104,7 +104,10 @@ It preserves our four ivshmem changes, including support on macOS and the option
 See the [QEMU build notes](vendor/qemu-ivshmem/README.md) for the pinned source and
 rebuild instructions.
 
-## How to upgrade an existing VM
+# Tips:
+The default username is `user` and the default password is `test123`
+
+**How to upgrade an existing VM**
 
 1. Update App Sandbox on your host. From the [same release](https://github.com/jamesstringer90/appsandbox/releases), download the ZIP for the **VM's operating system and architecture**. For a Windows VM on a Mac, choose Windows ARM64.
 2. Copy the **entire release ZIP** into the VM and extract it there. Open the `vm-upgrade` folder and extract the ZIP inside it.
@@ -113,9 +116,6 @@ rebuild instructions.
    - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the administrator prompt.
 
 **Ubuntu** — Create a new VM to get the latest guest components.
-
-# Tips:
-The default username is `user` and the default password is `test123`
 
 [Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
 
