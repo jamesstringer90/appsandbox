@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "https://github.com/jamesstringer90/asb-d3d12-ubuntu-umd.git",
-  "revision": "b121b1808cbee6460af058cd2fea8df0ff338f8c",
-  "appSandboxRevision": "aab37899150753bad2097002cc8a7d3a31595a83",
+  "revision": "608d0cda081074912a1b3f55666d9e8884f397f4",
+  "appSandboxRevision": "dbf7ce44689707b4647cea85e08ab4e480013a72",
   "target": "ubuntu-26.04-arm64",
   "wdkPackages": [
     "63c939fb5a79295bf40e941db592681272219b04edff095fe2f3d123e5579a90",
@@ -79,6 +79,7 @@
     "tools/transport/asb_clipboard_temp.h": "2a0ed8628efcaa15a38b16df87ee2f616caa1098ca638b6170280b3e09abb0a5",
     "tools/transport/asb_files.h": "73e016138202c703ebacb0023544610d6e095ba4ac34690b8b54a38e9d9a5639",
     "tools/transport/asb_files_posix.h": "f138ab970dc83cf43ffc2c92c407a4140bfae604e7a5567a476cd0c958c6cb27",
+    "tools/transport/asb_gamepad_worker.h": "b133857236f8c3c6baa083cc98a44cf49340f427fb06a3445981c90b99755a84",
     "tools/transport/asb_gpu_display.h": "435dc88e8aceba7f941a42b02156167a9be307a0deaea7617cf28dfbd6214b0d",
     "tools/transport/asb_shm_layout.h": "330a8f996376e7ccf3be06e1fc0b7c8b85411f102a1d49367766a8cf252a6200",
     "tools/transport/asb_socket_io.h": "5b10e2d569afc469dc45de07afebce5cf65bbcd64c9ccd2b7c5a1f1ed2b42e9e",
@@ -109,8 +110,8 @@
     "vendor/microsoft-gdeflate/tilestream.hlsl": "acc24fd1140eea8d14a17e15101ce0d0fe6e2e362e701c5d77df7a0d78cd713b"
   },
   "binaries": {
-    "asb_umd12.so": "dac2920ba874459ed73806048458bc13470cc90724c05cc199ee4cd4f424fbd7",
-    "libdxcompiler.so": "6e56a98d3d9795849725ceaae072f00f16c551055affdf61d469b6b60b248cf3",
+    "asb_umd12.so": "f18053ad98f31d1c120beea363e9556bd3627d0c7c771e0bb43a21bcbefcf064",
+    "libdxcompiler.so": "8ebdc0c573e73d3256a9e2e9ff7493669436e0955892cb4b08f5e1d70584d1a2",
     "libdxcore.so": "07162c7a3c365521e686738ce47bb37e64002c3441e9c1050efa2f8789b9a739"
   }
 }
