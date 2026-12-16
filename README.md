@@ -116,7 +116,7 @@ The default username is `user` and the default password is `test123`
    - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y**.
    - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
 
-**Ubuntu** — Create a new VM to get the latest guest components, or ask Claude to help you update them manually in your existing VM.
+**Ubuntu** — Create a new VM to get the latest guest components, or ask Claude or Codex to help you update them manually in your existing VM.
 
 [Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
 
