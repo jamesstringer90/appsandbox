@@ -17,6 +17,8 @@ Windows features:
 - When an NVIDIA GPU is shared, DLSS and CUDA is supported
 - GPU Hardware Video Decoder/Encoder support
 - HDR (Windows and Ubuntu 26.04 Guests)
+- Up to four gamepads with rumble in Windows and Ubuntu VMs
+- **Match window size** follows your display's refresh rate up to **240 Hz** in GPU-enabled Windows and Ubuntu VMs
 - SSH via Hyper-V socket proxy (no network required)
 - File Transfer
 - Snapshots
@@ -33,12 +35,13 @@ Mac features:
 - GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12 (Windows only), OpenGL, Vulkan, Metal (macOS only)
 - GPU Hardware Video Decoder/Encoder support
 - HDR (Windows and Ubuntu 26.04 Guests)
+- Up to four gamepads with rumble in Windows and Ubuntu VMs
 - 2 Channel Audio
 - SSH via virtio-vsock (no network required)
 - File Transfer
 - Host to client hot-key support
 - Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
-- Dynamic display sizing (optional on Windows) and fullscreen mode
+- **Match window size** follows your display's refresh rate up to **120 Hz** in GPU-enabled Windows and Ubuntu VMs
 - Provision and boot with / without internet
 - Local API, MCP server, and Python SDK
 
@@ -107,9 +110,20 @@ rebuild instructions.
 # Tips:
 The default username is `user` and the default password is `test123`
 
-Want to give your old VM the new App Sandbox features? Download and run the new App Sandbox version and give your AI agent this [prompt](https://github.com/jamesstringer90/appsandbox/blob/main/VM-UPGRADE.md) to help with the upgrade
+**How to upgrade an existing VM**
+
+1. [Download the latest App Sandbox](https://github.com/jamesstringer90/appsandbox/releases/latest) for your computer.
+2. Extract and open the new version of App Sandbox, then launch your existing VM.
+3. Copy the ZIP you downloaded and paste it into the VM. For a Windows VM on a Mac, use the **Windows ARM64 ZIP** from the same release instead.
+4. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside it. **Save your work before running the upgrader. The VM will restart automatically.**
+   - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y**.
+   - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
+
+**Ubuntu** — Create a new VM to get the latest guest components, or ask Claude or Codex to help you update them manually in your existing VM.
 
 [Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
+
+**Gamepads** — Connect your controllers to your computer, click inside the VM window and press a face button (A, B, X, Y or equivalent) on each controller to join.
 
 When your VM is running and open, right clicking its title bar will show several options like transmit hotkeys, mute audio and match window size where your VM display dynamically resizes to your viewers size.
 
