@@ -155,7 +155,9 @@ xcopy /Y "$(TargetPath)" "$(SolutionDir)release\resources\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="appsandbox-input.c" />
+    <ClCompile Include="appsandbox-input.c">
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
     <ClCompile Include="..\transport\asb_transport.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

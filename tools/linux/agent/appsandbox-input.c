@@ -34,6 +34,7 @@
 #include <linux/vm_sockets.h>
 #include <systemd/sd-login.h>
 #include "protocol.h"
+#include "asb_gamepad_worker.h"
 
 
 /* Absolute pointer range. We don't know the guest screen size before
@@ -529,7 +530,14 @@ fail:
     }
 }
 
-static int update_gamepad(AsbConn *client, Gamepad *pads, uint32_t *active, const InputPacket *pkt)
+static void close_gamepad(Gamepad *pad, uint32_t *active, unsigned slot)
+{
+    uinput_close(pad->fd);
+    *pad = (Gamepad){ .fd = -1 };
+    *active &= ~(1u << slot);
+}
+
+static int update_gamepad(GamepadWorker *worker, Gamepad *pads, uint32_t *active, const InputPacket *pkt)
 {
     InputPadState state = {0};
     uint32_t slot;
@@ -538,9 +546,7 @@ static int update_gamepad(AsbConn *client, Gamepad *pads, uint32_t *active, cons
     uint32_t previous = *active;
     int error = 0;
     if (pkt->type == INPUT_PAD_REMOVE) {
-        uinput_close(pad->fd);
-        *pad = (Gamepad){ .fd = -1 };
-        *active &= ~(1u << slot);
+        close_gamepad(pad, active, slot);
     } else {
         if (pad->fd < 0) {
             pad->fd = uinput_open_gamepad(slot);
@@ -564,10 +570,10 @@ static int update_gamepad(AsbConn *client, Gamepad *pads, uint32_t *active, cons
     }
     if (!error && previous == *active) return 0;
     InputPacket reply = input_pad_status(*active, (uint32_t)error, slot);
-    return asb_send(client, &reply, sizeof(reply)) == (int)sizeof(reply) ? 0 : -1;
+    return input_reply(worker, &reply) ? 0 : -1;
 }
 
-static int gamepad_feedback(AsbConn *client, Gamepad *pad, unsigned slot)
+static int gamepad_feedback(GamepadWorker *worker, Gamepad *pad, unsigned slot)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -576,20 +582,20 @@ static int gamepad_feedback(AsbConn *client, Gamepad *pad, unsigned slot)
         struct input_event ev;
         ssize_t n = read(pad->fd, &ev, sizeof(ev));
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-        if (n != sizeof(ev)) return -1;
+        if (n != sizeof(ev)) return n < 0 ? errno : EIO;
         if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
             struct uinput_ff_upload upload = { .request_id = ev.value };
             if (ioctl(pad->fd, UI_BEGIN_FF_UPLOAD, &upload) < 0) continue;
             unsigned id = upload.effect.id;
             if (id >= PAD_EFFECTS || upload.effect.type != FF_RUMBLE) upload.retval = -EINVAL;
             else pad->effects[id].effect = upload.effect;
-            if (ioctl(pad->fd, UI_END_FF_UPLOAD, &upload) < 0) return -1;
+            if (ioctl(pad->fd, UI_END_FF_UPLOAD, &upload) < 0) return errno;
         } else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
             struct uinput_ff_erase erase = { .request_id = ev.value };
             if (ioctl(pad->fd, UI_BEGIN_FF_ERASE, &erase) < 0) continue;
             if (erase.effect_id < PAD_EFFECTS) pad->effects[erase.effect_id] = (PadEffect){0};
             else erase.retval = -EINVAL;
-            if (ioctl(pad->fd, UI_END_FF_ERASE, &erase) < 0) return -1;
+            if (ioctl(pad->fd, UI_END_FF_ERASE, &erase) < 0) return errno;
         } else if (ev.type == EV_FF && ev.code == FF_GAIN) {
             if ((unsigned)ev.value <= 65535) pad->gain = ev.value;
         } else if (ev.type == EV_FF && ev.code < PAD_EFFECTS) {
@@ -618,7 +624,39 @@ static int gamepad_feedback(AsbConn *client, Gamepad *pad, unsigned slot)
     pad->refresh = now + 2000;
     InputPacket reply = { INPUT_MAGIC, INPUT_PAD_MOTORS, slot, 3u | (low << 24),
                           high | ((low || high) ? 255u << 8 : 0) };
-    return asb_send(client, &reply, sizeof(reply)) == (int)sizeof(reply) ? 0 : -1;
+    return input_reply(worker, &reply) ? 0 : -1;
+}
+
+static int gamepad_worker(void *context)
+{
+    GamepadWorker *worker = context;
+    Gamepad pads[INPUT_PAD_SLOTS] = {0};
+    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) pads[i].fd = -1;
+    uint32_t active = 0;
+    int gamepads = 0;
+    InputPacket pkt;
+    for (;;) {
+        int received = next_gamepad(worker, &pkt, active != 0);
+        if (received < 0) break;
+        if (received && pkt.type == INPUT_PAD_QUERY) {
+            InputPacket reply = input_pad_reply(&pkt);
+            gamepads = reply.param1 != 0;
+            if (!input_reply(worker, &reply)) break;
+        } else if (received && gamepads && update_gamepad(worker, pads, &active, &pkt) < 0) break;
+        for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) {
+            if (pads[i].fd < 0) continue;
+            int error = gamepad_feedback(worker, &pads[i], i);
+            if (error < 0) goto done;
+            if (error) {
+                close_gamepad(&pads[i], &active, i);
+                InputPacket reply = input_pad_status(active, (uint32_t)error, i);
+                if (!input_reply(worker, &reply)) goto done;
+            }
+        }
+    }
+done:
+    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) uinput_close(pads[i].fd);
+    return 0;
 }
 
 static void serve(AsbConn *client, int ui_fd)
@@ -631,40 +669,24 @@ static void serve(AsbConn *client, int ui_fd)
         return;
     }
 
-    Gamepad pads[INPUT_PAD_SLOTS] = {0};
-    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) pads[i].fd = -1;
-    uint32_t active = 0;
-    int gamepads = 0;
+    GamepadWorker worker = { .client = client };
     uint32_t keyboard_version = 1;
     uint32_t mouse_version = 0;
     int relative_fd = -1;
     int after_relative = 0;
     uint8_t held[KEY_CNT] = {0};
     while (!g_stop) {
-        if (active) {
-            for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i)
-                if (pads[i].fd >= 0 && gamepad_feedback(client, &pads[i], i) < 0) goto disconnected;
-            int pending = asb_poll(client, 4);
-            if (pending < 0) break;
-            if (!pending) continue;
-        }
         InputPacket pkt;
         if (recv_exact(client, &pkt, sizeof(pkt)) < 0) break;
         if (pkt.magic != INPUT_MAGIC) {
             in_log("bad magic 0x%08x — desync, closing", pkt.magic);
             break;
         }
-        if (pkt.type == INPUT_PAD_REMOVE || (pkt.type & 255) == INPUT_PAD_STATE) {
-            if (gamepads && update_gamepad(client, pads, &active, &pkt) < 0) break;
+        if (pkt.type == INPUT_PAD_QUERY || pkt.type == INPUT_PAD_REMOVE || (pkt.type & 255) == INPUT_PAD_STATE) {
+            if (!queue_gamepad(&worker, &pkt)) break;
             continue;
         }
         switch (pkt.type) {
-        case INPUT_PAD_QUERY: {
-            InputPacket reply = input_pad_reply(&pkt);
-            gamepads = reply.param1 != 0;
-            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
-            break;
-        }
         case INPUT_MOUSE_MOVE:
             if (pkt.param3 != 0 &&
                 (pkt.param3 != INPUT_MOUSE_NORMALIZED ||
@@ -692,7 +714,7 @@ static void serve(AsbConn *client, int ui_fd)
                 else if (pkt.param1 >= INPUT_MOUSE_VERSION)
                     reply.param1 = INPUT_MOUSE_VERSION;
             }
-            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             mouse_version = reply.param1;
             break;
         }
@@ -709,7 +731,7 @@ static void serve(AsbConn *client, int ui_fd)
             InputPacket reply = { INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
                 (uint32_t)INT32_MIN, (uint32_t)INT32_MIN, pkt.param1 };
             get_pointer_position(&reply.param1, &reply.param2);
-            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             break;
         }
         case INPUT_KEYBOARD_QUERY: {
@@ -717,7 +739,7 @@ static void serve(AsbConn *client, int ui_fd)
             InputPacket reply = { INPUT_MAGIC, INPUT_KEYBOARD_REPLY,
                 pkt.param1 >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1,
                 pkt.param2, 0 };
-            if (asb_send(client, &reply, sizeof(reply)) != (int)sizeof(reply)) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             release_physical_keys(ui_fd, held);
             keyboard_version = reply.param1;
             break;
@@ -730,8 +752,8 @@ static void serve(AsbConn *client, int ui_fd)
         }
     }
 disconnected:
-    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) uinput_close(pads[i].fd);
     release_physical_keys(ui_fd, held);
+    stop_gamepads(&worker);
     uinput_close(relative_fd);
 }
 

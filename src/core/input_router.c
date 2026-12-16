@@ -26,6 +26,7 @@ static int release(AsbInputRouter *r)
     for (uint32_t i=0;i<INPUT_PAD_SLOTS;++i)
         if (r->gamepads.attached&(1u<<i)) ok=emit(r,INPUT_PAD_REMOVE,i,0,0) && ok;
     r->gamepads.attached=0;
+    memset(r->gamepads.error,0,sizeof(r->gamepads.error));
     memset(r->scan,0,sizeof(r->scan));
     memset(r->vk,0,sizeof(r->vk));
     memset(r->legacy,0,sizeof(r->legacy));
@@ -106,9 +107,14 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
 
 void asb_input_router_observe(AsbInputRouter *r,int agent,const InputPacket *p)
 {
-    if ((p->type&255)==INPUT_PAD_STATE) r->gamepads.attached|=1u<<((p->type>>8)&3);
-    else if (p->type==INPUT_PAD_REMOVE && p->param1<INPUT_PAD_SLOTS) r->gamepads.attached&=~(1u<<p->param1);
-    else if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
+    if ((p->type&255)==INPUT_PAD_STATE || p->type==INPUT_PAD_REMOVE) {
+        uint32_t slot;
+        InputPadState state;
+        if (!input_pad_decode(p,&slot,&state)) return;
+        if (!agent) r->gamepads.error[slot]=0;
+        if (p->type==INPUT_PAD_REMOVE) r->gamepads.attached&=~(1u<<slot);
+        else r->gamepads.attached|=1u<<slot;
+    } else if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
         if (p->param2) r->buttons|=1u<<p->param1;
         else r->buttons&=~(1u<<p->param1);
     } else if (p->type==INPUT_KEY_PHYSICAL) {
@@ -173,9 +179,16 @@ uint32_t asb_input_router_result(AsbInputRouter *r,uint32_t lease,uint32_t devic
 int asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
 {
     AsbGamepadStatus *pads=&r->gamepads;
-    if (p->type==INPUT_PAD_STATUS && pads->version) {
+    if (p->type==INPUT_PAD_REPLY && !pads->version && p->param1==INPUT_PAD_VERSION && !p->param3) {
+        pads->version=p->param1;
+    } else if (p->type==INPUT_PAD_STATUS && pads->version) {
         pads->active=p->param1&((1u<<INPUT_PAD_SLOTS)-1);
-        if (p->param2 && p->param3<INPUT_PAD_SLOTS) pads->error[p->param3]=p->param2;
+        if (p->param2 && p->param3<INPUT_PAD_SLOTS) {
+            unsigned slot=p->param3;
+            pads->error[slot]=p->param2;
+            memset(pads->motors[slot],0,sizeof(pads->motors[slot]));
+            ++pads->motor_sequence[slot];
+        }
     } else if (p->type==INPUT_PAD_MOTORS && p->param1<INPUT_PAD_SLOTS && pads->version) {
         pads->motors[p->param1][0]=p->param2;
         pads->motors[p->param1][1]=p->param3;
