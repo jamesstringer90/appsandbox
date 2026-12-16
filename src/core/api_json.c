@@ -171,10 +171,10 @@ int api_json_bool(const ApiJson *j,int token,int *out)
 
 static int get_field(const wchar_t *text,const wchar_t *key,int type,void *out,size_t capacity)
 {
-    ApiJson json;ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     if (!tokens) return 0;
     int result=0;
-    if (api_json_parse(&json,text && text[0]?text:L"{}",tokens,8192)) {
+    if (api_json_parse(&json,text && text[0]?text:L"{}",tokens,ASB_API_JSON_TOKENS)) {
         int token=api_json_field(&json,0,key);
         result=type==API_JSON_STRING?api_json_string(&json,token,out,capacity):
             type==API_JSON_NUMBER?api_json_int(&json,token,out):

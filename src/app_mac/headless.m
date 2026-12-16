@@ -717,8 +717,8 @@ static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
     return result;
 }
 
-typedef struct { ApiClient *client;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
-static _Atomic unsigned g_service_count;
+typedef struct { ApiClient *client;_Atomic unsigned *count;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
+static _Atomic unsigned g_service_count,g_ssh_read_count;
 
 static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,const AsbMacInputStatus *s)
 {
@@ -726,7 +726,12 @@ static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,cons
     __block BOOL open=NO,focused=NO;
     on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=vm && vm->display && !vm->display.userClosed;
         focused=open && vm->display.window.isKeyWindow; });
+    char array[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,array,sizeof(array))) return nil;
+    NSArray *pads=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:array length:strlen(array)] options:0 error:nil];
+    if (!pads) return nil;
     NSMutableDictionary *result=[@{@"vmId":@(identity),@"vm":@(target->name),
+        @"gamepadVersion":@(s->gamepads.version),@"gamepadError":@(asb_gamepad_error(&s->gamepads)),@"gamepads":pads,
         @"state":(s->flags&ASB_STATUS_AGENT_HAS_CONTROL)?@"agent":(s->flags&ASB_STATUS_USER_PAUSED)?@"user":@"available",
         @"generation":@(s->generation),@"work_id":@(s->work_id),
         @"agent_has_control":@((BOOL)((s->flags&ASB_STATUS_AGENT_HAS_CONTROL)!=0)),
@@ -757,7 +762,7 @@ static NSData *capture_png(AsbScreenshotReply *reply,unsigned char *pixels)
     return ok?data:nil;
 }
 
-typedef struct { AsbMacInput *session;uint32_t lease; } InputExecution;
+typedef struct { AsbMacInput *session;uint32_t lease,devices; } InputExecution;
 static uint32_t input_send_packet(void *context,const InputPacket *packet)
 {
     InputExecution *e=context;return asb_mac_input_send(e->session,1,e->lease,packet);
@@ -768,20 +773,20 @@ static uint32_t input_text_packet(void *context,uint32_t scalar)
     for (unsigned i=0;i<count && !error;++i) error=input_send_packet(context,&packets[i]);
     return error;
 }
-static uint32_t input_barrier(void *context)
+static uint32_t input_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
 static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
 {
     NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
+    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
     uint32_t error=wide && tokens?0:ASB_MEMORY;
     if (!error) {
         for (NSUInteger i=0;i<source.length;++i) wide[i]=[source characterAtIndex:i];
-        if (!api_json_parse(&json,wide,tokens,8192)) error=ASB_INVALID;
+        if (!api_json_parse(&json,wide,tokens,ASB_API_JSON_TOKENS)) error=ASB_INVALID;
         else error=asb_api_parse_input(&json,actions,&count);
     }
     for (int i=0;i<count && !error;++i) {
@@ -798,10 +803,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
             asb_mac_input_dimensions(target->id,(unsigned)actions[i].width,(unsigned)actions[i].height);
     }
     if (!error) {
-        error=asb_mac_input_begin_batch(session);
+        uint32_t devices=asb_api_input_devices(actions,count);
+        error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
-            InputExecution context={session,lease};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
-            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session);
+            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
+            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
     for (int i=0;i<count;++i) free(actions[i].text);
@@ -827,7 +833,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         if (!strcmp(operation,"ssh_open")) {
             NSString *command=body[@"command"] ?: @"";
             if (command.length>16384) return ASB_INVALID;
-            error=asb_mac_ssh_open(target,command.UTF8String,&session);
+            error=asb_mac_ssh_open(target,command.UTF8String,[body[@"pty"] boolValue],&session);
         } else if (!strcmp(operation,"ssh_close")) error=asb_mac_ssh_close(target->id,session);
         else if (!strcmp(operation,"ssh_read")) {
             AsbMacSshOutput output;error=asb_mac_ssh_read(target->id,session,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:1000,&output);
@@ -904,7 +910,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     } else if (strcmp(operation,"input_status")) error=ASB_INVALID;
     if (!error) {
         asb_mac_input_status(session,&status);NSDictionary *control=input_status_object(target,&status);
-        *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
+        if (!control) error=ASB_MEMORY;
+        else *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
             @"acknowledgement":!strcasecmp(target->os_type,"macOS")?@"virtual_device_dispatched":@"injector_processed",@"control":control}:control;
     }
     asb_mac_input_release(session);return error;
@@ -994,7 +1001,7 @@ static void *service_thread(void *context)
                 send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
             }
         }
-        asb_mac_channel_release(call->target.channel);client_close(call->client);free(call);--g_service_count;
+        asb_mac_channel_release(call->target.channel);client_close(call->client);--*call->count;free(call);
     }
     return NULL;
 }
@@ -1002,8 +1009,10 @@ static void *service_thread(void *context)
 static int defer_service(int fd,const HttpReq *request,uint64_t identity,const wchar_t *operation,uint64_t session_id)
 {
     ServiceCall *call=calloc(1,sizeof(*call));if (!call) { send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");return 0; }
-    if (atomic_fetch_add(&g_service_count,1)>=64) {
-        --g_service_count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_service_count;
+    if (atomic_fetch_add(call->count,1)>=(reading?ASB_MAX_SSH_SESSIONS:64)) {
+        --*call->count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
     }
     __block BOOL exists=NO,running=NO;__block AsbMacHeadlessTarget target={0};
     on_main(^{
@@ -1016,13 +1025,13 @@ static int defer_service(int fd,const HttpReq *request,uint64_t identity,const w
     });
     if (!exists || (!running && wcscmp(operation,L"input_status") && wcscmp(operation,L"edit_disk") &&
         wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel"))) {
-        --g_service_count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
+        --*call->count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
     }
     call->target=target;call->target.ssh_session=session_id;call->target.transfer_id=session_id;call->client=g_serving_client;
     for (size_t i=0;operation[i] && i+1<sizeof(call->operation);++i) call->operation[i]=(char)operation[i];
     memcpy(call->body,request->body,strlen(request->body)+1);pthread_t thread;
     if (pthread_create(&thread,NULL,service_thread,call)) {
-        --g_service_count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
+        --*call->count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
     }
     return 2;
 }

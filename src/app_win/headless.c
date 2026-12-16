@@ -72,7 +72,7 @@ static HANDLE g_server_thread;
 static unsigned g_api_subscription;
 static BOOL g_api_initialized;
 static LONG g_sse_count;
-static LONG g_headless_count;
+static LONG g_headless_count,g_ssh_read_count;
 static LONG g_mcp_count;
 static AsbMcp *g_mcp;
 static HINSTANCE g_hinst;   /* captured in run_headless; passed to vm_display_idd */
@@ -758,6 +758,15 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_bool(&b,L"agent_finished",!!(s->flags&ASB_STATUS_AGENT_FINISHED));
     jb_bool(&b,L"agent_cancelled",!!(s->flags&ASB_STATUS_AGENT_CANCELLED));
     jb_bool(&b,L"revoked",!!(s->flags&ASB_STATUS_USER_PAUSED));
+    jb_int(&b,L"gamepadVersion",s->gamepads.version);
+    jb_int(&b,L"gamepadError",asb_gamepad_error(&s->gamepads));
+    char pads[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,pads,sizeof(pads))) return NULL;
+    wchar_t *array=api_json_wide(pads);
+    if (!array) return NULL;
+    jb_append(&b,L",\"gamepads\":");
+    jb_append(&b,array);
+    free(array);
     jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
@@ -795,7 +804,10 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
         if (!command) return ERROR_NOT_ENOUGH_MEMORY;
         int field=api_json_field(json,0,L"command");
         if (field!=-1 && !api_json_string(json,field,command,16385)) error=ERROR_INVALID_PARAMETER;
-        if (!error) error=asb_ssh_open(target,command,&session);
+        BOOL pty=FALSE;
+        field=api_json_field(json,0,L"pty");
+        if (field!=-1 && !api_json_bool(json,field,&pty)) error=ERROR_INVALID_PARAMETER;
+        if (!error) error=asb_ssh_open_ex(target,command,pty,&session);
         free(command);
     } else if (!wcscmp(operation,L"ssh_close")) error=asb_ssh_close(target->id,session);
     else if (!wcscmp(operation,L"ssh_read")) {
@@ -914,7 +926,7 @@ static DWORD text_key(AsbInputSession *session,UINT32 lease,wchar_t character)
     return error;
 }
 
-typedef struct { AsbInputSession *session;UINT32 lease; } InputExecution;
+typedef struct { AsbInputSession *session;UINT32 lease,devices; } InputExecution;
 
 static uint32_t input_execute_send(void *context,const InputPacket *packet)
 {
@@ -926,21 +938,22 @@ static uint32_t input_execute_text(void *context,uint32_t scalar)
     InputExecution *e=context;return text_key(e->session,e->lease,(wchar_t)scalar);
 }
 
-static uint32_t input_execute_barrier(void *context)
+static uint32_t input_execute_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
 static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
 {
-    DWORD error=asb_input_begin_batch(session);
+    UINT32 devices=asb_api_input_devices(actions,count);
+    DWORD error=asb_input_begin_batch(session,lease,devices);
     if (error) return error;
-    InputExecution context={session,lease};
+    InputExecution context={session,lease,devices};
     AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
     error=asb_api_perform_input(actions,count,&context,&ops);
-    asb_input_end_batch(session);return error;
+    asb_input_end_batch(session,devices);return error;
 }
 
 static DWORD png(const AsbCapture *capture,char **encoded)
@@ -998,12 +1011,12 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         }
         asb_file_free(json);return;
     }
-    ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     Action actions[128]={0};int count=0,timeout=5000;
     AsbInputStatus context={0},status={0};
     DWORD error=0;AsbInputSession *session=NULL;
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
-    if (!api_json_parse(&json,body,tokens,4096) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
+    if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
     if (!wcscmp(operation,L"screenshot")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
@@ -1029,14 +1042,6 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         }
         goto done;
     }
-    if (!wcscmp(operation,L"input")) {
-        error=parse_actions(&json,actions,&count);
-        if (error) goto done;
-        for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows")) {
-                error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
-            }
-    }
     if (!wcscmp(operation,L"request_control") &&
         (!label(&json,L"identity",context.identity,ARRAYSIZE(context.identity),80) ||
          !label(&json,L"vendor",context.vendor,ARRAYSIZE(context.vendor),80) ||
@@ -1048,8 +1053,15 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     else if (!wcscmp(operation,L"finish")) error=asb_input_control(session,ASB_INPUT_AGENT_END,0);
     else if (!wcscmp(operation,L"input")) {
         asb_input_status(session,&status);
-        error=status.flags&ASB_STATUS_AGENT_CANCELLED?ERROR_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ERROR_ACCESS_DENIED:perform(session,actions,count,status.generation);
+        if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
+        else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
+        else {
+            error=parse_actions(&json,actions,&count);
+            for (int i=0;i<count && !error;++i)
+                if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows"))
+                    error=ERROR_CALL_NOT_IMPLEMENTED;
+            if (!error) error=perform(session,actions,count,status.generation);
+        }
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;
@@ -1081,6 +1093,7 @@ typedef struct {
     HTTP_REQUEST_ID request;
     AsbHeadlessTarget target;
     const wchar_t *operation;
+    LONG *count;
     wchar_t body[65536];
 } AutomationCall;
 
@@ -1090,9 +1103,10 @@ static DWORD WINAPI headless_http_thread(void *context)
     HeadlessResult result;
     headless_execute(&call->target,call->operation,call->body,&result);
     send_json(call->request,result.status,"Automation Result",result.json?result.json:"{}");
-    free(result.json);free(call);
+    free(result.json);
     EnterCriticalSection(&g_ev_cs);
-    --g_headless_count;
+    --*call->count;
+    free(call);
     WakeAllConditionVariable(&g_ev_cv);
     LeaveCriticalSection(&g_ev_cs);
     return 0;
@@ -1119,16 +1133,18 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     call->target.transfer_id=session_id;
     call->request=request->RequestId;call->operation=operation;
     EnterCriticalSection(&g_ev_cs);
-    if (g_headless_count>=8) {
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_headless_count;
+    if (*call->count>=(reading?ASB_MAX_SSH_SESSIONS:8)) {
         LeaveCriticalSection(&g_ev_cs);free(call);
         send_err(request->RequestId,503,"Service Unavailable","busy","Too many active headless requests.");return;
     }
-    ++g_headless_count;
+    ++*call->count;
     LeaveCriticalSection(&g_ev_cs);
     HANDLE thread=CreateThread(NULL,0,headless_http_thread,call,CREATE_SUSPENDED,NULL);
     if (!thread) {
+        EnterCriticalSection(&g_ev_cs);--*call->count;LeaveCriticalSection(&g_ev_cs);
         free(call);
-        EnterCriticalSection(&g_ev_cs);--g_headless_count;LeaveCriticalSection(&g_ev_cs);
         send_err(request->RequestId,500,"Internal Server Error","thread","Worker creation failed.");return;
     }
     if (asb_api_busy()) g_gui_call->deferred=TRUE;
@@ -2360,7 +2376,7 @@ void asb_api_stop(void)
         CloseHandle(g_server_thread); g_server_thread = NULL;
     }
     EnterCriticalSection(&g_ev_cs);
-    while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
+    while (g_sse_count || g_headless_count || g_ssh_read_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
     LeaveCriticalSection(&g_ev_cs);
     asb_mcp_destroy(g_mcp);g_mcp=NULL;
     if (g_url_group) { HttpCloseUrlGroup(g_url_group); g_url_group = 0; }

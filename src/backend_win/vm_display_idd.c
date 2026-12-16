@@ -51,6 +51,7 @@
 #include "dcomp_c.h"
 #include "asb_events.h"
 #include "headless_vm.h"
+#include "vm_gamepad.h"
 #include "file_transfer.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -1196,6 +1197,9 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
     wcscpy_s(target.os_type,ARRAYSIZE(target.os_type),d->os_type);
     AsbInputSession *input=asb_input_session(&target);
     asb_input_viewer(input,TRUE);
+    VmGamepads *pads=NULL;
+    HANDLE timer=NULL;
+    BOOL attempted=FALSE;
     AcquireSRWLockExclusive(&d->input_lock);
     d->input=input;
     ReleaseSRWLockExclusive(&d->input_lock);
@@ -1210,8 +1214,21 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         d->mouse_version=status.mouse_version;
         ReleaseSRWLockExclusive(&d->input_lock);
         if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
-        Sleep(100);
+        if (status.gamepads.version && !attempted) {
+            attempted=TRUE;
+            pads=vm_gamepads_open();
+            if (pads) timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        }
+        BOOL focused=d->input_focused && GetForegroundWindow()==d->hwnd && !IsIconic(d->hwnd);
+        if (vm_gamepads_poll(pads,input,&status,focused)) {
+            LARGE_INTEGER due;
+            due.QuadPart=-40000;
+            if (timer && SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE)) WaitForSingleObject(timer,20);
+            else Sleep(4);
+        } else Sleep(pads?20:100);
     }
+    if (timer) CloseHandle(timer);
+    vm_gamepads_close(pads,input);
     AcquireSRWLockExclusive(&d->input_lock);
     d->input=NULL;d->input_socket=INVALID_SOCKET;
     d->keyboard_version=1;d->mouse_version=0;

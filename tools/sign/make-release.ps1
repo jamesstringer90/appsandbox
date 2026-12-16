@@ -247,10 +247,32 @@ function Get-PeMachine([string]$path) {
 }
 
 # True if a driver folder holds a Microsoft-signed catalog AT the given version (both must match).
-function Test-DriverSigned([string]$dir, [string]$name, [string]$wantVer) {
+function Test-DriverSigned([string]$dir, $driver, [string]$wantVer) {
+    $name = $driver.cabFolder
     $cat = Join-Path $dir "$name.cat"
     $inf = Join-Path $dir "$name.inf"
-    return ((Test-MsSignedCat $cat) -and ((Get-InfVersion $inf) -eq $wantVer))
+    if (!(Test-MsSignedCat $cat) -or (Get-InfVersion $inf) -ne $wantVer) { return $false }
+    if ($name -eq 'AppSandboxPad' -and
+        (Get-Item -LiteralPath (Join-Path $dir "$name.sys") -ErrorAction SilentlyContinue).VersionInfo.FileDescription -ne $padIdentity) { return $false }
+    foreach ($leaf in $driver.required) {
+        $path = Join-Path $dir $leaf
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        if ($path -eq $cat) { continue }
+        & $signtool verify /q /kp /c $cat $path *> $null
+        if ($LASTEXITCODE -ne 0) { return $false }
+    }
+    return $true
+}
+
+function Get-SignedDriverSources([string]$dir, $drivers, [string]$version) {
+    $sources = @{}
+    foreach ($driver in $drivers) {
+        $name = $driver.cabFolder
+        $inf = Get-ChildItem (Join-Path $dir $name) -Recurse -Filter "$name.inf" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$inf -or !(Test-DriverSigned $inf.DirectoryName $driver $version)) { return $null }
+        $sources[$name] = $inf.DirectoryName
+    }
+    return $sources
 }
 
 # Resolve the version from Directory.Build.props (single source). $asb.Full (X.X.X.X) gates the
@@ -288,6 +310,11 @@ if (-not $ev) {
     return
 }
 Write-Host ("EV YubiKey present: {0} [{1}]" -f $ev.Subject, $ev.Thumbprint)
+$padDriver = Join-Path $bin 'drivers\AppSandboxPad.sys'
+$padIdentity = (Get-Item -LiteralPath $padDriver).VersionInfo.FileDescription
+if ($padIdentity -notlike 'App Sandbox Virtual Gamepad (VID * PID *)') {
+    throw 'Rebuild AppSandboxPad to include the virtual gamepad identity before signing.'
+}
 $signtool = Find-SignTool
 
 $gpuDriverFiles = @('asb_umd12.dll', 'asb_video_decoder.dll', 'asb-dxcompiler-arm64.dll', 'asb-dxcompiler-x64.dll')
@@ -342,7 +369,7 @@ if ($Platform -eq 'ARM64') {
 # WebView2Loader.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
 $msBinaries = @('WebView2Loader.dll', 'devcon.exe')
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
-    ($_.Name -notin $msBinaries) -and
+    ($_.Name -notin $msBinaries) -and ($_.Name -ne 'gamepad-tester.exe') -and
     (-not $unchangedMicrosoft.ContainsKey($_.FullName)) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
     (-not $_.FullName.StartsWith("$bin\cuda\", [StringComparison]::OrdinalIgnoreCase)) -and
@@ -370,40 +397,37 @@ if ($toSign.Count -gt 0) {
 
 $signedDir  = Join-Path $bin 'drivers-signed'
 $driversDir = Join-Path $bin 'drivers'
+$driverPackages = $cfg.drivers
+if (!$driverPackages) { throw "Missing driver configuration in $cfgPath." }
+$driverFiles = foreach ($driver in $driverPackages) {
+    foreach ($leaf in $driver.required) { Join-Path 'drivers' $leaf }
+}
 if (-not $SkipDrivers) {
-    $haveSigned = (Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full)
-    if ($ForceDriverSign -or -not $haveSigned) {
-        # Reuse a prior MS-signed download only if it matches THIS version; otherwise submit.
-        $vddInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxVDD') -Recurse -Filter 'AppSandboxVDD.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $vadInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxVAD') -Recurse -Filter 'AppSandboxVAD.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $shmInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxSHM') -Recurse -Filter 'AppSandboxSHM.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $reusable = (-not $ForceDriverSign) -and $vddInf -and $vadInf -and $shmInf -and `
-                    (Test-DriverSigned $vddInf.DirectoryName 'AppSandboxVDD' $asb.Full) -and `
-                    (Test-DriverSigned $vadInf.DirectoryName 'AppSandboxVAD' $asb.Full) -and `
-                    (Test-DriverSigned $shmInf.DirectoryName 'AppSandboxSHM' $asb.Full)
-        if ($reusable) {
+    $unsigned = @($driverPackages | Where-Object { !(Test-DriverSigned $driversDir $_ $asb.Full) })
+    if ($ForceDriverSign -or $unsigned.Count) {
+        $cached = if (!$ForceDriverSign) { Get-SignedDriverSources $signedDir $driverPackages $asb.Full }
+        if ($cached) {
             Write-Host "Reusing existing Microsoft-signed drivers (v$($asb.Full)) from drivers-signed - no resubmit."
         } else {
             Write-Host "Driver attestation signing (sign-drivers.ps1 -Platform $Platform) - Microsoft round-trip..."
             & (Join-Path $PSScriptRoot 'sign-drivers.ps1') -Platform $Platform
             if ($LASTEXITCODE -ne 0) { throw "Driver attestation failed." }
+            $cached = Get-SignedDriverSources $signedDir $driverPackages $asb.Full
+            if (!$cached) { throw "Missing or invalid Microsoft-signed driver package for v$($asb.Full)." }
         }
         # Deposit the MS-signed drivers into bin\Release\drivers (deposited .sys/.dll match the MS
         # catalog hash; the .cer + devcon.exe the provisioning also copies are left in place).
-        if (Test-Path $signedDir) {
-            Get-ChildItem $signedDir -Recurse -Include *.inf, *.cat, *.sys, *.dll | ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $driversDir $_.Name) -Force
+        foreach ($driver in $driverPackages) {
+            $name = $driver.cabFolder
+            $source = $cached[$name]
+            foreach ($leaf in $driver.required) {
+                Copy-Item -LiteralPath (Join-Path $source $leaf) -Destination (Join-Path $driversDir $leaf) -Force
             }
-            Write-Host "Deposited Microsoft-signed drivers into $driversDir."
+            if (!(Test-DriverSigned $driversDir $driver $asb.Full)) {
+                throw "Invalid $name package in $driversDir after deposit."
+            }
         }
-        # Guard: confirm the deposited drivers are MS-signed AND this version before shipping.
-        if (-not ((Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full))) {
-            throw "Drivers in $driversDir are not Microsoft-signed at v$($asb.Full) - aborting (sign-drivers may have failed)."
-        }
+        Write-Host "Deposited Microsoft-signed drivers into $driversDir."
     } else {
         Write-Host "Drivers in $driversDir already Microsoft-signed at v$($asb.Full) - skipping attestation."
     }
@@ -439,7 +463,7 @@ foreach ($sub in @('resources', 'drivers', 'web')) {
     if ($sub -eq 'resources' -and $Platform -eq 'ARM64') {
         $excludedDirs = @('/XD', (Join-Path $srcSub 'gpu'), (Join-Path $srcSub 'gpu-candidate'))
     }
-    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer @excludedDirs | Out-Null
+    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer gamepad-tester.exe @excludedDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy $sub failed (exit $LASTEXITCODE)." }
     $global:LASTEXITCODE = 0   # robocopy 0..7 = success
 }
@@ -497,11 +521,8 @@ $upgradeFiles = @(
     'resources\appsandbox-agent.exe', 'resources\appsandbox-input.exe',
     'resources\appsandbox-displays.exe', 'resources\appsandbox-clipboard.exe',
     'resources\appsandbox-clipboard-reader.exe', 'resources\appsandbox-audio.exe',
-    'drivers\devcon.exe',
-    'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat', 'drivers\AppSandboxVDD.dll',
-    'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat', 'drivers\AppSandboxVAD.sys',
-    'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat', 'drivers\AppSandboxSHM.sys'
-)
+    'drivers\devcon.exe'
+) + $driverFiles
 if (-not (Test-Path -LiteralPath $upgradeTool -PathType Leaf)) { throw "Missing upgrade tool: $upgradeTool" }
 foreach ($file in $upgradeFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "Missing upgrade payload: $file" }
@@ -523,12 +544,9 @@ Write-Host "Guest upgrade package: $upgradeZip"
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
     'AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
-    'drivers\AppSandboxVDD.dll', 'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat',
-    'drivers\AppSandboxVAD.sys', 'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat',
-    'drivers\AppSandboxSHM.sys', 'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat',
     'drivers\devcon.exe', 'resources', 'web', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
-)
+) + $driverFiles
 if ($Platform -eq 'x64') {
     $required += 'appsandbox-cuda-updater.exe'
     $required += 'resources\nvidia\appsandbox-nvidia-vk-gl-shim.dll', 'resources\nvidia\appsandbox-nvidia-vk-gl-shim32.dll'

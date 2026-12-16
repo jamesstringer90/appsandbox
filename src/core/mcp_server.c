@@ -48,8 +48,8 @@ static void unlock(AsbMcp *s)
 }
 static int parse(Document *d,const char *json)
 {
-    memset(d,0,sizeof(*d));d->text=api_json_wide(json);d->tokens=calloc(8192,sizeof(*d->tokens));
-    return d->text && d->tokens && api_json_parse(&d->json,d->text,d->tokens,8192);
+    memset(d,0,sizeof(*d));d->text=api_json_wide(json);d->tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*d->tokens));
+    return d->text && d->tokens && api_json_parse(&d->json,d->text,d->tokens,ASB_API_JSON_TOKENS);
 }
 static void dispose(Document *d) { free(d->text);free(d->tokens);memset(d,0,sizeof(*d)); }
 static char *slice(const Document *d,int token)
