@@ -109,11 +109,12 @@ The default username is `user` and the default password is `test123`
 
 **How to upgrade an existing VM**
 
-1. Update App Sandbox on your host. From the [same release](https://github.com/jamesstringer90/appsandbox/releases), download the ZIP for the **VM's operating system and architecture**. For a Windows VM on a Mac, choose Windows ARM64.
-2. Copy the **entire release ZIP** into the VM and extract it there. Open the `vm-upgrade` folder and extract the ZIP inside it.
-3. **Save your work. The VM will restart automatically.** Run the upgrade inside the VM.
-   - **Windows** — Open `appsandbox-upgrade.exe`, approve the administrator prompt and press **Y**.
-   - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the administrator prompt.
+1. [Download the latest App Sandbox](https://github.com/jamesstringer90/appsandbox/releases/latest) for your computer.
+2. Extract and open the new version of App Sandbox, then launch your existing VM.
+3. Copy the ZIP you downloaded and paste it into the VM. For a Windows VM on a Mac, use the **Windows ARM64 ZIP** from the same release instead.
+4. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside it. **Save your work before running the upgrader. The VM will restart automatically.**
+   - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y**.
+   - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
 
 **Ubuntu** — Create a new VM to get the latest guest components.
 
