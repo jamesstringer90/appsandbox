@@ -162,6 +162,7 @@ static inline int display_hdr_parse(const char *line, int *state)
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
+#define DISPLAY_MAX_WINDOWS_REFRESH 240u
 
 static inline int display_frame_is_hdr(int state, int fp16, int pq, uint64_t flags)
 {

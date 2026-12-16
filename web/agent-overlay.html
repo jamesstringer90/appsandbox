@@ -45,11 +45,12 @@ button { box-sizing:border-box; height:26px; padding:4px 12px; border:1px solid 
 #exit-fullscreen { right:0; }
 #fullscreen-controls svg { position:absolute; inset:0; margin:auto; width:16px; height:16px; display:block; }
 #fullscreen-controls .hovered { background:#444e; border-color:#ffffff70; }
-#viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:250px;
+#viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:350px;
   max-width:calc(50% - 30px); padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
   border-radius:6px; background:#252525f5; box-shadow:0 3px 12px #0006; color:var(--text); }
-#viewer-menu button { display:block; width:100%; height:29px; padding:4px 8px 4px 25px;
-  position:relative; text-align:left; border:0; background:transparent; white-space:nowrap; }
+#viewer-menu button { display:block; width:100%; min-height:29px; padding:4px 8px 4px 25px;
+  position:relative; text-align:left; border:0; background:transparent; }
+#viewer-menu button[hidden] { display:none; }
 #viewer-menu button::before { position:absolute; left:7px; content:''; }
 #viewer-menu button.checked::before { content:'\2713'; }
 #viewer-menu button.hovered { background:#ffffff16; }
@@ -71,13 +72,16 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <button id="viewer-options" tabindex="-1" aria-label="Viewer options"><svg viewBox="0 0 16 16" aria-hidden="true">
 <path d="M3 4H13M3 8H13M3 12H13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
 </svg></button></div>
-<div id="viewer-menu"><button data-option="0" disabled tabindex="-1">Send Ctrl+Alt+Del</button>
-<button data-option="1" disabled tabindex="-1">Match window size</button>
-<button data-option="2" disabled tabindex="-1">Share clipboard</button>
+<div id="viewer-menu"><button data-option="4" disabled tabindex="-1">Mute audio</button>
 <button data-option="3" disabled tabindex="-1">Transmit Keyboard Hotkeys</button>
-<button data-option="4" disabled tabindex="-1">Mute audio</button>
+<button data-option="2" disabled tabindex="-1">Share clipboard</button>
 <button data-option="5" disabled tabindex="-1">File transfer</button>
-<button data-option="6" disabled tabindex="-1">Use HDR</button></div>
+<button data-option="7" disabled tabindex="-1">Borderless fullscreen</button>
+<button data-option="8" data-windows disabled tabindex="-1">Automatically disable non AppSandbox displays</button>
+<button data-option="1" disabled tabindex="-1">Match window size</button>
+<button data-option="6" disabled tabindex="-1">Use HDR</button>
+<button data-option="0" data-windows disabled tabindex="-1">Send Ctrl+Alt+Del</button>
+<button data-option="9" disabled tabindex="-1">Show Log</button></div>
 <script>
 const cursor=document.getElementById('cursor'), take=document.getElementById('take');
 const menu=document.getElementById('menu'), stop=document.getElementById('stop');
@@ -210,9 +214,12 @@ window.addEventListener('resize',()=>{cancelDwell();showExit(false);});
 window.chrome.webview.addEventListener('message', e => {
   const s=e.data;
   if(s.type==='viewer_options') {
-    for(const [i,item] of viewerItems.entries()) {
+    for(const item of viewerItems) {
+      const i=Number(item.dataset.option);
+      item.hidden=item.hasAttribute('data-windows') && !s.windowsGuest;
       item.disabled=!(s.enabled&(1<<i)); item.classList.toggle('checked',!!(s.checked&(1<<i)));
     }
+    layout();
     return;
   }
   if(s.type==='fullscreen_pointer') { fullscreenPointer(s); return; }

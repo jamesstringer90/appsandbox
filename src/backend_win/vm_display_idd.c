@@ -33,6 +33,7 @@
 #include <d3dkmthk.h>
 #pragma warning(pop)
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 
@@ -279,6 +280,7 @@ struct VmDisplayIdd {
     UINT                    display_height;
     UINT                    guest_size_mode;
     UINT                    size_mode;
+    UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
     BOOL                    size_follow_pending;
@@ -390,7 +392,8 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_FULLSCREEN     0x1070
 #define IDM_FILE_TRANSFER  0x1080
 #define IDM_USE_HDR        0x1090
-static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR};
+static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
+    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -1868,7 +1871,7 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
     return !packet.type || idd_send_gpu(s, &packet);
 }
 
-static UINT idd_monitor_refresh(HWND hwnd)
+static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
 {
     MONITORINFOEXW monitor = {0};
     DEVMODEW settings = {0};
@@ -1879,7 +1882,7 @@ static UINT idd_monitor_refresh(HWND hwnd)
         return refresh;
     if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &settings))
         refresh = settings.dmDisplayFrequency;
-    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, DISPLAY_MAX_REFRESH) : 60;
+    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
 }
 
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
@@ -1905,7 +1908,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     height = d->frame_height;
     refresh = 60;
     if (mode == DISPLAY_SIZE_WINDOW) {
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd);
+        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
         GetClientRect(d->hwnd, &rc);
         width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
         height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
@@ -3043,7 +3046,13 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     packet.status = status;
                     if (!idd_send_gpu(s, &packet)) break;
                 } else if (packet.type == DISPLAY_GPU_RESIZED) {
-                    if (packet.status != S_OK) {
+                    if ((packet.status == (UINT32)E_INVALIDARG || packet.status == EINVAL) &&
+                        packet.slot == DISPLAY_SIZE_WINDOW && packet.handle > DISPLAY_MAX_REFRESH) {
+                        EnterCriticalSection(&d->frame_cs);
+                        d->max_refresh = DISPLAY_MAX_REFRESH;
+                        LeaveCriticalSection(&d->frame_cs);
+                        PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, FALSE, 0);
+                    } else if (packet.status != S_OK) {
                         d->size_reconnect_until = 0;
                         idd_log(d, L"Display resize rejected (0x%08X).", packet.status);
                         if (broker) PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, TRUE, packet.status);
@@ -3550,6 +3559,14 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
     int hdr = idd_viewer_hdr_state(d, vm);
     *enabled=28;*checked=0;
+    if (agent_overlay_is_ready(d->agent_overlay)) *enabled|=128;
+    if (d->fullscreen) *checked|=128;
+    if (!_wcsicmp(d->os_type,L"Windows")) {
+        int state=asb_vm_display_monitor_state(vm);
+        if (state>=0) *enabled|=256;
+        if (state>0) *checked|=256;
+    }
+    *enabled|=512;
     if (hdr >= 0) *enabled|=64;
     if (hdr > 0) *checked|=64;
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
@@ -3592,7 +3609,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
                 idd_viewer_option_state(d,&enabled,&checked);
             }
-            agent_overlay_viewer_options(d->agent_overlay,enabled,checked);
+            agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
         }
         return 0;
     case WM_IDD_FULLSCREEN:
@@ -3613,14 +3630,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
                 EnableMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((enabled&(1u<<i))?MF_ENABLED:MF_GRAYED));
                 CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
-            }
-            EnableMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND |
-                (agent_overlay_is_ready(d->agent_overlay)?MF_ENABLED:MF_GRAYED));
-            CheckMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND | (d->fullscreen?MF_CHECKED:MF_UNCHECKED));
-            if (!_wcsicmp(d->os_type, L"Windows")) {
-                int state = asb_vm_display_monitor_state((AsbVm)asb_find_vm_by_id(d->vm_id));
-                EnableMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state >= 0 ? MF_ENABLED : MF_GRAYED));
-                CheckMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state > 0 ? MF_CHECKED : MF_UNCHECKED));
             }
         }
         break;
@@ -4233,6 +4242,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->hInstance    = hInstance;
     d->main_hwnd   = main_hwnd;
     d->open         = TRUE;
+    d->max_refresh  = DISPLAY_MAX_WINDOWS_REFRESH;
     d->stop         = FALSE;
     InitializeSRWLock(&d->input_lock);
     d->keyboard_version   = 1;
