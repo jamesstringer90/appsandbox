@@ -332,7 +332,7 @@ struct VmDisplayIdd {
     BYTE           held_down[768];
     InputPacket    held_keys[768];
     BYTE           hook_routes[768];
-    volatile BOOL  input_menu_active;
+    BOOL           input_menu_active;
 
     /* Guest cursor */
     HCURSOR        guest_cursor;    /* current cursor created from guest bitmap */
@@ -1219,8 +1219,7 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
             pads=vm_gamepads_open();
             if (pads) timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
         }
-        BOOL focused=d->input_focused && d->frame_connected && !d->input_menu_active && !d->input_sizing &&
-                     GetForegroundWindow()==d->hwnd && !IsIconic(d->hwnd);
+        BOOL focused=d->input_focused && GetForegroundWindow()==d->hwnd && !IsIconic(d->hwnd);
         if (vm_gamepads_poll(pads,input,&status,focused)) {
             LARGE_INTEGER due;
             due.QuadPart=-40000;
