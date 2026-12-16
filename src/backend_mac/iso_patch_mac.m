@@ -590,8 +590,8 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
 }
 
 + (nullable NSString *)ensureSignedWinPayloadZipCached {
-    return ensure_download_cached(@"AppSandbox-0.1.16-win-arm64.zip",
-        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.16/AppSandbox-0.1.16-win-arm64.zip", 300);
+    return ensure_download_cached(@"AppSandbox-0.1.17-win-arm64.zip",
+        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.17/AppSandbox-0.1.17-win-arm64.zip", 300);
 }
 
 + (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
