@@ -8,11 +8,12 @@ AppSandbox includes the following components in binary form:
   * gettext (libintl)             — LGPL-2.1
 
 For at least three (3) years from the date you received this copy of AppSandbox,
-the distributor named below will provide, to any third party, the complete
+App Sandbox LLC will provide, to any third party, the complete
 corresponding machine-readable source code for the above components — for the
 exact versions distributed — under the terms of their respective licenses (GPL-2.0
 and LGPL-2.1), for a charge no more than the cost of physically performing source
-distribution.
+distribution. This includes the build and installation scripts and the
+materials needed to rebuild QEMU and relink it with modified libraries.
 
 The corresponding source is also published and available at no charge:
 
@@ -22,12 +23,20 @@ The corresponding source is also published and available at no charge:
            (contrib/appsandbox/source-mirror/ of the QEMU repository,
             at the exact revision in VERSIONS.txt)
 
-Exact versions and checksums are recorded in vendor/qemu-ivshmem/dist/VERSIONS.txt.
+The Mac app records the exact revision in Contents/Resources/qemu/VERSIONS.txt.
+The corresponding source mirror is at
+https://github.com/jamesstringer90/asb-qemu/tree/2026-12-15/contrib/appsandbox/source-mirror
+
+Download the AppSandbox source for your version at
+https://github.com/jamesstringer90/appsandbox/releases
+The vendor/qemu-ivshmem directory contains source-version.json, fetch-sources.sh,
+build-qemu.sh and stage.sh.
 
 PCRE2 (BSD) and the EDK2/TianoCore firmware (BSD-2-Clause-Patent) are permissively
 licensed; their notices are in LICENSES/.
 
-To request source on physical media, contact:
-
-    TODO: <your source-request contact email / address>
+To request source, including on physical media, open a GitHub issue at
+https://github.com/jamesstringer90/appsandbox/issues/new?template=bug_or_feature.yml&title=Source%20request
+Include the AppSandbox version and the components you need. Please keep
+mailing addresses and other private contact details out of the public issue.
 

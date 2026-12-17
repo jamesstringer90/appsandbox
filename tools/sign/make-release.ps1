@@ -540,11 +540,18 @@ try {
 }
 Write-Host "Guest upgrade package: $upgradeZip"
 
+$notices = [IO.File]::ReadAllText((Join-Path $repo 'THIRD-PARTY-NOTICES.md'))
+foreach ($file in @('LICENSE', 'vendor/mesa-d3d12/MESA-LICENSE.txt', 'vendor/microsoft-DirectX-Headers/LICENSE',
+                    'vendor/microsoft-gdeflate/LICENSE', 'vendor/dxilconv/LICENSE.TXT', 'vendor/xxhash-v0.8.1/LICENSE')) {
+    $notices += "`r`n--- $file ---`r`n`r`n" + [IO.File]::ReadAllText((Join-Path $repo $file))
+}
+[IO.File]::WriteAllText((Join-Path $stage 'resources\THIRD-PARTY-NOTICES.txt'), $notices, [Text.UTF8Encoding]::new($false))
+
 # Tripwire: the signed drivers come from the deposit (not the build) - fail loudly if any
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
     'AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
-    'drivers\devcon.exe', 'resources', 'web', $upgradeZip,
+    'drivers\devcon.exe', 'resources', 'resources\THIRD-PARTY-NOTICES.txt', 'web', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
 ) + $driverFiles
 if ($Platform -eq 'x64') {
