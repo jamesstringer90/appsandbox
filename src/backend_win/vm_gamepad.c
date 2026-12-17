@@ -1,4 +1,5 @@
 #include "vm_gamepad.h"
+#include "ui.h"
 #include "../core/gamepad.h"
 #include <stdbool.h>
 #include <GameInput.h>
@@ -7,8 +8,10 @@
 
 typedef struct {
     IGameInputDevice *device;
+    IGameInputReading *previous;
     unsigned system;
     BOOL connected,sony;
+    uint8_t axes[6];
     AsbGamepad pad;
     GameInputRumbleParams rumble;
 } Controller;
@@ -23,34 +26,74 @@ struct VmGamepads {
     BOOL exclusive;
 };
 
+static void set_exclusive(VmGamepads *g,BOOL enabled)
+{
+    static SRWLOCK lock=SRWLOCK_INIT;
+    static unsigned users;
+    if (g->exclusive==enabled) return;
+    AcquireSRWLockExclusive(&lock);
+    if (enabled?++users==1:--users==0)
+        g->api->lpVtbl->SetFocusPolicy(g->api,enabled?
+            GameInputExclusiveForegroundGuideButton|GameInputExclusiveForegroundShareButton:GameInputDefaultFocusPolicy);
+    g->exclusive=enabled;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+static BOOL sony_axes(const GameInputDeviceInfo *info,uint8_t axes[6])
+{
+    if (info->vendorId!=0x054c || (info->productId!=0x05c4 && info->productId!=0x09cc &&
+        info->productId!=0x0ba0 && info->productId!=0x0ce6 && info->productId!=0x0df2) ||
+        info->controllerButtonCount<12 || info->controllerAxisCount<6) return FALSE;
+    unsigned found=0;
+    if (info->controllerAxisInfo) {
+        for (unsigned i=0;i<info->controllerAxisCount && i<16;++i) {
+            const GameInputRawDeviceReportItemInfo *item=info->controllerAxisInfo[i].inputReportItem;
+            if (!item || !item->usageCount || !item->usages || item->usages[0].page!=1) continue;
+            unsigned index=item->usages[0].id-0x30u;
+            if (index<6) { axes[index]=(uint8_t)i;found|=1u<<index; }
+        }
+    }
+    if (found) return found==63;
+    if (info->controllerAxisCount!=6) return FALSE;
+    for (uint8_t i=0;i<6;++i) axes[i]=i;
+    return TRUE;
+}
+
 static void CALLBACK device_changed(GameInputCallbackToken token,void *context,IGameInputDevice *device,
                                      uint64_t time,GameInputDeviceStatus status,GameInputDeviceStatus previous)
 {
     (void)token;(void)time;(void)previous;
     VmGamepads *g=context;
-    const GameInputDeviceInfo *info=device->lpVtbl->GetDeviceInfo(device);
-    BOOL sony=info->vendorId==0x054c && (info->productId==0x05c4 || info->productId==0x09cc ||
-        info->productId==0x0ba0 || info->productId==0x0ce6 || info->productId==0x0df2);
-    if (!(info->supportedInput&GameInputKindGamepad) && (!sony || info->controllerButtonCount<12)) return;
+    BOOL connected=!!(status&GameInputDeviceConnected);
+    BOOL sony=FALSE;
+    uint8_t axes[6]={0};
+    if (connected) {
+        const GameInputDeviceInfo *info=device->lpVtbl->GetDeviceInfo(device);
+        sony=!(info->supportedInput&GameInputKindGamepad);
+        if (sony && !sony_axes(info,axes)) return;
+    }
     AcquireSRWLockExclusive(&g->lock);
     Controller *empty=NULL;
     for (unsigned i=0;i<ARRAYSIZE(g->pads);++i) {
         Controller *p=&g->pads[i];
         if (!p->device && !empty) empty=p;
         if (p->device==device) {
-            p->connected=!!(status&GameInputDeviceConnected);
+            p->connected=connected;
             p->pad.sampled=FALSE;
             p->system=0;
-            empty=NULL;
+            empty=p;
             break;
         }
     }
-    if (empty && (status&GameInputDeviceConnected)) {
-        device->lpVtbl->AddRef(device);
-        empty->device=device;
+    if (empty && connected) {
+        if (!empty->device) {
+            device->lpVtbl->AddRef(device);
+            empty->device=device;
+            empty->pad.slot=INPUT_PAD_SLOTS;
+        }
         empty->connected=TRUE;
-        empty->pad.slot=INPUT_PAD_SLOTS;
-        empty->sony=sony && !(info->supportedInput&GameInputKindGamepad);
+        empty->sony=sony;
+        memcpy(empty->axes,axes,sizeof(axes));
     }
     ReleaseSRWLockExclusive(&g->lock);
 }
@@ -72,32 +115,31 @@ VmGamepads *vm_gamepads_open(void)
     VmGamepads *g=calloc(1,sizeof(*g));
     if (!g) return NULL;
     InitializeSRWLock(&g->lock);
-    if (FAILED(GameInputCreate(&g->api))) { free(g);return NULL; }
-    if (FAILED(g->api->lpVtbl->RegisterDeviceCallback(g->api,NULL,GameInputKindGamepad|GameInputKindController,
-               GameInputDeviceConnected,GameInputBlockingEnumeration,g,device_changed,&g->devices))) {
-        g->api->lpVtbl->Release(g->api);free(g);return NULL;
+    HRESULT hr=GameInputCreate(&g->api);
+    if (SUCCEEDED(hr))
+        hr=g->api->lpVtbl->RegisterDeviceCallback(g->api,NULL,GameInputKindGamepad|GameInputKindController,
+               GameInputDeviceConnected,GameInputBlockingEnumeration,g,device_changed,&g->devices);
+    if (FAILED(hr)) {
+        ui_log(L"GameInput initialization failed (0x%08X).",(UINT)hr);
+        if (g->api) g->api->lpVtbl->Release(g->api);
+        free(g);return NULL;
     }
     if (FAILED(g->api->lpVtbl->RegisterSystemButtonCallback(g->api,NULL,
         GameInputSystemButtonGuide|GameInputSystemButtonShare,g,system_buttons,&g->buttons))) g->buttons=0;
     return g;
 }
 
-static BOOL sony_state(IGameInputReading *reading,IGameInputDevice *device,GameInputGamepadState *s)
+static BOOL sony_state(IGameInputReading *reading,const uint8_t axes[6],GameInputGamepadState *s)
 {
-    const GameInputDeviceInfo *info=device->lpVtbl->GetDeviceInfo(device);
     bool buttons[32]={0};
-    float values[16]={0},axis[6]={0};
+    float values[16],axis[6];
     GameInputSwitchPosition hat=GameInputSwitchCenter;
     if (reading->lpVtbl->GetControllerButtonState(reading,ARRAYSIZE(buttons),buttons)<12) return FALSE;
     unsigned n=reading->lpVtbl->GetControllerAxisState(reading,ARRAYSIZE(values),values);
-    unsigned found=0;
-    for (unsigned i=0;i<n && i<info->controllerAxisCount && i<ARRAYSIZE(values);++i) {
-        const GameInputRawDeviceReportItemInfo *item=info->controllerAxisInfo[i].inputReportItem;
-        if (!item || !item->usageCount || item->usages[0].page!=1) continue;
-        unsigned index=item->usages[0].id-0x30u;
-        if (index<6) { axis[index]=values[i];found|=1u<<index; }
+    for (unsigned i=0;i<ARRAYSIZE(axis);++i) {
+        if (axes[i]>=n) return FALSE;
+        axis[i]=values[axes[i]];
     }
-    if (found!=63) return FALSE;
     s->leftThumbstickX=axis[0]*2-1;
     s->leftThumbstickY=1-axis[1]*2;
     s->rightThumbstickX=axis[2]*2-1;
@@ -129,12 +171,41 @@ static void rumble(Controller *p,const AsbInputStatus *status)
 
 static void detach(Controller *p,AsbInputSession *input,BOOL send)
 {
+    if (p->previous) {
+        p->previous->lpVtbl->Release(p->previous);
+        p->previous=NULL;
+    }
     if (p->pad.slot>=INPUT_PAD_SLOTS) { p->pad.sampled=FALSE;return; }
     asb_gamepad_detach(&p->pad,send?send_pad:NULL,input);
     GameInputRumbleParams stop={0};
     p->device->lpVtbl->SetRumbleState(p->device,&stop);
     p->rumble=stop;
     p->system=0;
+}
+
+static BOOL sample(Controller *p,IGameInput *api,AsbInputSession *input,const AsbGamepadStatus *status,unsigned *used)
+{
+    GameInputKind kind=p->sony?GameInputKindController:GameInputKindGamepad;
+    IGameInputReading *current=NULL;
+    if (FAILED(api->lpVtbl->GetCurrentReading(api,kind,p->device,&current))) return FALSE;
+    BOOL valid=TRUE;
+    for (unsigned count=0;;++count) {
+        IGameInputReading *r=NULL;
+        if (p->previous && p->previous!=current && p->pad.sampled && count<32) {
+            if (FAILED(api->lpVtbl->GetNextReading(api,p->previous,kind,p->device,&r))) r=NULL;
+        }
+        if (p->previous) p->previous->lpVtbl->Release(p->previous);
+        if (!r) { r=current;current=NULL; }
+        p->previous=r;
+        GameInputGamepadState s={0};
+        valid=p->sony?sony_state(r,p->axes,&s):r->lpVtbl->GetGamepadState(r,&s);
+        if (!valid) break;
+        asb_gamepad_update(&p->pad,status,used,s.buttons|p->system,s.leftTrigger,s.rightTrigger,
+            s.leftThumbstickX,s.leftThumbstickY,s.rightThumbstickX,s.rightThumbstickY,send_pad,input);
+        if (!current || r==current) break;
+    }
+    if (current) current->lpVtbl->Release(current);
+    return valid;
 }
 
 BOOL vm_gamepads_poll(VmGamepads *g,AsbInputSession *input,const AsbInputStatus *status,BOOL focused)
@@ -157,36 +228,24 @@ BOOL vm_gamepads_poll(VmGamepads *g,AsbInputSession *input,const AsbInputStatus 
             if (!p->device || !active) continue;
         }
         reading=TRUE;
-        IGameInputReading *r=NULL;
-        GameInputKind kind=p->sony?GameInputKindController:GameInputKindGamepad;
-        if (FAILED(g->api->lpVtbl->GetCurrentReading(g->api,kind,p->device,&r))) {
+        if (!sample(p,g->api,input,&status->gamepads,&used)) {
             detach(p,input,TRUE);
             continue;
         }
-        GameInputGamepadState s={0};
-        BOOL valid=p->sony?sony_state(r,p->device,&s):r->lpVtbl->GetGamepadState(r,&s);
-        r->lpVtbl->Release(r);
-        if (!valid) { detach(p,input,TRUE);continue; }
-        if (asb_gamepad_update(&p->pad,&status->gamepads,&used,s.buttons|p->system,s.leftTrigger,s.rightTrigger,
-            s.leftThumbstickX,s.leftThumbstickY,s.rightThumbstickX,s.rightThumbstickY,send_pad,input) &&
-            (g->buttons || p->sony)) exclusive=TRUE;
+        if (p->pad.last.magic && (g->buttons || p->sony)) exclusive=TRUE;
         rumble(p,status);
     }
     g->generation=status->generation;
     g->connection=status->connection;
     ReleaseSRWLockExclusive(&g->lock);
-    if (exclusive!=g->exclusive) {
-        g->api->lpVtbl->SetFocusPolicy(g->api,exclusive?
-            GameInputExclusiveForegroundGuideButton|GameInputExclusiveForegroundShareButton:GameInputDefaultFocusPolicy);
-        g->exclusive=exclusive;
-    }
+    set_exclusive(g,exclusive);
     return reading;
 }
 
 void vm_gamepads_close(VmGamepads *g,AsbInputSession *input)
 {
     if (!g) return;
-    if (g->exclusive) g->api->lpVtbl->SetFocusPolicy(g->api,GameInputDefaultFocusPolicy);
+    set_exclusive(g,FALSE);
     if (g->buttons) g->api->lpVtbl->UnregisterCallback(g->api,g->buttons,UINT64_MAX);
     g->api->lpVtbl->UnregisterCallback(g->api,g->devices,UINT64_MAX);
     for (unsigned i=0;i<ARRAYSIZE(g->pads);++i) {

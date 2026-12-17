@@ -1202,7 +1202,7 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
     asb_input_viewer(input,TRUE);
     VmGamepads *pads=NULL;
     HANDLE timer=NULL;
-    BOOL attempted=FALSE;
+    ULONGLONG gamepad_retry=0;
     AcquireSRWLockExclusive(&d->input_lock);
     d->input=input;
     ReleaseSRWLockExclusive(&d->input_lock);
@@ -1217,10 +1217,10 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         d->mouse_version=status.mouse_version;
         ReleaseSRWLockExclusive(&d->input_lock);
         if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
-        if (status.gamepads.version && !attempted) {
-            attempted=TRUE;
+        if (!pads && status.gamepads.version && GetTickCount64()>=gamepad_retry) {
             pads=vm_gamepads_open();
             if (pads) timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+            else gamepad_retry=GetTickCount64()+10000;
         }
         BOOL focused=d->input_focused && GetForegroundWindow()==d->hwnd && !IsIconic(d->hwnd);
         if (vm_gamepads_poll(pads,input,&status,focused)) {
