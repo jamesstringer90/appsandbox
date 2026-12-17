@@ -5,6 +5,7 @@
 #include "asb_vm_id.h"
 #include "asb_template_id.h"
 #include <stdlib.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -17,12 +18,12 @@
 
 typedef struct { ApiJson json;wchar_t *text;ApiJsonToken *tokens; } Document;
 typedef struct {
-    char id[33];unsigned references,subscription,reading;int ready,deleted;
+    char id[ASB_MCP_SESSION_ID_CAPACITY];unsigned references,subscription,reading;int ready,deleted;
     uint64_t cursor;time_t touched;
 } Session;
 struct AsbMcp {
     unsigned port;char token[64],version[64];Document catalog;AsbMcpEvents events;
-    Session sessions[64];
+    Session sessions[ASB_MCP_SESSIONS_MAX];
 #ifdef _WIN32
     SRWLOCK lock;
 #else
@@ -46,25 +47,19 @@ static void unlock(AsbMcp *s)
     pthread_mutex_unlock(&s->lock);
 #endif
 }
-static int parse(Document *d,const char *json)
+static uint32_t parse(Document *d,const char *json)
 {
-    memset(d,0,sizeof(*d));d->text=api_json_wide(json);d->tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*d->tokens));
-    return d->text && d->tokens && api_json_parse(&d->json,d->text,d->tokens,ASB_API_JSON_TOKENS);
+    d->text=api_json_wide(json);
+    if (!d->text) return errno==ENOMEM?ASB_MEMORY:ASB_INVALID;
+    d->tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*d->tokens));
+    if (!d->tokens) return ASB_MEMORY;
+    return api_json_parse(&d->json,d->text,d->tokens,ASB_API_JSON_TOKENS)?ASB_OK:ASB_INVALID;
 }
 static void dispose(Document *d) { free(d->text);free(d->tokens);memset(d,0,sizeof(*d)); }
 static char *slice(const Document *d,int token)
 {
     if (token<0 || token>=d->json.count) return NULL;
     return api_json_narrow(d->text+d->tokens[token].start,(size_t)(d->tokens[token].end-d->tokens[token].start));
-}
-static char *string(const Document *d,int token)
-{
-    if (token<0 || token>=d->json.count) return NULL;
-    size_t capacity=(size_t)(d->tokens[token].end-d->tokens[token].start)+1;
-    wchar_t *decoded=calloc(capacity,sizeof(*decoded));
-    char *result=NULL;
-    if (decoded && api_json_string(&d->json,token,decoded,capacity)) result=api_json_narrow(decoded,wcslen(decoded));
-    free(decoded);return result;
 }
 static int field(const Document *d,int object,const wchar_t *name) { return api_json_field(&d->json,object,name); }
 static void error(AsbMcpResponse *r,const char *id,int code,const char *message)
@@ -77,7 +72,7 @@ static void error(AsbMcpResponse *r,const char *id,int code,const char *message)
 static char *ssh_text(const Document *d,const wchar_t *key)
 {
     const char *alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    char *encoded=string(d,field(d,0,key));ApiJsonBuffer decoded={0},plain={0};unsigned bits=0,value=0;
+    char *encoded=api_json_string_utf8(&d->json,field(d,0,key));ApiJsonBuffer decoded={0},plain={0};unsigned bits=0,value=0;
     if (!encoded) return NULL;
     for (const char *p=encoded;*p && *p!='=';++p) {
         const char *digit=strchr(alphabet,*p);
@@ -110,7 +105,7 @@ static char *ssh_text(const Document *d,const wchar_t *key)
 static char *tool_result(int status,const char *json)
 {
     Document document={0};ApiJsonBuffer b={0};char *metadata=NULL,*image=NULL;
-    if (!json || !parse(&document,json)) { dispose(&document);return NULL; }
+    if (!json || parse(&document,json)) { dispose(&document);return NULL; }
     int image_token=field(&document,0,L"image"),metadata_token=field(&document,0,L"metadata");
     if (status<400 && image_token>=0 && metadata_token>=0) {
         metadata=slice(&document,metadata_token);image=slice(&document,image_token);
@@ -122,7 +117,7 @@ static char *tool_result(int status,const char *json)
     } else if (status<400 && field(&document,0,L"stdoutBase64")>=0) {
         ApiJsonBuffer summary={0};int count=0;api_json_text(&summary,"{");
         for (int i=1;i<document.tokens[0].next;) {
-            int value=document.tokens[i].next;char *key=string(&document,i),*part=slice(&document,value);
+            int value=document.tokens[i].next;char *key=api_json_string_utf8(&document.json,i),*part=slice(&document,value);
             if (!key || !part) summary.failed=1;
             else if (strcmp(key,"stdoutBase64") && strcmp(key,"stderrBase64")) {
                 if (count++) api_json_text(&summary,",");api_json_quote(&summary,key);api_json_text(&summary,":");api_json_text(&summary,part);
@@ -134,8 +129,9 @@ static char *tool_result(int status,const char *json)
         api_json_text(&b,"{\"content\":[{\"type\":\"text\",\"text\":");api_json_quote(&b,metadata);api_json_text(&b,"}");
         const wchar_t *keys[]={L"stdoutBase64",L"stderrBase64"};
         const char *labels[]={"stdout:\n","stderr:\n"};
-        for (int i=0;i<2;++i) {
+        for (size_t i=0;i<sizeof(keys)/sizeof(*keys);++i) {
             char *output=ssh_text(&document,keys[i]);
+            if (!output && field(&document,0,keys[i])>=0) goto failed;
             if (output && output[0]) {
                 ApiJsonBuffer message={0};api_json_text(&message,labels[i]);api_json_text(&message,output);char *value=api_json_finish(&message);
                 if (!value) b.failed=1;
@@ -159,8 +155,8 @@ failed:
 }
 static char *tool_error(const char *message)
 {
-    ApiJsonBuffer b={0};api_json_text(&b,"{\"error\":{\"code\":\"invalid_arg\",\"message\":");api_json_quote(&b,message);api_json_text(&b,"}}");
-    char *json=api_json_finish(&b),*result=json?tool_result(400,json):NULL;free(json);return result;
+    char *json=asb_api_error_json("invalid_arg",message),*result=json?tool_result(400,json):NULL;
+    free(json);return result;
 }
 static const char *instructions=
     "AppSandbox exposes one host MCP backed by the same API used for VM operations. "
@@ -179,7 +175,7 @@ static const char *instructions=
     "Use input_status for input ownership.";
 static const char *event_tools=
     "{\"name\":\"events_subscribe\",\"description\":\"Subscribe to future events from the existing API status stream.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},"
-    "{\"name\":\"events_read\",\"description\":\"Read bounded status events; refresh API state after dropped events or stream end.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"timeoutMs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000},\"maxEvents\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}},\"additionalProperties\":false}},"
+    "{\"name\":\"events_read\",\"description\":\"Read bounded status events; refresh API state after dropped events or stream end.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"timeoutMs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":" ASB_STRING(ASB_MCP_EVENTS_MAX_MS) "},\"maxEvents\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":" ASB_STRING(ASB_MCP_EVENTS_MAX) "}},\"additionalProperties\":false}},"
     "{\"name\":\"events_unsubscribe\",\"description\":\"Stop this MCP session's event subscription.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}";
 
 static char *tools(AsbMcp *server)
@@ -190,12 +186,13 @@ static char *tools(AsbMcp *server)
         if (count++) api_json_text(&b,",");
         api_json_text(&b,"{");
         const wchar_t *names[]={L"name",L"description",L"inputSchema"};
-        for (int j=0;j<3;++j) {
-            char *key=api_json_narrow(names[j],wcslen(names[j])),*value=slice(&server->catalog,field(&server->catalog,i,names[j]));
-            if (!key || !value) b.failed=1;
+        for (size_t j=0;j<sizeof(names)/sizeof(*names);++j) {
+            int token=field(&server->catalog,i,names[j]);
+            if (token<0) { b.failed=1;break; }
+            const ApiJsonToken *value=&server->catalog.tokens[token];
             if (j) api_json_text(&b,",");
-            if (key) api_json_quote(&b,key);api_json_text(&b,":");if (value) api_json_text(&b,value);
-            free(key);free(value);
+            api_json_text(&b,"\"");api_json_append_wide(&b,names[j],wcslen(names[j]));api_json_text(&b,"\":");
+            api_json_append_wide(&b,server->catalog.text+value->start,(size_t)(value->end-value->start));
         }
         api_json_text(&b,"}");
     }
@@ -216,9 +213,10 @@ AsbMcp *asb_mcp_create(unsigned port,const char *token,const char *version,const
 #else
     pthread_mutex_init(&s->lock,NULL);
 #endif
-    if (!parse(&s->catalog,asb_api_operations_json())) { asb_mcp_destroy(s);return NULL; }
+    if (parse(&s->catalog,asb_api_operations_json())) { asb_mcp_destroy(s);return NULL; }
     return s;
 }
+const ApiJson *asb_mcp_catalog(const AsbMcp *s) { return &s->catalog.json; }
 void asb_mcp_destroy(AsbMcp *s)
 {
     if (!s) return;
@@ -243,7 +241,7 @@ static Session *session(AsbMcp *s,const char *id,int create)
     lock(s);
     for (size_t i=0;i<sizeof(s->sessions)/sizeof(*s->sessions);++i) {
         Session *current=&s->sessions[i];
-        if (!current->references && (current->deleted || !current->id[0] || now-current->touched>1800)) {
+        if (!current->references && (current->deleted || !current->id[0] || now-current->touched>ASB_MCP_SESSION_IDLE_SECONDS)) {
             if (!available) available=current;
             continue;
         }
@@ -260,24 +258,55 @@ static Session *session(AsbMcp *s,const char *id,int create)
     if (result) { ++result->references;result->touched=now; }
     unlock(s);return result;
 }
-static char *events(AsbMcp *s,Session *client,const char *name,const Document *request,int arguments)
+#define MCP_EVENT_BYTES 8192
+#define MCP_EVENTS_OVERHEAD 512
+#define MCP_EVENTS_CAPACITY (ASB_MCP_EVENTS_MAX*MCP_EVENT_BYTES+MCP_EVENTS_OVERHEAD)
+
+int asb_mcp_write_events(char *output,char *const *ring,uint64_t sequence,int stopped,uint64_t *cursor,unsigned limit)
 {
-    int timeout=1000,limit=64;
+    unsigned count=0,dropped=0;
+    uint64_t next=*cursor;
+    if (sequence-next>ASB_API_EVENT_RING_CAPACITY) {
+        dropped=(unsigned)(sequence-next-ASB_API_EVENT_RING_CAPACITY);
+        next=sequence-ASB_API_EVENT_RING_CAPACITY;
+    }
+    static const char prefix[]="{\"events\":[";
+    size_t position=sizeof(prefix)-1;
+    memcpy(output,prefix,position);
+    while (next<sequence && count<limit) {
+        const char *event=ring[next++%ASB_API_EVENT_RING_CAPACITY];
+        if (!event) continue;
+        size_t length=strlen(event);
+        if (position+length+MCP_EVENTS_OVERHEAD>=MCP_EVENTS_CAPACITY) { --next;break; }
+        if (count++) output[position++]=',';
+        memcpy(output+position,event,length);position+=length;
+    }
+    int n=snprintf(output+position,MCP_EVENTS_CAPACITY-position,
+        "],\"subscribed\":true,\"connected\":%s,\"streamEnded\":%s,\"streamError\":null,\"droppedEvents\":%u,\"pendingEvents\":%llu}",
+        stopped?"false":"true",stopped?"true":"false",dropped,(unsigned long long)(sequence-next));
+    if (n<0 || (size_t)n>=MCP_EVENTS_CAPACITY-position) return 0;
+    *cursor=next;
+    return 1;
+}
+
+static char *events(AsbMcp *s,Session *client,const wchar_t *name,const Document *request,int arguments)
+{
+    int timeout=ASB_MCP_EVENTS_DEFAULT_MS,limit=ASB_MCP_EVENTS_MAX;
     if (!s->events.event_cursor || !s->events.events) return tool_error("Status events are unavailable.");
     if (arguments>=0) for (int i=arguments+1;i<request->tokens[arguments].next;) {
-        wchar_t key[128];
-        if (!api_json_string(&request->json,i,key,sizeof(key)/sizeof(*key)) || strcmp(name,"events_read") ||
+        wchar_t key[ASB_API_KEY_CAPACITY];
+        if (!api_json_string(&request->json,i,key,sizeof(key)/sizeof(*key)) || wcscmp(name,L"events_read") ||
             (wcscmp(key,L"timeoutMs") && wcscmp(key,L"maxEvents"))) return tool_error("Unexpected event arguments.");
         i=request->tokens[request->tokens[i].next].next;
     }
-    if (!strcmp(name,"events_subscribe")) {
+    if (!wcscmp(name,L"events_subscribe")) {
         uint64_t cursor=s->events.event_cursor(s->events.context);
         lock(s);
         if (!client->subscription) { client->cursor=cursor;client->subscription=1; }
         unlock(s);
         return tool_result(200,"{\"subscribed\":true,\"connected\":true,\"streamEnded\":false,\"streamError\":null,\"pendingEvents\":0,\"droppedEvents\":0}");
     }
-    if (!strcmp(name,"events_unsubscribe")) {
+    if (!wcscmp(name,L"events_unsubscribe")) {
         lock(s);client->subscription=0;unlock(s);
         return tool_result(200,"{\"subscribed\":false,\"connected\":false}");
     }
@@ -287,88 +316,100 @@ static char *events(AsbMcp *s,Session *client,const char *name,const Document *r
         token=field(request,arguments,L"maxEvents");
         if (token!=-1 && !api_json_int(&request->json,token,&limit)) return tool_error("maxEvents must be an integer.");
     }
-    if (timeout<0 || timeout>30000 || limit<1 || limit>64) return tool_error("Invalid event read limits.");
+    if (timeout<0 || timeout>ASB_MCP_EVENTS_MAX_MS || limit<1 || limit>ASB_MCP_EVENTS_MAX) return tool_error("Invalid event read limits.");
     lock(s);
     if (!client->subscription || client->reading) { unlock(s);return tool_error("Subscribe before reading; only one event read can be pending per session."); }
     client->reading=1;uint64_t cursor=client->cursor;unlock(s);
-    char *json=NULL;int status=s->events.events(s->events.context,&cursor,(unsigned)timeout,(unsigned)limit,&json);
+    char *json=malloc(MCP_EVENTS_CAPACITY);
+    int ok=json && s->events.events(s->events.context,&cursor,(unsigned)timeout,(unsigned)limit,json);
     lock(s);client->cursor=cursor;client->reading=0;unlock(s);
-    char *result=json?tool_result(status,json):tool_error("Status events are unavailable.");free(json);return result;
+    char *result=ok?tool_result(200,json):NULL;free(json);return result;
 }
 static char *call_tool(AsbMcp *s,Session *client,const Document *request,int params)
 {
-    char *name=string(request,field(request,params,L"name")),*result=NULL;
-    int arguments=field(request,params,L"arguments"),operation=-1;
-    if (!name || (arguments!=-1 && (arguments<0 || request->tokens[arguments].type!=API_JSON_OBJECT))) { free(name);return tool_error("A tool name and object arguments are required."); }
-    if (!strcmp(name,"events_subscribe") || !strcmp(name,"events_read") || !strcmp(name,"events_unsubscribe")) {
-        result=events(s,client,name,request,arguments);free(name);return result;
-    }
+    int name_token=field(request,params,L"name"),arguments=field(request,params,L"arguments"),operation=-1;
+    if (name_token<0 || request->tokens[name_token].type!=API_JSON_STRING ||
+        (arguments!=-1 && (arguments<0 || request->tokens[arguments].type!=API_JSON_OBJECT)))
+        return tool_error("A tool name and object arguments are required.");
+    wchar_t name[ASB_API_OPERATION_CAPACITY];
+    if (!api_json_string(&request->json,name_token,name,ASB_API_OPERATION_CAPACITY)) return tool_error("Unknown API operation.");
+    if (!wcscmp(name,L"events_subscribe") || !wcscmp(name,L"events_read") || !wcscmp(name,L"events_unsubscribe"))
+        return events(s,client,name,request,arguments);
     int array=field(&s->catalog,0,L"operations");
     for (int i=array+1;i<s->catalog.tokens[array].next;i=s->catalog.tokens[i].next) {
-        char *candidate=string(&s->catalog,field(&s->catalog,i,L"name"));
-        int match=candidate && !strcmp(name,candidate);free(candidate);
-        if (match) { operation=i;break; }
+        wchar_t candidate[ASB_API_OPERATION_CAPACITY];
+        if (!api_json_string(&s->catalog.json,field(&s->catalog,i,L"name"),candidate,ASB_API_OPERATION_CAPACITY)) return NULL;
+        if (!wcscmp(name,candidate)) { operation=i;break; }
     }
-    free(name);
     if (operation<0) return tool_error("Unknown API operation.");
-    char *method=string(&s->catalog,field(&s->catalog,operation,L"method"));
-    char *pattern=string(&s->catalog,field(&s->catalog,operation,L"path"));
-    ApiJsonBuffer path={0},body={0};int count=0,valid=method && pattern;
-    if (pattern) for (const char *p=pattern;*p;) {
-        if (*p!='{') { api_json_append(&path,p++,1);continue; }
-        const char *end=strchr(p,'}');
-        if (!end || end-p>=64) { valid=0;break; }
-        wchar_t key[64];size_t n=(size_t)(end-p-1);
-        for (size_t i=0;i<n;++i) key[i]=(unsigned char)p[i+1];key[n]=0;
+    wchar_t pattern[ASB_API_PATH_CAPACITY];
+    if (!api_json_string(&s->catalog.json,field(&s->catalog,operation,L"path"),pattern,ASB_API_PATH_CAPACITY)) return NULL;
+    char *method=api_json_string_utf8(&s->catalog.json,field(&s->catalog,operation,L"method")),*result=NULL;
+    if (!method) return NULL;
+    ApiJsonBuffer path={0},body={0};int count=0,valid=1;
+    for (const wchar_t *p=pattern;valid && *p;) {
+        if (*p!='{') { api_json_append_wide(&path,p++,1);continue; }
+        const wchar_t *end=wcschr(p,'}');
+        if (!end || end-p>=ASB_API_KEY_CAPACITY) { valid=0;break; }
+        wchar_t key[ASB_API_KEY_CAPACITY];size_t n=(size_t)(end-p-1);
+        wmemcpy(key,p+1,n);key[n]=0;
         int token=field(request,arguments,key);
         if (token<0) { valid=0;break; }
-        char *value=NULL;
-        if (n>=6 && !wcscmp(key+n-6,L"_index")) {
+        const size_t suffix=wcslen(L"_index");
+        if (n>=suffix && !wcscmp(key+n-suffix,L"_index")) {
             int index;
             if (!api_json_int(&request->json,token,&index)) { valid=0;break; }
             char number[32];snprintf(number,sizeof(number),"%d",index);api_json_text(&path,number);
         } else {
-            value=string(request,token);
-            if (!value) { valid=0;break; }
+            if (request->tokens[token].type!=API_JSON_STRING) { valid=0;break; }
+            char *value=api_json_string_utf8(&request->json,token);
+            if (!value) { path.failed=1;break; }
             if (!wcscmp(key,L"vm_id")) valid=asb_vm_id_parse(value)!=0;
             else if (!wcscmp(key,L"template_id")) valid=asb_template_id_parse(value)!=0;
-            else if (!wcscmp(key,L"ssh_session_id")) valid=strlen(value)==20 && !strncmp(value,"ssh-",4) && strspn(value+4,"0123456789abcdef")==16;
-            else if (!wcscmp(key,L"transfer_id")) valid=strlen(value)==19 && !strncmp(value,"ft-",3) && strspn(value+3,"0123456789abcdef")==16 && strcmp(value+3,"0000000000000000");
+            else if (!wcscmp(key,L"ssh_session_id")) valid=strlen(value)==sizeof("ssh-0000000000000000")-1 && !strncmp(value,"ssh-",4) && strspn(value+4,"0123456789abcdef")==16;
+            else if (!wcscmp(key,L"transfer_id")) valid=strlen(value)==sizeof("ft-0000000000000000")-1 && !strncmp(value,"ft-",3) && strspn(value+3,"0123456789abcdef")==16 && strcmp(value+3,"0000000000000000");
             else valid=0;
-            if (valid) api_json_text(&path,value);free(value);
+            if (valid) api_json_text(&path,value);
+            free(value);
         }
         p=end+1;
     }
     int schema=field(&s->catalog,operation,L"inputSchema"),properties=field(&s->catalog,schema,L"properties");
     api_json_text(&body,"{");
-    if (arguments>=0) for (int i=arguments+1;i<request->tokens[arguments].next;) {
-        int value=request->tokens[i].next;wchar_t key[128];
-        if (!api_json_string(&request->json,i,key,sizeof(key)/sizeof(*key)) || field(&s->catalog,properties,key)<0) { valid=0;break; }
-        char *key_text=string(request,i),*value_text=slice(request,value);ApiJsonBuffer marker={0};
-        api_json_text(&marker,"{");if (key_text) api_json_text(&marker,key_text);api_json_text(&marker,"}");char *placeholder=api_json_finish(&marker);
-        if (!key_text || !value_text || !placeholder) valid=0;
-        else if (!pattern || !strstr(pattern,placeholder)) {
-            if (method && !strcmp(method,"GET")) valid=0;
-            if (count++) api_json_text(&body,",");api_json_quote(&body,key_text);api_json_text(&body,":");api_json_text(&body,value_text);
+    if (arguments>=0) for (int i=arguments+1;valid && i<request->tokens[arguments].next;) {
+        int value=request->tokens[i].next;wchar_t key[ASB_API_KEY_CAPACITY];
+        if (!api_json_string(&request->json,i,key,ASB_API_KEY_CAPACITY) || field(&s->catalog,properties,key)<0) { valid=0;break; }
+        if (!asb_api_path_property(pattern,key)) {
+            if (!strcmp(method,"GET")) { valid=0;break; }
+            if (count++) api_json_text(&body,",");
+            api_json_text(&body,"\"");api_json_append_wide(&body,key,wcslen(key));api_json_text(&body,"\":");
+            const ApiJsonToken *item=&request->tokens[value];
+            api_json_append_wide(&body,request->text+item->start,(size_t)(item->end-item->start));
         }
-        free(key_text);free(value_text);free(placeholder);i=request->tokens[value].next;
+        i=request->tokens[value].next;
     }
     api_json_text(&body,"}");char *route=api_json_finish(&path),*payload=api_json_finish(&body);
-    if (!route || !payload) valid=0;
+    if (!route || !payload) { free(method);free(route);free(payload);return NULL; }
     if (valid) {
-        int timeout=60000,token=field(request,arguments,L"timeoutMs");
-        if (token>=0 && api_json_int(&request->json,token,&timeout)) timeout+=5000;
-        if (timeout<5000 || timeout>65000) timeout=65000;
+        int timeout=ASB_MCP_DEFAULT_MS,token=field(request,arguments,L"timeoutMs"),requested;
+        if (token>=0 && api_json_int(&request->json,token,&requested))
+            timeout=requested<0 || requested>ASB_MCP_DEFAULT_MS?ASB_MCP_DEFAULT_MS+ASB_MCP_GRACE_MS:requested+ASB_MCP_GRACE_MS;
         char *json=NULL;int status=asb_mcp_api_request(s->port,s->token,method,route,payload,(unsigned)timeout,&json);
         if (json) result=tool_result(status,json);free(json);
     } else result=tool_error("Invalid, missing, or unexpected tool arguments. Use explicit VM and template IDs.");
-    free(method);free(pattern);free(route);free(payload);return result;
+    free(method);free(route);free(payload);return result;
 }
 void asb_mcp_request(AsbMcp *s,const char *verb,const char *session_id,const char *protocol,const char *body,AsbMcpResponse *response)
 {
     Document request={0};Session *client=NULL;char *id=NULL,*method=NULL,*result=NULL;
     memset(response,0,sizeof(*response));response->status=200;
-    if (protocol && protocol[0] && !protocol_supported(protocol)) { response->status=400;error(response,NULL,-32600,"Unsupported MCP protocol version.");return; }
+    uint32_t validation=ASB_OK;
+    if (!strcmp(verb,"POST")) {
+        validation=body?parse(&request,body):ASB_INVALID;
+        if (!validation) validation=asb_api_document_error(&request.json);
+        response->invalid_body=validation==ASB_INVALID;
+    }
+    if (protocol && protocol[0] && !protocol_supported(protocol)) { response->status=400;error(response,NULL,-32600,"Unsupported MCP protocol version.");goto done; }
     if (!strcmp(verb,"GET")) { response->status=405;return; }
     if (!strcmp(verb,"DELETE")) {
         client=session(s,session_id,0);
@@ -376,26 +417,36 @@ void asb_mcp_request(AsbMcp *s,const char *verb,const char *session_id,const cha
         lock(s);client->deleted=1;client->subscription=0;--client->references;unlock(s);return;
     }
     if (strcmp(verb,"POST")) { response->status=405;return; }
-    if (!body || !parse(&request,body) || request.tokens[0].type!=API_JSON_OBJECT || !asb_api_validate_body(request.text)) {
+    if (validation==ASB_MEMORY) {
+        response->status=500;error(response,NULL,-32603,"MCP could not complete the request.");goto done;
+    }
+    if (validation) {
         response->status=400;error(response,NULL,-32700,"Invalid JSON-RPC request.");goto done;
     }
     int id_token=field(&request,0,L"id");
     if (id_token>=0) {
         if (request.tokens[id_token].type!=API_JSON_NUMBER && request.tokens[id_token].type!=API_JSON_STRING) { error(response,NULL,-32600,"Invalid request ID.");goto done; }
         id=slice(&request,id_token);
+        if (!id) goto internal;
     }
-    char *rpc=string(&request,field(&request,0,L"jsonrpc"));
-    method=string(&request,field(&request,0,L"method"));
-    int valid=rpc && !strcmp(rpc,"2.0") && method;free(rpc);
-    if (!valid) { error(response,id,-32600,"Expected JSON-RPC 2.0 and a method.");goto done; }
+    int rpc=field(&request,0,L"jsonrpc"),method_token=field(&request,0,L"method");
+    wchar_t version[sizeof(L"2.0")/sizeof(wchar_t)];
+    if (!api_json_string(&request.json,rpc,version,sizeof(version)/sizeof(*version)) || wcscmp(version,L"2.0") ||
+        method_token<0 || request.tokens[method_token].type!=API_JSON_STRING) {
+        error(response,id,-32600,"Expected JSON-RPC 2.0 and a method.");goto done;
+    }
+    method=api_json_string_utf8(&request.json,method_token);
+    if (!method) goto internal;
     int params=field(&request,0,L"params");
     if (params!=-1 && (params<0 || request.tokens[params].type!=API_JSON_OBJECT)) { error(response,id,-32602,"params must be an object.");goto done; }
     if (!strcmp(method,"initialize")) {
         if (!id || (session_id && session_id[0])) { response->status=400;error(response,id,-32600,"Initialize requires an ID and no existing session.");goto done; }
-        client=session(s,NULL,1);
-        if (!client) { response->status=503;error(response,id,-32603,"The MCP session limit was reached.");goto done; }
-        memcpy(response->session,client->id,sizeof(response->session));
-        char *requested=string(&request,field(&request,params,L"protocolVersion"));
+        int requested_token=field(&request,params,L"protocolVersion");
+        char *requested=NULL;
+        if (requested_token>=0 && request.tokens[requested_token].type==API_JSON_STRING) {
+            requested=api_json_string_utf8(&request.json,requested_token);
+            if (!requested) goto internal;
+        }
         const char *selected=requested && protocol_supported(requested)?requested:"2025-11-25";
         ApiJsonBuffer b={0};api_json_text(&b,"{\"protocolVersion\":");api_json_quote(&b,selected);
         api_json_text(&b,",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"appsandbox\",\"version\":");api_json_quote(&b,s->version);
@@ -416,8 +467,18 @@ void asb_mcp_request(AsbMcp *s,const char *verb,const char *session_id,const cha
     }
     if (result) {
         ApiJsonBuffer b={0};api_json_text(&b,"{\"jsonrpc\":\"2.0\",\"id\":");api_json_text(&b,id);api_json_text(&b,",\"result\":");api_json_text(&b,result);api_json_text(&b,"}");response->json=api_json_finish(&b);
-    } else if (!response->json) error(response,id,-32603,"MCP could not complete the request.");
+    }
+    if (response->json && !strcmp(method,"initialize")) {
+        client=session(s,NULL,1);
+        if (!client) {
+            free(response->json);response->status=503;error(response,id,-32603,"The MCP session limit was reached.");goto done;
+        }
+        memcpy(response->session,client->id,sizeof(response->session));
+    }
+internal:
+    if (!response->json) error(response,id,-32603,"MCP could not complete the request.");
 done:
+    if (!response->json && response->status==200) response->status=500;
     if (client) { lock(s);--client->references;unlock(s); }
     free(id);free(method);free(result);dispose(&request);
 }

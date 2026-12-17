@@ -1,5 +1,7 @@
 #pragma once
 #include "api_json.h"
+#include "asb_types.h"
+#include "api_operations.h"
 #include <stdint.h>
 #include "input_router.h"
 
@@ -10,28 +12,55 @@ typedef struct {
     wchar_t *text;
 } AsbApiInputAction;
 
+#define ASB_INPUT_BARRIER_TIMEOUT_MS 10000
+#define ASB_INPUT_WAIT_POLL_MS 50
+#define ASB_INPUT_CLICK_MS 40
+#define ASB_INPUT_CHARACTER_MS 20
+#define ASB_INPUT_BARRIER_CHARS 32
+#define ASB_INPUT_DIMENSION_MIN 2
 #define ASB_API_CLICK 100u
 #define ASB_API_TEXT 101u
-uint32_t asb_api_parse_input(const ApiJson *,AsbApiInputAction actions[128],int *count);
+typedef struct {
+    int count;
+    uint32_t devices;
+    AsbApiInputAction actions[ASB_INPUT_ACTIONS_MAX];
+} AsbApiInputBatch;
+void asb_api_free_input(AsbApiInputBatch *);
 typedef struct {
     uint32_t (*send)(void *,const InputPacket *);
     uint32_t (*text)(void *,uint32_t);
     uint32_t (*barrier)(void *,int);
     void (*sleep)(unsigned);
 } AsbApiInputOps;
-uint32_t asb_api_input_devices(const AsbApiInputAction *,int);
-int asb_api_gamepads_json(const AsbGamepadStatus *,char *,size_t);
-uint32_t asb_api_perform_input(const AsbApiInputAction *,int,void *,const AsbApiInputOps *);
+typedef struct {
+    uint64_t id;
+    const char *name,*identity,*vendor,*model,*purpose;
+    uint32_t flags,x,y;
+    int64_t generation,work_id;
+    const AsbGamepadStatus *gamepads;
+    int open,focused;
+} AsbApiInputStatus;
+char *asb_api_input_json(const AsbApiInputStatus *,int handled,int native);
+uint32_t asb_api_perform_input(const AsbApiInputBatch *,void *,const AsbApiInputOps *);
 
+#define ASB_API_VERSION "v1"
 #define ASB_API_BODY_MAX 65535
 #define ASB_API_DEFAULT_PORT 51152
-#define ASB_API_MIN_RAM_MB 4096
-#define ASB_API_DEFAULT_RAM_MAX_MB 12288
-#define ASB_API_MIN_HDD_GB 64
-#define ASB_API_MIN_LINUX_HDD_GB 40
+#define ASB_API_EVENT_RING_CAPACITY 256
+#define ASB_API_NETBIOS_NAME_MAX 15
+#define ASB_API_HOSTNAME_MAX 63
+#define ASB_API_NAME_CAPACITY 256
+#define ASB_API_HOST_PATH_CAPACITY 260
+#define ASB_API_USER_CAPACITY 128
+#define ASB_API_PASSWORD_CAPACITY 256
+#define ASB_API_GPU_ID_CAPACITY 512
+#define ASB_API_ADAPTER_CAPACITY 256
+#define ASB_API_SNAPSHOT_NAME_CAPACITY 128
+#define ASB_API_SSH_ID_CAPACITY 24
 #define ASB_API_DEFAULT_HDD_GB 64
 #define ASB_API_DEFAULT_CPU_CORES 4
-#define ASB_API_DEFAULT_NETWORK_MODE 1
+#define ASB_API_NETWORK_NAT 1
+#define ASB_API_DEFAULT_NETWORK_MODE ASB_API_NETWORK_NAT
 
 static inline unsigned asb_api_default_ram_mb(uint64_t host_ram_mb)
 {
@@ -43,15 +72,15 @@ static inline unsigned asb_api_default_ram_mb(uint64_t host_ram_mb)
 
 static inline const char *asb_api_validate_ram_mb(int ram_mb)
 {
-    if (ram_mb<ASB_API_MIN_RAM_MB) return "RAM must be at least 4096 MB.";
+    if (ram_mb<ASB_API_MIN_RAM_MB) return "RAM must be at least " ASB_STRING(ASB_API_MIN_RAM_MB) " MB.";
     if (ram_mb%2) return "RAM must be 2 MB-aligned (an even number of MB).";
     return NULL;
 }
 
 static inline const char *asb_api_validate_hdd_gb(int hdd_gb,int linux_guest)
 {
-    if (linux_guest) return hdd_gb<ASB_API_MIN_LINUX_HDD_GB?"Disk size must be at least 40 GB.":NULL;
-    return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least 64 GB.":NULL;
+    if (linux_guest) return hdd_gb<ASB_API_MIN_LINUX_HDD_GB?"Disk size must be at least " ASB_STRING(ASB_API_MIN_LINUX_HDD_GB) " GB.":NULL;
+    return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least " ASB_STRING(ASB_API_MIN_HDD_GB) " GB.":NULL;
 }
 
 static inline const char *asb_api_validate_display_options(int has_monitor,int has_fullscreen,int has_hdr)
@@ -116,7 +145,6 @@ static inline const wchar_t *asb_api_guest_os_name(const wchar_t *os_type)
     return guest?guest->name:os_type;
 }
 
-int asb_api_validate_body(const wchar_t *body);
 void asb_api_log_endpoints(unsigned port);
 static inline int asb_api_parse_port(const wchar_t *value)
 {
@@ -130,14 +158,15 @@ static inline int asb_api_parse_port(const wchar_t *value)
     return (int)port;
 }
 
-int asb_api_validate_request(const char *method,const char *path,const wchar_t *body);
+int asb_api_path_property(const wchar_t *pattern,const wchar_t *key);
+int asb_api_integer(const ApiJson *json,int object,const wchar_t *key,int *value,int fallback,int required);
+uint32_t asb_api_document_error(const ApiJson *json);
+uint32_t asb_api_parse_request(const ApiJson *catalog,const char *method,const char *path,const wchar_t *body,ApiJson *out,AsbApiInputBatch **input);
 char *asb_api_error_json(const char *code,const char *message);
 typedef struct { int status;const char *code,*message; } AsbApiOperationError;
 AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation);
-int asb_api_validate_start(const wchar_t *body);
-int asb_api_validate_start_options(int snapshot,int branch,int named_branch);
+int asb_api_read_start(const ApiJson *json,int *snapshot,int *branch,wchar_t name[ASB_API_SNAPSHOT_NAME_CAPACITY],int *open_display);
 const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uint64_t *session_id);
 int asb_api_snapshot_route(const char *method,const wchar_t *path,int *snapshot,int *branch);
-const char *asb_api_capabilities_json(int windows_host);
+void asb_api_write_version(ApiJsonBuffer *b,const char *version,int windows_host,int metal);
 uint32_t asb_api_guest_support(int windows_host,const wchar_t *os_type,int is_template);
-const char *asb_api_vm_fields_json(void);

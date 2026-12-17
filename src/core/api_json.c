@@ -133,10 +133,24 @@ int api_json_string(const ApiJson *j,int token,wchar_t *out,size_t capacity)
     return TRUE;
 }
 
+char *api_json_string_utf8(const ApiJson *json,int token)
+{
+    if (token<0 || token>=json->count || json->tokens[token].type!=API_JSON_STRING) { errno=EINVAL;return NULL; }
+    size_t capacity=(size_t)(json->tokens[token].end-json->tokens[token].start)+1;
+    wchar_t *decoded=calloc(capacity,sizeof(*decoded));
+    if (!decoded) { errno=ENOMEM;return NULL; }
+    errno=0;
+    char *result=api_json_string(json,token,decoded,capacity)?api_json_narrow(decoded,wcslen(decoded)):NULL;
+    int error=errno;
+    free(decoded);
+    if (!result) errno=error==ENOMEM?ENOMEM:EILSEQ;
+    return result;
+}
+
 int api_json_field(const ApiJson *j,int object,const wchar_t *key)
 {
     if (object<0 || object>=j->count || j->tokens[object].type!=API_JSON_OBJECT) return -1;
-    wchar_t name[128];
+    wchar_t name[ASB_API_KEY_CAPACITY];
     int found=-1;
     for (int i=object+1;i<j->tokens[object].next;) {
         int field=i;
@@ -270,7 +284,7 @@ wchar_t *api_json_wide(const char *value)
 {
     size_t length=strlen(value),position=0;
     wchar_t *result=calloc(length+1,sizeof(*result));
-    if (!result) return NULL;
+    if (!result) { errno=ENOMEM;return NULL; }
     for (size_t i=0;i<length;) {
         unsigned c=(unsigned char)value[i++],minimum=0,count=0;
         if (c<0x80) {}
@@ -292,23 +306,27 @@ wchar_t *api_json_wide(const char *value)
     }
     return result;
 failed:
-    free(result);return NULL;
+    free(result);errno=EILSEQ;return NULL;
 }
-char *api_json_narrow(const wchar_t *value,size_t length)
+void api_json_append_wide(ApiJsonBuffer *b,const wchar_t *value,size_t length)
 {
-    ApiJsonBuffer b={0};
     for (size_t i=0;i<length;++i) {
         unsigned c=(unsigned)value[i];char bytes[4];size_t count;
         if (c>=0xd800 && c<=0xdbff) {
-            if (++i>=length || value[i]<0xdc00 || value[i]>0xdfff) { b.failed=1;break; }
+            if (++i>=length || value[i]<0xdc00 || value[i]>0xdfff) { b->failed=1;break; }
             c=0x10000+((c-0xd800)<<10)+(unsigned)value[i]-0xdc00;
-        } else if (c>=0xdc00 && c<=0xdfff) { b.failed=1;break; }
+        } else if (c>=0xdc00 && c<=0xdfff) { b->failed=1;break; }
         if (c<0x80) { bytes[0]=(char)c;count=1; }
         else if (c<0x800) { bytes[0]=(char)(0xc0|(c>>6));bytes[1]=(char)(0x80|(c&63));count=2; }
         else if (c<0x10000) { bytes[0]=(char)(0xe0|(c>>12));bytes[1]=(char)(0x80|((c>>6)&63));bytes[2]=(char)(0x80|(c&63));count=3; }
         else if (c<=0x10ffff) { bytes[0]=(char)(0xf0|(c>>18));bytes[1]=(char)(0x80|((c>>12)&63));bytes[2]=(char)(0x80|((c>>6)&63));bytes[3]=(char)(0x80|(c&63));count=4; }
-        else { b.failed=1;break; }
-        api_json_append(&b,bytes,count);
+        else { b->failed=1;break; }
+        api_json_append(b,bytes,count);
     }
+}
+char *api_json_narrow(const wchar_t *value,size_t length)
+{
+    ApiJsonBuffer b={0};
+    api_json_append_wide(&b,value,length);
     return api_json_finish(&b);
 }

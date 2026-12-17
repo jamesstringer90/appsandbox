@@ -40,7 +40,6 @@
 #pragma comment(lib, "httpapi.lib")
 #pragma comment(lib, "advapi32.lib")
 
-#define ASB_API_VERSION  "v1"
 /* Product version derives from Directory.Build.props (the single source of truth):
    Directory.Build.targets passes AsbVersionShort in as the unquoted ASB_VERSION_SHORT
    define, stringized here exactly as build\version.rc does for the binary VERSIONINFO.
@@ -58,7 +57,8 @@ static int append_json_str(char *out, int cap, int pos, const char *s);
 static int  append_wstr(char *out, int cap, int pos, const wchar_t *w);
 
 /* ---- SSE event broadcast (GET /v1/events) ---- */
-#define EV_CAP 256
+#define EV_CAP ASB_API_EVENT_RING_CAPACITY
+#define SERVICE_WORKERS_MAX 8
 static CRITICAL_SECTION   g_ev_cs;
 static CONDITION_VARIABLE g_ev_cv;
 static char              *g_ev_ring[EV_CAP];   /* recent event JSON (ring) */
@@ -433,8 +433,9 @@ static char                   g_token[48];
 
 typedef struct {
     PHTTP_REQUEST request;
-    wchar_t body[65536];
-    BOOL valid_body;
+    wchar_t body[ASB_API_BODY_MAX+1];
+    ApiJson json;
+    AsbApiInputBatch *input;
     USHORT status;
     char reason[64];
     char *response;
@@ -443,14 +444,8 @@ typedef struct {
     BOOL deferred;
 } ApiCall;
 static ApiCall *g_gui_call;
-static const wchar_t *g_request_body;
 
 BOOL asb_api_busy(void) { return GetCurrentThreadId() == g_gui_thread && g_gui_call != NULL; }
-
-static const wchar_t *request_body(void)
-{
-    return asb_api_busy()?g_gui_call->body:g_request_body?g_request_body:L"{}";
-}
 
 static void send_response(HTTP_REQUEST_ID reqId, USHORT status, const char *reason,
                           const char *ctype, const char *body)
@@ -507,54 +502,43 @@ static void send_hr(HTTP_REQUEST_ID id, const char *action, const char *nu, AsbV
     }
 }
 
-/* Read the request entity body explicitly (reliable) -> wide string for json_get_*. */
-static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
+static DWORD read_body(PHTTP_REQUEST req,char *body)
 {
-    char body[ASB_API_BODY_MAX+1]; int pos = 0;
-    wout[0] = 0;
-    if (asb_api_busy()) {
-        if (!g_gui_call->valid_body || wcslen(g_gui_call->body) >= (size_t)wcap) return FALSE;
-        wcscpy_s(wout, wcap, g_gui_call->body);
-        return TRUE;
-    }
-    if (g_request_body) {
-        if (wcslen(g_request_body)>=(size_t)wcap) return FALSE;
-        wcscpy_s(wout,wcap,g_request_body);
-        return TRUE;
-    }
+    int pos=0;
     for (;;) {
         ULONG bytes = 0;
         ULONG r = HttpReceiveRequestEntityBody(g_req_queue, req->RequestId, 0,
-                    body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes, NULL);
+                    body + pos, (ULONG)(ASB_API_BODY_MAX-pos), &bytes, NULL);
         pos += (int)bytes;
         if (r==ERROR_HANDLE_EOF) break;
-        if (r!=NO_ERROR || !bytes) return FALSE;
+        if (r!=NO_ERROR || !bytes) return ASB_INVALID;
         if (pos >= ASB_API_BODY_MAX) {
             char extra;
             bytes=0;
             r=HttpReceiveRequestEntityBody(g_req_queue,req->RequestId,0,&extra,1,&bytes,NULL);
-            if (bytes || r!=ERROR_HANDLE_EOF) return FALSE;
+            if (bytes || r!=ERROR_HANDLE_EOF) return ASB_INVALID;
             break;
         }
     }
     body[pos] = 0;
-    if (memchr(body, 0, pos)) return FALSE;
-    /* On failure (e.g. the converted body would exceed wcap) MultiByteToWideChar
-       leaves the buffer partially written WITHOUT a NUL -- treat that as an
-       empty body rather than parse garbage. */
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body, -1, wout, wcap)) {
-        wout[0] = 0;
-        return FALSE;
-    }
+    return memchr(body,0,pos)?ASB_INVALID:ASB_OK;
+}
+
+static DWORD parse_body(PHTTP_REQUEST req,ApiCall *call)
+{
+    char body[ASB_API_BODY_MAX+1];
+    DWORD error=read_body(req,body);
+    if (error) return error;
+    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,body,-1,call->body,ARRAYSIZE(call->body))) return ASB_INVALID;
     char path[8192];
-    if (!req->CookedUrl.pAbsPath) return FALSE;
+    if (!req->CookedUrl.pAbsPath) return ASB_INVALID;
     int path_length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,req->CookedUrl.pAbsPath,
         req->CookedUrl.AbsPathLength/sizeof(wchar_t),path,sizeof(path)-1,NULL,NULL);
-    if (!path_length) return FALSE;
+    if (!path_length) return ASB_INVALID;
     path[path_length]=0;
     const char *method=req->Verb==HttpVerbGET?"GET":req->Verb==HttpVerbPOST?"POST":
         req->Verb==HttpVerbPUT?"PUT":req->Verb==HttpVerbDELETE?"DELETE":"OTHER";
-    return asb_api_validate_request(method,path,wout);
+    return asb_api_parse_request(asb_mcp_catalog(g_mcp),method,path,call->body,&call->json,&call->input);
 }
 
 static int auth_ok(PHTTP_REQUEST req)
@@ -578,42 +562,23 @@ static uint64_t mcp_event_cursor(void *context)
     return cursor;
 }
 
-static int mcp_read_events(void *context,uint64_t *cursor,unsigned timeout,unsigned limit,char **json)
+static int mcp_read_events(void *context,uint64_t *cursor,unsigned timeout,unsigned limit,char *output)
 {
     (void)context;
-    size_t capacity=64*8192+512;
-    char *output=malloc(capacity);
-    if (!output) return 500;
     ULONGLONG deadline=GetTickCount64()+timeout;
-    unsigned count=0,dropped=0;
-    size_t position=0;
     EnterCriticalSection(&g_ev_cs);
     while (*cursor==(uint64_t)g_ev_seq && !g_stop_all) {
         ULONGLONG now=GetTickCount64();
         if (now>=deadline) break;
         SleepConditionVariableCS(&g_ev_cv,&g_ev_cs,(DWORD)(deadline-now));
     }
-    if ((uint64_t)g_ev_seq-*cursor>EV_CAP) {
-        dropped=(unsigned)((uint64_t)g_ev_seq-*cursor-EV_CAP);*cursor=(uint64_t)g_ev_seq-EV_CAP;
-    }
-    position+=(size_t)sprintf_s(output,capacity,"{\"events\":[");
-    while (*cursor<(uint64_t)g_ev_seq && count<limit) {
-        const char *event=g_ev_ring[(*cursor)++%EV_CAP];
-        if (!event) continue;
-        size_t length=strlen(event);
-        if (position+length+512>=capacity) { --*cursor;break; }
-        if (count++) output[position++]=',';
-        memcpy(output+position,event,length);position+=length;
-    }
-    sprintf_s(output+position,capacity-position,
-        "],\"subscribed\":true,\"connected\":%s,\"streamEnded\":%s,\"streamError\":null,\"droppedEvents\":%u,\"pendingEvents\":%llu}",
-        g_stop_all?"false":"true",g_stop_all?"true":"false",dropped,(unsigned long long)((uint64_t)g_ev_seq-*cursor));
+    int ok=asb_mcp_write_events(output,g_ev_ring,(uint64_t)g_ev_seq,g_stop_all,cursor,limit);
     LeaveCriticalSection(&g_ev_cs);
-    *json=output;return 200;
+    return ok;
 }
 
 typedef struct {
-    HTTP_REQUEST_ID request;char method[8],session[64],protocol[32];char *body;
+    HTTP_REQUEST_ID request;char method[8],session[ASB_MCP_SESSION_HEADER_CAPACITY],protocol[ASB_MCP_PROTOCOL_HEADER_CAPACITY];char *body;
 } McpCall;
 
 static int mcp_header(PHTTP_REQUEST request,const char *name,char *out,size_t capacity)
@@ -660,7 +625,10 @@ static DWORD WINAPI mcp_thread(void *context)
 {
     McpCall *call=context;AsbMcpResponse response;
     asb_mcp_request(g_mcp,call->method,call->session,call->protocol,call->body,&response);
-    mcp_send(call->request,&response);free(response.json);free(call->body);free(call);
+    if (response.invalid_body && call->body && *call->body)
+        send_err(call->request,400,"Bad Request","invalid_arg","Invalid MCP JSON body.");
+    else mcp_send(call->request,&response);
+    free(response.json);free(call->body);free(call);
     EnterCriticalSection(&g_ev_cs);--g_mcp_count;WakeAllConditionVariable(&g_ev_cv);LeaveCriticalSection(&g_ev_cs);
     return 0;
 }
@@ -668,7 +636,7 @@ static DWORD WINAPI mcp_thread(void *context)
 static void mcp_dispatch(PHTTP_REQUEST request)
 {
     if (!auth_ok(request)) { send_err(request->RequestId,401,"Unauthorized","unauthorized","A valid API bearer token is required.");return; }
-    char origin[256];
+    char origin[ASB_MCP_ORIGIN_CAPACITY];
     McpCall *call=calloc(1,sizeof(*call));
     if (!call) { send_err(request->RequestId,503,"Unavailable","busy","MCP worker allocation failed.");return; }
     call->request=request->RequestId;
@@ -681,18 +649,14 @@ static void mcp_dispatch(PHTTP_REQUEST request)
     const char *method=request->Verb==HttpVerbPOST?"POST":request->Verb==HttpVerbGET?"GET":request->Verb==HttpVerbDELETE?"DELETE":"OTHER";
     strcpy_s(call->method,sizeof(call->method),method);
     if (request->Verb==HttpVerbPOST) {
-        wchar_t *body=calloc(65536,sizeof(*body));
-        if (!body || !body_to_wide(request,body,65536)) {
-            free(body);free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid MCP JSON body.");return;
-        }
-        int length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,body,-1,NULL,0,NULL,NULL);
-        call->body=length?malloc((size_t)length):NULL;
-        if (call->body) WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,body,-1,call->body,length,NULL,NULL);
-        free(body);
+        call->body=malloc(ASB_API_BODY_MAX+1);
         if (!call->body) { free(call);send_err(request->RequestId,500,"Error","allocation","MCP body allocation failed.");return; }
+        if (read_body(request,call->body)) {
+            free(call->body);free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid MCP JSON body.");return;
+        }
     }
     EnterCriticalSection(&g_ev_cs);
-    if (g_mcp_count>=64 || g_stop_all) {
+    if (g_mcp_count>=ASB_MCP_WORKERS_MAX || g_stop_all) {
         LeaveCriticalSection(&g_ev_cs);free(call->body);free(call);
         send_err(request->RequestId,503,"Unavailable","busy","MCP request limit reached.");return;
     }
@@ -707,7 +671,6 @@ static void mcp_dispatch(PHTTP_REQUEST request)
 
 typedef struct { USHORT status;char *json; } HeadlessResult;
 
-typedef AsbApiInputAction Action;
 enum { ACTION_TEXT=101 };
 
 static char *utf8(const wchar_t *text)
@@ -743,44 +706,21 @@ static BOOL CALLBACK find_viewer(HWND hwnd,LPARAM parameter)
     return TRUE;
 }
 
-static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s)
+static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s,int handled)
 {
-    wchar_t json[8192],id[ASB_VM_ID_TEXT_SIZE];JsonBuilder b;
-    asb_vm_id_format_w(target->id,id);
     Presence presence={target->name,FALSE,FALSE};EnumWindows(find_viewer,(LPARAM)&presence);
-    jb_init(&b,json,ARRAYSIZE(json));jb_object_begin(&b);
-    jb_string(&b,L"vmId",id);jb_string(&b,L"vm",target->name);
-    jb_string(&b,L"state",s->flags&ASB_STATUS_AGENT_HAS_CONTROL?L"agent":s->flags&ASB_STATUS_USER_PAUSED?L"user":L"available");
-    jb_int(&b,L"generation",(int)s->generation);jb_int(&b,L"work_id",(int)s->work_id);
-    jb_bool(&b,L"agent_has_control",!!(s->flags&ASB_STATUS_AGENT_HAS_CONTROL));
-    jb_bool(&b,L"agent_waiting_for_control",!!(s->flags&ASB_STATUS_AGENT_WAITING));
-    jb_bool(&b,L"user_has_control",!!(s->flags&ASB_STATUS_USER_HAS_CONTROL));
-    jb_bool(&b,L"agent_finished",!!(s->flags&ASB_STATUS_AGENT_FINISHED));
-    jb_bool(&b,L"agent_cancelled",!!(s->flags&ASB_STATUS_AGENT_CANCELLED));
-    jb_bool(&b,L"revoked",!!(s->flags&ASB_STATUS_USER_PAUSED));
-    jb_int(&b,L"gamepadVersion",s->gamepads.version);
-    jb_int(&b,L"gamepadError",asb_gamepad_error(&s->gamepads));
-    char pads[INPUT_PAD_SLOTS*256];
-    if (!asb_api_gamepads_json(&s->gamepads,pads,sizeof(pads))) return NULL;
-    wchar_t *array=api_json_wide(pads);
-    if (!array) return NULL;
-    jb_append(&b,L",\"gamepads\":");
-    jb_append(&b,array);
-    free(array);
-    jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
-    if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
-        jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
-        jb_string(&b,L"model",s->model);jb_string(&b,L"purpose",s->purpose);
-    }
-    jb_append(&b,L",\"cursor\":");
-    if (s->x==UINT32_MAX || s->y==UINT32_MAX) jb_append(&b,L"null");
-    else {
-        wchar_t cursor[160];
-        swprintf_s(cursor,ARRAYSIZE(cursor),L"{\"xNormalized\":%u,\"yNormalized\":%u,\"range\":65535}",s->x,s->y);
-        jb_append(&b,cursor);
-    }
-    jb_object_end(&b);
-    return utf8(json);
+    enum { UTF8_PER_UNIT=3 };
+    char name[ARRAYSIZE(target->name)*UTF8_PER_UNIT],identity[ARRAYSIZE(s->identity)*UTF8_PER_UNIT];
+    char vendor[ARRAYSIZE(s->vendor)*UTF8_PER_UNIT],model[ARRAYSIZE(s->model)*UTF8_PER_UNIT],purpose[ARRAYSIZE(s->purpose)*UTF8_PER_UNIT];
+    if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,target->name,-1,name,sizeof(name),NULL,NULL)) return NULL;
+    if (!(s->flags&ASB_STATUS_AGENT_FINISHED) &&
+        (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s->identity,-1,identity,sizeof(identity),NULL,NULL) ||
+         !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s->vendor,-1,vendor,sizeof(vendor),NULL,NULL) ||
+         !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s->model,-1,model,sizeof(model),NULL,NULL) ||
+         !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s->purpose,-1,purpose,sizeof(purpose),NULL,NULL))) return NULL;
+    AsbApiInputStatus status={target->id,name,identity,vendor,model,purpose,s->flags,s->x,s->y,
+        (int)s->generation,(int)s->work_id,&s->gamepads,presence.open,presence.focused};
+    return asb_api_input_json(&status,handled,FALSE);
 }
 
 static char *base64(const BYTE *data,DWORD bytes)
@@ -796,14 +736,14 @@ static char *base64(const BYTE *data,DWORD bytes)
 static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *json,HeadlessResult *result)
 {
     DWORD error=0;
-    char vm[ASB_VM_ID_TEXT_SIZE],id[24];
+    char vm[ASB_VM_ID_TEXT_SIZE],id[ASB_API_SSH_ID_CAPACITY];
     asb_vm_id_format(target->id,vm);
     UINT64 session=target->ssh_session;
     if (!wcscmp(operation,L"ssh_open")) {
-        wchar_t *command=calloc(16385,sizeof(wchar_t));
+        wchar_t *command=calloc(ASB_SSH_COMMAND_MAX+1,sizeof(wchar_t));
         if (!command) return ERROR_NOT_ENOUGH_MEMORY;
         int field=api_json_field(json,0,L"command");
-        if (field!=-1 && !api_json_string(json,field,command,16385)) error=ERROR_INVALID_PARAMETER;
+        if (field!=-1 && !api_json_string(json,field,command,ASB_SSH_COMMAND_MAX+1)) error=ERROR_INVALID_PARAMETER;
         BOOL pty=FALSE;
         field=api_json_field(json,0,L"pty");
         if (field!=-1 && !api_json_bool(json,field,&pty)) error=ERROR_INVALID_PARAMETER;
@@ -811,9 +751,9 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
         free(command);
     } else if (!wcscmp(operation,L"ssh_close")) error=asb_ssh_close(target->id,session);
     else if (!wcscmp(operation,L"ssh_read")) {
-        int timeout=1000;
+        int timeout=ASB_SSH_READ_DEFAULT_MS;
         int field=api_json_field(json,0,L"timeoutMs");
-        if (field!=-1 && (!api_json_int(json,field,&timeout) || timeout<0 || timeout>10000)) return ERROR_INVALID_PARAMETER;
+        if (field!=-1 && (!api_json_int(json,field,&timeout) || timeout<0 || timeout>ASB_SSH_READ_MAX_MS)) return ERROR_INVALID_PARAMETER;
         AsbSshOutput output;
         error=asb_ssh_read(target->id,session,(DWORD)timeout,&output);
         if (error) return error;
@@ -832,15 +772,15 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
         int plain=api_json_field(json,0,L"stdin"),encoded=api_json_field(json,0,L"stdinBase64"),closed=api_json_field(json,0,L"closeStdin");
         BOOL close_stdin=FALSE;
         if ((plain!=-1 && encoded!=-1) || (closed!=-1 && !api_json_bool(json,closed,&close_stdin))) return ERROR_INVALID_PARAMETER;
-        wchar_t *value=calloc(65536,sizeof(wchar_t));BYTE *bytes=NULL;DWORD size=0;
+        wchar_t *value=calloc(ASB_API_BODY_MAX+1,sizeof(wchar_t));BYTE *bytes=NULL;DWORD size=0;
         if (!value) return ERROR_NOT_ENOUGH_MEMORY;
         if (plain!=-1 || encoded!=-1) {
-            if (!api_json_string(json,plain!=-1?plain:encoded,value,65536)) error=ERROR_INVALID_PARAMETER;
+            if (!api_json_string(json,plain!=-1?plain:encoded,value,ASB_API_BODY_MAX+1)) error=ERROR_INVALID_PARAMETER;
             else if (plain!=-1) {
                 char *text=utf8(value);
-                if (!text) error=ERROR_INVALID_PARAMETER;
+                if (!text) error=ASB_MEMORY;
                 else { bytes=(BYTE *)text;size=(DWORD)strlen(text); }
-            } else if (value[0] && (!CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,NULL,&size,NULL,NULL) || size>65536)) error=ERROR_INVALID_PARAMETER;
+            } else if (value[0] && (!CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,NULL,&size,NULL,NULL) || size>ASB_SSH_STDIN_MAX)) error=ERROR_INVALID_PARAMETER;
             else {
                 bytes=malloc(size?size:1);
                 if (!bytes) error=ERROR_NOT_ENOUGH_MEMORY;
@@ -885,23 +825,6 @@ static BOOL label(const ApiJson *json,const wchar_t *key,wchar_t *out,size_t cap
     return count>0 && count<=limit;
 }
 
-static BOOL integer(const ApiJson *json,int object,const wchar_t *key,int *value,int fallback,BOOL required)
-{
-    int token=api_json_field(json,object,key);
-    if (token==-1 && !required) { *value=fallback;return TRUE; }
-    return api_json_int(json,token,value);
-}
-
-static DWORD parse_actions(const ApiJson *json,Action actions[128],int *count)
-{
-    DWORD error=asb_api_parse_input(json,actions,count);
-    if (error) return error;
-    for (int i=0;i<*count;++i) if (actions[i].type==ASB_API_TEXT)
-        for (const wchar_t *p=actions[i].text;*p;++p)
-            if (*p!='\r' && *p!='\n' && *p!='\t' && VkKeyScanW(*p)==-1) return ERROR_NOT_SUPPORTED;
-    return 0;
-}
-
 static DWORD send_packet(AsbInputSession *session,UINT32 lease,UINT32 type,UINT32 a,UINT32 b,UINT32 c)
 {
     InputPacket packet={INPUT_MAGIC,type,a,b,c};
@@ -940,19 +863,29 @@ static uint32_t input_execute_text(void *context,uint32_t scalar)
 
 static uint32_t input_execute_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
+    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,ASB_INPUT_BARRIER_TIMEOUT_MS);
 }
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
-static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
+static DWORD perform(AsbInputSession *session,const AsbApiInputBatch *batch,UINT32 lease,const wchar_t *os)
 {
-    UINT32 devices=asb_api_input_devices(actions,count);
+    if (!batch) return ASB_INVALID;
+    for (int i=0;i<batch->count;++i) {
+        const AsbApiInputAction *action=&batch->actions[i];
+        if (action->type==ASB_API_TEXT)
+            for (const wchar_t *p=action->text;*p;++p)
+                if (*p!='\r' && *p!='\n' && *p!='\t' && VkKeyScanW(*p)==-1) return ERROR_NOT_SUPPORTED;
+    }
+    if (_wcsicmp(os,L"Windows"))
+        for (int i=0;i<batch->count;++i)
+            if (batch->actions[i].type==INPUT_UNICODE) return ASB_CALL_NOT_IMPLEMENTED;
+    UINT32 devices=batch->devices;
     DWORD error=asb_input_begin_batch(session,lease,devices);
     if (error) return error;
     InputExecution context={session,lease,devices};
     AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
-    error=asb_api_perform_input(actions,count,&context,&ops);
+    error=asb_api_perform_input(batch,&context,&ops);
     asb_input_end_batch(session,devices);return error;
 }
 
@@ -999,11 +932,11 @@ static DWORD png(const AsbCapture *capture,char **encoded)
     return SUCCEEDED(hr)?0:(DWORD)hr;
 }
 
-static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
+static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *request,const AsbApiInputBatch *batch,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
     if (!wcsncmp(operation,L"file_",5)) {
-        char *json=NULL;DWORD error=asb_file_execute_json(target,operation,body,target->transfer_id,&json);
+        char *json=NULL;DWORD error=asb_file_execute_parsed(target,operation,request,target->transfer_id,&json);
         if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json(asb_file_http_error_code(error),asb_file_error(error)); }
         else {
             result->status=!wcscmp(operation,L"file_transfer_start") || !wcscmp(operation,L"file_transfer_batch")?202:200;
@@ -1011,15 +944,12 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         }
         asb_file_free(json);return;
     }
-    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
-    Action actions[128]={0};int count=0,timeout=5000;
+    int timeout=ASB_SCREENSHOT_DEFAULT_MS;
     AsbInputStatus context={0},status={0};
     DWORD error=0;AsbInputSession *session=NULL;
-    if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
-    if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
-    if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
+    if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,request,result);goto done; }
     if (!wcscmp(operation,L"screenshot")) {
-        if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
+        if (!asb_api_integer(request,0,L"timeoutMs",&timeout,ASB_SCREENSHOT_DEFAULT_MS,FALSE) || timeout<1 || timeout>ASB_SCREENSHOT_MAX_MS) { error=ERROR_INVALID_PARAMETER;goto done; }
         AsbCapture capture;
         ULONGLONG start=GetTickCount64();
         error=asb_capture(target,(DWORD)timeout,&capture);
@@ -1043,10 +973,10 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         goto done;
     }
     if (!wcscmp(operation,L"request_control") &&
-        (!label(&json,L"identity",context.identity,ARRAYSIZE(context.identity),80) ||
-         !label(&json,L"vendor",context.vendor,ARRAYSIZE(context.vendor),80) ||
-         !label(&json,L"model",context.model,ARRAYSIZE(context.model),80) ||
-         !label(&json,L"purpose",context.purpose,ARRAYSIZE(context.purpose),300))) { error=ERROR_INVALID_PARAMETER;goto done; }
+        (!label(request,L"identity",context.identity,ARRAYSIZE(context.identity),ASB_INPUT_LABEL_MAX) ||
+         !label(request,L"vendor",context.vendor,ARRAYSIZE(context.vendor),ASB_INPUT_LABEL_MAX) ||
+         !label(request,L"model",context.model,ARRAYSIZE(context.model),ASB_INPUT_LABEL_MAX) ||
+         !label(request,L"purpose",context.purpose,ARRAYSIZE(context.purpose),ASB_INPUT_PURPOSE_MAX))) { error=ERROR_INVALID_PARAMETER;goto done; }
     session=asb_input_session(target);
     if (!session) { error=ERROR_NOT_ENOUGH_MEMORY;goto done; }
     if (!wcscmp(operation,L"request_control")) error=asb_input_claim(session,&context);
@@ -1055,37 +985,23 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         asb_input_status(session,&status);
         if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
         else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
-        else {
-            error=parse_actions(&json,actions,&count);
-            for (int i=0;i<count && !error;++i)
-                if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows"))
-                    error=ERROR_CALL_NOT_IMPLEMENTED;
-            if (!error) error=perform(session,actions,count,status.generation);
-        }
+        else error=perform(session,batch,status.generation,target->os_type);
     } else if (!wcscmp(operation,L"wait_control")) {
-        if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
+        if (!asb_api_integer(request,0,L"timeoutMs",&timeout,ASB_INPUT_WAIT_DEFAULT_MS,FALSE) || timeout<1 || timeout>ASB_INPUT_WAIT_MAX_MS) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;
         do {
             asb_input_status(session,&status);
             if (status.flags&(ASB_STATUS_AGENT_HAS_CONTROL|ASB_STATUS_AGENT_FINISHED)) break;
-            Sleep(50);
+            Sleep(ASB_INPUT_WAIT_POLL_MS);
         } while (GetTickCount64()<until);
     } else if (wcscmp(operation,L"input_status")) error=ERROR_INVALID_PARAMETER;
     if (!error) {
         asb_input_status(session,&status);
-        char *state=status_json(target,&status);
-        if (!state) error=ERROR_NOT_ENOUGH_MEMORY;
-        else if (count) {
-            size_t size=strlen(state)+128;result->json=malloc(size);
-            if (!result->json) error=ERROR_NOT_ENOUGH_MEMORY;
-            else sprintf_s(result->json,size,"{\"handledActions\":%d,\"acknowledgement\":\"injector_processed\",\"control\":%s}",count,state);
-            free(state);
-        } else result->json=state;
+        result->json=status_json(target,&status,batch?batch->count:0);
+        if (!result->json) error=ASB_MEMORY;
     }
 done:
     if (session) asb_input_release(session);
-    for (int i=0;i<count;++i) free(actions[i].text);
-    free(tokens);
     if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4)); }
 }
 
@@ -1094,15 +1010,19 @@ typedef struct {
     AsbHeadlessTarget target;
     const wchar_t *operation;
     LONG *count;
-    wchar_t body[65536];
+    ApiJson json;
+    AsbApiInputBatch *input;
+    wchar_t body[ASB_API_BODY_MAX+1];
 } AutomationCall;
 
 static DWORD WINAPI headless_http_thread(void *context)
 {
     AutomationCall *call=context;
     HeadlessResult result;
-    headless_execute(&call->target,call->operation,call->body,&result);
-    send_json(call->request,result.status,"Automation Result",result.json?result.json:"{}");
+    headless_execute(&call->target,call->operation,&call->json,call->input,&result);
+    asb_api_free_input(call->input);free(call->json.tokens);
+    if (result.json) send_json(call->request,result.status,"Automation Result",result.json);
+    else send_err(call->request,500,"Internal Server Error","memory","Allocation failed.");
     free(result.json);
     EnterCriticalSection(&g_ev_cs);
     --*call->count;
@@ -1112,7 +1032,7 @@ static DWORD WINAPI headless_http_thread(void *context)
     return 0;
 }
 
-static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id)
+static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id,ApiCall *source)
 {
     if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status") &&
         wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel")) {
@@ -1120,10 +1040,9 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     }
     AutomationCall *call=calloc(1,sizeof(*call));
     if (!call) { send_err(request->RequestId,500,"Internal Server Error","memory","Allocation failed.");return; }
-    if (!body_to_wide(request,call->body,ARRAYSIZE(call->body))) {
+    if (!source->input && wcscpy_s(call->body,ARRAYSIZE(call->body),source->json.text)) {
         free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid or oversized request body.");return;
     }
-    if (!call->body[0]) wcscpy_s(call->body,ARRAYSIZE(call->body),L"{}");
     call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;
     wcscpy_s(call->target.name,ARRAYSIZE(call->target.name),vm->name);
     wcscpy_s(call->target.os_type,ARRAYSIZE(call->target.os_type),vm->os_type);
@@ -1135,7 +1054,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     EnterCriticalSection(&g_ev_cs);
     BOOL reading=!wcscmp(operation,L"ssh_read");
     call->count=reading?&g_ssh_read_count:&g_headless_count;
-    if (*call->count>=(reading?ASB_MAX_SSH_SESSIONS:8)) {
+    if (*call->count>=(reading?ASB_MAX_SSH_SESSIONS:SERVICE_WORKERS_MAX)) {
         LeaveCriticalSection(&g_ev_cs);free(call);
         send_err(request->RequestId,503,"Service Unavailable","busy","Too many active headless requests.");return;
     }
@@ -1146,6 +1065,11 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
         EnterCriticalSection(&g_ev_cs);--*call->count;LeaveCriticalSection(&g_ev_cs);
         free(call);
         send_err(request->RequestId,500,"Internal Server Error","thread","Worker creation failed.");return;
+    }
+    call->input=source->input;source->input=NULL;
+    if (!call->input) {
+        call->json=source->json;call->json.text=call->body;
+        source->json.tokens=NULL;
     }
     if (asb_api_busy()) g_gui_call->deferred=TRUE;
     ResumeThread(thread);CloseHandle(thread);
@@ -1244,14 +1168,14 @@ static void trim_ws(wchar_t *s)
     while (n > 0 && (s[n-1]==L' '||s[n-1]==L'\t'||s[n-1]==L'\r'||s[n-1]==L'\n')) s[--n] = 0;
 }
 
-static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
+static const wchar_t *read_gpu_selection(const ApiJson *json, int *mode,
                                          wchar_t *id, size_t id_cap)
 {
-    if (api_json_has_key(body, L"gpuId") &&
-        !api_json_get_string(body, L"gpuId", id, id_cap))
+    int id_token=api_json_field(json,0,L"gpuId");
+    if (id_token>=0 && !api_json_string(json,id_token,id,id_cap))
         return id[0] ? L"gpuId is too long (maximum 511 characters)."
                      : L"gpuId must be a valid JSON string without NUL characters.";
-    if (!api_json_get_int(body, L"gpuMode", mode) && id[0]) *mode = GPU_DEFAULT;
+    if (!api_json_int(json,api_json_field(json,0,L"gpuMode"), mode) && id[0]) *mode = GPU_DEFAULT;
     return asb_validate_gpu_selection(*mode, id);
 }
 
@@ -1270,8 +1194,8 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     /* name / hostname */
     if (!name || !name[0]) return "VM name is required.";
     len = (int)wcslen(name);
-    if (is_win) { if (len > 15) return "VM name cannot exceed 15 characters (NetBIOS limit)."; }
-    else if (len > 63) return "VM name cannot exceed 63 characters (hostname limit).";
+    if (is_win) { if (len > ASB_API_NETBIOS_NAME_MAX) return "VM name cannot exceed 15 characters (NetBIOS limit)."; }
+    else if (len > ASB_API_HOSTNAME_MAX) return "VM name cannot exceed 63 characters (hostname limit).";
     all_digits = TRUE;
     for (i = 0; i < len; i++) {
         wchar_t ch = name[i];
@@ -1300,21 +1224,17 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
     if (resource_error) return resource_error;
     if (cpu_cores != 0 && cpu_cores < 1) return "CPU cores must be at least 1.";
-    if (gpu_mode < 0 || gpu_mode > 1)    return "gpuMode must be 0 (None) or 1 (Default GPU).";
-    if (net_mode < 0 || net_mode > 3)    return "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal).";
+    if (gpu_mode < GPU_NONE || gpu_mode > GPU_DEFAULT)    return "gpuMode must be 0 (None) or 1 (Default GPU).";
+    if (net_mode < NET_NONE || net_mode > NET_INTERNAL)    return "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal).";
 
     return NULL;
 }
 
-static BOOL validate_body(const wchar_t *body)
-{
-    return asb_api_validate_body(body);
-}
-
 /* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
 
-static int handle_request(PHTTP_REQUEST req)
+static int handle_request(PHTTP_REQUEST req, ApiCall *source)
 {
+    const ApiJson *json=source?&source->json:NULL;
     const wchar_t *path = req->CookedUrl.pAbsPath ? req->CookedUrl.pAbsPath : L"/";
     HTTP_VERB verb = req->Verb;
     static char buf[ASB_MAX_VMS * 16384];
@@ -1322,11 +1242,10 @@ static int handle_request(PHTTP_REQUEST req)
 
     /* /v1/version is open; everything else requires the token. */
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/version") == 0) {
-        sprintf_s(buf, sizeof(buf),
-            "{\"product\":\"AppSandbox\",\"version\":\"%s\",\"apiVersion\":\"%s\",\"hostOs\":\"Windows\","
-            "\"capabilities\":%s}",
-            ASB_PRODUCT_VER, ASB_API_VERSION,asb_api_capabilities_json(1));
-        send_json(req->RequestId, 200, "OK", buf);
+        ApiJsonBuffer version={.bytes=buf,.capacity=sizeof(buf),.limit=sizeof(buf)};
+        asb_api_write_version(&version,ASB_PRODUCT_VER,TRUE,FALSE);
+        if (version.failed) send_err(req->RequestId,500,"Internal Server Error","operation_failed","JSON serialization failed.");
+        else send_json(req->RequestId, 200, "OK", buf);
         return 0;
     }
     if (!auth_ok(req)) {
@@ -1385,7 +1304,7 @@ static int handle_request(PHTTP_REQUEST req)
         if (length<0) { send_err(req->RequestId,404,"Not Found","not_found","no such template");return 0; }
         if (verb==HttpVerbGET) { send_json(req->RequestId,200,"OK",buf);return 0; }
         if (verb!=HttpVerbDELETE) { send_err(req->RequestId,405,"Method Not Allowed","method","use GET or DELETE");return 0; }
-        wchar_t name[256];
+        wchar_t name[ASB_API_NAME_CAPACITY];
         int index=asb_template_index_by_id(template_id);
         wcscpy_s(name,ARRAYSIZE(name),index>=0?asb_template_name(index):asb_find_vm_by_id(template_id)->name);
         HRESULT hr=asb_template_delete_by_id(template_id);
@@ -1417,35 +1336,30 @@ static int handle_request(PHTTP_REQUEST req)
         }
         if (verb == HttpVerbPOST) {
             /* create */
-            const wchar_t *body=request_body();
-            if (api_json_has_key(body, L"gpuMemoryMb")) {
+            if (api_json_field(json,0,L"gpuMemoryMb")>=0) {
                 send_err(req->RequestId, 501, "Not Implemented", "not_supported",
                          "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
                 return 0;
             }
             AsbVmConfig cfg; int iv; BOOL bv;
-            wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
-            wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
-            wchar_t disk_directory[MAX_PATH + 1]={0};
-            wchar_t gpu_id[512]={0};
+            wchar_t name[ASB_API_NAME_CAPACITY]={0}, os[CORE_VM_OS_TYPE_MAX]={0}, img[ASB_API_HOST_PATH_CAPACITY]={0}, tpl[ASB_API_NAME_CAPACITY]={0};
+            wchar_t user[ASB_API_USER_CAPACITY]={0}, pass[ASB_API_PASSWORD_CAPACITY]={0}, adapter[ASB_API_ADAPTER_CAPACITY]={0};
+            wchar_t disk_directory[ASB_API_HOST_PATH_CAPACITY + 1]={0};
+            wchar_t gpu_id[ASB_API_GPU_ID_CAPACITY]={0};
             char nu[256]={0};
-            if (!validate_body(body)) {
-                send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                         "Request body must contain valid UTF-8 JSON without NUL bytes.");
-                return 0;
-            }
             ZeroMemory(&cfg, sizeof(cfg));
             cfg.network_mode=ASB_API_DEFAULT_NETWORK_MODE;
-            api_json_get_string(body, L"name", name, 256);
-            api_json_get_string(body, L"osType", os, 32);
+            api_json_string(json,api_json_field(json,0,L"name"),name,ARRAYSIZE(name));
+            api_json_string(json,api_json_field(json,0,L"osType"),os,ARRAYSIZE(os));
             const AsbApiGuestOs *guest=asb_api_guest_os(os);
             if (guest) wcscpy_s(os,ARRAYSIZE(os),guest->backend);
-            api_json_get_string(body, L"imagePath", img, MAX_PATH);
-            api_json_get_string(body, L"templateName", tpl, 256);
+            api_json_string(json,api_json_field(json,0,L"imagePath"),img,ARRAYSIZE(img));
+            api_json_string(json,api_json_field(json,0,L"templateName"),tpl,ARRAYSIZE(tpl));
             wchar_t template_id_text[ASB_TEMPLATE_ID_TEXT_SIZE]={0};
             AsbTemplateId template_id=0;
-            if (api_json_has_key(body,L"templateId")) {
-                if (tpl[0] || !api_json_get_string(body,L"templateId",template_id_text,ARRAYSIZE(template_id_text)) ||
+            int template_token=api_json_field(json,0,L"templateId");
+            if (template_token>=0) {
+                if (tpl[0] || !api_json_string(json,template_token,template_id_text,ARRAYSIZE(template_id_text)) ||
                     !(template_id=asb_template_id_parse_w(template_id_text))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","Specify templateName or a valid templateId.");return 0;
                 }
@@ -1453,8 +1367,9 @@ static int handle_request(PHTTP_REQUEST req)
                 if (index<0) { send_err(req->RequestId,404,"Not Found","not_found","no such template");return 0; }
                 wcscpy_s(tpl,ARRAYSIZE(tpl),asb_template_name(index));
             }
-            if (!api_json_get_string(body, L"adminUser", user, ARRAYSIZE(user))) {
-                const char *error = !api_json_has_key(body, L"adminUser")
+            int user_token=api_json_field(json,0,L"adminUser");
+            if (!api_json_string(json,user_token,user,ARRAYSIZE(user))) {
+                const char *error = user_token==-1
                     ? "Username is required."
                     : user[0]
                         ? (_wcsicmp(os, L"Linux") == 0 && !tpl[0]
@@ -1464,8 +1379,9 @@ static int handle_request(PHTTP_REQUEST req)
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg", error);
                 return 0;
             }
-            if (!api_json_get_string(body, L"adminPass", pass, ARRAYSIZE(pass))) {
-                const char *error = !api_json_has_key(body, L"adminPass")
+            int pass_token=api_json_field(json,0,L"adminPass");
+            if (!api_json_string(json,pass_token,pass,ARRAYSIZE(pass))) {
+                const char *error = pass_token==-1
                     ? "Password is required."
                     : pass[0]
                         ? (_wcsicmp(os, L"Linux") == 0 && !tpl[0]
@@ -1476,15 +1392,15 @@ static int handle_request(PHTTP_REQUEST req)
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg", error);
                 return 0;
             }
-            if (api_json_has_key(body, L"netAdapter") &&
-                !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter))) {
+            int adapter_token=api_json_field(json,0,L"netAdapter");
+            if (adapter_token>=0 && !api_json_string(json,adapter_token,adapter,ARRAYSIZE(adapter))) {
                 SecureZeroMemory(pass, sizeof(pass));
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                          "netAdapter must be a valid string of at most 255 UTF-16 code units.");
                 return 0;
             }
-            if (!api_json_get_string(body, L"diskDirectory", disk_directory, MAX_PATH + 1) &&
-                api_json_has_key(body, L"diskDirectory")) {
+            int directory_token=api_json_field(json,0,L"diskDirectory");
+            if (directory_token>=0 && !api_json_string(json,directory_token,disk_directory,ARRAYSIZE(disk_directory))) {
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                          disk_directory[0] ? "Disk storage path is too long." : "diskDirectory must be a string without NUL characters.");
                 return 0;
@@ -1496,11 +1412,11 @@ static int handle_request(PHTTP_REQUEST req)
             cfg.net_adapter = adapter;
             cfg.disk_directory = disk_directory;
             cfg.gpu_id = gpu_id;
-            if (api_json_get_int(body, L"ramMb", &iv)) cfg.ram_mb = (DWORD)iv;
-            if (api_json_get_int(body, L"hddGb", &iv)) cfg.hdd_gb = (DWORD)iv;
-            if (api_json_get_int(body, L"cpuCores", &iv)) cfg.cpu_cores = (DWORD)iv;
+            if (api_json_int(json,api_json_field(json,0,L"ramMb"), &iv)) cfg.ram_mb = (DWORD)iv;
+            if (api_json_int(json,api_json_field(json,0,L"hddGb"), &iv)) cfg.hdd_gb = (DWORD)iv;
+            if (api_json_int(json,api_json_field(json,0,L"cpuCores"), &iv)) cfg.cpu_cores = (DWORD)iv;
             {
-                const wchar_t *verr = read_gpu_selection(body, &cfg.gpu_mode,
+                const wchar_t *verr = read_gpu_selection(json, &cfg.gpu_mode,
                                                         gpu_id, ARRAYSIZE(gpu_id));
                 if (verr) {
                     char message[512] = {0};
@@ -1510,11 +1426,11 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
             }
-            if (api_json_get_int(body, L"networkMode", &iv)) cfg.network_mode = iv;
-            if (api_json_get_bool(body, L"testMode", &bv)) cfg.test_mode = bv;
-            if (api_json_get_bool(body, L"sshEnabled", &bv)) cfg.ssh_enabled = bv;
-            if (api_json_get_bool(body, L"sshDeployKey", &bv)) cfg.ssh_deploy_key = bv;
-            if (api_json_get_bool(body, L"isTemplate", &bv)) cfg.is_template = bv;
+            if (api_json_int(json,api_json_field(json,0,L"networkMode"), &iv)) cfg.network_mode = iv;
+            if (api_json_bool(json,api_json_field(json,0,L"testMode"), &bv)) cfg.test_mode = bv;
+            if (api_json_bool(json,api_json_field(json,0,L"sshEnabled"), &bv)) cfg.ssh_enabled = bv;
+            if (api_json_bool(json,api_json_field(json,0,L"sshDeployKey"), &bv)) cfg.ssh_deploy_key = bv;
+            if (api_json_bool(json,api_json_field(json,0,L"isTemplate"), &bv)) cfg.is_template = bv;
             if (!wcscmp(path,L"/v1/templates")) cfg.is_template=TRUE;
             if (asb_api_guest_support(1,os,cfg.is_template)==ERROR_CALL_NOT_IMPLEMENTED) {
                 SecureZeroMemory(pass,sizeof(pass));
@@ -1588,17 +1504,17 @@ static int handle_request(PHTTP_REQUEST req)
         BOOL by_id = wcsncmp(path, L"/v1/vm-ids/", 11) == 0;
         const wchar_t *rest = path + (by_id ? 11 : 8);
         const wchar_t *slash = wcschr(rest, L'/');
-        wchar_t name[256];
+        wchar_t name[ASB_API_NAME_CAPACITY];
         const wchar_t *sub = NULL;
         AsbVm vm;
         AsbVmId vm_id;
         char nu[256] = {0};
 
-        if (slash && (size_t)(slash - rest) < 256) {
-            wcsncpy_s(name, 256, rest, (size_t)(slash - rest));
+        if (slash && (size_t)(slash - rest) < ARRAYSIZE(name)) {
+            wcsncpy_s(name, ARRAYSIZE(name), rest, (size_t)(slash - rest));
             sub = slash + 1;
-        } else if (wcslen(rest) < 256) {
-            wcscpy_s(name, 256, rest);
+        } else if (wcslen(rest) < ARRAYSIZE(name)) {
+            wcscpy_s(name, ARRAYSIZE(name), rest);
         } else {
             send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "name too long");
             return 0;
@@ -1620,7 +1536,7 @@ static int handle_request(PHTTP_REQUEST req)
         if (sub) {
             UINT64 session_id=0;
             const wchar_t *operation=asb_api_headless_route(method,sub,&session_id);
-            if (operation) { defer_headless(req,asb_vm_instance(vm),operation,session_id);return 0; }
+            if (operation) { defer_headless(req,asb_vm_instance(vm),operation,session_id,source);return 0; }
         }
 
         if (sub == NULL) {
@@ -1632,13 +1548,12 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             if (verb == HttpVerbPUT) {   /* edit (PUT instead of PATCH: PATCH isn't in the http.sys verb enum) */
-                const wchar_t *body=request_body();
-                wchar_t gpu_id[512] = {0};
-                wchar_t adapter[256];
-                int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
-                BOOL has_gpu, has_adapter, has_network_mode;
+                wchar_t gpu_id[ASB_API_GPU_ID_CAPACITY] = {0};
+                wchar_t adapter[ASB_API_ADAPTER_CAPACITY];
+                int ram_mb, cpu_cores, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
+                BOOL has_gpu, has_network_mode;
                 HRESULT hr = S_OK;
-                if (api_json_has_key(body, L"gpuMemoryMb")) {
+                if (api_json_field(json,0,L"gpuMemoryMb")>=0) {
                     send_err(req->RequestId, 501, "Not Implemented", "not_supported",
                              "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
                     return 0;
@@ -1661,14 +1576,9 @@ static int handle_request(PHTTP_REQUEST req)
                              "Finish installing the VM before editing its configuration.");
                     return 0;
                 }
-                if (!validate_body(body)) {
-                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                             "Request body must contain valid UTF-8 JSON without NUL bytes.");
-                    return 0;
-                }
-                has_gpu = api_json_has_key(body, L"gpuMode") || api_json_has_key(body, L"gpuId");
+                has_gpu = api_json_field(json,0,L"gpuMode")>=0 || api_json_field(json,0,L"gpuId")>=0;
                 if (has_gpu) {
-                    const wchar_t *verr = read_gpu_selection(body, &gpu_mode,
+                    const wchar_t *verr = read_gpu_selection(json, &gpu_mode,
                                                             gpu_id, ARRAYSIZE(gpu_id));
                     if (verr) {
                         char message[512] = {0};
@@ -1677,22 +1587,25 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                 }
-                if (api_json_get_int(body,L"ramMb",&iv)) {
-                    const char *error=asb_api_validate_ram_mb(iv);
+                BOOL has_ram=api_json_int(json,api_json_field(json,0,L"ramMb"),&ram_mb);
+                BOOL has_cpu=api_json_int(json,api_json_field(json,0,L"cpuCores"),&cpu_cores);
+                if (has_ram) {
+                    const char *error=asb_api_validate_ram_mb(ram_mb);
                     if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
                 }
-                if (api_json_has_key(body, L"hddGb") &&
-                    (!api_json_get_int(body, L"hddGb", &hdd_gb) || hdd_gb < 1)) {
+                int disk_token=api_json_field(json,0,L"hddGb");
+                if (disk_token>=0 &&
+                    (!api_json_int(json,disk_token, &hdd_gb) || hdd_gb < 1)) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be a positive whole number.");return 0;
                 }
-                has_adapter = api_json_has_key(body, L"netAdapter");
-                has_network_mode = api_json_get_int(body, L"networkMode", &network_mode);
-                if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
+                int adapter_token=api_json_field(json,0,L"netAdapter");
+                has_network_mode = api_json_int(json,api_json_field(json,0,L"networkMode"), &network_mode);
+                if ((has_cpu && cpu_cores<1) ||
                     (has_network_mode && (network_mode < NET_NONE || network_mode > NET_INTERNAL))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid RAM, CPU, or network setting.");return 0;
                 }
-                if (has_adapter && (network_mode != NET_EXTERNAL ||
-                    !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter)))) {
+                if (adapter_token>=0 && (network_mode != NET_EXTERNAL ||
+                    !api_json_string(json,adapter_token, adapter, ARRAYSIZE(adapter)))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","netAdapter requires External networking and a string of at most 255 UTF-16 code units.");return 0;
                 }
                 if (hdd_gb) {
@@ -1711,17 +1624,17 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                 }
-                if (has_network_mode || has_adapter) {
-                    hr = asb_vm_set_network_selection(vm, network_mode, has_adapter ? adapter : NULL);
+                if (has_network_mode || adapter_token>=0) {
+                    hr = asb_vm_set_network_selection(vm, network_mode, adapter_token>=0 ? adapter : NULL);
                     if (FAILED(hr)) {
                         send_hr(req->RequestId, "editVm", nu, vm_id, hr);
                         return 0;
                     }
                 }
-                if (api_json_get_int(body, L"ramMb", &iv))
-                    hr = asb_vm_set_ram(vm, (DWORD)iv);
-                if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
-                    hr = asb_vm_set_cpu(vm, (DWORD)iv);
+                if (has_ram)
+                    hr = asb_vm_set_ram(vm, (DWORD)ram_mb);
+                if (SUCCEEDED(hr) && has_cpu)
+                    hr = asb_vm_set_cpu(vm, (DWORD)cpu_cores);
                 if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
                 if (SUCCEEDED(hr)) {
@@ -1742,18 +1655,13 @@ static int handle_request(PHTTP_REQUEST req)
                startVm (snapIndex/branchIndex/branchName). Starting from a
                snapshot with a branchName is how the GUI creates a new branch.
                With no body, boots the current state. */
-            const wchar_t *body=request_body();
-            wchar_t bname[128] = {0}; int si = -1, bi = -1;
-            if (!asb_api_validate_start(body) ||
-                (api_json_has_key(body,L"branchName") && !api_json_get_string(body,L"branchName",bname,ARRAYSIZE(bname)))) {
+            wchar_t bname[ASB_API_SNAPSHOT_NAME_CAPACITY];
+            int si, bi, open_display;
+            if (!asb_api_read_start(json,&si,&bi,bname,&open_display)) {
                 send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid start request.");return 0;
             }
-            api_json_get_int(body, L"snapIndex", &si);
-            api_json_get_int(body, L"branchIndex", &bi);
-            api_json_get_string(body, L"branchName", bname, 128);
             HRESULT hr = asb_vm_start(vm, si, bi, bname[0] ? bname : NULL);
-            BOOL open_display;
-            if (SUCCEEDED(hr) && api_json_get_bool(body, L"openDisplay", &open_display) && !open_display)
+            if (SUCCEEDED(hr) && open_display==FALSE)
                 asb_vm_set_display_suppressed(vm, TRUE);
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
@@ -1824,32 +1732,31 @@ static int handle_request(PHTTP_REQUEST req)
             if (!v) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
             if (verb == HttpVerbPUT) {
                 BOOL enabled = FALSE,fullscreen=FALSE,hdr=FALSE;
-                const wchar_t *body = request_body();
-                BOOL has_monitor=api_json_has_key(body,L"automaticallyDisableExtraDisplays");
-                BOOL has_fullscreen=api_json_has_key(body,L"fullscreen");
-                BOOL has_hdr=api_json_has_key(body,L"hdrEnabled");
-                const char *error = asb_api_validate_display_options(has_monitor,has_fullscreen,has_hdr);
+                int monitor_token=api_json_field(json,0,L"automaticallyDisableExtraDisplays");
+                int fullscreen_token=api_json_field(json,0,L"fullscreen");
+                int hdr_token=api_json_field(json,0,L"hdrEnabled");
+                const char *error = asb_api_validate_display_options(monitor_token>=0,fullscreen_token>=0,hdr_token>=0);
                 if (error ||
-                    (has_hdr && !api_json_get_bool(body,L"hdrEnabled",&hdr)) ||
-                    (has_monitor && !api_json_get_bool(body,L"automaticallyDisableExtraDisplays",&enabled)) ||
-                    (has_fullscreen && !api_json_get_bool(body,L"fullscreen",&fullscreen))) {
+                    (hdr_token>=0 && !api_json_bool(json,hdr_token,&hdr)) ||
+                    (monitor_token>=0 && !api_json_bool(json,monitor_token,&enabled)) ||
+                    (fullscreen_token>=0 && !api_json_bool(json,fullscreen_token,&fullscreen))) {
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                              error ? error : "display settings must be booleans");
                     return 0;
                 }
-                if (has_fullscreen && !display_is_open(v->unique_id)) {
+                if (fullscreen_token>=0 && !display_is_open(v->unique_id)) {
                     send_err(req->RequestId,409,"Conflict","no_display","open the viewer before configuring fullscreen");
                     return 0;
                 }
-                HRESULT result = has_hdr ? asb_vm_set_display_hdr_enabled(vm, hdr) :
-                                 has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
+                HRESULT result = hdr_token>=0 ? asb_vm_set_display_hdr_enabled(vm, hdr) :
+                                 monitor_token>=0 ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
                 if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
                     send_err(req->RequestId, 409, "Conflict", "not_supported",
-                             has_hdr ? "HDR control is unavailable for this guest display" :
+                             hdr_token>=0 ? "HDR control is unavailable for this guest display" :
                                        "the connected Windows guest does not support watcher controls");
                 else if (FAILED(result))
                     send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
-                else if (has_fullscreen && !display_set_fullscreen(v->unique_id,fullscreen))
+                else if (fullscreen_token>=0 && !display_set_fullscreen(v->unique_id,fullscreen))
                     send_err(req->RequestId,409,"Conflict","display_not_ready","the viewer overlay is not ready");
                 else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
                 return 0;
@@ -1996,14 +1903,14 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             if (verb == HttpVerbPOST) {
-                const wchar_t *body=request_body();
-                wchar_t sname[128] = {0};
+                wchar_t sname[ASB_API_SNAPSHOT_NAME_CAPACITY] = {0};
                 VmInstance *sv = asb_vm_instance(vm);
                 if (sv && sv->running) {   /* clean 409, not the generic 500 from a running snapshot attempt */
                     send_err(req->RequestId, 409, "Conflict", "vm_running", "cannot snapshot a running VM; stop it first");
                     return 0;
                 }
-                if (api_json_has_key(body,L"name") && !api_json_get_string(body,L"name",sname,ARRAYSIZE(sname))) {
+                int name_token=api_json_field(json,0,L"name");
+                if (name_token>=0 && !api_json_string(json,name_token,sname,ARRAYSIZE(sname))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid snapshot request.");return 0;
                 }
                 send_hr(req->RequestId, "snapTake", nu, vm_id, asb_snap_take(vm, sname[0] ? sname : NULL));
@@ -2039,10 +1946,9 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
                 if (verb == HttpVerbPUT) {   /* rename; branchIndex optional (-1 = the snapshot itself) */
-                    const wchar_t *body=request_body();
-                    wchar_t nm[128] = {0}; int bidx = -1;
-                    api_json_get_int(body, L"branchIndex", &bidx);
-                    if (bidx < -1 || !api_json_get_string(body, L"name", nm, 128)) {
+                    wchar_t nm[ASB_API_SNAPSHOT_NAME_CAPACITY] = {0}; int bidx = -1;
+                    api_json_int(json,api_json_field(json,0,L"branchIndex"), &bidx);
+                    if (bidx < -1 || !api_json_string(json,api_json_field(json,0,L"name"),nm,ARRAYSIZE(nm))) {
                         send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "name required");
                         return 0;
                     }
@@ -2060,11 +1966,10 @@ static int handle_request(PHTTP_REQUEST req)
        minimize-to-tray while VMs run): refuse if any VM is running unless the
        caller passes {"force":true}, because daemon exit terminates every VM. */
     if (verb == HttpVerbPOST && wcscmp(path, L"/v1/shutdown") == 0) {
-        const wchar_t *body=request_body();
         BOOL force = FALSE;
         int running = 0, p2, cnt = asb_vm_count();
         char rbuf[2048];
-        api_json_get_bool(body, L"force", &force);
+        api_json_bool(json,api_json_field(json,0,L"force"),&force);
         p2 = sprintf_s(rbuf, sizeof(rbuf),
             "{\"error\":{\"code\":\"vms_active\",\"message\":\"VMs are running or still "
             "building; stop/finish them first or POST {\\\"force\\\":true} to terminate "
@@ -2262,7 +2167,7 @@ LRESULT asb_api_dispatch(void *opaque)
         call->response = _strdup("{\"error\":{\"code\":\"busy\",\"message\":\"Application is busy; retry the request.\"}}");
     } else {
         g_gui_call = call;
-        call->stop = handle_request(call->request);
+        call->stop = handle_request(call->request, call);
         g_gui_call = NULL;
         ui_refresh_from_core();
     }
@@ -2295,32 +2200,37 @@ static DWORD WINAPI api_thread(LPVOID unused)
         if (!auth_ok(req) ||
             (req->Verb == HttpVerbGET && path &&
              (!wcscmp(path, L"/v1/version") || !wcscmp(path, L"/v1/events")))) {
-            stop = handle_request(req);
+            stop = handle_request(req, NULL);
         } else {
             ApiCall call = {0};
             call.request = req;
-            call.valid_body = body_to_wide(req, call.body, ARRAYSIZE(call.body));
-            if (!call.valid_body) {
+            DWORD error=parse_body(req,&call);
+            if (error==ASB_MEMORY) {
+                send_err(req->RequestId,500,"Internal Server Error","memory","Allocation failed.");continue;
+            }
+            if (error) {
                 send_err(req->RequestId,400,"Bad Request","invalid_arg","Request body must be a valid JSON object with valid field types within the API size limits.");
                 continue;
             }
             if (!g_gui_hwnd) {
-                g_request_body=call.body;
-                stop=handle_request(req);
-                g_request_body=NULL;
+                stop=handle_request(req, &call);
+                free(call.json.tokens);asb_api_free_input(call.input);
                 continue;
             }
             call.done = CreateEventW(NULL, TRUE, FALSE, NULL);
-            if (!call.done) break;
+            if (!call.done) { free(call.json.tokens);asb_api_free_input(call.input);break; }
             if (PostMessageW(g_gui_hwnd, WM_ASB_API_REQUEST, 0, (LPARAM)&call)) {
                 WaitForSingleObject(call.done, INFINITE);
-                if (!call.deferred) send_json(req->RequestId, call.status ? call.status : 500,
+                if (!call.deferred && !call.response)
+                    send_err(req->RequestId,500,"Internal Server Error","memory","Allocation failed.");
+                else if (!call.deferred) send_json(req->RequestId, call.status ? call.status : 500,
                           call.status ? call.reason : "Internal Server Error",
-                          call.response ? call.response : "{}");
+                          call.response);
                 stop = call.stop;
             }
             CloseHandle(call.done);
             free(call.response);
+            free(call.json.tokens);asb_api_free_input(call.input);
         }
     }
     free(req);

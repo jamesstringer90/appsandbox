@@ -5,7 +5,6 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
-#include "api_json.h"
 #include "api_contract.h"
 #ifdef _WIN32
 #include <userenv.h>
@@ -19,7 +18,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-#define FILE_LIST_LIMIT 512u
+#define FILE_LIST_OFFSET_MAX 10000000u
 #define FILE_JSON_MAX (8u*1024u*1024u)
 
 typedef struct Job {
@@ -713,7 +712,7 @@ static uint32_t list_files(const AsbFilesTarget *target,const AsbFileRequest *re
 {
     int guest=request->side && !strcmp(request->side,"guest");
     if (!guest && (!request->side || strcmp(request->side,"host"))) return ASB_FILES_INVALID;
-    Listing list={0};list.json.limit=FILE_JSON_MAX;list.offset=request->offset;list.limit=request->limit?request->limit:FILE_LIST_LIMIT;list.hide_hidden=request->hide_hidden;
+    Listing list={0};list.json.limit=FILE_JSON_MAX;list.offset=request->offset;list.limit=request->limit?request->limit:ASB_FILE_LIST_LIMIT;list.hide_hidden=request->hide_hidden;
     list.max_size=UINT64_MAX;list.min_modified=INT64_MIN;list.max_modified=INT64_MAX;
     list.size_filter=(request->min_size && *request->min_size) || (request->max_size && *request->max_size);
     list.date_filter=(request->min_modified && *request->min_modified) || (request->max_modified && *request->max_modified);
@@ -729,7 +728,7 @@ static uint32_t list_files(const AsbFilesTarget *target,const AsbFileRequest *re
     list.windows=guest && !strcasecmp(target->os_type,"Windows");
 #endif
     const char *path=request->path?request->path:"",*search=request->search?request->search:"",*exact=request->exact_name?request->exact_name:"";
-    if (list.limit>FILE_LIST_LIMIT || list.offset>10000000u || strlen(path)>=ASB_FILES_PATH_MAX || strlen(search)>=ASB_FILES_PATH_MAX || strlen(exact)>=ASB_FILES_PATH_MAX) return ASB_FILES_INVALID;
+    if (list.limit>ASB_FILE_LIST_LIMIT || list.offset>FILE_LIST_OFFSET_MAX || strlen(path)>=ASB_FILES_PATH_MAX || strlen(search)>=ASB_FILES_PATH_MAX || strlen(exact)>=ASB_FILES_PATH_MAX) return ASB_FILES_INVALID;
     BrowseWork *work=calloc(1,sizeof(*work));if (!work) return ASB_FILES_MEMORY;
     work->target=*target;work->browse.id=target->id;work->browse.guest=guest;work->refs=2;
     work->default_path=!request->path;work->remember_directory=request->remember_directory;
@@ -796,67 +795,96 @@ ASB_API void asb_file_forget(uint64_t id)
 #endif
 }
 
-static char *json_string(const ApiJson *json,int object,const wchar_t *name)
+#define FILE_REQUEST_TOKENS 128
+#define FILE_ITEM_TOKENS 5
+#define FILE_BATCH_TOKENS (FILE_REQUEST_TOKENS+ASB_FILE_BATCH_MAX*FILE_ITEM_TOKENS)
+
+static uint32_t file_string(const ApiJson *json,int object,const wchar_t *name,const char **out)
 {
-    int token=api_json_field(json,object,name);if (token<0) return NULL;
-    wchar_t *wide=calloc(ASB_FILES_PATH_MAX,sizeof(*wide));char *value=NULL;
-    if (wide && api_json_string(json,token,wide,ASB_FILES_PATH_MAX)) value=api_json_narrow(wide,wcslen(wide));
-    if (value && strlen(value)>=ASB_FILES_PATH_MAX) { free(value);value=NULL; }
-    free(wide);return value;
+    int token=api_json_field(json,object,name);
+    if (token==-1) return 0;
+    *out=api_json_string_utf8(json,token);
+    if (!*out) return errno==ENOMEM?ASB_FILES_MEMORY:ASB_FILES_INVALID;
+    return strlen(*out)<ASB_FILES_PATH_MAX?0:ASB_FILES_INVALID;
 }
+
+ASB_API uint32_t asb_file_execute_parsed(const AsbFilesTarget *target,const wchar_t *operation,const ApiJson *json,uint64_t id,char **out)
+{
+    *out=NULL;
+    int batch=!wcscmp(operation,L"file_transfer_batch");
+    const ApiJsonToken *tokens=json->tokens;
+    if (tokens[0].type!=API_JSON_OBJECT || json->count>(batch?FILE_BATCH_TOKENS:FILE_REQUEST_TOKENS)) return ASB_FILES_INVALID;
+    errno=0;
+    char *op=api_json_narrow(operation,wcslen(operation));
+    if (!op) return errno==ENOMEM?ASB_FILES_MEMORY:ASB_FILES_INVALID;
+    if (strlen(op)>=ASB_API_OPERATION_CAPACITY) { free(op);return ASB_FILES_INVALID; }
+    AsbFileRequest request={0};
+    request.operation=op;
+    const char *transfer=NULL;
+    const struct { const wchar_t *key;const char **value; } fields[]={
+        {L"side",&request.side},{L"path",&request.path},{L"direction",&request.direction},{L"mode",&request.mode},
+        {L"hostPath",&request.host_path},{L"guestPath",&request.guest_path},{L"transferId",&transfer},
+        {L"search",&request.search},{L"exactName",&request.exact_name},{L"sort",&request.sort},
+        {L"minSize",&request.min_size},{L"maxSize",&request.max_size},{L"minModified",&request.min_modified},{L"maxModified",&request.max_modified}
+    };
+    uint32_t error=0;
+    int offset=0,limit=0,field=api_json_field(json,0,L"offset");
+    if (field!=-1 && (!api_json_int(json,field,&offset) || offset<0)) error=ASB_FILES_INVALID;
+    field=api_json_field(json,0,L"limit");if (field!=-1 && (!api_json_int(json,field,&limit) || limit<1)) error=ASB_FILES_INVALID;
+    field=api_json_field(json,0,L"hideHidden");if (field!=-1 && !api_json_bool(json,field,&request.hide_hidden)) error=ASB_FILES_INVALID;
+    field=api_json_field(json,0,L"hideCleared");if (field!=-1 && !api_json_bool(json,field,&request.hide_cleared)) error=ASB_FILES_INVALID;
+    field=api_json_field(json,0,L"skipSymbolicLinks");if (field!=-1 && !api_json_bool(json,field,&request.skip_symbolic_links)) error=ASB_FILES_INVALID;
+    field=api_json_field(json,0,L"rememberDirectory");if (field!=-1 && (!api_json_bool(json,field,&request.remember_directory) || wcscmp(operation,L"file_list"))) error=ASB_FILES_INVALID;
+    for (size_t i=0;!error && i<sizeof(fields)/sizeof(*fields);++i)
+        error=file_string(json,0,fields[i].key,fields[i].value);
+    request.transfer_id=id?id:asb_file_id_parse(transfer);
+    request.offset=(unsigned)offset;request.limit=(unsigned)limit;
+    AsbFileItem *items=NULL;
+    if (batch && !error) {
+        int array=api_json_field(json,0,L"items");
+        if (array<0 || tokens[array].type!=API_JSON_ARRAY) error=ASB_FILES_INVALID;
+        else if (!(items=calloc(ASB_FILE_BATCH_MAX,sizeof(*items)))) error=ASB_FILES_MEMORY;
+        else for (int item=array+1;!error && item<tokens[array].next;item=tokens[item].next) {
+            if (request.item_count==ASB_FILE_BATCH_MAX || tokens[item].type!=API_JSON_OBJECT) { error=ASB_FILES_INVALID;break; }
+            AsbFileItem *entry=&items[request.item_count++];
+            error=file_string(json,item,L"name",&entry->name);
+            if (!error) error=file_string(json,item,L"mode",&entry->mode);
+            if (!error && (!entry->name || !entry->mode)) error=ASB_FILES_INVALID;
+        }
+        request.items=items;
+    }
+    if (!error) error=asb_file_execute(target,&request,out);
+    for (unsigned i=0;i<request.item_count;++i) { free((void *)items[i].name);free((void *)items[i].mode); }
+    free(items);
+    for (size_t i=0;i<sizeof(fields)/sizeof(*fields);++i) free((void *)*fields[i].value);
+    free(op);return error;
+}
+
 ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *target,const wchar_t *operation,const wchar_t *body,uint64_t id,char **out)
 {
     *out=NULL;
     if (body) {
         size_t length=wcslen(body);if (length>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
-        char *utf8=api_json_narrow(body,length);if (!utf8) return ASB_FILES_INVALID;
+        errno=0;
+        char *utf8=api_json_narrow(body,length);if (!utf8) return errno==ENOMEM?ASB_FILES_MEMORY:ASB_FILES_INVALID;
         size_t bytes=strlen(utf8);free(utf8);if (bytes>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
     }
-    ApiJsonToken local_tokens[128],*tokens=local_tokens;ApiJson json;char *op=api_json_narrow(operation,wcslen(operation));
-    int batch=!wcscmp(operation,L"file_transfer_batch"),capacity=batch?(int)(ASB_FILE_BATCH_MAX*5+128):(int)(sizeof(local_tokens)/sizeof(*local_tokens));
-    if (!op || strlen(op)>=64) { free(op);return ASB_FILES_INVALID; }
-    if (batch && !(tokens=calloc((size_t)capacity,sizeof(*tokens)))) { free(op);return ASB_FILES_MEMORY; }
-    if (!api_json_parse(&json,body && *body?body:L"{}",tokens,capacity) || tokens[0].type!=API_JSON_OBJECT) {
-        if (batch) free(tokens);free(op);return ASB_FILES_INVALID;
-    }
-    char *values[]={json_string(&json,0,L"side"),json_string(&json,0,L"path"),json_string(&json,0,L"direction"),json_string(&json,0,L"mode"),
-        json_string(&json,0,L"hostPath"),json_string(&json,0,L"guestPath"),json_string(&json,0,L"transferId"),
-        json_string(&json,0,L"search"),json_string(&json,0,L"exactName"),json_string(&json,0,L"sort"),json_string(&json,0,L"minSize"),
-        json_string(&json,0,L"maxSize"),json_string(&json,0,L"minModified"),json_string(&json,0,L"maxModified")};
-    int offset=0,limit=0,hide_hidden=0,hide_cleared=0,skip_symbolic_links=0,remember_directory=0,field=api_json_field(&json,0,L"offset");uint32_t error=0;
-    const wchar_t *keys[]={L"side",L"path",L"direction",L"mode",L"hostPath",L"guestPath",L"transferId",L"search",L"exactName",L"sort",L"minSize",L"maxSize",L"minModified",L"maxModified"};
-    for (unsigned i=0;i<sizeof(keys)/sizeof(*keys);++i) if (api_json_field(&json,0,keys[i])!=-1 && !values[i]) error=ASB_FILES_INVALID;
-    if (field!=-1 && (!api_json_int(&json,field,&offset) || offset<0)) error=ASB_FILES_INVALID;
-    field=api_json_field(&json,0,L"limit");if (field!=-1 && (!api_json_int(&json,field,&limit) || limit<1)) error=ASB_FILES_INVALID;
-    field=api_json_field(&json,0,L"hideHidden");if (field!=-1 && !api_json_bool(&json,field,&hide_hidden)) error=ASB_FILES_INVALID;
-    field=api_json_field(&json,0,L"hideCleared");if (field!=-1 && !api_json_bool(&json,field,&hide_cleared)) error=ASB_FILES_INVALID;
-    field=api_json_field(&json,0,L"skipSymbolicLinks");if (field!=-1 && !api_json_bool(&json,field,&skip_symbolic_links)) error=ASB_FILES_INVALID;
-    field=api_json_field(&json,0,L"rememberDirectory");if (field!=-1 && (!api_json_bool(&json,field,&remember_directory) || wcscmp(operation,L"file_list"))) error=ASB_FILES_INVALID;
-    AsbFileItem *items=NULL;unsigned count=0;
-    if (batch && !error) {
-        int array=api_json_field(&json,0,L"items");
-        if (array<0 || tokens[array].type!=API_JSON_ARRAY) error=ASB_FILES_INVALID;
-        else if (!(items=calloc(ASB_FILE_BATCH_MAX,sizeof(*items)))) error=ASB_FILES_MEMORY;
-        else for (int item=array+1;item<tokens[array].next;item=tokens[item].next) {
-            if (count==ASB_FILE_BATCH_MAX || tokens[item].type!=API_JSON_OBJECT) { error=ASB_FILES_INVALID;break; }
-            AsbFileItem *entry=&items[count++];entry->name=json_string(&json,item,L"name");entry->mode=json_string(&json,item,L"mode");
-            if (!entry->name || !entry->mode) { error=ASB_FILES_INVALID;break; }
-        }
-    }
-    AsbFileRequest request={op,values[0],values[1],values[2],values[3],values[4],values[5],id?id:asb_file_id_parse(values[6]),(unsigned)offset,(unsigned)limit,hide_hidden,items,count,
-        values[7],values[8],values[9],values[10],values[11],values[12],values[13],hide_cleared,skip_symbolic_links,remember_directory};
-    if (!error) error=asb_file_execute(target,&request,out);
-    for (unsigned i=0;i<count;++i) { free((void *)items[i].name);free((void *)items[i].mode); }
-    free(items);if (batch) free(tokens);
-    for (unsigned i=0;i<sizeof(values)/sizeof(*values);++i) free(values[i]);free(op);return error;
+    ApiJsonToken local_tokens[FILE_REQUEST_TOKENS],*tokens=local_tokens;ApiJson json;
+    int batch=!wcscmp(operation,L"file_transfer_batch"),capacity=batch?FILE_BATCH_TOKENS:FILE_REQUEST_TOKENS;
+    if (batch && !(tokens=calloc((size_t)capacity,sizeof(*tokens)))) return ASB_FILES_MEMORY;
+    uint32_t error=api_json_parse(&json,body && *body?body:L"{}",tokens,capacity)?
+        asb_file_execute_parsed(target,operation,&json,id,out):ASB_FILES_INVALID;
+    if (batch) free(tokens);
+    return error;
 }
 
 #ifndef _WIN32
 uint32_t asb_file_execute_utf8(const AsbFilesTarget *target,const char *operation,const char *body,uint64_t id,char **out)
 {
     *out=NULL;if (body && strlen(body)>ASB_API_BODY_MAX) return ASB_FILES_LIMIT;
-    wchar_t *op=api_json_wide(operation),*json=api_json_wide(body && *body?body:"{}");
-    uint32_t error=op && json?asb_file_execute_json(target,op,json,id,out):ASB_FILES_INVALID;
+    wchar_t *op=api_json_wide(operation);
+    wchar_t *json=op?api_json_wide(body && *body?body:"{}"):NULL;
+    uint32_t error=json?asb_file_execute_json(target,op,json,id,out):errno==ENOMEM?ASB_FILES_MEMORY:ASB_FILES_INVALID;
     free(op);free(json);return error;
 }
 #endif

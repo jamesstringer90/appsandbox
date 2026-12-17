@@ -10,6 +10,7 @@ typedef AsbMacHeadlessTarget AsbFilesTarget;
 #endif
 
 #include "api_operations.h"
+#include "api_json.h"
 
 typedef struct { const char *name,*mode; } AsbFileItem;
 
@@ -44,6 +45,7 @@ void asb_file_activate(uint64_t,const GUID *);
 int asb_file_set_supported(uint64_t,const GUID *,int);
 ASB_API void asb_file_init(void);
 #endif
+ASB_API uint32_t asb_file_execute_parsed(const AsbFilesTarget *,const wchar_t *,const ApiJson *,uint64_t,char **);
 ASB_API uint32_t asb_file_execute_json(const AsbFilesTarget *,const wchar_t *,const wchar_t *,uint64_t,char **);
 #ifndef _WIN32
 uint32_t asb_file_execute_utf8(const AsbFilesTarget *,const char *,const char *,uint64_t,char **);

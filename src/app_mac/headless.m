@@ -37,8 +37,9 @@
 #include <errno.h>
 #include <stdarg.h>
 
-#define ASB_API_VERSION  "v1"
 #define BODY_MAX         ASB_API_BODY_MAX
+enum { GPU_NONE=0,GPU_DEFAULT=1 };
+enum { NET_NONE=0,NET_INTERNAL=3 };
 #define REQ_HDR_MAX      16384
 
 /* ---- Logging ---- */
@@ -182,7 +183,8 @@ static void fix_tree_ownership_soon(void) {
 
 /* ---- SSE event broadcast (GET /v1/events) -- mirrors headless.c ---- */
 
-#define EV_CAP 256
+#define EV_CAP ASB_API_EVENT_RING_CAPACITY
+#define SERVICE_WORKERS_MAX 64
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ev_cv = PTHREAD_COND_INITIALIZER;
 static char           *g_ev_ring[EV_CAP];
@@ -214,6 +216,7 @@ static void client_close(ApiClient *client) {
 }
 
 static void broadcast_event(NSString *json) {
+    if (!json) return;
     pthread_mutex_lock(&g_ev_mu);
     free(g_ev_ring[g_ev_seq % EV_CAP]);
     g_ev_ring[g_ev_seq % EV_CAP] = strdup(json.UTF8String);
@@ -223,8 +226,9 @@ static void broadcast_event(NSString *json) {
 }
 
 static NSString *json_str(id obj) {
+    if (!obj) return nil;
     NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
-    return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"{}";
+    return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
 }
 
 /* ---- Core event callback ----
@@ -328,8 +332,8 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
 
     if (!name.length) return @"VM name is required.";
     if (is_win) {
-        if (name.length > 15) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
-    } else if (name.length > 63) {
+        if (name.length > ASB_API_NETBIOS_NAME_MAX) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
+    } else if (name.length > ASB_API_HOSTNAME_MAX) {
         return is_linux ? @"VM name cannot exceed 63 characters (Ubuntu hostname limit)."
                         : @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
     }
@@ -358,8 +362,8 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
     if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
     if (resource_error) return @(resource_error);
     if (cpu_cores != 0 && cpu_cores < 1) return @"CPU cores must be at least 1.";
-    if (gpu_mode < 0 || gpu_mode > 1)    return @"gpuMode must be 0 (None) or 1 (Default).";
-    if (net_mode != 1) return @"networkMode must be 1 (NAT) on macOS; other modes are not implemented.";
+    if (gpu_mode < GPU_NONE || gpu_mode > GPU_DEFAULT)    return @"gpuMode must be 0 (None) or 1 (Default).";
+    if (net_mode != ASB_API_NETWORK_NAT) return @"networkMode must be 1 (NAT) on macOS; other modes are not implemented.";
 
     return [VmDir validationErrorForDiskDirectory:disk_directory vmName:name];
 }
@@ -370,8 +374,11 @@ typedef struct {
     char method[8];
     char path[1024];
     char auth[128];        /* raw Authorization header value */
-    char mcp_session[64],mcp_protocol[32],origin[256];
+    char mcp_session[ASB_MCP_SESSION_HEADER_CAPACITY],mcp_protocol[ASB_MCP_PROTOCOL_HEADER_CAPACITY],origin[ASB_MCP_ORIGIN_CAPACITY];
     char body[BODY_MAX + 1];
+    wchar_t *wide;
+    ApiJson json;
+    AsbApiInputBatch *input;
 } HttpReq;
 
 static int g_listen_fd = -1;
@@ -387,7 +394,11 @@ static void send_raw(int fd, const char *buf, size_t len) {
 
 static void send_response(int fd, int status, const char *reason,
                           const char *ctype, NSString *body) {
-    const char *b = body.UTF8String ?: "";
+    const char *b=body.UTF8String;
+    if (!b) {
+        status=500;reason="Internal Server Error";
+        b="{\"error\":{\"code\":\"operation_failed\",\"message\":\"JSON serialization failed.\"}}";
+    }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
@@ -513,19 +524,53 @@ static int read_request(int fd, HttpReq *r) {
     return 0;
 }
 
-static NSDictionary *parse_body(const HttpReq *r) {
-    if (!r->body[0]) return asb_api_validate_request(r->method,r->path,L"{}")?@{}:nil;
-    NSData *d = [NSData dataWithBytes:r->body length:strlen(r->body)];
-    NSString *text=[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-    if (!text) return nil;
+static uint32_t body_to_wide(const char *body,wchar_t **out)
+{
+    NSString *text=[[NSString alloc] initWithBytes:body length:strlen(body) encoding:NSUTF8StringEncoding];
+    if (!text) return ASB_INVALID;
     wchar_t *wide=calloc(text.length+1,sizeof(*wide));
-    if (!wide) return nil;
+    if (!wide) return ASB_MEMORY;
     for (NSUInteger i=0;i<text.length;++i) wide[i]=[text characterAtIndex:i];
-    int valid=asb_api_validate_request(r->method,r->path,wide);
-    free(wide);
-    if (!valid) return nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-    return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+    *out=wide;return ASB_OK;
+}
+
+static NSString *take_utf8(char *value)
+{
+    if (!value) return nil;
+    return [[NSString alloc] initWithBytesNoCopy:value length:strlen(value) encoding:NSUTF8StringEncoding freeWhenDone:YES];
+}
+
+static NSDictionary *request_fields(int fd,const ApiJson *json)
+{
+    const ApiJsonToken *tokens=json->tokens;
+    if (tokens[0].next==1) return @{};
+    NSMutableDictionary *fields=[NSMutableDictionary dictionary];
+    for (int key=1;key<tokens[0].next;) {
+        int token=tokens[key].next,number;
+        NSString *name=take_utf8(api_json_string_utf8(json,key));
+        id value=nil;
+        if (tokens[token].type==API_JSON_STRING) value=take_utf8(api_json_string_utf8(json,token));
+        else if (api_json_int(json,token,&number)) value=@(number);
+        else if (api_json_bool(json,token,&number)) value=@((BOOL)number);
+        else {
+            send_err(fd,400,"Bad Request",@"invalid_arg",@"Invalid request field.");
+            return nil;
+        }
+        if (!fields || !name || !value) {
+            send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");
+            return nil;
+        }
+        fields[name]=value;
+        key=tokens[token].next;
+    }
+    return fields;
+}
+
+static uint32_t parse_body(HttpReq *r)
+{
+    uint32_t error=r->body[0]?body_to_wide(r->body,&r->wide):ASB_OK;
+    if (error) return error;
+    return asb_api_parse_request(asb_mcp_catalog(g_mcp),r->method,r->path,r->wide,&r->json,&r->input);
 }
 
 static int auth_ok(const HttpReq *r) {
@@ -541,34 +586,18 @@ static uint64_t mcp_event_cursor(void *context)
     return cursor;
 }
 
-static int mcp_read_events(void *context,uint64_t *cursor,unsigned timeout,unsigned limit,char **json)
+static int mcp_read_events(void *context,uint64_t *cursor,unsigned timeout,unsigned limit,char *output)
 {
     (void)context;
-    size_t capacity=64*8192+512,position=0;char *output=malloc(capacity);
-    if (!output) return 500;
     struct timespec deadline;clock_gettime(CLOCK_REALTIME,&deadline);
     deadline.tv_sec+=timeout/1000;deadline.tv_nsec+=(long)(timeout%1000)*1000000;
     if (deadline.tv_nsec>=1000000000) { ++deadline.tv_sec;deadline.tv_nsec-=1000000000; }
-    unsigned count=0,dropped=0;
     pthread_mutex_lock(&g_ev_mu);
     while (*cursor==(uint64_t)g_ev_seq && !g_stop_all && timeout)
         if (pthread_cond_timedwait(&g_ev_cv,&g_ev_mu,&deadline)==ETIMEDOUT) break;
-    if ((uint64_t)g_ev_seq-*cursor>EV_CAP) {
-        dropped=(unsigned)((uint64_t)g_ev_seq-*cursor-EV_CAP);*cursor=(uint64_t)g_ev_seq-EV_CAP;
-    }
-    position+=(size_t)snprintf(output,capacity,"{\"events\":[");
-    while (*cursor<(uint64_t)g_ev_seq && count<limit) {
-        const char *event=g_ev_ring[(*cursor)++%EV_CAP];
-        if (!event) continue;
-        size_t length=strlen(event);
-        if (position+length+512>=capacity) { --*cursor;break; }
-        if (count++) output[position++]=',';
-        memcpy(output+position,event,length);position+=length;
-    }
-    snprintf(output+position,capacity-position,
-        "],\"subscribed\":true,\"connected\":%s,\"streamEnded\":%s,\"streamError\":null,\"droppedEvents\":%u,\"pendingEvents\":%llu}",
-        g_stop_all?"false":"true",g_stop_all?"true":"false",dropped,(unsigned long long)((uint64_t)g_ev_seq-*cursor));
-    pthread_mutex_unlock(&g_ev_mu);*json=output;return 200;
+    int ok=asb_mcp_write_events(output,g_ev_ring,(uint64_t)g_ev_seq,g_stop_all,cursor,limit);
+    pthread_mutex_unlock(&g_ev_mu);
+    return ok;
 }
 
 typedef struct { ApiClient *client;HttpReq request; } McpCall;
@@ -592,7 +621,7 @@ static int mcp_dispatch(int fd,const HttpReq *request)
 {
     if (!auth_ok(request)) { send_err(fd,401,"Unauthorized",@"unauthorized",@"A valid API bearer token is required.");return 0; }
     if (!asb_mcp_origin_allowed(g_mcp,request->origin)) { send_err(fd,403,"Forbidden",@"invalid_origin",@"Origin is not allowed.");return 0; }
-    if (g_mcp_count>=64) { send_err(fd,503,"Unavailable",@"busy",@"MCP request limit reached.");return 0; }
+    if (g_mcp_count>=ASB_MCP_WORKERS_MAX) { send_err(fd,503,"Unavailable",@"busy",@"MCP request limit reached.");return 0; }
     McpCall *call=calloc(1,sizeof(*call));pthread_t thread;
     if (!call) { send_err(fd,503,"Unavailable",@"busy",@"MCP worker allocation failed.");return 0; }
     call->client=g_serving_client;call->request=*request;++g_mcp_count;
@@ -709,42 +738,37 @@ static void cleanup_and_exit(int code) {
 static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
 {
     NSDictionary *snapshot=asb_mac_vm_snapshot(vm);
-    NSArray *fields=[NSJSONSerialization JSONObjectWithData:[@(asb_api_vm_fields_json()) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    static NSString *const fields[]={@"id",@"name",@"osType",@"osName",@"diskDirectory",@"state",@"running",
+        @"agentOnline",@"installComplete",@"building",@"progress",@"sshState",@"sshPort",@"ramMb",@"hddGb",
+        @"cpuCores",@"gpuMode",@"networkMode",@"displayOpen",@"gpuId",@"gpuName",@"diskResizeSupported",
+        @"fileTransferSupported",@"agentVersion"};
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
-    for (NSString *field in fields) result[field]=snapshot[field] ?: @"";
+    for (size_t i=0;i<sizeof(fields)/sizeof(*fields);++i) result[fields[i]]=snapshot[fields[i]] ?: @"";
     for (NSString *field in @[@"gpuMemoryMb", @"gpuAcceptedMemoryMb", @"gpuWorkerReady"]) result[field] = snapshot[field];
     if (![result[@"agentVersion"] length]) result[@"agentVersion"] = @"unknown";
     return result;
 }
 
-typedef struct { ApiClient *client;_Atomic unsigned *count;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
+typedef struct {
+    ApiClient *client;
+    _Atomic unsigned *count;
+    AsbMacHeadlessTarget target;
+    AsbApiInputBatch *input;
+    CFTypeRef dictionary;
+    const wchar_t *operation;
+    wchar_t *wide;
+    ApiJson json;
+} ServiceCall;
 static _Atomic unsigned g_service_count,g_ssh_read_count;
 
-static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,const AsbMacInputStatus *s)
+static NSString *input_status_json(const AsbMacHeadlessTarget *target,const AsbMacInputStatus *s,int handled)
 {
-    char identity[ASB_VM_ID_TEXT_SIZE];asb_vm_id_format(target->id,identity);
     __block BOOL open=NO,focused=NO;
     on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=vm && vm->display && !vm->display.userClosed;
         focused=open && vm->display.window.isKeyWindow; });
-    char array[INPUT_PAD_SLOTS*256];
-    if (!asb_api_gamepads_json(&s->gamepads,array,sizeof(array))) return nil;
-    NSArray *pads=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:array length:strlen(array)] options:0 error:nil];
-    if (!pads) return nil;
-    NSMutableDictionary *result=[@{@"vmId":@(identity),@"vm":@(target->name),
-        @"gamepadVersion":@(s->gamepads.version),@"gamepadError":@(asb_gamepad_error(&s->gamepads)),@"gamepads":pads,
-        @"state":(s->flags&ASB_STATUS_AGENT_HAS_CONTROL)?@"agent":(s->flags&ASB_STATUS_USER_PAUSED)?@"user":@"available",
-        @"generation":@(s->generation),@"work_id":@(s->work_id),
-        @"agent_has_control":@((BOOL)((s->flags&ASB_STATUS_AGENT_HAS_CONTROL)!=0)),
-        @"agent_waiting_for_control":@((BOOL)((s->flags&ASB_STATUS_AGENT_WAITING)!=0)),
-        @"user_has_control":@((BOOL)((s->flags&ASB_STATUS_USER_HAS_CONTROL)!=0)),
-        @"agent_finished":@((BOOL)((s->flags&ASB_STATUS_AGENT_FINISHED)!=0)),
-        @"agent_cancelled":@((BOOL)((s->flags&ASB_STATUS_AGENT_CANCELLED)!=0)),@"revoked":@((BOOL)((s->flags&ASB_STATUS_USER_PAUSED)!=0)),
-        @"viewer_open":@(open),@"viewer_focused":@(focused),
-        @"cursor":s->x==UINT32_MAX || s->y==UINT32_MAX?(id)NSNull.null:@{@"xNormalized":@(s->x),@"yNormalized":@(s->y),@"range":@65535}} mutableCopy];
-    if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
-        result[@"identity"]=@(s->identity);result[@"vendor"]=@(s->vendor);result[@"model"]=@(s->model);result[@"purpose"]=@(s->purpose);
-    }
-    return result;
+    AsbApiInputStatus status={target->id,target->name,s->identity,s->vendor,s->model,s->purpose,
+        s->flags,s->x,s->y,s->generation,s->work_id,&s->gamepads,open,focused};
+    return take_utf8(asb_api_input_json(&status,handled,!strcasecmp(target->os_type,"macOS")));
 }
 
 static NSData *capture_png(AsbScreenshotReply *reply,unsigned char *pixels)
@@ -775,26 +799,22 @@ static uint32_t input_text_packet(void *context,uint32_t scalar)
 }
 static uint32_t input_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
+    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,ASB_INPUT_BARRIER_TIMEOUT_MS);
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
-static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
+static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,const AsbApiInputBatch *batch,uint32_t lease)
 {
-    NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
-    uint32_t error=wide && tokens?0:ASB_MEMORY;
-    if (!error) {
-        for (NSUInteger i=0;i<source.length;++i) wide[i]=[source characterAtIndex:i];
-        if (!api_json_parse(&json,wide,tokens,ASB_API_JSON_TOKENS)) error=ASB_INVALID;
-        else error=asb_api_parse_input(&json,actions,&count);
-    }
+    if (!batch) return ASB_INVALID;
+    const AsbApiInputAction *actions=batch->actions;
+    int count=batch->count;
+    uint32_t error=ASB_OK;
     for (int i=0;i<count && !error;++i) {
-        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=120;break; }
+        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=ASB_CALL_NOT_IMPLEMENTED;break; }
         if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
             InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
                 actions[i].extended?INPUT_KEY_EXTENDED:0};
-            if (asb_mac_key_code(&packet)<0) { error=120;break; }
+            if (asb_mac_key_code(&packet)<0) { error=ASB_CALL_NOT_IMPLEMENTED;break; }
         }
         if (actions[i].type==ASB_API_TEXT) for (const wchar_t *p=actions[i].text;*p && !error;++p) {
             InputPacket packets[8];unsigned n;error=asb_mac_text_packets((uint32_t)*p,packets,&n);
@@ -803,51 +823,59 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
             asb_mac_input_dimensions(target->id,(unsigned)actions[i].width,(unsigned)actions[i].height);
     }
     if (!error) {
-        uint32_t devices=asb_api_input_devices(actions,count);
+        uint32_t devices=batch->devices;
         error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
             InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
-            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
+            error=asb_api_perform_input(batch,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
-    for (int i=0;i<count;++i) free(actions[i].text);
-    free(wide);free(tokens);return error;
+    return error;
 }
 
 static int copy_label(NSDictionary *body,NSString *key,char *out,size_t capacity,unsigned limit)
 {
     NSString *value=[body[key] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSData *scalars=[value dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
-    if (!value.length || scalars.length/4>limit) return 0;
+    if (!value.length || scalars.length/sizeof(uint32_t)>limit) return 0;
     const char *bytes=value.UTF8String;if (!bytes || strlen(bytes)>=capacity) return 0;
     memcpy(out,bytes,strlen(bytes)+1);return 1;
 }
 
 static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
 {
-    const AsbMacHeadlessTarget *target=&call->target;const char *operation=call->operation;
-    if (!strncmp(operation,"file_",5)) return asb_mac_file_execute(target,operation,call->body,target->transfer_id,result);
-    char vm[ASB_VM_ID_TEXT_SIZE],ssh[24];asb_vm_id_format(target->id,vm);
-    if (!strncmp(operation,"ssh_",4)) {
+    const AsbMacHeadlessTarget *target=&call->target;const wchar_t *operation=call->operation;
+    if (!wcsncmp(operation,L"file_",5)) {
+        char *json=NULL;
+        uint32_t error=asb_file_execute_parsed(target,operation,&call->json,target->transfer_id,&json);
+        if (!error) {
+            if (json) *result=@(json);
+            if (!*result) error=ASB_FILES_MEMORY;
+        }
+        asb_file_free(json);
+        return error;
+    }
+    char vm[ASB_VM_ID_TEXT_SIZE],ssh[ASB_API_SSH_ID_CAPACITY];asb_vm_id_format(target->id,vm);
+    if (!wcsncmp(operation,L"ssh_",4)) {
         uint64_t session=target->ssh_session;uint32_t error=0;
-        if (!strcmp(operation,"ssh_open")) {
+        if (!wcscmp(operation,L"ssh_open")) {
             NSString *command=body[@"command"] ?: @"";
-            if (command.length>16384) return ASB_INVALID;
+            if (command.length>ASB_SSH_COMMAND_MAX) return ASB_INVALID;
             error=asb_mac_ssh_open(target,command.UTF8String,[body[@"pty"] boolValue],&session);
-        } else if (!strcmp(operation,"ssh_close")) error=asb_mac_ssh_close(target->id,session);
-        else if (!strcmp(operation,"ssh_read")) {
-            AsbMacSshOutput output;error=asb_mac_ssh_read(target->id,session,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:1000,&output);
+        } else if (!wcscmp(operation,L"ssh_close")) error=asb_mac_ssh_close(target->id,session);
+        else if (!wcscmp(operation,L"ssh_read")) {
+            AsbMacSshOutput output;error=asb_mac_ssh_read(target->id,session,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:ASB_SSH_READ_DEFAULT_MS,&output);
             if (error) return error;
             snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
             *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"running":@((BOOL)(output.running!=0)),@"exitCode":@(output.exit_code),
                 @"stdinError":@(output.stdin_error),@"stdoutBase64":[[NSData dataWithBytes:output.stdout_bytes length:output.stdout_size] base64EncodedStringWithOptions:0],
                 @"stderrBase64":[[NSData dataWithBytes:output.stderr_bytes length:output.stderr_size] base64EncodedStringWithOptions:0]};
             asb_mac_ssh_output_free(&output);return 0;
-        } else if (!strcmp(operation,"ssh_write")) {
+        } else if (!wcscmp(operation,L"ssh_write")) {
             if (body[@"stdin"] && body[@"stdinBase64"]) return ASB_INVALID;
             NSData *bytes=body[@"stdin"]?[body[@"stdin"] dataUsingEncoding:NSUTF8StringEncoding]:
                 body[@"stdinBase64"]?[[NSData alloc] initWithBase64EncodedString:body[@"stdinBase64"] options:0]:[NSData data];
-            if (!bytes || bytes.length>65536) return ASB_INVALID;
+            if (!bytes || bytes.length>ASB_SSH_STDIN_MAX) return ASB_INVALID;
             error=asb_mac_ssh_write(target->id,session,bytes.bytes,bytes.length,[body[@"closeStdin"] boolValue]);
             if (error) return error;
             snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
@@ -855,11 +883,11 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         } else return ASB_INVALID;
         if (error) return error;
         snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
-        *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!strcmp(operation,"ssh_close"))};return 0;
+        *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!wcscmp(operation,L"ssh_close"))};return 0;
     }
-    if (!strcmp(operation,"screenshot")) {
+    if (!wcscmp(operation,L"screenshot")) {
         unsigned char *pixels=NULL;AsbScreenshotReply reply;uint64_t start=asb_mac_milliseconds();
-        uint32_t error=asb_mac_capture(target,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:5000,&reply,&pixels);
+        uint32_t error=asb_mac_capture(target,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:ASB_SCREENSHOT_DEFAULT_MS,&reply,&pixels);
         if (!error) {
             NSData *png=capture_png(&reply,pixels);
             const AsbApiGuestOs *guest=asb_api_guest_os_utf8(target->os_type);
@@ -875,12 +903,12 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     }
     AsbMacInput *session=asb_mac_input_session(target);if (!session) return ASB_MEMORY;
     AsbMacInputStatus status;uint32_t error=0;
-    if (!strcmp(operation,"request_control")) {
+    if (!wcscmp(operation,L"request_control")) {
         AsbMacInputStatus labels={0};
-        if (!copy_label(body,@"identity",labels.identity,sizeof(labels.identity),80) ||
-            !copy_label(body,@"vendor",labels.vendor,sizeof(labels.vendor),80) ||
-            !copy_label(body,@"model",labels.model,sizeof(labels.model),80) ||
-            !copy_label(body,@"purpose",labels.purpose,sizeof(labels.purpose),300)) error=ASB_INVALID;
+        if (!copy_label(body,@"identity",labels.identity,sizeof(labels.identity),ASB_INPUT_LABEL_MAX) ||
+            !copy_label(body,@"vendor",labels.vendor,sizeof(labels.vendor),ASB_INPUT_LABEL_MAX) ||
+            !copy_label(body,@"model",labels.model,sizeof(labels.model),ASB_INPUT_LABEL_MAX) ||
+            !copy_label(body,@"purpose",labels.purpose,sizeof(labels.purpose),ASB_INPUT_PURPOSE_MAX)) error=ASB_INVALID;
         else {
             BOOL native=!strcasecmp(target->os_type,"macOS");
             asb_mac_input_status(session,&status);
@@ -895,24 +923,23 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
             error=asb_mac_input_claim(session,&labels);
             if (display && transfer) on_main(^{ [display finishPreparingForAgentInput]; });
         }
-    } else if (!strcmp(operation,"finish")) error=asb_mac_input_control(session,ASB_INPUT_AGENT_END,0);
-    else if (!strcmp(operation,"input")) {
+    } else if (!wcscmp(operation,L"finish")) error=asb_mac_input_control(session,ASB_INPUT_AGENT_END,0);
+    else if (!wcscmp(operation,L"input")) {
         asb_mac_input_status(session,&status);
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ASB_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation);
-    } else if (!strcmp(operation,"wait_control")) {
-        uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:30000);
+            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,call->input,status.generation);
+    } else if (!wcscmp(operation,L"wait_control")) {
+        uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:ASB_INPUT_WAIT_DEFAULT_MS);
         do {
             asb_mac_input_status(session,&status);
             if (status.flags&(ASB_STATUS_AGENT_HAS_CONTROL|ASB_STATUS_AGENT_FINISHED)) break;
-            usleep(50000);
+            input_sleep(ASB_INPUT_WAIT_POLL_MS);
         } while (!g_stop_all && asb_mac_milliseconds()<deadline);
-    } else if (strcmp(operation,"input_status")) error=ASB_INVALID;
+    } else if (wcscmp(operation,L"input_status")) error=ASB_INVALID;
     if (!error) {
-        asb_mac_input_status(session,&status);NSDictionary *control=input_status_object(target,&status);
-        if (!control) error=ASB_MEMORY;
-        else *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
-            @"acknowledgement":!strcasecmp(target->os_type,"macOS")?@"virtual_device_dispatched":@"injector_processed",@"control":control}:control;
+        asb_mac_input_status(session,&status);
+        *result=input_status_json(target,&status,call->input?call->input->count:0);
+        if (!*result) error=ASB_MEMORY;
     }
     asb_mac_input_release(session);return error;
 }
@@ -926,8 +953,8 @@ static void service_error(int fd,uint32_t error,int input_operation)
 static NSString *vm_edit_gpu_id(const AsbVmMac *vm, NSDictionary *body, int *mode, int *memory)
 {
     NSString *gpuId = body[@"gpuId"];
-    *mode = body[@"gpuMode"] ? [body[@"gpuMode"] intValue] : gpuId.length ? 1 : vm->gpu_mode;
-    if (!gpuId) gpuId = *mode == 1 && vm->windows_gpu_pv ? ASB_MAC_METAL_GPU_ID : @"";
+    *mode = body[@"gpuMode"] ? [body[@"gpuMode"] intValue] : gpuId.length ? GPU_DEFAULT : vm->gpu_mode;
+    if (!gpuId) gpuId = *mode == GPU_DEFAULT && vm->windows_gpu_pv ? ASB_MAC_METAL_GPU_ID : @"";
     *memory = body[@"gpuMemoryMb"] ? [body[@"gpuMemoryMb"] intValue] :
         gpuId.length && vm->windows_gpu_pv ? vm->gpu_memory_mb : 0;
     return gpuId;
@@ -988,30 +1015,31 @@ static void *service_thread(void *context)
 {
     ServiceCall *call=context;pthread_detach(pthread_self());
     @autoreleasepool {
-        if (!strcmp(call->operation,"screenshot")) pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
-        NSData *data=[NSData dataWithBytes:call->body length:strlen(call->body)];
-        NSDictionary *body=data.length?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:@{};
-        if (!strcmp(call->operation,"edit_disk")) serve_disk_edit(call,body);
+        if (!wcscmp(call->operation,L"screenshot")) pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+        NSDictionary *body=CFBridgingRelease(call->dictionary);
+        if (!wcscmp(call->operation,L"edit_disk")) serve_disk_edit(call,body);
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
-            if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
-            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
+            if (error && !wcsncmp(call->operation,L"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
+            else if (error) service_error(call->client->fd,error,wcscmp(call->operation,L"screenshot") && wcsncmp(call->operation,L"ssh_",4));
             else {
-                int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
-                send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
+                int accepted=!wcscmp(call->operation,L"file_transfer_start") || !wcscmp(call->operation,L"file_transfer_batch");
+                send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",[result isKindOfClass:NSString.class]?result:json_str(result));
             }
         }
+        asb_api_free_input(call->input);
+        free(call->json.tokens);free(call->wide);
         asb_mac_channel_release(call->target.channel);client_close(call->client);--*call->count;free(call);
     }
     return NULL;
 }
 
-static int defer_service(int fd,const HttpReq *request,uint64_t identity,const wchar_t *operation,uint64_t session_id)
+static int defer_service(int fd,HttpReq *request,NSDictionary *body,uint64_t identity,const wchar_t *operation,uint64_t session_id)
 {
     ServiceCall *call=calloc(1,sizeof(*call));if (!call) { send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");return 0; }
     BOOL reading=!wcscmp(operation,L"ssh_read");
     call->count=reading?&g_ssh_read_count:&g_service_count;
-    if (atomic_fetch_add(call->count,1)>=(reading?ASB_MAX_SSH_SESSIONS:64)) {
+    if (atomic_fetch_add(call->count,1)>=(reading?ASB_MAX_SSH_SESSIONS:SERVICE_WORKERS_MAX)) {
         --*call->count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
     }
     __block BOOL exists=NO,running=NO;__block AsbMacHeadlessTarget target={0};
@@ -1028,11 +1056,18 @@ static int defer_service(int fd,const HttpReq *request,uint64_t identity,const w
         --*call->count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
     }
     call->target=target;call->target.ssh_session=session_id;call->target.transfer_id=session_id;call->client=g_serving_client;
-    for (size_t i=0;operation[i] && i+1<sizeof(call->operation);++i) call->operation[i]=(char)operation[i];
-    memcpy(call->body,request->body,strlen(request->body)+1);pthread_t thread;
+    call->operation=operation;
+    call->input=request->input;
+    BOOL files=!wcsncmp(operation,L"file_",5);
+    if (files) { call->json=request->json;call->wide=request->wide; }
+    else if (body) call->dictionary=CFBridgingRetain(body);
+    pthread_t thread;
     if (pthread_create(&thread,NULL,service_thread,call)) {
+        if (call->dictionary) CFRelease(call->dictionary);
         --*call->count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
     }
+    if (files) { request->json.tokens=NULL;request->wide=NULL; }
+    request->input=NULL;
     return 2;
 }
 
@@ -1044,16 +1079,9 @@ static int handle_request(int fd, HttpReq *r) {
 
     /* /v1/version is open; everything else requires the token. */
     if (isGET && [path isEqualToString:@"/v1/version"]) {
-        NSMutableDictionary *capabilities = [NSJSONSerialization JSONObjectWithData:
-            [@(asb_api_capabilities_json(0)) dataUsingEncoding:NSUTF8StringEncoding]
-            options:NSJSONReadingMutableContainers error:nil];
-        BOOL metal = asb_mac_gpu_choices().count != 0;
-        capabilities[@"gpuSelection"] = @(metal);
-        capabilities[@"metalGpuMemory"] = @(metal);
-        send_json(fd, 200, "OK", json_str(@{
-            @"product": @"AppSandbox", @"version": product_version(),
-            @"apiVersion": @ASB_API_VERSION, @"hostOs": @"macOS",
-            @"capabilities": capabilities }));
+        ApiJsonBuffer version={0};
+        asb_api_write_version(&version,product_version().UTF8String,NO,asb_mac_gpu_choices().count!=0);
+        send_json(fd,200,"OK",take_utf8(api_json_finish(&version)));
         return 0;
     }
     if (!auth_ok(r)) {
@@ -1061,8 +1089,11 @@ static int handle_request(int fd, HttpReq *r) {
                  @"missing or bad bearer token");
         return 0;
     }
-    NSDictionary *requestBody=parse_body(r);
-    if (!requestBody) {
+    uint32_t bodyError=parse_body(r);
+    if (bodyError==ASB_MEMORY) {
+        send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");return 0;
+    }
+    if (bodyError) {
         send_err(fd,400,"Bad Request",@"invalid_arg",@"Request body must be a valid JSON object with valid field types within the API size limits.");
         return 0;
     }
@@ -1151,7 +1182,8 @@ static int handle_request(int fd, HttpReq *r) {
             return 0;
         }
         if (isPOST) {
-            NSDictionary *b = requestBody;
+            NSDictionary *b=request_fields(fd,&r->json);
+            if (!b) return 0;
             NSString *name = [[b[@"name"] description] stringByTrimmingCharactersInSet:
                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (!b[@"name"]) name = @"";
@@ -1169,20 +1201,20 @@ static int handle_request(int fd, HttpReq *r) {
             int ram = [b[@"ramMb"] intValue], hdd = [b[@"hddGb"] intValue];
             int cpu = [b[@"cpuCores"] intValue], gpu = [b[@"gpuMode"] intValue];
             NSString *gpuId = b[@"gpuId"] ?: @"";
-            if (gpuId.length && !b[@"gpuMode"]) gpu = 1;
+            if (gpuId.length && !b[@"gpuMode"]) gpu = GPU_DEFAULT;
             int gpuMemory = [b[@"gpuMemoryMb"] intValue];
             int net = b[@"networkMode"] ? [b[@"networkMode"] intValue] : ASB_API_DEFAULT_NETWORK_MODE;
             BOOL sshEnabled = [b[@"sshEnabled"] boolValue];
             BOOL sshDeploy  = [b[@"sshDeployKey"] boolValue];
             BOOL testMode   = [b[@"testMode"] boolValue];
             BOOL isTemplate=[path isEqualToString:@"/v1/templates"] || [b[@"isTemplate"] boolValue];
-            wchar_t guest[32]={0};
-            for (NSUInteger i=0;i<os.length && i<31;++i) guest[i]=[os characterAtIndex:i];
-            if (asb_api_guest_support(0,guest,isTemplate)==120) { send_501(fd,@"Guest platform");return 0; }
-            if (b[@"networkMode"] && (net<0 || net>3)) {
+            wchar_t guest[CORE_VM_OS_TYPE_MAX]={0};
+            for (NSUInteger i=0;i<os.length && i+1<CORE_VM_OS_TYPE_MAX;++i) guest[i]=[os characterAtIndex:i];
+            if (asb_api_guest_support(0,guest,isTemplate)==ASB_CALL_NOT_IMPLEMENTED) { send_501(fd,@"Guest platform");return 0; }
+            if (b[@"networkMode"] && (net<NET_NONE || net>NET_INTERNAL)) {
                 send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");return 0;
             }
-            if (net!=1 || [b[@"netAdapter"] length]) {
+            if (net!=ASB_API_NETWORK_NAT || [b[@"netAdapter"] length]) {
                 send_501(fd,@"Selected network mode");return 0;
             }
             NSString *templateName = [b[@"templateName"] isKindOfClass:[NSString class]] ? b[@"templateName"] : @"";
@@ -1244,7 +1276,7 @@ static int handle_request(int fd, HttpReq *r) {
         if (!target) { send_err(fd,400,"Bad Request",@"invalid_arg",@"Invalid resource selector.");return 0; }
         NSString *sub  = (slash.location == NSNotFound)
                              ? nil  : [rest substringFromIndex:slash.location + 1];
-        if (target.length == 0 || target.length > 255) {
+        if (target.length == 0 || target.length >= ASB_API_NAME_CAPACITY) {
             send_err(fd, 400, "Bad Request", @"invalid_arg", @"bad VM name");
             return 0;
         }
@@ -1283,7 +1315,14 @@ static int handle_request(int fd, HttpReq *r) {
             if (snapshot_route) { send_501(fd,@"Snapshots");return 0; }
             uint64_t session_id;
             const wchar_t *operation=asb_api_headless_route(r->method,route,&session_id);
-            if (operation) return defer_service(fd,r,vm_id,operation,session_id);
+            if (operation) {
+                NSDictionary *body=nil;
+                if (r->body[0] && !r->input && wcsncmp(operation,L"file_",5)) {
+                    body=request_fields(fd,&r->json);
+                    if (!body) return 0;
+                }
+                return defer_service(fd,r,body,vm_id,operation,session_id);
+            }
         }
 
         if (sub == nil) {
@@ -1298,7 +1337,8 @@ static int handle_request(int fd, HttpReq *r) {
                 return 0;
             }
             if (isPUT) {   /* edit -- VM must be stopped (and not installing) */
-                NSDictionary *b = requestBody;
+                NSDictionary *b=request_fields(fd,&r->json);
+                if (!b) return 0;
                 if (b[@"netAdapter"]) { send_501(fd,@"Network adapter selection");return 0; }
                 __block int conflict = 0;
                 on_main(^{
@@ -1345,7 +1385,7 @@ static int handle_request(int fd, HttpReq *r) {
                 }
                 if (b[@"gpuMode"]) {
                     int iv = [b[@"gpuMode"] intValue];
-                    if (iv < 0 || iv > 1) {
+                    if (iv < GPU_NONE || iv > GPU_DEFAULT) {
                         send_err(fd, 400, "Bad Request", @"invalid_arg",
                                  @"gpuMode must be 0 (None) or 1 (Default)");
                         return 0;
@@ -1353,8 +1393,8 @@ static int handle_request(int fd, HttpReq *r) {
                 }
                 if (b[@"networkMode"]) {
                     int iv = [b[@"networkMode"] intValue];
-                    if (iv != 1) {
-                        if (iv<0 || iv>3) send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");
+                    if (iv != ASB_API_NETWORK_NAT) {
+                        if (iv<NET_NONE || iv>NET_INTERNAL) send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");
                         else send_501(fd,@"Selected network mode");
                         return 0;
                     }
@@ -1374,7 +1414,7 @@ static int handle_request(int fd, HttpReq *r) {
                         return 0;
                     }
                 }
-                if (b[@"hddGb"]) return defer_service(fd, r, vm_id, L"edit_disk", 0);
+                if (b[@"hddGb"]) return defer_service(fd, r, b, vm_id, L"edit_disk", 0);
                 __block int rc = BACKEND_OK;
                 __block NSDictionary *st = nil;
                 on_main(^{
@@ -1392,22 +1432,20 @@ static int handle_request(int fd, HttpReq *r) {
 
         /* sub-routes */
         if (isPOST && [sub isEqualToString:@"start"]) {
-            NSDictionary *options=requestBody;
-            int snapshot=options[@"snapIndex"]?[options[@"snapIndex"] intValue]:-1;
-            int branch=options[@"branchIndex"]?[options[@"branchIndex"] intValue]:-1;
-            NSString *branchName=options[@"branchName"] ?: @"";
-            if (!asb_api_validate_start_options(snapshot,branch,branchName.length!=0)) {
+            wchar_t branchName[ASB_API_SNAPSHOT_NAME_CAPACITY];
+            int snapshot,branch,openDisplay;
+            if (!asb_api_read_start(&r->json,&snapshot,&branch,branchName,&openDisplay)) {
                 send_err(fd,400,"Bad Request",@"invalid_arg",@"Invalid start request.");return 0;
             }
-            if (snapshot!=-1 || branch!=-1 || branchName.length) {
+            if (snapshot!=-1 || branch!=-1 || branchName[0]) {
                 send_501(fd,@"snapshot and branch start options");return 0;
             }
             __block int rc = BACKEND_ERR_FAILED;
             on_main(^{
                 rc = asb_mac_vm_start(vm_id);
-                if (rc==BACKEND_OK && options[@"openDisplay"]) {
+                if (rc==BACKEND_OK && openDisplay!=-1) {
                     AsbVmMac *v=asb_mac_vm_find_by_id(vm_id);
-                    if (v) v->display_suppressed=![options[@"openDisplay"] boolValue];
+                    if (v) v->display_suppressed=!openDisplay;
                 }
             });
             send_rc(fd, "start", name, vm_id, rc);
@@ -1478,6 +1516,8 @@ static int handle_request(int fd, HttpReq *r) {
         if ([sub isEqualToString:@"display"]) {
             BOOL isDELETE = strcmp(r->method, "DELETE") == 0;
             if (strcmp(r->method, "PUT") == 0) {
+                NSDictionary *requestBody=request_fields(fd,&r->json);
+                if (!requestBody) return 0;
                 NSNumber *enabled = requestBody[@"automaticallyDisableExtraDisplays"];
                 NSNumber *fullscreen = requestBody[@"fullscreen"];
                 NSNumber *hdr = requestBody[@"hdrEnabled"];
@@ -1580,7 +1620,8 @@ static int handle_request(int fd, HttpReq *r) {
        in-process), so exit terminates them -- refuse while any VM is running
        or mid-install unless the caller passes {"force":true}. */
     if (isPOST && [path isEqualToString:@"/v1/shutdown"]) {
-        BOOL force = [requestBody[@"force"] boolValue];
+        int force=0;
+        api_json_bool(&r->json,api_json_field(&r->json,0,L"force"),&force);
         __block NSMutableArray *active = [NSMutableArray array];
         on_main(^{
             int count = asb_mac_vm_count();
@@ -1648,6 +1689,8 @@ static void *server_thread(void *param) {
 
         int rc;
         @autoreleasepool { rc = !strcmp(req.path,"/mcp")?mcp_dispatch(fd,&req):handle_request(fd, &req); }
+        asb_api_free_input(req.input);
+        free(req.json.tokens);free(req.wide);
         if (rc != 2) client_close(client);          /* 2 = SSE thread owns the socket */
         if (rc == 1) {                   /* POST /v1/shutdown accepted */
             dispatch_async(dispatch_get_main_queue(), ^{

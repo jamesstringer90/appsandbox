@@ -27,7 +27,8 @@
 #define INPUT_PAD_REMOVE       30u
 #define INPUT_PAD_STATE        0x80u
 #define INPUT_PAD_VERSION      1u
-#define INPUT_PAD_SLOTS        4u
+#define INPUT_PAD_SLOT_MAX     3
+#define INPUT_PAD_SLOTS        (INPUT_PAD_SLOT_MAX+1u)
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_NORMALIZED 1u
