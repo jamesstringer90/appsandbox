@@ -956,6 +956,13 @@ failed:
 
 static void VddSwapChainRunCore(VDD_SWAP_PROC* proc);
 
+static void VddDeleteSwapChain(IDDCX_SWAPCHAIN swapChain)
+{
+    if (!swapChain) return;
+    VddLog("SwapChain: deleting %p", (void*)swapChain);
+    WdfObjectDelete((WDFOBJECT)swapChain);
+}
+
 static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 {
     VDD_SWAP_PROC* proc = (VDD_SWAP_PROC*)lpParameter;
@@ -983,13 +990,8 @@ static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 
     VddSwapChainRunCore(proc);
 
-    /* Always delete the swap chain when the processing loop terminates, to
-       kick the system to provide a new swap chain if necessary.  The D3D
-       device is NOT released here — it's cached in VDD_DEVICE_CONTEXT to
-       survive IddCx teardown. */
-    if (proc->hSwapChain) {
-        VddLog("SwapChain thread: deleting swap chain (WdfObjectDelete)");
-        WdfObjectDelete((WDFOBJECT)proc->hSwapChain);
+    if (!InterlockedCompareExchange(&proc->departing, 0, 0)) {
+        VddDeleteSwapChain(proc->hSwapChain);
         proc->hSwapChain = NULL;
     }
 
@@ -1499,7 +1501,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 /*  Swap chain cleanup helper                                                */
 /* ========================================================================= */
 
-static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+static void VddStopSwapChain(VDD_SWAP_PROC* proc)
 {
     if (!proc) return;
 
@@ -1515,7 +1517,6 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
         VddLog("DestroySwapProc: waiting for swap chain thread...");
         WaitForSingleObject(proc->hThread, INFINITE);
         VddLog("DestroySwapProc: swap chain thread exited");
-        CloseHandle(proc->hThread);
     }
 
     /* Wait for network thread to exit */
@@ -1528,6 +1529,13 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
     }
 
     asb_vdd_screenshot_destroy(&proc->screenshot);
+}
+
+static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+{
+    if (!proc) return;
+    if (!proc->departing) VddStopSwapChain(proc);
+    if (proc->hThread) CloseHandle(proc->hThread);
 
     /* Close any remaining client connection */
     VddLog("DestroySwapProc: closing client connection (%p)", (void*)proc->hClientConn);
@@ -1855,14 +1863,19 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     recreate |= hdr != mon->hdr || directRefresh != mon->directRefresh;
     if (recreate) {
         InterlockedExchange(&ctx->reconfiguring, 1);
+        if (proc) InterlockedExchange(&proc->departing, 1);
         ctx->hMonitor = NULL;
-        ctx->pSwapProc = NULL;
     }
     ReleaseSRWLockExclusive(&ctx->swapLock);
     if (recreate) {
-        VddDestroySwapProc(proc);
+        VddStopSwapChain(proc);
         VddLog("Display: recreating monitor %ux%u@%u matchWindow=%d gpu=%d", width, height, refresh, matchWindow, available);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
+        AcquireSRWLockExclusive(&ctx->swapLock);
+        ctx->pSwapProc = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        if (!NT_SUCCESS(status) && proc) VddDeleteSwapChain(proc->hSwapChain);
+        VddDestroySwapProc(proc);
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
             ctx->hMonitor = monitor;
@@ -2143,6 +2156,14 @@ NTSTATUS VddMonitorUnassignSwapChain(
     VDD_SWAP_PROC* proc = ctx->pSwapProc;
     if (!proc || proc->hMonitor != MonitorObject) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
+        return STATUS_SUCCESS;
+    }
+    if (proc->departing) {
+        WaitForSingleObject(proc->hThread, INFINITE);
+        IDDCX_SWAPCHAIN swapChain = proc->hSwapChain;
+        proc->hSwapChain = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        VddDeleteSwapChain(swapChain);
         return STATUS_SUCCESS;
     }
     ctx->pSwapProc = NULL;
