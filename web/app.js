@@ -9,6 +9,7 @@ let editVmState = null;
 let vmEditRequestId = 0;
 let pendingVmEdit = null;
 let snapshotModal = null;
+let usbDialog = null;
 let pendingConfirm = null; /* {resolve} */
 let minSizeReported = false;
 let lastHostInfo = null;
@@ -148,6 +149,7 @@ window.onHostMessage = function(msg) {
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
         case 'forceStopCheck': onForceStopCheck(msg); break;
         case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
+        case 'physicalDisks': renderUsb(msg); break;
         case 'adapters':      populateAdapters(msg); break;
         case 'templates':     populateTemplates(msg.templates); break;
         case 'alert':
@@ -997,6 +999,12 @@ document.addEventListener('keydown', function(e) {
         else trapModalFocus(e, confirmOverlay);
         return;
     }
+    var usb = document.getElementById('usb-overlay');
+    if (usb.classList.contains('active')) {
+        if (e.key === 'Escape') { e.preventDefault(); closeUsb(); }
+        else trapModalFocus(e, usb);
+        return;
+    }
     var diskOverlay = document.getElementById('disk-location-overlay');
     if (diskOverlay.classList.contains('active')) {
         if (e.key === 'Escape') { e.preventDefault(); closeDiskLocationModal(false); }
@@ -1157,10 +1165,17 @@ function buildRowCells(vm, i, statusTd) {
         makeIconCell('delete', 'Delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
         makeIconCell('edit', 'Edit', '\u270F\uFE0F', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped and fully installed'),
     );
+    if (!hostBridge.isMac) cells.push(makeIconCell('usb', 'Physical USB disks', 'USB',
+        canManageUsb(vm), function() { openUsb(vm.id); }, '',
+        'Attach a physical USB disk or configure automatic attachment'));
     return cells;
 }
 
 function renderVmTable() {
+    if (usbDialog) {
+        const target = vms[vmIndexById(usbDialog.id)];
+        if (!canManageUsb(target) || target.running !== usbDialog.running) closeUsb();
+    }
     updateEditVmModal();
     renderSnapshotModal();
     var tbody = document.getElementById('vm-tbody');
@@ -1171,7 +1186,7 @@ function renderVmTable() {
         tbody.innerHTML = '';
         var tr = document.createElement('tr');
         var td = document.createElement('td');
-        td.colSpan = hostBridge.isMac ? 16 : 17;
+        td.colSpan = hostBridge.isMac ? 16 : 18;
         td.className = 'empty-state';
         var btn = document.createElement('button');
         btn.className = 'primary empty-state-btn';
@@ -1294,7 +1309,7 @@ function vmContextItems(id) {
     var row = rowCache[id], index = vmIndexById(id);
     if (!row || index < 0) return null;
     if (index !== selectedVm) selectVm(index);
-    var order = ['start', 'connect-idd', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
+    var order = ['start', 'connect-idd', 'ssh', 'shutdown', 'stop', 'edit', 'usb', 'snapshots', 'delete'];
     var buttons = order.map(function(action) { return row.querySelector('[data-vm-action="' + action + '"]'); })
         .filter(function(btn) { return btn && !btn.disabled && !btn.classList.contains('hidden'); });
     return { vmId: id, items: buttons.map(function(btn) { return { action: btn.dataset.vmAction, label: btn.dataset.menuLabel }; }) };
@@ -2035,7 +2050,8 @@ function showModal(title, message, confirmText, opts) {
         inputRow.style.display = 'none';
     }
     document.getElementById('modal-overlay').classList.add('active');
-    if (!(opts && opts.input)) confirmBtn.focus();
+    if (opts && opts.focusCancel) document.getElementById('modal-cancel-btn').focus();
+    else if (!(opts && opts.input)) confirmBtn.focus();
 
     return new Promise(function(resolve) {
         pendingConfirm = {
@@ -2121,3 +2137,149 @@ setTimeout(function() {
         reportMinSize();
     }
 }, 300);
+
+
+/* Physical disks are a Windows host facility for both guest OSes. */
+function canManageUsb(vm) {
+    return !hostBridge.isMac && vm && vm.installComplete && !vm.isTemplate &&
+        !vm.starting && !vm.buildingVhdx && !vm.shuttingDown;
+}
+
+function openUsb(id) {
+    const vm = vms[vmIndexById(id)];
+    if (!canManageUsb(vm)) return;
+    usbDialog = { id, name: vm.name, running: vm.running, previousFocus: document.activeElement };
+    document.getElementById('usb-title').textContent = 'Physical USB disks · ' + vm.name;
+    document.getElementById('usb-overlay').classList.add('active');
+    document.querySelector('#usb-overlay .modal-buttons .primary').focus();
+    refreshUsb();
+}
+
+function closeUsb() {
+    document.getElementById('usb-overlay').classList.remove('active');
+    if (usbDialog) restoreVmModalFocus(usbDialog, '.usb');
+    usbDialog = null;
+}
+
+function refreshUsb() {
+    if (!usbDialog) return;
+    document.getElementById('usb-refresh').disabled = true;
+    document.getElementById('usb-list').replaceChildren();
+    document.getElementById('usb-status').textContent = 'Looking for USB disks…';
+    sendCmd('physicalDisks', { vmId: usbDialog.id });
+}
+
+function usbRows(msg) {
+    const rows = msg.disks.slice();
+    for (const active of msg.active) {
+        if (!rows.some(d => d.id === active.id)) rows.push(active);
+    }
+    for (const saved of msg.saved) {
+        if (!rows.some(d => d.id === saved.id))
+            rows.push({ id: saved.id, label: saved.label, missing: true });
+    }
+    return rows.map(d => {
+        const saved = msg.saved.find(s => s.id === d.id);
+        const active = msg.active.find(a => a.id === d.id);
+        const reason = active ? 'Connected to this VM' : d.missing ? 'Disconnected' : d.busy ? 'In use or ambiguous identity' :
+            d.offline ? 'Offline on host' : d.protected ? 'Write protected' : '';
+        return { ...d, label: active?.label || d.label, saved, reason, active: !!active };
+    });
+}
+
+function renderUsb(msg) {
+    const dialog = usbDialog;
+    if (!dialog || msg.vmId !== dialog.id || msg.running !== dialog.running) return;
+    const list = document.getElementById('usb-list');
+    const status = document.getElementById('usb-status');
+    list.replaceChildren();
+    const rows = usbRows(msg);
+    const pending = dialog.pending;
+    if (msg.error) {
+        dialog.pending = null;
+    } else if (pending) {
+        const disk = rows.find(row => row.id === pending.id);
+        const returned = disk && !disk.missing && !disk.active && !disk.offline && !disk.busy;
+        if (pending.detach ? returned : disk?.active) {
+            dialog.notice = pending.detach ? 'Disk returned to Windows.' : 'Disk connected to ' + dialog.name + '.';
+            dialog.pending = null;
+        } else if (pending.retries-- > 0) {
+            setTimeout(() => {
+                if (usbDialog === dialog && dialog.pending === pending)
+                    sendCmd('physicalDisks', { vmId: dialog.id });
+            }, 1500);
+        } else {
+            dialog.notice = 'USB operation not confirmed. Check the log and refresh before unplugging.';
+            dialog.pending = null;
+        }
+    }
+    document.getElementById('usb-refresh').disabled = !!dialog.pending;
+    status.textContent = msg.error || dialog.notice || (dialog.pending ? pending.message : rows.length ? '' :
+        'No eligible USB disks found. Connect a disk and refresh.');
+    dialog.notice = '';
+    for (const disk of rows) {
+        const card = document.createElement('div');
+        list.appendChild(card);
+        function add(tag, text) {
+            const el = document.createElement(tag);
+            el.textContent = text;
+            card.appendChild(el);
+            return el;
+        }
+        add('strong', disk.label);
+        if (disk.reason) add('p', disk.reason);
+        if (dialog.pending) continue;
+        if (disk.active) {
+            add('button', 'Disconnect').onclick = async () => {
+                if (!await showModal('Return the disk to Windows?',
+                    disk.label + '\n\nFirst take this disk offline in the guest or unmount all its volumes. ' +
+                    'Disconnecting during a write can corrupt data. If unsure, shut down the VM instead.',
+                    'Disconnect', { focusCancel: true })) return;
+                if (usbDialog !== dialog || dialog.pending) return;
+                dialog.pending = { id: disk.id, detach: true, retries: 3, message: 'Returning ' + disk.label + ' to Windows…' };
+                document.getElementById('usb-refresh').disabled = true;
+                status.textContent = dialog.pending.message;
+                sendCmd('setPhysicalDisk', { vmId: msg.vmId, detachId: disk.id });
+            };
+        }
+        if (disk.saved) {
+            add('p', disk.saved.automatic ? 'Every start' : 'Next start in this app session');
+            add('button', 'Remove assignment').onclick = () => apply(true);
+        }
+        if (disk.reason) continue;
+        const auto = document.createElement('input');
+        auto.type = 'checkbox';
+        auto.checked = !!disk.saved?.automatic;
+        add('label', ' Automatically attach at every start').prepend(auto);
+        const action = add('button', '');
+        action.className = 'primary';
+        function label() {
+            action.textContent = msg.running ? 'Attach now' : auto.checked ? 'Save assignment' : 'Attach on next start';
+        }
+        auto.onchange = label;
+        label();
+        action.onclick = () => apply(false);
+
+        async function apply(remove) {
+            const data = { vmId: msg.vmId, diskId: disk.id, running: msg.running, remove,
+                automatic: !remove && auto.checked };
+            if (!remove) {
+                const when = msg.running ? 'now' : 'when the VM starts';
+                const access = 'The guest can overwrite or erase every partition. Only allow writes for a trusted guest.';
+                const repeat = data.automatic ? ' This will happen automatically at every start.' : '';
+                if (!await showModal('Attach the entire USB disk?',
+                    disk.label + '\n\n' + dialog.name + ' will take control of this disk ' + when +
+                    '. Windows will regain access when you disconnect it or stop the VM. ' + access + repeat,
+                    'Allow writes', { confirmClass: 'danger', focusCancel: true })) return;
+            }
+            if (usbDialog !== dialog || dialog.pending) return;
+            if (msg.running && !remove)
+                dialog.pending = { id: disk.id, detach: false, retries: 3, message: 'Connecting ' + disk.label + '…' };
+            else dialog.notice = remove ? 'Assignment removed.' :
+                data.automatic ? 'Saved for future starts.' : 'Queued for the next start in this app session.';
+            document.getElementById('usb-refresh').disabled = true;
+            status.textContent = dialog.pending?.message || 'Updating assignment…';
+            sendCmd('setPhysicalDisk', data);
+        }
+    }
+}

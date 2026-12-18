@@ -73,6 +73,7 @@ static int g_command_depth;
 #define WM_VM_SHUTDOWN_TIMEOUT (WM_APP + 9)
 #define WM_PREREQ_DONE        (WM_APP + 17)
 #define WM_DISK_SPACE         (WM_APP + 19)
+#define WM_USB_DISKS          (WM_APP + 20)
 
 /* Tray */
 #define TRAY_CMD_SHOW          1
@@ -1105,6 +1106,121 @@ static BOOL json_vm_index(const wchar_t *json, int *idx)
     return *idx >= 0;
 }
 
+/* WMI storage providers can block for seconds. Only the UI thread touches VM
+   state. A late reply cannot replace a newer inventory or target a new VM. */
+typedef struct {
+    UINT64 vm_id;
+    GUID runtime;
+    BOOL running;
+    unsigned generation;
+    HRESULT scan, result;
+    int count;
+    PhysicalDisk disks[ASB_USB_LIMIT];
+} UsbInventory;
+
+static UsbInventory g_usb_inventory;
+static unsigned g_usb_generation;
+
+static BOOL usb_inventory_matches(const UsbInventory *inventory, const VmInstance *vm)
+{
+    return inventory->generation == g_usb_generation && inventory->vm_id == vm->unique_id &&
+           !!inventory->running == !!vm->running &&
+           (!vm->running || IsEqualGUID(&inventory->runtime, &vm->runtime_id));
+}
+
+static DWORD WINAPI scan_usb_disks(void *arg)
+{
+    UsbInventory *inventory = (UsbInventory *)arg;
+    inventory->scan = physical_list(inventory->disks, ASB_USB_LIMIT, &inventory->count);
+    if (!PostMessageW(g_hwnd_main, WM_USB_DISKS, 0, (LPARAM)inventory)) free(inventory);
+    return 0;
+}
+
+static void request_usb_disks(VmInstance *vm, HRESULT result)
+{
+    UsbInventory *inventory = calloc(1, sizeof(*inventory));
+    if (inventory) {
+        inventory->vm_id = vm->unique_id;
+        inventory->runtime = vm->runtime_id;
+        inventory->running = vm->running;
+        inventory->generation = ++g_usb_generation;
+        inventory->result = result;
+        HANDLE worker = CreateThread(NULL, 0, scan_usb_disks, inventory, 0, NULL);
+        if (worker) {
+            CloseHandle(worker);
+            return;
+        }
+        free(inventory);
+    }
+    ui_show_alert(L"Could not start USB discovery. Close the USB dialog and try again.");
+}
+
+static void send_physical_disks(VmInstance *vm, const UsbInventory *inventory)
+{
+    const PhysicalDisk *disks = inventory->disks;
+    int count = inventory->count;
+    HRESULT scan = inventory->scan, result = inventory->result;
+    wchar_t *buf = calloc(65536, sizeof(wchar_t));
+    if (!buf) return;
+    JsonBuilder jb;
+    wchar_t id[ASB_TEMPLATE_ID_TEXT_SIZE], error[256] = L"";
+    asb_resource_id_format_w(vm->unique_id, FALSE, id);
+    if (FAILED(scan)) swprintf_s(error, 256, L"Could not list USB disks (0x%08X).", scan);
+    if (FAILED(result))
+        swprintf_s(error, 256,
+                   L"Could not update the disk (0x%08X). Refresh and check the VM and disk state.", result);
+    if (result == HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES))
+        wcscpy_s(error, 256, L"Remove a saved disk first. Each VM supports up to four USB disks.");
+    jb_init(&jb, buf, 65536);
+    jb_object_begin(&jb);
+    jb_string(&jb, L"type", L"physicalDisks");
+    jb_string(&jb, L"vmId", id);
+    jb_bool(&jb, L"running", vm->running);
+    jb_string(&jb, L"error", error);
+    jb_array_begin(&jb, L"disks");
+    for (int i = 0; i < count; ++i) {
+        if (i) jb_append(&jb, L",");
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", disks[i].selection.id);
+        jb_string(&jb, L"label", disks[i].selection.label);
+        jb_bool(&jb, L"offline", disks[i].offline);
+        jb_bool(&jb, L"busy", disks[i].busy);
+        jb_bool(&jb, L"protected", disks[i].protected_media);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_array_begin(&jb, L"active");
+    BOOL any = FALSE;
+    for (unsigned i = 0; vm->running && i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection disk;
+        if (!physical_active(&vm->runtime_id, i, &disk)) continue;
+        if (any) jb_append(&jb, L",");
+        any = TRUE;
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", disk.id);
+        jb_string(&jb, L"label", disk.label);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_array_begin(&jb, L"saved");
+    BOOL first = TRUE;
+    for (int i = 0; i < ASB_USB_SLOTS; ++i) {
+        PhysicalSelection *s = &vm->physical[i];
+        if (!*s->id) continue;
+        if (!first) jb_append(&jb, L",");
+        first = FALSE;
+        jb_object_begin(&jb);
+        jb_string(&jb, L"id", s->id);
+        jb_string(&jb, L"label", s->label);
+        jb_bool(&jb, L"automatic", s->automatic);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+    webview2_post(buf);
+    free(buf);
+}
+
 static void handle_webview2_message(const wchar_t *json)
 {
     wchar_t action[64] = { 0 };
@@ -1360,6 +1476,27 @@ static void handle_webview2_message(const wchar_t *json)
             }
             send_templates();
         }
+    } else if (!wcscmp(action, L"physicalDisks") || !wcscmp(action, L"setPhysicalDisk")) {
+        int idx;
+        if (!json_vm_index(json, &idx)) return;
+        VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+        if (!vm || vm->is_template) return;
+        HRESULT hr = S_OK;
+        if (!wcscmp(action, L"setPhysicalDisk")) {
+            wchar_t id[65];
+            BOOL remove, automatic, running;
+            hr = E_INVALIDARG;
+            if (!usb_inventory_matches(&g_usb_inventory, vm))
+                hr = HRESULT_FROM_WIN32(ERROR_RETRY);
+            else if (json_get_string(json, L"diskId", id, ARRAYSIZE(id)) &&
+                json_get_bool(json, L"remove", &remove) && json_get_bool(json, L"automatic", &automatic) &&
+                json_get_bool(json, L"running", &running))
+                hr = physical_select(vm->unique_id, id, remove, automatic, running,
+                                     g_usb_inventory.disks, g_usb_inventory.count);
+            else if (vm->running && json_get_string(json, L"detachId", id, ARRAYSIZE(id)))
+                hr = physical_detach(&vm->runtime_id, id);
+        }
+        request_usb_disks(vm, hr);
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
         wchar_t field[64], value[256];
@@ -1798,6 +1935,18 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         wchar_t *log_text = (wchar_t *)lp;
         if (log_text) { ui_log_post(log_text); free(log_text); }
+        return 0;
+    }
+
+    case WM_USB_DISKS:
+    {
+        UsbInventory *inventory = (UsbInventory *)lp;
+        VmInstance *vm = asb_find_vm_by_id(inventory->vm_id);
+        if (vm && !vm->is_template && usb_inventory_matches(inventory, vm)) {
+            g_usb_inventory = *inventory;
+            send_physical_disks(vm, inventory);
+        }
+        free(inventory);
         return 0;
     }
 
