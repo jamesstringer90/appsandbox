@@ -2864,6 +2864,31 @@ static void clip_log_callback(const wchar_t *msg, void *user_data)
     idd_log(d, L"%s", msg);
 }
 
+static BOOL idd_windows_query_pending(VmDisplayIdd *d)
+{
+    return d->shared_session && !d->shared_offered && _wcsicmp(d->os_type, L"windows") == 0;
+}
+
+static void idd_disconnect_legacy_stream(VmDisplayIdd *d, SOCKET s, BYTE *buffer, UINT capacity)
+{
+    GUID svc;
+    hcs_service_guid(d->os_type, 2, &svc);
+    SOCKET replacement = connect_to_hv_service(&d->runtime_id, &svc, 500);
+    if (replacement == INVALID_SOCKET) return;
+    closesocket(replacement);
+
+    ULONGLONG deadline = GetTickCount64() + 500;
+    while (GetTickCount64() < deadline) {
+        fd_set readable;
+        struct timeval timeout = {0, 100000};
+        FD_ZERO(&readable);
+        FD_SET(s, &readable);
+        int ready = select(0, &readable, NULL, NULL, &timeout);
+        if (ready == SOCKET_ERROR || (ready && recv(s, (char *)buffer, (int)capacity, 0) <= 0))
+            break;
+    }
+}
+
 static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -3316,6 +3341,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         d->frame_connected = FALSE;
         d->cursor_visible = TRUE;
         PostMessageW(d->hwnd, WM_IDD_CURSOR_CHANGED, 0, 0);
+        if (d->stop && idd_windows_query_pending(d))
+            idd_disconnect_legacy_stream(d, s, recv_buf, recv_capacity);
         closesocket(s);
         idd_log(d, L"Frame channel disconnected, reconnecting...");
 
@@ -3802,7 +3829,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             EnterCriticalSection(&d->frame_cs);
-            if (d->frame_socket != INVALID_SOCKET)
+            if (d->frame_socket != INVALID_SOCKET && !idd_windows_query_pending(d))
                 shutdown(d->frame_socket, SD_BOTH);
             LeaveCriticalSection(&d->frame_cs);
             if (d->recv_thread) {
