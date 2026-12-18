@@ -1357,6 +1357,7 @@ function openEditVmModal(idx) {
     if (!vm || !canEditVm(vm)) return;
     editVmState = {
         id: vm.id, name: vm.name, initial: Object.assign({}, vm), netAdapter: vm.netAdapter || '',
+        gpuEditable: !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts',
         previousFocus: rowCache[vm.id].querySelector('.edit')
     };
     document.getElementById('edit-vm-title').textContent = 'Edit ' + vm.name;
@@ -1365,9 +1366,8 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
-    var gpuEditable = !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts';
-    document.getElementById('edit-gpu-label').style.display = gpuEditable ? '' : 'none';
-    document.getElementById('edit-gpu-row').style.display = gpuEditable ? '' : 'none';
+    document.getElementById('edit-gpu-label').style.display = editVmState.gpuEditable ? '' : 'none';
+    document.getElementById('edit-gpu-row').style.display = editVmState.gpuEditable ? '' : 'none';
     if (hostBridge.isMac) {
         var gpuSelect = document.getElementById('edit-gpu-mode');
         gpuSelect.options[0].hidden = gpuSelect.options[0].disabled = true;
@@ -1375,7 +1375,6 @@ function openEditVmModal(idx) {
     }
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-gpu-memory-size').value = vm.gpuMemoryMb || '';
-    setMetalMemoryVisibility('edit-', hostBridge.isMac && vm.gpuId === metalGpuId);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
     onNetModeChange('edit-');
@@ -1407,13 +1406,13 @@ function editVmValues() {
         cpuCores: document.getElementById('edit-cpu-cores').valueAsNumber,
         hddGb: document.getElementById('edit-hdd-size').valueAsNumber
     };
-    if (!hostBridge.isMac) {
+    if (editVmState.gpuEditable) {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
+        if (hostBridge.isMac && values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
+    }
+    if (!hostBridge.isMac) {
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
-    } else if (editVmState.initial.osType === 'windows11') {
-        Object.assign(values, selectedGpu('edit-gpu-mode'));
-        if (values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
     }
     return values;
 }
@@ -1436,7 +1435,7 @@ function updateEditVmModal() {
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
-    setMetalMemoryVisibility('edit-', hostBridge.isMac && (editVmState.initial.osType === 'windows11' || editVmState.initial.osType === 'ubuntu2604lts') && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
+    setMetalMemoryVisibility('edit-', hostBridge.isMac && editVmState.gpuEditable && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
     var values = editVmValues();
     var conflict = false;
     var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };
