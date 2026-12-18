@@ -256,8 +256,13 @@ static void VddNotifyGpuMode(VDD_SWAP_PROC* proc, BOOL available)
     if (available && !proc->gpuResizeSupported) return;
     if (available) InterlockedExchange(&ctx->reconfiguring, 0);
     AcquireSRWLockExclusive(&ctx->displayLock);
-    if (available) ctx->gpuModeSession = proc->gpuSession;
-    else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
+    if (available) {
+        ctx->gpuModeSession = proc->gpuSession;
+        if (proc->initialSize.type && proc->initialSize.session == proc->gpuSession &&
+            (!ctx->displayRequest.type || ctx->displayRequest.session != proc->gpuSession))
+            ctx->displayRequest = proc->initialSize;
+        proc->initialSize.type = 0;
+    } else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
     ReleaseSRWLockExclusive(&ctx->displayLock);
     WdfWorkItemEnqueue(ctx->hDisplayWork);
 }
@@ -509,11 +514,10 @@ static BOOL VddGpuTextureCompatible(VDD_SWAP_PROC* proc, ID3D11Texture2D* textur
         desc.SampleDesc.Quality == 0 && desc.ArraySize == 1 && desc.MipLevels == 1;
 }
 
-static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+static BOOL VddValidResize(VDD_SWAP_PROC* proc, const DisplayGpuPacket& request)
 {
     VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
-    HRESULT status = E_INVALIDARG;
-    if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
+    return request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
         !InterlockedCompareExchange(&ctx->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
@@ -521,9 +525,13 @@ static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpu
                              request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
-         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT))) {
-        status = S_OK;
-    }
+         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT));
+}
+
+static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+{
+    VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+    HRESULT status = VddValidResize(proc, request) ? S_OK : E_INVALIDARG;
     DisplayGpuPacket reply = request;
     reply.type = DISPLAY_GPU_RESIZED;
     reply.status = status;
@@ -710,6 +718,7 @@ static BOOL VddReleaseGpuTexture(VDD_SWAP_PROC* proc, BOOL preserve)
 {
     if (proc->gpuModeNotified) VddNotifyGpuMode(proc, FALSE);
     proc->gpuModeNotified = FALSE;
+    proc->initialSize.type = 0;
     BOOL captured = FALSE;
     VDD_GPU_SLOT* last = &proc->gpuSlots[proc->gpuLastSlot];
     ID3D11Texture2D* cached = proc->bGpuPendingFrame ? proc->pGpuPendingTex :
@@ -792,6 +801,12 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             proc->gpuScreenshotSupported = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
             proc->gpuResizeSupported = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0 &&
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
+            if (!memory && (packet.reserved & DISPLAY_GPU_CAP_INITIAL_SIZE) &&
+                (packet.reserved & DISPLAY_GPU_CAP_REFRESH) && packet.slot == DISPLAY_SIZE_WINDOW &&
+                VddValidResize(proc, packet)) {
+                proc->initialSize = packet;
+                proc->initialSize.type = DISPLAY_GPU_RESIZE;
+            }
             if (memory) {
                 VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
                 proc->gpuTextureSupported = (packet.reserved & DISPLAY_GPU_CAP_TEXTURE) != 0;
@@ -956,6 +971,13 @@ failed:
 
 static void VddSwapChainRunCore(VDD_SWAP_PROC* proc);
 
+static void VddDeleteSwapChain(IDDCX_SWAPCHAIN swapChain)
+{
+    if (!swapChain) return;
+    VddLog("SwapChain: deleting %p", (void*)swapChain);
+    WdfObjectDelete((WDFOBJECT)swapChain);
+}
+
 static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 {
     VDD_SWAP_PROC* proc = (VDD_SWAP_PROC*)lpParameter;
@@ -983,13 +1005,8 @@ static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 
     VddSwapChainRunCore(proc);
 
-    /* Always delete the swap chain when the processing loop terminates, to
-       kick the system to provide a new swap chain if necessary.  The D3D
-       device is NOT released here — it's cached in VDD_DEVICE_CONTEXT to
-       survive IddCx teardown. */
-    if (proc->hSwapChain) {
-        VddLog("SwapChain thread: deleting swap chain (WdfObjectDelete)");
-        WdfObjectDelete((WDFOBJECT)proc->hSwapChain);
+    if (!InterlockedCompareExchange(&proc->departing, 0, 0)) {
+        VddDeleteSwapChain(proc->hSwapChain);
         proc->hSwapChain = NULL;
     }
 
@@ -1499,7 +1516,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 /*  Swap chain cleanup helper                                                */
 /* ========================================================================= */
 
-static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+static void VddStopSwapChain(VDD_SWAP_PROC* proc)
 {
     if (!proc) return;
 
@@ -1515,7 +1532,6 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
         VddLog("DestroySwapProc: waiting for swap chain thread...");
         WaitForSingleObject(proc->hThread, INFINITE);
         VddLog("DestroySwapProc: swap chain thread exited");
-        CloseHandle(proc->hThread);
     }
 
     /* Wait for network thread to exit */
@@ -1528,6 +1544,13 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
     }
 
     asb_vdd_screenshot_destroy(&proc->screenshot);
+}
+
+static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+{
+    if (!proc) return;
+    if (!proc->departing) VddStopSwapChain(proc);
+    if (proc->hThread) CloseHandle(proc->hThread);
 
     /* Close any remaining client connection */
     VddLog("DestroySwapProc: closing client connection (%p)", (void*)proc->hClientConn);
@@ -1855,14 +1878,19 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     recreate |= hdr != mon->hdr || directRefresh != mon->directRefresh;
     if (recreate) {
         InterlockedExchange(&ctx->reconfiguring, 1);
+        if (proc) InterlockedExchange(&proc->departing, 1);
         ctx->hMonitor = NULL;
-        ctx->pSwapProc = NULL;
     }
     ReleaseSRWLockExclusive(&ctx->swapLock);
     if (recreate) {
-        VddDestroySwapProc(proc);
+        VddStopSwapChain(proc);
         VddLog("Display: recreating monitor %ux%u@%u matchWindow=%d gpu=%d", width, height, refresh, matchWindow, available);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
+        AcquireSRWLockExclusive(&ctx->swapLock);
+        ctx->pSwapProc = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        if (!NT_SUCCESS(status) && proc) VddDeleteSwapChain(proc->hSwapChain);
+        VddDestroySwapProc(proc);
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
             ctx->hMonitor = monitor;
@@ -2143,6 +2171,14 @@ NTSTATUS VddMonitorUnassignSwapChain(
     VDD_SWAP_PROC* proc = ctx->pSwapProc;
     if (!proc || proc->hMonitor != MonitorObject) {
         ReleaseSRWLockExclusive(&ctx->swapLock);
+        return STATUS_SUCCESS;
+    }
+    if (proc->departing) {
+        WaitForSingleObject(proc->hThread, INFINITE);
+        IDDCX_SWAPCHAIN swapChain = proc->hSwapChain;
+        proc->hSwapChain = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        VddDeleteSwapChain(swapChain);
         return STATUS_SUCCESS;
     }
     ctx->pSwapProc = NULL;

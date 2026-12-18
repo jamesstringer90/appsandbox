@@ -280,6 +280,7 @@ struct VmDisplayIdd {
     UINT                    display_height;
     UINT                    guest_size_mode;
     UINT                    size_mode;
+    BOOL                    match_window_preferred;
     UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
@@ -729,8 +730,9 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d}\n",
-                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0) > 0;
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d}\n",
+                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
+                 d->match_window_preferred ? 1 : 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -748,6 +750,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
 
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
+    d->match_window_preferred = TRUE;
     if (!d->vhdx_path[0]) return;
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
@@ -764,6 +767,9 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"shareClipboard", &value) ||
             api_json_get_int(buf, L"shareClipboard", &value))
             d->share_clipboard = value != 0;
+        if (api_json_get_bool(buf, L"matchWindowSize", &value) ||
+            api_json_get_int(buf, L"matchWindowSize", &value))
+            d->match_window_preferred = value != 0;
     }
     fclose(f);
 }
@@ -1855,13 +1861,17 @@ static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
     return sent && SUCCEEDED(hr);
 }
 
+static BOOL idd_can_match_window(VmDisplayIdd *d)
+{
+    return d->shared_ready && d->shared_resize && !d->shared_disabled &&
+        (d->shared_front >= 0 || d->shared_pending >= 0);
+}
+
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
 {
     DisplayGpuPacket packet = {0};
     EnterCriticalSection(&d->frame_cs);
-    if (!d->input_sizing && d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        d->frame_socket == s && d->size_request.type &&
-        (d->shared_front >= 0 || d->shared_pending >= 0)) {
+    if (!d->input_sizing && idd_can_match_window(d) && d->frame_socket == s && d->size_request.type) {
         packet = d->size_request;
         packet.session = d->shared_session;
         ZeroMemory(&d->size_request, sizeof(d->size_request));
@@ -1885,6 +1895,22 @@ static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
     return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
 }
 
+static BOOL idd_window_controls_size(VmDisplayIdd *d)
+{
+    return d->size_mode == DISPLAY_SIZE_WINDOW && !d->shared_disabled && !d->shared_rejected &&
+        (d->shared_resize || (!d->shared_ready && GetTickCount64() < d->size_reconnect_until));
+}
+
+static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *clamped)
+{
+    RECT rc;
+    if (!GetClientRect(d->hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
+    *width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
+    *height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
+    if (clamped) *clamped = *width != (UINT)rc.right || *height != (UINT)rc.bottom;
+    return TRUE;
+}
+
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 {
     RECT rc;
@@ -1894,35 +1920,31 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     d->size_update_pending = TRUE;
     if (follow) d->size_follow_pending = TRUE;
     if (!TryEnterCriticalSection(&d->frame_cs)) return;
-    active = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front >= 0 || d->shared_pending >= 0);
-    mode = d->size_mode;
-    if ((mode == DISPLAY_SIZE_WINDOW && !active) ||
-        d->input_sizing || IsIconic(d->hwnd)) {
-        if (mode == DISPLAY_SIZE_WINDOW && !active) d->size_update_pending = FALSE;
+    active = idd_can_match_window(d);
+    mode = active ? d->size_mode : DISPLAY_SIZE_GUEST;
+    if (d->input_sizing || IsIconic(d->hwnd) || (!active && idd_window_controls_size(d))) {
         LeaveCriticalSection(&d->frame_cs);
         return;
     }
-    d->size_update_pending = FALSE;
     width = d->frame_width;
     height = d->frame_height;
     refresh = 60;
     if (mode == DISPLAY_SIZE_WINDOW) {
+        if (!idd_window_size(d, &width, &height, &resize_window)) {
+            LeaveCriticalSection(&d->frame_cs);
+            return;
+        }
         if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
-        GetClientRect(d->hwnd, &rc);
-        width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
-        height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
-        resize_window = width != (UINT)rc.right || height != (UINT)rc.bottom;
     } else if (d->size_follow_pending) {
         resize_window = TRUE;
     }
+    d->size_update_pending = FALSE;
     d->size_follow_pending = FALSE;
     ZeroMemory(&d->size_request, sizeof(d->size_request));
     if (active && ((mode == DISPLAY_SIZE_WINDOW && d->shared_refresh && refresh != d->shared_refresh_rate) ||
         mode != d->guest_size_mode || (mode == DISPLAY_SIZE_WINDOW &&
         (width != d->shared_width || height != d->shared_height)))) {
         DisplayGpuPacket *packet = &d->size_request;
-        ZeroMemory(packet, sizeof(*packet));
         packet->magic = DISPLAY_GPU_MAGIC;
         packet->type = DISPLAY_GPU_RESIZE;
         packet->version = DISPLAY_GPU_VERSION;
@@ -1933,12 +1955,15 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     }
     LeaveCriticalSection(&d->frame_cs);
     if (resize_window && !d->fullscreen) {
+        if (IsZoomed(d->hwnd)) {
+            if (d->size_mode == DISPLAY_SIZE_WINDOW) return;
+            ShowWindow(d->hwnd, SW_RESTORE);
+        }
         rc.left = rc.top = 0;
         rc.right = (LONG)width;
         rc.bottom = (LONG)height;
         AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
             FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd));
-        if (IsZoomed(d->hwnd)) ShowWindow(d->hwnd, SW_RESTORE);
         SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -2837,6 +2862,31 @@ static void clip_log_callback(const wchar_t *msg, void *user_data)
     idd_log(d, L"%s", msg);
 }
 
+static BOOL idd_windows_query_pending(VmDisplayIdd *d)
+{
+    return d->shared_session && !d->shared_offered && _wcsicmp(d->os_type, L"windows") == 0;
+}
+
+static void idd_disconnect_legacy_stream(VmDisplayIdd *d, SOCKET s, BYTE *buffer, UINT capacity)
+{
+    GUID svc;
+    hcs_service_guid(d->os_type, 2, &svc);
+    SOCKET replacement = connect_to_hv_service(&d->runtime_id, &svc, 500);
+    if (replacement == INVALID_SOCKET) return;
+    closesocket(replacement);
+
+    ULONGLONG deadline = GetTickCount64() + 500;
+    while (GetTickCount64() < deadline) {
+        fd_set readable;
+        struct timeval timeout = {0, 100000};
+        FD_ZERO(&readable);
+        FD_SET(s, &readable);
+        int ready = select(0, &readable, NULL, NULL, &timeout);
+        if (ready == SOCKET_ERROR || (ready && recv(s, (char *)buffer, (int)capacity, 0) <= 0))
+            break;
+    }
+}
+
 static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -2874,6 +2924,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     while (!d->stop) {
         SOCKET s;
         FrameHeader hdr;
+        DisplayGpuPacket query = {0};
 
         if (!d->main_hwnd) {
             vm = asb_find_vm_by_id(d->vm_id);
@@ -2932,23 +2983,28 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         d->frame_socket = s;
         d->shared_offered = FALSE;
         d->shared_rejected = FALSE;
-        d->shared_session = 0;
-        LeaveCriticalSection(&d->frame_cs);
         if (vm && vm->gpu_mode == GPU_DEFAULT && !d->shared_disabled) {
             static volatile LONG gpu_session_id;
-            DisplayGpuPacket query = {0};
-            DWORD send_timeout = 1000;
             query.magic = DISPLAY_GPU_MAGIC;
             query.type = DISPLAY_GPU_QUERY;
             query.version = DISPLAY_GPU_VERSION;
-            query.reserved = _wcsicmp(d->os_type, L"windows") == 0
-                ? DISPLAY_GPU_CAP_RESIZE : DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_RESIZE;
-            if (query.reserved & DISPLAY_GPU_CAP_FENCE) query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            query.reserved |= DISPLAY_GPU_CAP_REFRESH;
-            query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+            query.reserved = DISPLAY_GPU_CAP_RESIZE | DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_SNAPSHOT;
+            if (_wcsicmp(d->os_type, L"windows") != 0) {
+                query.reserved |= DISPLAY_GPU_CAP_FENCE;
+                query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            } else if (d->size_mode == DISPLAY_SIZE_WINDOW && !d->input_sizing && !IsIconic(d->hwnd) &&
+                       idd_window_size(d, &query.width, &query.height, NULL)) {
+                query.reserved |= DISPLAY_GPU_CAP_INITIAL_SIZE;
+                query.slot = DISPLAY_SIZE_WINDOW;
+                query.handle = idd_monitor_refresh(d->hwnd, d->max_refresh);
+            }
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
-            d->shared_session = query.session;
+        }
+        d->shared_session = query.session;
+        LeaveCriticalSection(&d->frame_cs);
+        if (query.session) {
+            DWORD send_timeout = 1000;
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_timeout, sizeof(send_timeout));
             if (!idd_send_gpu(s, &query)) shutdown(s, SD_BOTH);
         }
@@ -2983,13 +3039,14 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 if (packet.type == DISPLAY_GPU_CAPS) {
                     UINT slot;
                     if (d->shared_offered) break;
+                    EnterCriticalSection(&d->frame_cs);
                     d->shared_offered = TRUE;
                     if (_wcsicmp(d->os_type, L"windows") != 0 &&
                         (packet.reserved & DISPLAY_GPU_CAP_FENCE)) {
+                        LeaveCriticalSection(&d->frame_cs);
                         if (!idd_shared_start_linux(d, s, &packet, &broker)) break;
                         continue;
                     }
-                    EnterCriticalSection(&d->frame_cs);
                     d->shared_resize = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
                     d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
@@ -3282,6 +3339,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         d->frame_connected = FALSE;
         d->cursor_visible = TRUE;
         PostMessageW(d->hwnd, WM_IDD_CURSOR_CHANGED, 0, 0);
+        if (d->stop && idd_windows_query_pending(d))
+            idd_disconnect_legacy_stream(d, s, recv_buf, recv_capacity);
         closesocket(s);
         idd_log(d, L"Frame channel disconnected, reconnecting...");
 
@@ -3571,9 +3630,12 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     if (hdr > 0) *checked|=64;
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
     if (asb_vm_sas_supported(vm)) *enabled|=1;
-    if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
-    if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
+    EnterCriticalSection(&d->frame_cs);
+    if (idd_can_match_window(d)) {
+        *enabled|=2;
+        if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
+    }
+    LeaveCriticalSection(&d->frame_cs);
     if (d->share_clipboard) *checked|=4;
     if (d->transmit_hotkeys) *checked|=8;
     if (d->audio_muted) *checked|=16;
@@ -3678,13 +3740,17 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_MATCH_WINDOW) {
-            BOOL enabled;
-            enabled = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-                (d->shared_front >= 0 || d->shared_pending >= 0);
+            EnterCriticalSection(&d->frame_cs);
+            BOOL enabled = idd_can_match_window(d);
             if (enabled) {
-                d->size_mode = d->size_mode == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_GUEST : DISPLAY_SIZE_WINDOW;
+                d->match_window_preferred = d->size_mode != DISPLAY_SIZE_WINDOW;
+                d->size_mode = d->match_window_preferred ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
             }
-            if (enabled) idd_update_display_size(d, TRUE);
+            LeaveCriticalSection(&d->frame_cs);
+            if (!enabled) return 0;
+            idd_update_display_size(d, TRUE);
+            if (!idd_display_settings_save(d))
+                idd_log(d, L"Could not save viewer settings.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
@@ -3761,7 +3827,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
 
             EnterCriticalSection(&d->frame_cs);
-            if (d->frame_socket != INVALID_SOCKET)
+            if (d->frame_socket != INVALID_SOCKET && !idd_windows_query_pending(d))
                 shutdown(d->frame_socket, SD_BOTH);
             LeaveCriticalSection(&d->frame_cs);
             if (d->recv_thread) {
@@ -3834,11 +3900,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DWORD style   = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
         DWORD exstyle = (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE);
         RECT wr;
-        BOOL match_window = FALSE;
-        if (d) {
-            match_window = d->size_mode == DISPLAY_SIZE_WINDOW && !d->shared_disabled &&
-                (d->shared_ready ? d->shared_resize : GetTickCount64() < d->size_reconnect_until);
-        }
+        BOOL match_window = d && idd_window_controls_size(d);
         wr.left = 0; wr.top = 0;
         wr.right = match_window ? DISPLAY_MIN_WIDTH : 320;
         wr.bottom = match_window ? DISPLAY_MIN_HEIGHT : 180;
@@ -4257,6 +4319,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->agent_finished = TRUE;
 
     idd_display_settings_load_or_create(d);
+    d->size_mode = d->match_window_preferred ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
 
     /* Initialize frame buffer at default resolution */
     d->frame_width  = DEFAULT_WIDTH;

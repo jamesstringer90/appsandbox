@@ -446,7 +446,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     volatile uint32_t _fbSeq;       /* bumped on each applied frame */
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
     pthread_mutex_t   _fbLock;
-    BOOL              _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
+    BOOL              _matchWindowPreferred, _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
     BOOL              _resizeSupported, _refreshSupported, _hasDisplayFrame, _displaySizing;
     uint32_t          _guestRefresh;
     uint32_t          _guestSizeMode, _displayGeneration;
@@ -638,12 +638,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
 - (void)saveDisplaySettings {
     NSError *error = nil;
-    if (![VmDir saveDisplaySettings:@{@"transmitKeyboardHotkeys": @(_transmitHotkeys ? 1 : 0)} forVm:self.name error:&error])
+    if (![VmDir saveDisplaySettings:@{@"transmitKeyboardHotkeys": @(_transmitHotkeys ? 1 : 0),
+                                      @"matchWindowSize": @(_matchWindowPreferred ? 1 : 0)} forVm:self.name error:&error])
         NSLog(@"IDD [%@]: Could not save display settings: %@", self.name, error);
 }
 
 - (void)loadDisplaySettings {
     NSDictionary *settings = [VmDir displaySettingsForVm:self.name];
+    NSNumber *match = settings[@"matchWindowSize"];
+    _matchWindowPreferred = ![match isKindOfClass:NSNumber.class] || match.boolValue;
     if (!settings.count) { [self saveDisplaySettings]; return; }
     id value = settings[@"transmitKeyboardHotkeys"];
     if ([value isKindOfClass:NSNumber.class]) _transmitHotkeys = [value boolValue];
@@ -690,22 +693,23 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)toggleMatchWindowSize:(id)sender {
     (void)sender;
     if (![self canMatchWindowSize]) return;
-    _matchWindow = !_matchWindow;
+    _matchWindowPreferred = !_matchWindowPreferred;
     [self updateDisplaySize:YES];
+    [self saveDisplaySettings];
 }
 
 - (void)updateDisplaySize:(BOOL)follow {
     if (_stop) return;
     if (follow) _followDisplaySize = YES;
     BOOL ready = [self canMatchWindowSize];
+    _matchWindow = _matchWindowPreferred && ready;
     _adjustingDisplaySize = YES;
-    self.window.contentMinSize = _matchWindow && ready
+    self.window.contentMinSize = _matchWindow
         ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MIN_WIDTH, DISPLAY_MIN_HEIGHT)] : _normalMinSize;
-    self.window.contentMaxSize = _matchWindow && ready
+    self.window.contentMaxSize = _matchWindow
         ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MAX_WIDTH, DISPLAY_MAX_HEIGHT)] : _normalMaxSize;
     _adjustingDisplaySize = NO;
     if (self.view.inLiveResize || self.window.isMiniaturized || _fullscreenSizing) return;
-    if (_matchWindow && !ready) return;
     uint32_t width = [self frameWidth], height = [self frameHeight];
     if (!width || !height) {
         pthread_mutex_lock(&_fbLock);
@@ -805,8 +809,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
                                       action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
     match.target = self;
-    match.state = _matchWindow ? NSControlStateValueOn : NSControlStateValueOff;
     match.enabled = [self canMatchWindowSize];
+    match.state = match.enabled && _matchWindowPreferred ? NSControlStateValueOn : NSControlStateValueOff;
     if (_gpuSocketPath.length) {
         BOOL checked;
         NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];

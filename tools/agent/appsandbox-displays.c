@@ -180,7 +180,8 @@ static int update_displays(int requested_hdr, BOOL prune)
         goto done;
     }
 
-    for (int attempt = 0; attempt < 3; attempt++) {
+    DWORD retry_ms = 50;
+    for (int buffer_attempts = 0; buffer_attempts < 3;) {
         free(paths);
         free(modes);
         paths = NULL;
@@ -195,7 +196,17 @@ static int update_displays(int requested_hdr, BOOL prune)
         }
         result = QueryDisplayConfig(QDC_ALL_PATHS, &path_count, paths,
                                     &mode_count, modes, NULL);
-        if (result != ERROR_INSUFFICIENT_BUFFER) break;
+        if (result == ERROR_INSUFFICIENT_BUFFER) {
+            buffer_attempts++;
+            continue;
+        }
+        if (result != ERROR_GEN_FAILURE || retry_ms > 800) break;
+        DWORD wait = WaitForSingleObject(g_display_stop, retry_ms);
+        if (wait != WAIT_TIMEOUT) {
+            result = wait == WAIT_OBJECT_0 ? ERROR_SUCCESS : (LONG)GetLastError();
+            goto done;
+        }
+        retry_ms *= 2;
     }
 
     if (result == ERROR_SUCCESS && g_publish_metal_mode)
