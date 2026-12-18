@@ -280,6 +280,7 @@ struct VmDisplayIdd {
     UINT                    display_height;
     UINT                    guest_size_mode;
     UINT                    size_mode;
+    BOOL                    match_window_preferred;
     UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
@@ -709,14 +710,11 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
  * display opens, so both new and pre-existing VMs get one on demand.
  * ================================================================== */
 
-static void idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
+static BOOL idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
 {
     wchar_t dir[MAX_PATH];
-    const wchar_t *last_slash;
-    wcscpy_s(dir, MAX_PATH, vhdx_path);
-    last_slash = wcsrchr(dir, L'\\');
-    if (last_slash) dir[last_slash - dir] = L'\0';
-    swprintf_s(out, out_chars, L"%s\\display_settings.json", dir);
+    return get_vm_disk_root(vhdx_path, dir) &&
+        swprintf_s(out, out_chars, L"%s\\display_settings.json", dir) > 0;
 }
 
 static BOOL idd_display_settings_save(VmDisplayIdd *d)
@@ -725,12 +723,12 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     wchar_t temporary[MAX_PATH];
     FILE *f;
     BOOL ok;
-    if (!d->vhdx_path[0]) return FALSE;
-    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
+    if (!idd_display_settings_path(d->vhdx_path, path, MAX_PATH)) return FALSE;
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d}\n",
-                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0) > 0;
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d}\n",
+                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
+                 d->match_window_preferred ? 1 : 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -748,12 +746,19 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
 
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
-    if (!d->vhdx_path[0]) return;
-    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
+    d->match_window_preferred = TRUE;
+    if (!idd_display_settings_path(d->vhdx_path, path, MAX_PATH)) return;
 
     if (_wfopen_s(&f, path, L"rt, ccs=UTF-8") != 0 || !f) {
-        idd_display_settings_save(d);
-        return;
+        const wchar_t *slash = wcsrchr(d->vhdx_path, L'\\');
+        wchar_t legacy[MAX_PATH];
+        if (errno != ENOENT) return;
+        if (!slash || swprintf_s(legacy, ARRAYSIZE(legacy), L"%.*s\\display_settings.json",
+                                (int)(slash - d->vhdx_path), d->vhdx_path) < 0 ||
+            !_wcsicmp(legacy, path) || _wfopen_s(&f, legacy, L"rt, ccs=UTF-8") != 0 || !f) {
+            idd_display_settings_save(d);
+            return;
+        }
     }
     length = fread(buf, sizeof(wchar_t), ARRAYSIZE(buf) - 1, f);
     buf[length] = L'\0';
@@ -764,6 +769,9 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"shareClipboard", &value) ||
             api_json_get_int(buf, L"shareClipboard", &value))
             d->share_clipboard = value != 0;
+        if (api_json_get_bool(buf, L"matchWindowSize", &value) ||
+            api_json_get_int(buf, L"matchWindowSize", &value))
+            d->match_window_preferred = value != 0;
     }
     fclose(f);
 }
@@ -1855,13 +1863,17 @@ static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
     return sent && SUCCEEDED(hr);
 }
 
+static BOOL idd_can_match_window(VmDisplayIdd *d)
+{
+    return d->shared_ready && d->shared_resize && !d->shared_disabled &&
+        (d->shared_front >= 0 || d->shared_pending >= 0);
+}
+
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
 {
     DisplayGpuPacket packet = {0};
     EnterCriticalSection(&d->frame_cs);
-    if (!d->input_sizing && d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        d->frame_socket == s && d->size_request.type &&
-        (d->shared_front >= 0 || d->shared_pending >= 0)) {
+    if (!d->input_sizing && idd_can_match_window(d) && d->frame_socket == s && d->size_request.type) {
         packet = d->size_request;
         packet.session = d->shared_session;
         ZeroMemory(&d->size_request, sizeof(d->size_request));
@@ -1885,6 +1897,12 @@ static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
     return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
 }
 
+static BOOL idd_window_controls_size(VmDisplayIdd *d)
+{
+    return d->size_mode == DISPLAY_SIZE_WINDOW && !d->shared_disabled && !d->shared_rejected &&
+        (d->shared_resize || (!d->shared_ready && GetTickCount64() < d->size_reconnect_until));
+}
+
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 {
     RECT rc;
@@ -1894,12 +1912,9 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     d->size_update_pending = TRUE;
     if (follow) d->size_follow_pending = TRUE;
     if (!TryEnterCriticalSection(&d->frame_cs)) return;
-    active = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front >= 0 || d->shared_pending >= 0);
-    mode = d->size_mode;
-    if ((mode == DISPLAY_SIZE_WINDOW && !active) ||
-        d->input_sizing || IsIconic(d->hwnd)) {
-        if (mode == DISPLAY_SIZE_WINDOW && !active) d->size_update_pending = FALSE;
+    active = idd_can_match_window(d);
+    mode = active ? d->size_mode : DISPLAY_SIZE_GUEST;
+    if (d->input_sizing || IsIconic(d->hwnd) || (!active && idd_window_controls_size(d))) {
         LeaveCriticalSection(&d->frame_cs);
         return;
     }
@@ -1933,12 +1948,15 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     }
     LeaveCriticalSection(&d->frame_cs);
     if (resize_window && !d->fullscreen) {
+        if (IsZoomed(d->hwnd)) {
+            if (d->size_mode == DISPLAY_SIZE_WINDOW) return;
+            ShowWindow(d->hwnd, SW_RESTORE);
+        }
         rc.left = rc.top = 0;
         rc.right = (LONG)width;
         rc.bottom = (LONG)height;
         AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
             FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd));
-        if (IsZoomed(d->hwnd)) ShowWindow(d->hwnd, SW_RESTORE);
         SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -3571,9 +3589,12 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     if (hdr > 0) *checked|=64;
     if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
     if (asb_vm_sas_supported(vm)) *enabled|=1;
-    if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
-    if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
+    EnterCriticalSection(&d->frame_cs);
+    if (idd_can_match_window(d)) {
+        *enabled|=2;
+        if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
+    }
+    LeaveCriticalSection(&d->frame_cs);
     if (d->share_clipboard) *checked|=4;
     if (d->transmit_hotkeys) *checked|=8;
     if (d->audio_muted) *checked|=16;
@@ -3678,13 +3699,17 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_MATCH_WINDOW) {
-            BOOL enabled;
-            enabled = d->shared_ready && d->shared_resize && !d->shared_disabled &&
-                (d->shared_front >= 0 || d->shared_pending >= 0);
+            EnterCriticalSection(&d->frame_cs);
+            BOOL enabled = idd_can_match_window(d);
             if (enabled) {
-                d->size_mode = d->size_mode == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_GUEST : DISPLAY_SIZE_WINDOW;
+                d->match_window_preferred = d->size_mode != DISPLAY_SIZE_WINDOW;
+                d->size_mode = d->match_window_preferred ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
             }
-            if (enabled) idd_update_display_size(d, TRUE);
+            LeaveCriticalSection(&d->frame_cs);
+            if (!enabled) return 0;
+            idd_update_display_size(d, TRUE);
+            if (!idd_display_settings_save(d))
+                idd_log(d, L"Could not save viewer settings.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
@@ -3834,11 +3859,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DWORD style   = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
         DWORD exstyle = (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE);
         RECT wr;
-        BOOL match_window = FALSE;
-        if (d) {
-            match_window = d->size_mode == DISPLAY_SIZE_WINDOW && !d->shared_disabled &&
-                (d->shared_ready ? d->shared_resize : GetTickCount64() < d->size_reconnect_until);
-        }
+        BOOL match_window = d && idd_window_controls_size(d);
         wr.left = 0; wr.top = 0;
         wr.right = match_window ? DISPLAY_MIN_WIDTH : 320;
         wr.bottom = match_window ? DISPLAY_MIN_HEIGHT : 180;
@@ -4257,6 +4278,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->agent_finished = TRUE;
 
     idd_display_settings_load_or_create(d);
+    d->size_mode = d->match_window_preferred ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
 
     /* Initialize frame buffer at default resolution */
     d->frame_width  = DEFAULT_WIDTH;
