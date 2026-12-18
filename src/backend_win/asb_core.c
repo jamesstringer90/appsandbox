@@ -17,6 +17,7 @@
 #include "headless_vm.h"
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "ubuntu_install.h"
 #include "gpu_enum.h"
 #include "cuda_update.h"
 #include "gpu_delivery.h"
@@ -800,6 +801,8 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"TestMode=1\n");
         if (VM_AT(i).admin_user[0])
             fwprintf(f, L"AdminUser=%s\n", VM_AT(i).admin_user);
+        if (VM_AT(i).encrypted_root)
+            fwprintf(f, L"EncryptedRoot=1\n");
         if (VM_AT(i).ssh_enabled)
             fwprintf(f, L"SshEnabled=1\n");
         if (VM_AT(i).ssh_port)
@@ -990,6 +993,8 @@ static void load_vm_list(void)
             vm->test_mode = (_wtoi(line + 9) != 0);
         else if (wcsncmp(line, L"AdminUser=", 10) == 0)
             wcscpy_s(vm->admin_user, 128, line + 10);
+        else if (wcsncmp(line, L"EncryptedRoot=", 14) == 0)
+            vm->encrypted_root = (_wtoi(line + 14) != 0);
         else if (wcsncmp(line, L"SshEnabled=", 11) == 0)
             vm->ssh_enabled = (_wtoi(line + 11) != 0);
         else if (wcsncmp(line, L"SshPort=", 8) == 0)
@@ -2235,7 +2240,41 @@ typedef struct {
     char        host_variant[32];
     char        host_input_method[64];
     char        host_tz[64];
+    char        disk_pass[129];
 } LinuxCreateArgs;
+
+/* Match the UTF-8, tab-delimited manifest written by asb_linux_write_manifest. */
+static BOOL stage_installer_file(FILE *manifest, const wchar_t *staging, const wchar_t *name,
+                                 const void *data, size_t size, const char *destination)
+{
+    wchar_t path[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    FILE *file = NULL;
+    if (!size || swprintf_s(path, ARRAYSIZE(path), L"%s\\%s", staging, name) < 0 ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf8, sizeof(utf8), NULL, NULL) ||
+        strpbrk(utf8, "\t\r\n") || _wfopen_s(&file, path, L"wb")) return FALSE;
+    size_t written = fwrite(data, 1, size, file);
+    return fclose(file) == 0 && written == size &&
+           fprintf(manifest, "%s\t%s\n", utf8, destination) >= 0;
+}
+
+static BOOL stage_encryption_installer(const wchar_t *manifest, const wchar_t *staging)
+{
+    /* Replace firstboot only on the disposable source. No secret in either file. */
+    static const char unit[] =
+        "[Service]\nExecStart=\nExecStart=/usr/bin/python3 /usr/local/lib/appsandbox-install.py\n"
+        "TimeoutStartSec=0\nLimitCORE=0\nPrivateMounts=yes\n";
+    HRSRC res = FindResourceW(g_dll_module, MAKEINTRESOURCEW(101), RT_RCDATA);
+    if (!res) return FALSE;
+    const char *script = LockResource(LoadResource(g_dll_module, res));
+    FILE *f = NULL;
+    if (!script || _wfopen_s(&f, manifest, L"ab")) return FALSE;
+    BOOL ok = stage_installer_file(f, staging, L"install.py", script, SizeofResource(g_dll_module, res),
+                                   "/usr/local/lib/appsandbox-install.py") &&
+              stage_installer_file(f, staging, L"install.conf", unit, sizeof(unit)-1,
+                                   "/etc/systemd/system/appsandbox-firstboot.service.d/install.conf");
+    return fclose(f) == 0 && ok;
+}
 
 static DWORD WINAPI linux_create_thread(LPVOID param)
 {
@@ -2251,6 +2290,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
        configuration. ---- */
     asb_log(L"Building Linux VHDX from %s (size=%lu GB)...",
             args->config.image_path, args->config.hdd_gb);
+    BOOL encrypt = args->disk_pass[0] != 0;
+    wchar_t scratch[MAX_PATH];
     /* resources_iso_path is unused for the direct-ISO flow but the field
        still exists in the config; clear it so hcs_vm doesn't try to attach. */
     args->config.resources_iso_path[0] = L'\0';
@@ -2350,9 +2391,16 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         goto done;
     }
 
+    if (encrypt && (swprintf_s(scratch, MAX_PATH, L"%s\\install.vhdx", staging) < 0 ||
+                    !stage_encryption_installer(manifest, staging))) {
+        args->result = E_FAIL;
+        wcscpy_s(args->error_msg, 512, L"Could not prepare the Ubuntu encryption installer.");
+        goto done;
+    }
     if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
                L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
-               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
+               args->config.image_path, encrypt ? scratch : args->config.vhdx_path,
+               args->config.hdd_gb, manifest, extras) < 0) {
         args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
         goto done;
     }
@@ -2364,6 +2412,17 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             swprintf_s(args->error_msg, 512,
                        L"Failed to build Linux VHDX from ISO (0x%08X)", hr);
         goto done;
+    }
+    if (encrypt) {
+        hr = ubuntu_encrypt(scratch, args->config.vhdx_path, args->config.hdd_gb, args->disk_pass);
+        if (FAILED(hr)) {
+            args->result = hr;
+            swprintf_s(args->error_msg, 512, L"Ubuntu LUKS2 installation failed (0x%08X). No plaintext fallback.", hr);
+            asb_alert(args->error_msg);
+            goto done;
+        }
+        if (!remove_dir_recursive(staging))
+            asb_log(L"Warning: remove leftover unencrypted installation files in %s", staging);
     }
     args->vhdx_created = TRUE;
 
@@ -2379,40 +2438,27 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
 
     /* ---- 6. HCS create + start (same as vhdx_create_thread:1145). ---- */
     {
-        VmInstance temp_inst;
-        ZeroMemory(&temp_inst, sizeof(temp_inst));
-
-        hr = (args->endpoint_guid[0] != L'\0')
-            ? hcs_create_vm_with_endpoint(&args->config, args->endpoint_guid, &temp_inst)
-            : hcs_create_vm(&args->config, &temp_inst);
+        /* Keep the HCS callback context at a stable address until it is
+           unregistered. Avoid a large stack allocation and a shallow copy. */
+        VmInstance *pending = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*pending));
+        hr = pending ? (args->endpoint_guid[0]
+            ? hcs_create_vm_with_endpoint(&args->config, args->endpoint_guid, pending)
+            : hcs_create_vm(&args->config, pending)) : E_OUTOFMEMORY;
+        if (SUCCEEDED(hr)) hr = hcs_start_vm(pending);
         if (FAILED(hr)) {
             args->result = hr;
-            swprintf_s(args->error_msg, 512, L"Failed to create HCS VM (0x%08X)", hr);
+            swprintf_s(args->error_msg, 512, L"Failed to create or start HCS VM (0x%08X)", hr);
+            if (pending) {
+                if (pending->handle) hcs_close_vm(pending);
+                HeapFree(GetProcessHeap(), 0, pending);
+            }
             if (args->endpoint_guid[0]) {
                 hcn_delete_endpoint(&args->endpoint_id);
                 args->endpoint_guid[0] = L'\0';
             }
             goto done;
         }
-
-        hr = hcs_start_vm(&temp_inst);
-        if (FAILED(hr)) {
-            args->result = hr;
-            swprintf_s(args->error_msg, 512, L"Failed to start VM (0x%08X)", hr);
-            hcs_close_vm(&temp_inst);
-            if (args->endpoint_guid[0]) {
-                hcn_delete_endpoint(&args->endpoint_id);
-                args->endpoint_guid[0] = L'\0';
-            }
-            goto done;
-        }
-
-        {
-            VmInstance *heap_inst = (VmInstance *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VmInstance));
-            if (heap_inst) memcpy(heap_inst, &temp_inst, sizeof(VmInstance));
-            args->vm_inst = heap_inst;
-        }
-
+        args->vm_inst = pending;
         args->result = S_OK;
     }
 
@@ -2486,6 +2532,7 @@ done:
         }
     }
 
+    SecureZeroMemory(args->disk_pass, sizeof(args->disk_pass));
     HeapFree(GetProcessHeap(), 0, args);
     return 0;
 }
@@ -2867,7 +2914,26 @@ ASB_API HRESULT asb_vm_create(const AsbVmConfig *config)
     return asb_vm_create_with_id(config, NULL);
 }
 
+static HRESULT create_vm(const AsbVmConfig *config, AsbVmId *created_id, const wchar_t *disk_pass);
+
 ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *created_id)
+{
+    return create_vm(config, created_id, NULL);
+}
+
+ASB_API HRESULT asb_vm_create_encrypted(const AsbVmConfig *config, const wchar_t *passphrase)
+{
+    const AsbApiGuestOs *guest = config ? asb_api_guest_os(config->os_type) : NULL;
+    if (!guest || wcscmp(guest->backend, L"Linux") ||
+        config->is_template || !config->image_path || !*config->image_path ||
+        !passphrase || wcslen(passphrase) < 12 || wcslen(passphrase) > 127 ||
+        !passphrase[wcsspn(passphrase, L" ")]) return E_INVALIDARG;
+    for (const wchar_t *p = passphrase; *p; ++p)
+        if (*p < 32 || *p > 126) return E_INVALIDARG;
+    return create_vm(config, NULL, passphrase);
+}
+
+static HRESULT create_vm(const AsbVmConfig *config, AsbVmId *created_id, const wchar_t *disk_pass)
 {
     if (created_id) *created_id = 0;
     if (g_config_load_failed) return E_FAIL;
@@ -3246,6 +3312,7 @@ build_failed:
 
         if (use_linux_cloud) {
             LinuxCreateArgs *args;
+            inst->encrypted_root = cfg.encrypted_root = disk_pass != NULL;
 
             wcscpy_s(inst->name, 256, cfg.name);
             wcscpy_s(inst->os_type, 32, cfg.os_type);
@@ -3294,7 +3361,21 @@ build_failed:
                                         args->host_tz, sizeof(args->host_tz));
 
             asb_log(L"Building Linux VM \"%s\" (direct ISO->VHDX, ~3 minutes)...", cfg.name);
-            CloseHandle(CreateThread(NULL, 0, linux_create_thread, args, 0, NULL));
+            if (disk_pass)
+                for (size_t i = 0; disk_pass[i]; ++i) args->disk_pass[i] = (char)disk_pass[i];
+            HANDLE thread = CreateThread(NULL, 0, linux_create_thread, args, 0, NULL);
+            if (!thread) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                SecureZeroMemory(args, sizeof(*args));
+                HeapFree(GetProcessHeap(), 0, args);
+                EnterCriticalSection(&g_cs);
+                remove_vm_record(vm_index_of(vm_handle(inst)));
+                LeaveCriticalSection(&g_cs);
+                remove_dir_recursive(vhdx_dir);
+                save_vm_list();
+                return hr;
+            }
+            CloseHandle(thread);
 
             SecureZeroMemory(cfg.admin_pass, sizeof(cfg.admin_pass));
 
@@ -3501,6 +3582,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.mac_address, ARRAYSIZE(args->config.mac_address), inst->mac_address);
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
+        args->config.encrypted_root = inst->encrypted_root;
         args->config.ssh_enabled = inst->ssh_enabled;
         wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
         inst->network_cleaned = FALSE;
@@ -3922,7 +4004,7 @@ ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb)
     if (hdd_gb == inst->hdd_gb) return S_FALSE;
     if (SNAP_AT(idx).count || SNAP_AT(idx).base_branch_count)
         return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-    if (!inst->disk_resize_supported)
+    if (inst->encrypted_root || !inst->disk_resize_supported)
         return HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE);
 
     HRESULT hr = vhdx_grow(inst->vhdx_path, hdd_gb);

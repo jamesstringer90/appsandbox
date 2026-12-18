@@ -132,6 +132,7 @@ ASB_API void asb_set_vm_removed_callback(AsbVmRemovedCallback cb, void *user_dat
    On success, returns S_OK and the new VM is added to the internal list.
    Depending on config, this may start a background VHDX creation thread. */
 ASB_API HRESULT asb_vm_create(const AsbVmConfig *config);
+ASB_API HRESULT asb_vm_create_encrypted(const AsbVmConfig *config, const wchar_t *passphrase);
 ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *created_id);
 
 ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,

@@ -984,7 +984,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t res_esc[MAX_PATH * 2];
     wchar_t vmgs_esc[MAX_PATH * 2];
     wchar_t vmrs_esc[MAX_PATH * 2];
-    wchar_t res_section[512];
+    wchar_t res_section[MAX_PATH * 2 + 128];
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
@@ -1013,6 +1013,14 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         escape_json_path(config->resources_iso_path, res_esc, MAX_PATH * 2);
         swprintf_s(res_section, 512,
             L",\"2\":{\"Type\":\"Iso\",\"Path\":\"%s\"}", res_esc);
+    }
+
+    if (config->install_target[0]) {
+        wchar_t target[MAX_PATH * 2];
+        if (is_windows || config->resources_iso_path[0]) return FALSE;
+        escape_json_path(config->install_target, target, ARRAYSIZE(target));
+        swprintf_s(res_section, ARRAYSIZE(res_section),
+            L",\"1\":{\"Type\":\"VirtualDisk\",\"Path\":\"%s\"}", target);
     }
 
     /* Network adapter — skip for template VMs (no network during template creation) */
@@ -1071,13 +1079,22 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         L"}", vmgs_esc, vmrs_esc);
 
     /* VideoMonitor is REQUIRED for all OSes — vmwp.exe crashes (0xC0000005)
-       without it. No ConnectionOptions/named pipe — IDD via agent is the
-       display path. (Matches master branch hcs_vm.c.) */
+       without it. Encrypted guests need a console before the agent starts. */
     wcscpy_s(video_section, 1024,
         L"\"VideoMonitor\":{"
             L"\"HorizontalResolution\":1024,"
             L"\"VerticalResolution\":768"
         L"},");
+
+    if (config->encrypted_root) {
+        wchar_t sid[128], name[MAX_PATH * 2];
+        if (!get_current_user_sid_string(sid, ARRAYSIZE(sid))) return FALSE;
+        escape_json_path(config->name, name, ARRAYSIZE(name));
+        swprintf_s(video_section, ARRAYSIZE(video_section),
+            L"\"VideoMonitor\":{\"HorizontalResolution\":1024,\"VerticalResolution\":768,"
+            L"\"ConnectionOptions\":{\"NamedPipe\":\"\\\\\\\\.\\\\pipe\\\\%s.BasicSession\","
+            L"\"AccessSids\":[\"%s\"]}},", name, sid);
+    }
 
     /* ComPorts — virtual COM1 wired to a named pipe (\\.\pipe\<vm>.com1)
        for Linux VMs. systemd's StandardOutput=journal+console writes
@@ -1171,17 +1188,18 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         unsigned port;
         service_table[0] = L'\0';
         BOOL windows_guest=_wcsicmp(config->os_type,L"Windows")==0;
-        unsigned last_port=ASB_CH_FILES;
+        unsigned last_port=config->install_target[0] ? 1 : ASB_CH_FILES;
         for (port = 1; port <= last_port; port++) {
             if (!windows_guest && port==7) continue;
             hcs_service_guid_str(config->os_type, port, guid_str, 64);
             swprintf_s(entry, 256,
                 L"%s\"%s\":{"
                     L"\"BindSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
-                    L"\"ConnectSecurityDescriptor\":\"D:P(A;;FA;;;WD)\","
+                    L"\"ConnectSecurityDescriptor\":\"%s\","
                     L"\"AllowWildcardBinds\":true"
                 L"}",
-                (port > 1) ? L"," : L"", guid_str);
+                (port > 1) ? L"," : L"", guid_str,
+                config->install_target[0] ? L"D:P(A;;FA;;;SY)(A;;FA;;;BA)" : L"D:P(A;;FA;;;WD)");
             wcscat_s(service_table, 2048, entry);
         }
     }
@@ -1293,6 +1311,12 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
             pfnGrantAccess(config->name, config->resources_iso_path);
     }
 
+    if (config->install_target[0]) {
+        if (!pfnGrantAccess) return E_NOTIMPL;
+        hr = pfnGrantAccess(config->name, config->install_target);
+        if (FAILED(hr)) return hr;
+    }
+
     /* Build JSON — endpoint_guid is set later by caller if networking is used */
     if (!hcs_build_vm_json(config, NULL, json, 16384))
         return E_FAIL;
@@ -1344,7 +1368,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
         instance->running = FALSE;
 
         /* Register callback after create, before start */
-        hcs_register_vm_callback(instance);
+        if (!config->install_target[0]) hcs_register_vm_callback(instance);
     }
 
     return hr;
@@ -1435,7 +1459,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
         instance->running = FALSE;
 
         /* Register callback after create, before start */
-        hcs_register_vm_callback(instance);
+        if (!config->install_target[0]) hcs_register_vm_callback(instance);
     }
 
     return hr;
