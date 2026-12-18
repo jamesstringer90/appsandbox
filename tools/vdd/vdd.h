@@ -260,6 +260,7 @@ typedef struct _VDD_SWAP_PROC {
     BOOL                gpuResizeSupported;
     BOOL                gpuScreenshotSupported;
     BOOL                gpuModeNotified;
+    DisplayGpuPacket    initialSize;
     DisplayGpuPacket    gpuControl;
     UINT                gpuControlBytes;
     HANDLE              hGpuIoThread;

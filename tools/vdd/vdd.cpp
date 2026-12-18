@@ -256,8 +256,13 @@ static void VddNotifyGpuMode(VDD_SWAP_PROC* proc, BOOL available)
     if (available && !proc->gpuResizeSupported) return;
     if (available) InterlockedExchange(&ctx->reconfiguring, 0);
     AcquireSRWLockExclusive(&ctx->displayLock);
-    if (available) ctx->gpuModeSession = proc->gpuSession;
-    else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
+    if (available) {
+        ctx->gpuModeSession = proc->gpuSession;
+        if (proc->initialSize.type && proc->initialSize.session == proc->gpuSession &&
+            (!ctx->displayRequest.type || ctx->displayRequest.session != proc->gpuSession))
+            ctx->displayRequest = proc->initialSize;
+        proc->initialSize.type = 0;
+    } else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
     ReleaseSRWLockExclusive(&ctx->displayLock);
     WdfWorkItemEnqueue(ctx->hDisplayWork);
 }
@@ -509,11 +514,10 @@ static BOOL VddGpuTextureCompatible(VDD_SWAP_PROC* proc, ID3D11Texture2D* textur
         desc.SampleDesc.Quality == 0 && desc.ArraySize == 1 && desc.MipLevels == 1;
 }
 
-static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+static BOOL VddValidResize(VDD_SWAP_PROC* proc, const DisplayGpuPacket& request)
 {
     VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
-    HRESULT status = E_INVALIDARG;
-    if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
+    return request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
         !InterlockedCompareExchange(&ctx->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
@@ -521,9 +525,13 @@ static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpu
                              request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
-         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT))) {
-        status = S_OK;
-    }
+         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT));
+}
+
+static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+{
+    VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+    HRESULT status = VddValidResize(proc, request) ? S_OK : E_INVALIDARG;
     DisplayGpuPacket reply = request;
     reply.type = DISPLAY_GPU_RESIZED;
     reply.status = status;
@@ -710,6 +718,7 @@ static BOOL VddReleaseGpuTexture(VDD_SWAP_PROC* proc, BOOL preserve)
 {
     if (proc->gpuModeNotified) VddNotifyGpuMode(proc, FALSE);
     proc->gpuModeNotified = FALSE;
+    proc->initialSize.type = 0;
     BOOL captured = FALSE;
     VDD_GPU_SLOT* last = &proc->gpuSlots[proc->gpuLastSlot];
     ID3D11Texture2D* cached = proc->bGpuPendingFrame ? proc->pGpuPendingTex :
@@ -792,6 +801,12 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             proc->gpuScreenshotSupported = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
             proc->gpuResizeSupported = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0 &&
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
+            if (!memory && (packet.reserved & DISPLAY_GPU_CAP_INITIAL_SIZE) &&
+                (packet.reserved & DISPLAY_GPU_CAP_REFRESH) && packet.slot == DISPLAY_SIZE_WINDOW &&
+                VddValidResize(proc, packet)) {
+                proc->initialSize = packet;
+                proc->initialSize.type = DISPLAY_GPU_RESIZE;
+            }
             if (memory) {
                 VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
                 proc->gpuTextureSupported = (packet.reserved & DISPLAY_GPU_CAP_TEXTURE) != 0;

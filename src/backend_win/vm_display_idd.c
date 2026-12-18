@@ -1903,6 +1903,16 @@ static BOOL idd_window_controls_size(VmDisplayIdd *d)
         (d->shared_resize || (!d->shared_ready && GetTickCount64() < d->size_reconnect_until));
 }
 
+static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *clamped)
+{
+    RECT rc;
+    if (!GetClientRect(d->hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
+    *width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
+    *height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
+    if (clamped) *clamped = *width != (UINT)rc.right || *height != (UINT)rc.bottom;
+    return TRUE;
+}
+
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 {
     RECT rc;
@@ -1918,26 +1928,25 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
         LeaveCriticalSection(&d->frame_cs);
         return;
     }
-    d->size_update_pending = FALSE;
     width = d->frame_width;
     height = d->frame_height;
     refresh = 60;
     if (mode == DISPLAY_SIZE_WINDOW) {
+        if (!idd_window_size(d, &width, &height, &resize_window)) {
+            LeaveCriticalSection(&d->frame_cs);
+            return;
+        }
         if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
-        GetClientRect(d->hwnd, &rc);
-        width = max(DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
-        height = max(DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
-        resize_window = width != (UINT)rc.right || height != (UINT)rc.bottom;
     } else if (d->size_follow_pending) {
         resize_window = TRUE;
     }
+    d->size_update_pending = FALSE;
     d->size_follow_pending = FALSE;
     ZeroMemory(&d->size_request, sizeof(d->size_request));
     if (active && ((mode == DISPLAY_SIZE_WINDOW && d->shared_refresh && refresh != d->shared_refresh_rate) ||
         mode != d->guest_size_mode || (mode == DISPLAY_SIZE_WINDOW &&
         (width != d->shared_width || height != d->shared_height)))) {
         DisplayGpuPacket *packet = &d->size_request;
-        ZeroMemory(packet, sizeof(*packet));
         packet->magic = DISPLAY_GPU_MAGIC;
         packet->type = DISPLAY_GPU_RESIZE;
         packet->version = DISPLAY_GPU_VERSION;
@@ -2892,6 +2901,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     while (!d->stop) {
         SOCKET s;
         FrameHeader hdr;
+        DisplayGpuPacket query = {0};
 
         if (!d->main_hwnd) {
             vm = asb_find_vm_by_id(d->vm_id);
@@ -2950,23 +2960,28 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         d->frame_socket = s;
         d->shared_offered = FALSE;
         d->shared_rejected = FALSE;
-        d->shared_session = 0;
-        LeaveCriticalSection(&d->frame_cs);
         if (vm && vm->gpu_mode == GPU_DEFAULT && !d->shared_disabled) {
             static volatile LONG gpu_session_id;
-            DisplayGpuPacket query = {0};
-            DWORD send_timeout = 1000;
             query.magic = DISPLAY_GPU_MAGIC;
             query.type = DISPLAY_GPU_QUERY;
             query.version = DISPLAY_GPU_VERSION;
-            query.reserved = _wcsicmp(d->os_type, L"windows") == 0
-                ? DISPLAY_GPU_CAP_RESIZE : DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_RESIZE;
-            if (query.reserved & DISPLAY_GPU_CAP_FENCE) query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            query.reserved |= DISPLAY_GPU_CAP_REFRESH;
-            query.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+            query.reserved = DISPLAY_GPU_CAP_RESIZE | DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_SNAPSHOT;
+            if (_wcsicmp(d->os_type, L"windows") != 0) {
+                query.reserved |= DISPLAY_GPU_CAP_FENCE;
+                query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            } else if (d->size_mode == DISPLAY_SIZE_WINDOW && !d->input_sizing && !IsIconic(d->hwnd) &&
+                       idd_window_size(d, &query.width, &query.height, NULL)) {
+                query.reserved |= DISPLAY_GPU_CAP_INITIAL_SIZE;
+                query.slot = DISPLAY_SIZE_WINDOW;
+                query.handle = idd_monitor_refresh(d->hwnd, d->max_refresh);
+            }
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
-            d->shared_session = query.session;
+        }
+        d->shared_session = query.session;
+        LeaveCriticalSection(&d->frame_cs);
+        if (query.session) {
+            DWORD send_timeout = 1000;
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_timeout, sizeof(send_timeout));
             if (!idd_send_gpu(s, &query)) shutdown(s, SD_BOTH);
         }
@@ -3001,13 +3016,14 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 if (packet.type == DISPLAY_GPU_CAPS) {
                     UINT slot;
                     if (d->shared_offered) break;
+                    EnterCriticalSection(&d->frame_cs);
                     d->shared_offered = TRUE;
                     if (_wcsicmp(d->os_type, L"windows") != 0 &&
                         (packet.reserved & DISPLAY_GPU_CAP_FENCE)) {
+                        LeaveCriticalSection(&d->frame_cs);
                         if (!idd_shared_start_linux(d, s, &packet, &broker)) break;
                         continue;
                     }
-                    EnterCriticalSection(&d->frame_cs);
                     d->shared_resize = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
                     d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
