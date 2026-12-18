@@ -835,7 +835,7 @@ static BOOL save_vm_list(void)
 
 /* A VM named "snapshots" is a normal VM folder. Only generated branch/frozen
    filenames identify a disk in the snapshots subfolder. */
-ASB_API BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
+BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
 {
     wchar_t *slash;
     BOOL branch;

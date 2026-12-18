@@ -710,11 +710,14 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
  * display opens, so both new and pre-existing VMs get one on demand.
  * ================================================================== */
 
-static BOOL idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
+static void idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
 {
     wchar_t dir[MAX_PATH];
-    return get_vm_disk_root(vhdx_path, dir) &&
-        swprintf_s(out, out_chars, L"%s\\display_settings.json", dir) > 0;
+    const wchar_t *last_slash;
+    wcscpy_s(dir, MAX_PATH, vhdx_path);
+    last_slash = wcsrchr(dir, L'\\');
+    if (last_slash) dir[last_slash - dir] = L'\0';
+    swprintf_s(out, out_chars, L"%s\\display_settings.json", dir);
 }
 
 static BOOL idd_display_settings_save(VmDisplayIdd *d)
@@ -723,7 +726,8 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     wchar_t temporary[MAX_PATH];
     FILE *f;
     BOOL ok;
-    if (!idd_display_settings_path(d->vhdx_path, path, MAX_PATH)) return FALSE;
+    if (!d->vhdx_path[0]) return FALSE;
+    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
     ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d}\n",
@@ -747,18 +751,12 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
     d->match_window_preferred = TRUE;
-    if (!idd_display_settings_path(d->vhdx_path, path, MAX_PATH)) return;
+    if (!d->vhdx_path[0]) return;
+    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
     if (_wfopen_s(&f, path, L"rt, ccs=UTF-8") != 0 || !f) {
-        const wchar_t *slash = wcsrchr(d->vhdx_path, L'\\');
-        wchar_t legacy[MAX_PATH];
-        if (errno != ENOENT) return;
-        if (!slash || swprintf_s(legacy, ARRAYSIZE(legacy), L"%.*s\\display_settings.json",
-                                (int)(slash - d->vhdx_path), d->vhdx_path) < 0 ||
-            !_wcsicmp(legacy, path) || _wfopen_s(&f, legacy, L"rt, ccs=UTF-8") != 0 || !f) {
-            idd_display_settings_save(d);
-            return;
-        }
+        idd_display_settings_save(d);
+        return;
     }
     length = fread(buf, sizeof(wchar_t), ARRAYSIZE(buf) - 1, f);
     buf[length] = L'\0';
