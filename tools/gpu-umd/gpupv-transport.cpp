@@ -20,6 +20,19 @@ static uint64_t loadCompletionValue(const uint64_t *value)
 #endif
 }
 
+#if defined(_WIN32)
+static int completionMappingFault(const EXCEPTION_POINTERS *exception, const QueueCompletionWire *wire,
+                                  const AsbD3DBackend &transport)
+{
+    const auto &record = *exception->ExceptionRecord;
+    if (!transport.usesHdv() || (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+        record.ExceptionCode != EXCEPTION_IN_PAGE_ERROR) || record.NumberParameters < 2 ||
+        record.ExceptionInformation[1] - reinterpret_cast<ULONG_PTR>(wire) >= sizeof(*wire))
+        return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
 HRESULT GpuPvTransport::call(DeviceOperation operation, const std::uint64_t (&args)[8],
                              const void *input, UINT bytes, DeviceReply &reply, void *output, UINT capacity)
 {
@@ -119,7 +132,7 @@ HRESULT GpuPvTransport::createQueue(std::uint64_t &queue,MappedBuffer &completio
         if(reinterpret_cast<std::uintptr_t>(completion.allocation.cpu)%alignof(QueueCompletionWire)){
             const auto released=releaseMappedBuffer(completion);
             if(FAILED(released))return released;
-        }else std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
+        }else if(!transport_.usesHdv())std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
     }
     const std::uint64_t args[8] = {device_,completion.object};
     DeviceReply reply{};
@@ -1426,15 +1439,20 @@ HRESULT GpuPvTransport::queryCompletion(std::uint64_t queue,std::uint64_t &compl
 {
     completion = 0;
     if(mapped.object&&mapped.allocation.cpu){
-        auto *wire=static_cast<QueueCompletionWire *>(mapped.allocation.cpu);
-        if(loadCompletionValue(&wire->failed))
+        const auto *wire = static_cast<const QueueCompletionWire *>(mapped.allocation.cpu);
+#if defined(_WIN32)
+        __try {
+#endif
+            if (loadCompletionValue(&wire->failed)) return DXGI_ERROR_DEVICE_REMOVED;
+            completion = loadCompletionValue(&wire->completed);
+            if (completion >= required)
+                return loadCompletionValue(&wire->failed) ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+#if defined(_WIN32)
+        } __except (completionMappingFault(GetExceptionInformation(), wire, transport_)) {
+            completion = 0;
             return DXGI_ERROR_DEVICE_REMOVED;
-        completion=loadCompletionValue(&wire->completed);
-        if(completion>=required){
-            if(loadCompletionValue(&wire->failed))
-                return DXGI_ERROR_DEVICE_REMOVED;
-            return S_OK;
         }
+#endif
     }
     const std::uint64_t args[8] = {queue};
     DeviceReply reply{};
