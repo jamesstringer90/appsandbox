@@ -23,6 +23,7 @@ let vmContextTarget = null;
 
 const netNames = ['None', 'NAT', 'External', 'Internal'];
 const metalGpuId = 'appsandbox-metal';
+let createGpuAutomatic = true;
 
 /* ---- Message bridge ----
  *
@@ -448,8 +449,12 @@ function updateMacCreateGpu() {
     select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
     var metal = select.querySelector('option[value="gpu:' + metalGpuId + '"]');
     if (metal) metal.disabled = metal.hidden = !(isWindows || isLinux);
-    if ((isWindows && select.value === '0') || (metal && metal.disabled && select.value === metal.value))
+    if (createGpuAutomatic) {
+        const gpu = lastHostInfo?.gpus?.find(choice => choice.defaultFor?.includes(osType));
+        select.value = gpu ? 'gpu:' + gpu.id : '1';
+    } else if ((isWindows && select.value === '0') || (metal && metal.disabled && select.value === metal.value)) {
         select.value = '1';
+    }
     updateGpuTitle(select);
     setMetalMemoryVisibility('', selectedGpu('gpu-mode').gpuId === metalGpuId);
 }
@@ -466,7 +471,10 @@ function metalMemoryError(prefix) {
     return input.value && input.validity.valid ? null : 'Choose a whole number of MiB within the supported limit.';
 }
 
-document.getElementById('gpu-mode').addEventListener('change', updateMacCreateGpu);
+document.getElementById('gpu-mode').addEventListener('change', function() {
+    createGpuAutomatic = false;
+    updateMacCreateGpu();
+});
 
 function selectedDiskDirectory() {
     return document.getElementById('disk-directory').value.trim() ||
@@ -742,9 +750,14 @@ document.getElementById('disk-location-overlay').addEventListener('click', funct
 
 /* ---- Create buttons state ---- */
 
+function createGpu(isTemplate) {
+    if (isTemplate && hostBridge.isMac && createGpuAutomatic) return {gpuMode: 1, gpuId: ''};
+    return selectedGpu('gpu-mode');
+}
+
 function createValidationError(isTemplate) {
     var osType = selectedOsType();
-    if (hostBridge.isMac && selectedGpu('gpu-mode').gpuId === metalGpuId) {
+    if (hostBridge.isMac && createGpu(isTemplate).gpuId === metalGpuId) {
         if (isTemplate) return 'Select Software (WARP) to build a template.';
         var memoryError = metalMemoryError('');
         if (memoryError) return memoryError;
@@ -872,9 +885,9 @@ onNetModeChange();
 
 /* ---- Create VM ---- */
 
-function gatherConfig() {
+function gatherConfig(isTemplate) {
     var osType = selectedOsType();
-    var gpu = selectedGpu('gpu-mode');
+    var gpu = createGpu(isTemplate);
     /* Same ISO-picker path for Windows and Linux. The cloud-image
        Linux-version dropdown is dormant (see applyOsTypeUI). */
     var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
@@ -1037,7 +1050,7 @@ function onCreateVm() {
 function onCreateTemplate() {
     var error = createValidationError(true);
     if (error) { sendCmd('log', { message: error }); updateCreateButtons(); return; }
-    var cfg = gatherConfig();
+    var cfg = gatherConfig(true);
     cfg.isTemplate = true;
     if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
@@ -1056,6 +1069,7 @@ function openCreateModal() {
     revalidateDiskDirectory();
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
+    createGpuAutomatic = true;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
     document.getElementById('gpu-memory-size').value = '';
     document.getElementById('net-mode').value = '1';

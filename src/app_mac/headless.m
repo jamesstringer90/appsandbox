@@ -1221,14 +1221,20 @@ static int handle_request(int fd, HttpReq *r) {
             NSString *pass = b[@"adminPass"];
             int ram = [b[@"ramMb"] intValue], hdd = [b[@"hddGb"] intValue];
             int cpu = [b[@"cpuCores"] intValue], gpu = [b[@"gpuMode"] intValue];
+            BOOL isTemplate=[path isEqualToString:@"/v1/templates"] || [b[@"isTemplate"] boolValue];
             NSString *gpuId = b[@"gpuId"] ?: @"";
+            if (!isTemplate && guest_os && !b[@"gpuId"] && !b[@"gpuMode"]) {
+                NSString *osId = [[NSString alloc] initWithBytes:guest_os->id length:wcslen(guest_os->id)*sizeof(wchar_t)
+                                                       encoding:NSUTF32LittleEndianStringEncoding];
+                for (NSDictionary *choice in asb_mac_gpu_choices())
+                    if ([choice[@"defaultFor"] containsObject:osId]) { gpuId = choice[@"id"]; break; }
+            }
             if (gpuId.length && !b[@"gpuMode"]) gpu = 1;
             int gpuMemory = [b[@"gpuMemoryMb"] intValue];
             int net = b[@"networkMode"] ? [b[@"networkMode"] intValue] : ASB_API_DEFAULT_NETWORK_MODE;
             BOOL sshEnabled = [b[@"sshEnabled"] boolValue];
             BOOL sshDeploy  = [b[@"sshDeployKey"] boolValue];
             BOOL testMode   = [b[@"testMode"] boolValue];
-            BOOL isTemplate=[path isEqualToString:@"/v1/templates"] || [b[@"isTemplate"] boolValue];
             wchar_t guest[32]={0};
             for (NSUInteger i=0;i<os.length && i<31;++i) guest[i]=[os characterAtIndex:i];
             if (asb_api_guest_support(0,guest,isTemplate)==120) { send_501(fd,@"Guest platform");return 0; }

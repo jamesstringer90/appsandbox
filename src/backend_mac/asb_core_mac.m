@@ -96,9 +96,14 @@ static int available_metal_memory_mb(int ram_mb, AsbVmId exclude) {
     return (int)MAX((int64_t)0, MIN(remaining, metal_memory_ceiling_mb()));
 }
 
+static BOOL ubuntu_metal_installed(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]];
+}
+
 NSArray<NSDictionary *> *asb_mac_gpu_choices(void) {
     int ceiling = metal_memory_ceiling_mb();
     return ceiling >= minimumMetalMemoryMb ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
+        @"defaultFor": ubuntu_metal_installed() ? @[@"windows11", @"ubuntu2604lts"] : @[@"windows11"],
         @"minMemoryMb": @(minimumMetalMemoryMb), @"maxMemoryMb": @(ceiling),
         @"defaultMemoryMb": @(defaultMetalMemoryMb)}] : @[];
 }
@@ -128,8 +133,7 @@ NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_i
     if (([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame &&
          [os caseInsensitiveCompare:@"Linux"] != NSOrderedSame) || is_template)
         return @"App Sandbox Metal GPU requires a Windows or Ubuntu VM, not a template build.";
-    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame &&
-        ![[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]])
+    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame && !ubuntu_metal_installed())
         return @"The Ubuntu GPU driver payload is not installed.";
     if (!metal_memory_ceiling_mb()) return @"App Sandbox Metal GPU is unavailable on this host.";
     if (!ram_mb) ram_mb = (int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
