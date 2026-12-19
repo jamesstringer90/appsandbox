@@ -30,10 +30,13 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
     NSDictionary *_grid;
     AsbVmId _focusViewer;
     CGFloat _rowsHeight;
+    CGFloat _maxRowsHeight;
+    CGFloat _userRowsHeight;
     CGFloat _dialogHeight;
-    NSRect _beforeDialog;
+    CGFloat _beforeDialogHeight;
     NSSize _gridSize;
-    NSRect _listFrame;
+    CGFloat _listWidth;
+    NSRect _gridReturnFrame;
     BOOL _transitioning;
     BOOL _enteredForGrid;
     BOOL _exitAfterEntry;
@@ -108,27 +111,24 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
 - (void)fitWindow {
     NSWindow *window = self.window;
     if (_transitioning || window.inLiveResize || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
-    CGFloat height = MAX(_grid ? _gridSize.height : _rowsHeight, _dialogHeight);
+    CGFloat height = _grid ? _gridSize.height : _rowsHeight;
+    if (!_grid && _maxRowsHeight && _userRowsHeight) height = MIN(_userRowsHeight, _maxRowsHeight);
+    height = MAX(height, _dialogHeight);
     if (height <= 0 || !window.screen) return;
     NSRect frame = window.frame;
-    NSScreen *screen = window.screen;
-    if (!_grid && !NSIsEmptyRect(_listFrame)) {
-        frame = _listFrame;
-        _listFrame = NSZeroRect;
-        for (NSScreen *candidate in NSScreen.screens)
-            if (NSPointInRect(NSMakePoint(NSMidX(frame), NSMidY(frame)), candidate.frame)) screen = candidate;
-    }
-    NSRect area = screen.visibleFrame;
+    NSRect area = window.screen.visibleFrame;
     NSRect content = self.webView.bounds;
     if (_grid) content.size.width = _gridSize.width;
+    else if (_listWidth) {
+        content.size.width = _listWidth;
+        _listWidth = 0;
+    }
+    if (_dialogHeight) height = MAX(height, _beforeDialogHeight);
     content.size.height = MAX(window.contentMinSize.height, height);
     NSRect target = [window frameRectForContentRect:content];
-    CGFloat width = MIN(NSWidth(area), _grid ? NSWidth(target) : NSWidth(frame));
+    CGFloat width = MIN(NSWidth(area), NSWidth(target));
     CGFloat h = MIN(NSHeight(area), NSHeight(target));
-    if (_dialogHeight) h = MIN(NSHeight(area), MAX(h, NSHeight(_beforeDialog)));
-    CGFloat top = _dialogHeight ? NSMaxY(_beforeDialog) : NSMaxY(frame);
-    frame.origin.x = MIN(NSMaxX(area) - width, MAX(NSMinX(area), NSMidX(frame) - width / 2));
-    frame.origin.y = MIN(NSMaxY(area) - h, MAX(NSMinY(area), top - h));
+    frame.origin.y = NSMaxY(frame) - h;
     frame.size = NSMakeSize(width, h);
     if (NSEqualRects(window.frame, frame)) return;
     [window setFrame:frame display:YES];
@@ -138,26 +138,42 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
     NSWindow *window = self.window;
     if (height > 0) {
         if (_transitioning || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
-        if (!_dialogHeight) _beforeDialog = window.frame;
+        if (!_dialogHeight) _beforeDialogHeight = NSHeight(self.webView.bounds);
         _dialogHeight = height;
         [self fitWindow];
     } else if (_dialogHeight) {
         _dialogHeight = 0;
-        if (!_transitioning && !(window.styleMask & NSWindowStyleMaskFullScreen))
-            [window setFrame:[window constrainFrameRect:_beforeDialog toScreen:window.screen] display:YES];
+        [self fitWindow];
     }
 }
 
-- (void)setRowsHeight:(CGFloat)height {
+- (void)setRowsHeight:(CGFloat)height maximum:(CGFloat)maximum {
     if (_grid || height <= 0) return;
     _rowsHeight = height;
+    _maxRowsHeight = maximum > height ? maximum : 0;
     if (!self.window.isZoomed) [self fitWindow];
+}
+
+- (NSSize)windowWillResize:(NSWindow *)window toSize:(NSSize)size {
+    if (window.inLiveResize && !_grid && !_dialogHeight && _rowsHeight && !_transitioning &&
+        !(window.styleMask & NSWindowStyleMaskFullScreen)) {
+        if (_maxRowsHeight) {
+            NSRect content = [window contentRectForFrameRect:window.frame];
+            size.height = MIN(size.height, _maxRowsHeight + NSHeight(window.frame) - NSHeight(content));
+        } else {
+            size.height = NSHeight(window.frame);
+        }
+    }
+    return size;
 }
 
 - (void)windowDidEndLiveResize:(NSNotification *)notification {
     if (_transitioning || _dialogHeight || (self.window.styleMask & NSWindowStyleMaskFullScreen)) return;
     if (_grid) _gridSize = self.webView.bounds.size;
-    else if (!self.window.isZoomed) [self fitWindow];
+    else if (!self.window.isZoomed) {
+        if (_maxRowsHeight) _userRowsHeight = NSHeight(self.webView.bounds);
+        [self fitWindow];
+    }
 }
 
 - (void)updateOverlay:(CGRect)overlay {
@@ -303,13 +319,18 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
             return YES;
         }
         NSRect area = screen.visibleFrame;
-        NSRect frame = window.frame;
+        NSRect original = window.frame;
+        NSRect frame = original;
         frame.size.width = MIN(NSWidth(frame), NSWidth(area));
         frame.size.height = MIN(NSHeight(frame), NSHeight(area));
         frame.origin.x = NSMidX(area) - NSWidth(frame) / 2;
         frame.origin.y = NSMidY(area) - NSHeight(frame) / 2;
         [window setFrame:frame display:YES];
-        if (![window.screen isEqual:screen]) return NO;
+        if (![window.screen isEqual:screen]) {
+            [window setFrame:original display:YES];
+            return NO;
+        }
+        if (NSIsEmptyRect(_gridReturnFrame)) _gridReturnFrame = original;
     }
     if ((screen != nil) != ((window.styleMask & NSWindowStyleMaskFullScreen) != 0))
         [self toggleGridFullscreen];
@@ -317,10 +338,10 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
 }
 
 - (BOOL)showGridOnScreen:(NSScreen *)screen expandedVmId:(NSString *)vmId {
-    NSRect listFrame = self.window.frame;
+    CGFloat listWidth = NSWidth(self.webView.bounds);
     BOOL windowed = !(self.window.styleMask & NSWindowStyleMaskFullScreen);
     if (![self placeGridOnScreen:screen]) return NO;
-    if (!_grid && windowed) _listFrame = listFrame;
+    if (!_grid && windowed) _listWidth = listWidth;
     ui_post_message(@{@"type": @"gridOpen", @"expandedVmId": vmId ?: @"all"});
     return YES;
 }
@@ -333,6 +354,11 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
 }
 
 - (void)updateGridWindowState {
+    if (!_transitioning && !(self.window.styleMask & NSWindowStyleMaskFullScreen) && !NSIsEmptyRect(_gridReturnFrame)) {
+        if (!NSEqualRects(self.window.frame, _gridReturnFrame))
+            [self.window setFrame:_gridReturnFrame display:YES];
+        _gridReturnFrame = NSZeroRect;
+    }
     [self fitWindow];
     ui_post_message(@{@"type": @"gridWindowState", @"fullscreen": @((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0)});
     [self layoutViewers];
@@ -378,6 +404,7 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
 }
 
 - (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    if (NSIsEmptyRect(_gridReturnFrame)) _gridReturnFrame = self.window.frame;
     _transitioning = YES;
 }
 

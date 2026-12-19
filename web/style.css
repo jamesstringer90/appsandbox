@@ -421,13 +421,13 @@ tr.selected td { background: #1a3a5a; }
 #mcp-copy-status { align-self: center; color: var(--text-dim); margin-right: auto; }
 #vm-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--gutter); }
 #vm-section:not(.workspace) { container: rows / inline-size; }
-#vm-scroll:has(.snap-open) { --snapshot-column: 108px; }
+#vm-scroll:has(.snap-open) { --snapshot-column: clamp(96px, 9cqi, 108px); }
 #vm-grid { position: relative; }
 .vm-columns, .vm-entry {
     display: grid;
-    grid-template-columns: 20px minmax(100px, 1.3fr) minmax(98px, 1fr) minmax(116px, .9fr)
-        52px 68px 60px minmax(80px, 1.45fr) 56px var(--snapshot-column,) 201px;
-    column-gap: 10px;
+    grid-template-columns: 20px minmax(90px, 1.3fr) minmax(98px, 1fr) minmax(106px, .9fr)
+        48px 58px 48px minmax(0, 1.45fr) 48px var(--snapshot-column,) 201px;
+    column-gap: clamp(5px, 2cqi - 15px, 10px);
     align-items: center;
     padding: 0 8px;
     border-bottom: 1px solid #ffffff12;
@@ -556,12 +556,11 @@ tr.selected td { background: #1a3a5a; }
     margin: 0;
     padding: 10px;
 }
-@container rows (max-width: 1170px) {
-    .vm-columns { display: none; }
-    .vm-entry {
+@container rows (width < 980px) {
+    .vm-columns .detail-only { display: none; }
+    .vm-columns, .vm-entry {
         grid-template-columns: 20px minmax(0, 1.4fr) minmax(108px, 1fr) var(--snapshot-column,) 201px;
         padding: 0 6px;
-        min-height: 37px;
     }
     .vm-state { grid-column: 3; font-size: 11px; gap: 5px; }
     .vm-info { display: block; border-radius: 3px; }

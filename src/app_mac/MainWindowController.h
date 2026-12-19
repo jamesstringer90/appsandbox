@@ -5,7 +5,7 @@
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, readonly) NSDictionary *viewerGrid;
 - (void)setDialogHeight:(CGFloat)height;
-- (void)setRowsHeight:(CGFloat)height;
+- (void)setRowsHeight:(CGFloat)height maximum:(CGFloat)maximum;
 - (void)setViewerGrid:(NSDictionary *)message;
 - (void)focusGridViewer:(uint64_t)vmId;
 - (NSArray<NSDictionary *> *)hostMonitors;

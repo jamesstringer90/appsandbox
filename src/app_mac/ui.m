@@ -509,8 +509,10 @@ void ui_handle_message(NSString *json) {
         [(MainWindowController *)g_webView.window.windowController setViewerGrid:msg];
     } else if ([action isEqualToString:@"setMinSize"]) {
         MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
-        if ([msg[@"rowsHeight"] isKindOfClass:NSNumber.class])
-            [controller setRowsHeight:[msg[@"rowsHeight"] doubleValue]];
+        if ([msg[@"rowsHeight"] isKindOfClass:NSNumber.class]) {
+            CGFloat maximum = [msg[@"maxRowsHeight"] isKindOfClass:NSNumber.class] ? [msg[@"maxRowsHeight"] doubleValue] : 0;
+            [controller setRowsHeight:[msg[@"rowsHeight"] doubleValue] maximum:maximum];
+        }
         if ([msg[@"dialogHeight"] isKindOfClass:NSNumber.class])
             [controller setDialogHeight:[msg[@"dialogHeight"] doubleValue]];
     } else if ([action isEqualToString:@"createVm"]) {

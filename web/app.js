@@ -12,6 +12,7 @@ let snapshotModal = null;
 let pendingConfirm = null; /* {resolve} */
 let minSizeReported = false;
 let lastRowsHeight = 0;
+let lastMaxRowsHeight = 0;
 let lastHostInfo = null;
 let diskSpaceInfo = null;
 let diskSpaceRequestId = 0;
@@ -2868,20 +2869,23 @@ document.querySelectorAll(fittedDialogs + ' .modal-form-body > *').forEach(el =>
 
 function reportMinSize() {
     if (gridMode) return;
-    const tenth = hostBridge.isWebView2 && grid.children[9];
-    const rows = tenth ? tenth.offsetTop + tenth.offsetHeight : grid.offsetHeight;
-    let height = document.querySelector('.library-bar').offsetHeight +
-        document.querySelector('.vm-columns').offsetHeight + rows;
+    const header = document.querySelector('.library-bar').offsetHeight +
+        document.querySelector('.vm-columns').offsetHeight + (hostBridge.isMac ? 8 : 0);
+    const tenth = grid.childElementCount > 10 && grid.children[9];
+    let height = header + (tenth ? tenth.offsetTop + tenth.offsetHeight : grid.offsetHeight);
+    let maxHeight = tenth ? header + grid.offsetHeight : 0;
     if (hostBridge.isWebView2) {
         if (!grid.childElementCount) height = 240;
         if (gridLaunch.matches(':popover-open')) height = Math.max(height, 240);
-        if (document.querySelector('.modal-overlay.active:not(#mcp-overlay, #create-vm-overlay)')) height = Math.max(height, 460);
-    } else {
-        height += 8;
+        if (document.querySelector('.modal-overlay.active:not(#mcp-overlay, #create-vm-overlay)')) {
+            height = Math.max(height, 460);
+            maxHeight = 0;
+        }
     }
-    if (height === lastRowsHeight) return;
+    if (height === lastRowsHeight && maxHeight === lastMaxRowsHeight) return;
     lastRowsHeight = height;
-    sendCmd('setMinSize', {rowsHeight: height});
+    lastMaxRowsHeight = maxHeight;
+    sendCmd('setMinSize', {rowsHeight: height, maxRowsHeight: maxHeight});
 }
 
 /* ---- Init ---- */

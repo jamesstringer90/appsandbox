@@ -45,11 +45,11 @@ static HWND g_hwnd_main = NULL;
 static HINSTANCE g_hInstance = NULL;
 
 /* Minimum window size */
-static int g_rows_height, g_dialog_height;
+static int g_rows_height, g_max_rows_height, g_user_rows_height, g_dialog_height;
 static SIZE g_grid_size = {1280, 800};
-static WINDOWPLACEMENT g_list_placement;
+static int g_list_width;
 static BOOL g_sizing, g_restore_size;
-static RECT g_before_dialog;
+static int g_before_dialog_height;
 
 /* Display windows (indexed parallel to the library's VM array) */
 static VmDisplay *g_displays[ASB_MAX_VMS];
@@ -855,23 +855,22 @@ static void fit_main_window(void)
     int dpi = GetDpiForWindow(hwnd);
     int border = frame.bottom - frame.top - client.bottom;
     int height = g_grid_active ? g_grid_size.cy : g_rows_height;
+    if (!g_grid_active && g_max_rows_height && g_user_rows_height)
+        height = min(g_user_rows_height, g_max_rows_height);
     int width = frame.right - frame.left;
-    int left = frame.left;
-    if (g_grid_active) {
-        width = min(MulDiv(g_grid_size.cx, dpi, 96) + width - client.right, info.rcWork.right - info.rcWork.left);
-        left = max(info.rcWork.left, min((frame.left + frame.right - width) / 2, info.rcWork.right - width));
-    }
     if (!height && !g_dialog_height) return;
-    int target = MulDiv(max(height, g_dialog_height), dpi, 96) + border;
-    if (g_dialog_height) {
-        if (IsRectEmpty(&g_before_dialog)) g_before_dialog = frame;
-        target = max(target, g_before_dialog.bottom - g_before_dialog.top);
+    if (g_grid_active || g_list_width) {
+        int cx = g_grid_active ? g_grid_size.cx : g_list_width;
+        width = min(MulDiv(cx, dpi, 96) + width - client.right, info.rcWork.right - info.rcWork.left);
+        if (!g_grid_active) g_list_width = 0;
     }
-    int top = IsRectEmpty(&g_before_dialog) ? frame.top : g_before_dialog.top;
-    target = min(target, info.rcWork.bottom - info.rcWork.top);
-    top = max(info.rcWork.top, min(top, info.rcWork.bottom - target));
-    if (left != frame.left || top != frame.top || width != frame.right - frame.left || target != frame.bottom - frame.top)
-        SetWindowPos(hwnd, NULL, left, top, width, target, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_dialog_height) {
+        if (!g_before_dialog_height) g_before_dialog_height = MulDiv(client.bottom, 96, dpi);
+        height = max(height, max(g_dialog_height, g_before_dialog_height));
+    }
+    int target = min(MulDiv(height, dpi, 96) + border, info.rcWork.bottom - info.rcWork.top);
+    if (width != frame.right - frame.left || target != frame.bottom - frame.top)
+        SetWindowPos(hwnd, NULL, 0, 0, width, target, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static BOOL set_grid_fullscreen(HMONITOR target)
@@ -907,10 +906,6 @@ static void exit_viewer_grid(void)
         if (g_idd_displays[i]) ui_display_close(g_display_vm_ids[i]);
     }
     set_grid_fullscreen(NULL);
-    if (g_list_placement.length) {
-        SetWindowPlacement(g_hwnd_main,&g_list_placement);
-        g_list_placement.length=0;
-    }
     fit_main_window();
 }
 
@@ -935,12 +930,11 @@ BOOL ui_show_grid(HMONITOR target,UINT64 expanded)
     if (!webview2_is_ready() || g_pending_grid) return FALSE;
     if (IsIconic(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_RESTORE);
     else if (!IsWindowVisible(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_SHOW);
-    if (!g_grid_active) {
-        g_list_placement.length=sizeof(g_list_placement);
-        if (!GetWindowPlacement(g_hwnd_main,&g_list_placement)) g_list_placement.length=0;
-    }
+    RECT client;
+    int list_width = !g_grid_active && !IsZoomed(g_hwnd_main) && GetClientRect(g_hwnd_main, &client)
+        ? MulDiv(client.right, 96, GetDpiForWindow(g_hwnd_main)) : 0;
     if (!set_grid_fullscreen(target)) return FALSE;
-    if (!target && IsZoomed(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_RESTORE);
+    if (!g_grid_active) g_list_width = list_width;
     g_grid_active=TRUE;
     SetForegroundWindow(g_hwnd_main);
     wchar_t id[ASB_VM_ID_TEXT_SIZE]=L"all",message[96];
@@ -1881,12 +1875,15 @@ static void on_webview2_message(const wchar_t *json)
     if (!wcscmp(action, L"setMinSize")) {
         int height;
         if (json_get_int(json, L"rowsHeight", &height) && height > 0 && height < 16384) {
+            int maximum = 0;
+            json_get_int(json, L"maxRowsHeight", &maximum);
+            g_max_rows_height = maximum > height && maximum < 16384 ? maximum : 0;
             g_rows_height = height;
             if (!g_grid_active) fit_main_window();
         } else if (json_get_int(json, L"dialogHeight", &height) && height >= 0 && height < 16384) {
             g_dialog_height = height;
             fit_main_window();
-            if (!height) SetRectEmpty(&g_before_dialog);
+            if (!height) g_before_dialog_height = 0;
         }
         return;
     }
@@ -2027,14 +2024,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_sizing = TRUE;
         break;
 
+    case WM_SIZING:
+        if (!g_grid_active && !g_dialog_height && g_rows_height && !g_max_rows_height) {
+            RECT frame, *next = (RECT *)lp;
+            if (!GetWindowRect(hwnd, &frame)) break;
+            next->top = frame.top;
+            next->bottom = frame.bottom;
+            return TRUE;
+        }
+        break;
+
     case WM_EXITSIZEMOVE:
         g_sizing = FALSE;
-        if (g_grid_active && !g_grid_fullscreen && !g_dialog_height && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+        if ((g_grid_active || g_max_rows_height) && !g_grid_fullscreen && !g_dialog_height && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
             RECT client;
             GetClientRect(hwnd, &client);
             int dpi = GetDpiForWindow(hwnd);
-            g_grid_size.cx = MulDiv(client.right, 96, dpi);
-            g_grid_size.cy = MulDiv(client.bottom, 96, dpi);
+            if (g_grid_active) {
+                g_grid_size.cx = MulDiv(client.right, 96, dpi);
+                g_grid_size.cy = MulDiv(client.bottom, 96, dpi);
+            } else {
+                g_user_rows_height = MulDiv(client.bottom, 96, dpi);
+            }
         }
         fit_main_window();
         break;
@@ -2066,10 +2077,16 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
         UINT dpi = GetDpiForWindow(hwnd);
-        RECT rc = {0, 0, MulDiv(640, dpi, 96), MulDiv(g_grid_active ? 460 : 80, dpi, 96)};
+        BOOL resizable_list = !g_grid_active && !g_dialog_height && g_max_rows_height;
+        int min_height = g_grid_active ? 460 : resizable_list ? 240 : 80;
+        RECT rc = {0, 0, MulDiv(640, dpi, 96), MulDiv(min_height, dpi, 96)};
         AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
         mmi->ptMinTrackSize.x = rc.right - rc.left;
         mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        if (resizable_list) {
+            int border = rc.bottom - rc.top - MulDiv(min_height, dpi, 96);
+            mmi->ptMaxTrackSize.y = min(mmi->ptMaxTrackSize.y, MulDiv(g_max_rows_height, dpi, 96) + border);
+        }
         return 0;
     }
 
