@@ -40,6 +40,8 @@ typedef struct {
     wchar_t gpu_id[512];
     int     network_mode;         /* NET_NONE, NET_NAT, NET_EXTERNAL, or NET_INTERNAL */
     wchar_t mac_address[18];
+    wchar_t smbios_uuid[37];      /* fixed SMBIOS system UUID / BIOS GUID ("" = Hyper-V picks one per start) */
+    wchar_t smbios_serial[64];    /* fixed system / BIOS / board / chassis serial ("" = Hyper-V picks one) */
     wchar_t admin_user[128];      /* Guest local admin username */
     wchar_t admin_pass[256];      /* Guest local admin password */
     wchar_t resources_iso_path[MAX_PATH]; /* ISO with autounattend + agent + helpers */
@@ -67,6 +69,8 @@ typedef struct {
     int         network_mode;
     wchar_t     net_adapter[256];     /* Adapter name for External network */
     wchar_t     mac_address[18];
+    wchar_t     smbios_uuid[37];      /* persisted as SmbiosUuid= - same hardware identity on every start */
+    wchar_t     smbios_serial[64];    /* persisted as SmbiosSerial= */
     GUID        network_id;
     GUID        endpoint_id;
     GUID        runtime_id;           /* VM RuntimeId for AF_HYPERV connections */
