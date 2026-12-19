@@ -2092,8 +2092,11 @@ function takeVmContextItems() {
 }
 
 function invokeVmContextAction(id, action) {
+    var index = vmIndexById(id);
+    if (pendingConfirm || index < 0) return;
+    if (action === 'start') return onStartVm(index);
     var row = rowCache[id];
-    if (!row || row.hidden || pendingConfirm || vmIndexById(id) < 0) return;
+    if (!row || row.hidden) return;
     var button = Array.from(row.querySelectorAll('[data-vm-action]')).find(function(btn) { return btn.dataset.vmAction === action; });
     if (button && !button.disabled) button.click();
 }
