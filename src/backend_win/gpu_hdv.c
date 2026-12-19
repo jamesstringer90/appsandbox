@@ -443,7 +443,7 @@ static HRESULT start_worker(AsbGpuHdv *gpu)
     header->process_magic = ASB_PROCESS_POOL_MAGIC;
     header->process_slots = ASB_PROCESS_POOL_SLOTS;
     header->features = ASB_SURFACE_POOL_REQUIRED_FEATURES | ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION |
-                       ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED;
+                       ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED | ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO;
     if (!asb_surface_pool_layout(header->slots, &header->process_offset, &read_only_bytes)) {
         UnmapViewOfFile(header);
         return E_INVALIDARG;

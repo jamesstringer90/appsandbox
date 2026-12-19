@@ -1,5 +1,5 @@
 #include "vulkan-device.h"
-#include "video-codec.h"
+#include "video-decoder.h"
 #include <algorithm>
 #include <dxgi.h>
 
@@ -26,6 +26,7 @@ VideoCodec::~VideoCodec()
 {
     if (!resources) return;
     auto &r = *resources;
+    packer.reset();
     encoder.reset();
     decoder.reset();
     for (auto pool : r.pools) if (pool) VIDEO_PROC(vkDestroyCommandPool)(device, pool, nullptr);
@@ -40,7 +41,7 @@ VideoCodec::~VideoCodec()
     for (auto allocation : r.memory) VIDEO_PROC(vkFreeMemory)(device, allocation, nullptr);
 }
 
-static HRESULT videoResult(VkResult status, UINT line = __builtin_LINE())
+HRESULT videoResult(VkResult status, UINT line)
 {
     if (status == VK_SUCCESS) return S_OK;
     TraceLoggingWrite(vulkanDiagnostics, "VulkanFailure", TraceLoggingLevel(2),
@@ -55,8 +56,6 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
 {
     if (resources || !capacity || !device || !deviceProc) return E_INVALIDARG;
     const bool encode = description.direction == VideoDirection::Encode;
-    const UINT family = encode ? host.encode : host.decode;
-    const UINT slots = encode ? 2 : 17;
     if (family == UINT_MAX || !VIDEO_PROC(vkCreateVideoSessionKHR) ||
         !VIDEO_PROC(vkDestroyVideoSessionKHR) || !VIDEO_PROC(vkGetVideoSessionMemoryRequirementsKHR) ||
         !VIDEO_PROC(vkBindVideoSessionMemoryKHR) || !VIDEO_PROC(vkCmdPipelineBarrier2KHR)) return DXGI_ERROR_UNSUPPORTED;
@@ -65,10 +64,10 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
     VkVideoSessionCreateInfoKHR info{VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR};
     info.queueFamilyIndex = family;
     info.pVideoProfile = &profile;
-    info.pictureFormat = info.referencePictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    info.pictureFormat = info.referencePictureFormat = pictureFormat;
     info.maxCodedExtent = extent;
     info.maxDpbSlots = slots;
-    info.maxActiveReferencePictures = slots - 1;
+    info.maxActiveReferencePictures = activeReferences;
     info.pStdHeaderVersion = &caps.stdHeaderVersion;
     auto status = VIDEO_PROC(vkCreateVideoSessionKHR)(device, &info, nullptr, &session);
     if (status != VK_SUCCESS) return videoResult(status);
@@ -124,7 +123,7 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
         cmd.commandBufferCount = 1;
         status = VIDEO_PROC(vkAllocateCommandBuffers)(device, &cmd, &r.commands[i]);
         if (status != VK_SUCCESS) return videoResult(status);
-        if (coincident && !i) continue;
+        if (coincident && !i && !av1Profile.filmGrainSupport) continue;
         auto &image = i ? r.references : r.picture;
         auto &view = i ? r.referenceView : r.pictureView;
         VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &profiles};
@@ -134,12 +133,16 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
         create.mipLevels = 1;
         create.arrayLayers = i ? slots : 1;
         create.samples = VK_SAMPLE_COUNT_1_BIT;
-        if (i && !coincident)
+        if (i && !coincident && !av1Profile.filmGrainSupport)
             create.usage = encode ? VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR : VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
         else {
             create.usage = encode ? VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT :
-                                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            if (coincident) create.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+                VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | (packedFormat ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            if (packedFormat) create.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            if (i) {
+                if (!coincident) create.usage &= ~VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+                create.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+            }
             if (host.graphics != family) {
                 create.sharingMode = VK_SHARING_MODE_CONCURRENT;
                 create.queueFamilyIndexCount = 2;
@@ -156,6 +159,9 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
         status = VIDEO_PROC(vkBindImageMemory)(device, image, memory, 0);
         if (status != VK_SUCCESS) return videoResult(status);
         VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        const VkImageViewUsageCreateInfo videoUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
+            create.usage & ~VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (packedFormat) v.pNext = &videoUsage;
         v.image = image;
         v.viewType = i ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         v.format = create.format;
@@ -163,9 +169,12 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
         status = VIDEO_PROC(vkCreateImageView)(device, &v, nullptr, &view);
         if (status != VK_SUCCESS) return videoResult(status);
         for (UINT layer = 0; layer < create.arrayLayers; ++layer) {
-            auto &picture = i ? dpb[layer] : encode ? input : output;
+            auto &picture = i ? dpb[layer] : encode ? input : distinctOutput;
             picture = {VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, nullptr, {}, extent, layer, view};
-            if (encode) picture.codedExtent = {description.width, description.height};
+            if (profile.pNext == &encodeHevcProfile)
+                picture.codedExtent = {(description.width + 31u) & ~31u, (description.height + 31u) & ~31u};
+            else if (encode || profile.pNext == &vp9Profile || profile.pNext == &av1Profile)
+                picture.codedExtent = {description.width, description.height};
         }
     }
     VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &profiles};
@@ -203,11 +212,10 @@ HRESULT VideoCodec::open(NativeMemoryCharge *charge)
     return S_OK;
 }
 
-HRESULT VideoCodec::process(const DecodeAvcCommand *decode, const DxvaSliceRange *slices, const DxvaAvcReference *refs,
-                            const std::uint8_t *data, const EncodeFrameCommand *encode, std::uint8_t *metadata,
+HRESULT VideoCodec::process(const VideoFrame *decode, const EncodeFrameCommand *encode, std::uint8_t *metadata,
                             std::uint8_t *destination, VkImage y, VkImage uv, UINT layer)
 {
-    if (!resources || !session || !y || !uv || bool(decode) == bool(encode) ||
+    if (!resources || !session || !y || (!uv && !packedFormat) || bool(decode) == bool(encode) ||
         bool(encode) != (description.direction == VideoDirection::Encode)) return E_INVALIDARG;
     auto &r = *resources;
     if (r.failed) return DXGI_ERROR_DEVICE_REMOVED;
@@ -239,48 +247,74 @@ HRESULT VideoCodec::process(const DecodeAvcCommand *decode, const DxvaSliceRange
     const auto transfer = encode ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const auto operation = encode ? VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR : VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
     const auto reference = encode ? VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR : VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
-    barrier(video, r.references, encode ? 2 : 17, r.initialized ? reference : VK_IMAGE_LAYOUT_UNDEFINED, reference);
-    if (!coincident) barrier(video, r.picture, 1, encode ? transfer : VK_IMAGE_LAYOUT_UNDEFINED, operation);
-    const auto hr = encode ? encodeAvc(video, *encode) : decodeAvc(video, *decode, slices, refs, data);
+    applyGrain = decode && decode->av1 && (decode->av1->picture.grain.flags & 1u);
+    if (applyGrain && !av1Profile.filmGrainSupport) return DXGI_ERROR_UNSUPPORTED;
+    barrier(video, r.references, slots, r.initialized ? reference : VK_IMAGE_LAYOUT_UNDEFINED, reference);
+    if (!coincident || applyGrain) barrier(video, r.picture, 1, encode ? transfer : VK_IMAGE_LAYOUT_UNDEFINED, operation);
+    const auto hr = encode ? encodeFrame(video, *encode) : decodeFrame(video, *decode);
     if (FAILED(hr)) return hr;
-    const auto image = coincident ? r.references : r.picture;
-    const auto layers = coincident ? 17u : 1u;
-    barrier(graphics, image, layers, encode ? VK_IMAGE_LAYOUT_UNDEFINED : coincident ? reference : operation, transfer);
-    std::vector<VkImageCopy> regions;
-    for (UINT i = 0; i < 2; ++i) {
-        const auto plane = i ? uv : y;
-        barrier(graphics, plane, layer + 1, general, general);
-        const VkImageSubresourceLayers native{UINT(i ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT), 0, output.baseArrayLayer, 1};
-        const VkImageSubresourceLayers separate{VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
-        VkImageCopy copy{encode ? separate : native, {}, encode ? native : separate, {},
-                         {description.width >> i, description.height >> i, 1}};
-        regions.clear();
-        regions.push_back(copy);
-        if (encode) {
-            const auto width = copy.extent.width, height = copy.extent.height;
-            for (UINT x = width; x < (extent.width >> i); ++x) {
-                copy.srcOffset.x = int(width - 1);
-                copy.dstOffset.x = int(x);
-                copy.extent.width = 1;
-                regions.push_back(copy);
-            }
-            const auto columns = regions.size();
-            for (UINT row = height; row < (extent.height >> i); ++row) {
-                for (size_t column = 0; column < columns; ++column) {
-                    copy = regions[column];
-                    copy.srcOffset.y = int(height - 1);
-                    copy.dstOffset.y = int(row);
-                    copy.extent.height = 1;
+    const auto widthPixels = decode ? std::min(output.codedExtent.width, description.width) : description.width;
+    const auto heightPixels = decode ? std::min(output.codedExtent.height, description.height) : description.height;
+    const auto transferPlanes = [&](VkImage luma, VkImage chroma, UINT slice, bool fromDpb) {
+        const auto image = fromDpb ? r.references : r.picture;
+        const auto layers = fromDpb ? slots : 1u;
+        barrier(graphics, image, layers, encode ? VK_IMAGE_LAYOUT_UNDEFINED : fromDpb ? reference : operation, transfer);
+        std::vector<VkImageCopy> regions;
+        for (UINT i = 0; i < 2; ++i) {
+            const auto plane = i ? chroma : luma;
+            barrier(graphics, plane, slice + 1, general, general);
+            const VkImageSubresourceLayers native{UINT(i ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT), 0, fromDpb ? decodedSlot : 0u, 1};
+            const VkImageSubresourceLayers separate{VK_IMAGE_ASPECT_COLOR_BIT, 0, slice, 1};
+            VkImageCopy copy{encode ? separate : native, {}, encode ? native : separate, {},
+                             {(widthPixels + i) >> i, (heightPixels + i) >> i, 1}};
+            regions.clear();
+            regions.push_back(copy);
+            if (encode) {
+                const auto width = copy.extent.width, height = copy.extent.height;
+                for (UINT x = width; x < (extent.width >> i); ++x) {
+                    copy.srcOffset.x = int(width - 1);
+                    copy.dstOffset.x = int(x);
+                    copy.extent.width = 1;
                     regions.push_back(copy);
                 }
+                const auto columns = regions.size();
+                for (UINT row = height; row < (extent.height >> i); ++row) {
+                    for (size_t column = 0; column < columns; ++column) {
+                        copy = regions[column];
+                        copy.srcOffset.y = int(height - 1);
+                        copy.dstOffset.y = int(row);
+                        copy.extent.height = 1;
+                        regions.push_back(copy);
+                    }
+                }
             }
+            VIDEO_PROC(vkCmdCopyImage)(graphics, encode ? plane : image, encode ? general : transfer,
+                encode ? image : plane, encode ? transfer : general, UINT(regions.size()), regions.data());
+            if (decode) barrier(graphics, plane, slice + 1, general, general);
         }
-        VIDEO_PROC(vkCmdCopyImage)(graphics, encode ? plane : image, encode ? general : transfer,
-            encode ? image : plane, encode ? transfer : general, UINT(regions.size()), regions.data());
-        if (decode) barrier(graphics, plane, layer + 1, general, general);
+        if (fromDpb) barrier(graphics, image, layers, transfer, reference);
+    };
+    if (packedFormat) {
+        const auto image = coincident ? r.references : r.picture;
+        const auto layers = coincident ? slots : 1u;
+        constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier(graphics, image, layers, coincident ? reference : operation, sampled);
+        barrier(graphics, y, layer + 1, general, general);
+        const auto result = packHevc(graphics, image, coincident ? decodedSlot : 0, y, layer);
+        if (FAILED(result)) {
+            hevcDecoder.reset();
+            return result;
+        }
+        barrier(graphics, y, layer + 1, general, general);
+        if (coincident) barrier(graphics, image, layers, sampled, reference);
+    } else if (applyGrain && decode->grainY) {
+        transferPlanes(y, uv, layer, true);
+        transferPlanes(decode->grainY, decode->grainUV, decode->grainLayer, false);
+    } else {
+        transferPlanes(y, uv, layer, coincident && !applyGrain);
     }
-    if (coincident) barrier(graphics, image, layers, transfer, reference);
     const auto fail = [&](VkResult status) {
+        if (packedFormat) releasePackedView();
         r.failed = true;
         return videoResult(status);
     };
@@ -314,6 +348,7 @@ HRESULT VideoCodec::process(const DecodeAvcCommand *decode, const DxvaSliceRange
         return fail(status);
     }
     r.initialized = true;
+    if (packedFormat) releasePackedView();
     if (encode) return finishEncode(metadata, destination, encode->bytes);
     std::int32_t result = 0;
     status = VIDEO_PROC(vkGetQueryPoolResults)(device, decodeQuery, 0, 1, sizeof(result), &result, sizeof(result),
@@ -321,6 +356,9 @@ HRESULT VideoCodec::process(const DecodeAvcCommand *decode, const DxvaSliceRange
     if (status != VK_SUCCESS) return fail(status);
     if (result <= 0) {
         decoder.reset();
+        hevcDecoder.reset();
+        vp9Decoder.reset();
+        av1Decoder.reset();
         return S_FALSE;
     }
     return S_OK;

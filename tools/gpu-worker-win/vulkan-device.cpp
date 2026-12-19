@@ -11,7 +11,7 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_win32.h>
 #include "raytracing-geometry.h"
-#include "video-codec.h"
+#include "video-decoder.h"
 #include <DirectXPackedVector.h>
 #include <chrono>
 #include <cmath>
@@ -203,6 +203,10 @@ ImageFormat imageFormat(UINT format, bool depth = false)
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
         return {VK_FORMAT_D32_SFLOAT_S8_UINT, 8, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT};
+    case DXGI_FORMAT_Y210: return {packedVideoFormat(format), 8};
+    case DXGI_FORMAT_YUY2:
+    case DXGI_FORMAT_AYUV:
+    case DXGI_FORMAT_Y410: return {packedVideoFormat(format), 4};
     default: return {};
     }
 }
@@ -632,7 +636,7 @@ struct VulkanDeviceService::State : VulkanContext {
             VkImageView variants[7]{};
         };
         std::unordered_map<ObjectId, Views> views;
-        std::map<std::pair<VkFormat, VkImageAspectFlags>, VkImageView> resolveViews;
+        std::map<std::tuple<VkFormat, VkImageAspectFlags, UINT, bool>, VkImageView> resolveViews;
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageType type = VK_IMAGE_TYPE_2D;
@@ -647,6 +651,19 @@ struct VulkanDeviceService::State : VulkanContext {
         bool needsZero() const { return !initialized && memory && !imported && !heap && !sparse && !stagingSource; }
 
         Texture(State &state, UINT w, UINT h, UINT fmt) : owner(state), width(w), height(h), format(fmt) {}
+        bool splitPlanes(const TextureDescription &description)
+        {
+            TextureDescription luma{}, uv{};
+            if (!planarTextureDescription(description, 0, luma) || !planarTextureDescription(description, 1, uv))
+                return false;
+            planarFormat = description.format;
+            format = luma.format;
+            chroma = std::make_shared<Texture>(owner, static_cast<UINT>(uv.width), uv.height, uv.format);
+            chroma->layers = layers;
+            chroma->flags = flags;
+            residency.chroma = &chroma->residency;
+            return true;
+        }
         bool cubeCompatible() const
         {
             return type == VK_IMAGE_TYPE_2D && width == height && layers >= 6 &&
@@ -1254,6 +1271,7 @@ struct VulkanDeviceService::State : VulkanContext {
     std::shared_ptr<Pipeline> queryReduction, swizzleCopy, atomicCopy;
     std::array<std::shared_ptr<Pipeline>, static_cast<size_t>(WordTransform::Count)> wordTransforms;
     std::map<std::array<UINT, 3>, std::shared_ptr<Pipeline>> resolvePipelines, blendPipelines;
+    std::map<std::pair<VkFormat, bool>, std::shared_ptr<Pipeline>> videoPipelines;
     std::shared_ptr<Pipeline> feedbackPipelines[2][3];
     std::unordered_map<ObjectId, std::shared_ptr<const RootSignature>> roots;
     CommandRecordings recordings;
@@ -1274,6 +1292,7 @@ struct VulkanDeviceService::State : VulkanContext {
         atomicCopy.reset();
         resolvePipelines.clear();
         blendPipelines.clear();
+        videoPipelines.clear();
         for (auto &kind : feedbackPipelines)
             for (auto &pipeline : kind) pipeline.reset();
         roots.clear();
@@ -1310,6 +1329,15 @@ struct VulkanDeviceService::State : VulkanContext {
     const std::shared_ptr<Buffer> &resolveAddress(UINT64 address, UINT64 bytes, VkDescriptorBufferInfo &info) const;
     HRESULT bufferView(const ViewDescription &view, UINT64 *record);
     HRESULT sampler(const D3D12_SAMPLER_DESC &desc, UINT flags, const Sampler *&out);
+    HRESULT linearSampler(bool comparison, const Sampler *&out)
+    {
+        D3D12_SAMPLER_DESC desc{};
+        desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        desc.AddressU = desc.AddressV = desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        desc.MaxLOD = D3D12_FLOAT32_MAX;
+        return sampler(desc, 0, out);
+    }
     HRESULT staticSampler(const RootSignature &root, std::size_t i, bool gather, const Sampler *&entry);
     HRESULT leaseSampler(const Sampler &entry, std::shared_ptr<NativeSampler> &lease);
     HRESULT makeBuffer(Allocation &allocation, VkDeviceSize size, VkMemoryRequirements &requirements);
@@ -1368,7 +1396,17 @@ struct VulkanDeviceService::State : VulkanContext {
         };
         std::vector<Property> properties;
     };
+    struct VideoDraw {
+        const Pipeline *pipeline = nullptr;
+        VkDescriptorImageInfo inputs[2]{};
+        VkRect2D target{};
+        struct {
+            float source[4], destination[4], background[4];
+            UINT conversion, tenBit, slice, pad;
+        } parameters{};
+    };
     struct Copy {
+        std::shared_ptr<VideoDraw> video;
         std::shared_ptr<AccelerationCommand> acceleration;
         static constexpr UINT seedBytes = 768;
         std::shared_ptr<Buffer> source, destination;
@@ -1482,7 +1520,9 @@ struct VulkanDeviceService::State : VulkanContext {
     DeviceReply recordAcceleration(Batch &batch, CommandOpcode opcode, const std::byte *data, std::size_t extent,
         const std::function<DeviceReply(const std::shared_ptr<Buffer> &, UINT64, UINT64, const std::byte *&)> &read,
         const std::function<DeviceReply()> &flush);
-    DeviceReply resolveView(Texture &texture, VkFormat format, VkImageAspectFlags aspect, VkImageView &view);
+    DeviceReply resolveView(Texture &texture, VkFormat format, VkImageAspectFlags aspect, VkImageView &view,
+                            UINT slice = UINT_MAX, bool target = false);
+    DeviceReply prepareVideo(Submission &pending, Copy &copy, const ProcessVideoCommand &command);
     DeviceReply prepareFeedback(Batch &batch, const std::shared_ptr<Texture> &opaque, const std::shared_ptr<Texture> &texture,
                                 const std::shared_ptr<Buffer> &buffer, const ResolveRegionCommand *resolve, const ClearUAVCommand *clear);
     DeviceReply prepareResolve(Batch &batch, Copy &copy, const ResolveRegionCommand &region);
@@ -2430,6 +2470,25 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
         dynamic.pNext = &drawParameters;
     }
     auto synchronization = vkInfo<VkPhysicalDeviceSynchronization2Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
+    auto vp9 = vkInfo<VkPhysicalDeviceVideoDecodeVP9FeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR);
+    if (videoDevice.decodeOperations & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) {
+        vp9.videoDecodeVP9 = VK_TRUE;
+        vp9.pNext = dynamic.pNext;
+        dynamic.pNext = &vp9;
+    }
+    auto yuv444 = vkInfo<VkPhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT);
+    if (videoDevice.packed444) {
+        yuv444.ycbcr2plane444Formats = VK_TRUE;
+        yuv444.pNext = dynamic.pNext;
+        dynamic.pNext = &yuv444;
+    }
+    auto av1 = vkInfo<VkPhysicalDeviceVideoEncodeAV1FeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR);
+    if (videoDevice.encodeAv1 != UINT_MAX) {
+        av1.videoEncodeAV1 = VK_TRUE;
+        av1.pNext = dynamic.pNext;
+        dynamic.pNext = &av1;
+    }
     if (videoDevice.available()) {
         synchronization.synchronization2 = VK_TRUE;
         synchronization.pNext = dynamic.pNext;
@@ -2935,6 +2994,13 @@ static TexelKind texelKind(UINT format)
 
 bool compatibleTypedView(UINT base, UINT view, ViewKind kind)
 {
+    if (hevcSurfaceChroma(base) != 1) {
+        if (kind != ViewKind::ShaderResource && !(base == DXGI_FORMAT_AYUV && kind == ViewKind::RenderTarget))
+            return false;
+        const auto integer = base == DXGI_FORMAT_Y210 ? DXGI_FORMAT_R16G16B16A16_UINT :
+            base == DXGI_FORMAT_Y410 ? DXGI_FORMAT_R10G10B10A2_UINT : DXGI_FORMAT_R8G8B8A8_UINT;
+        return view == UINT(integer) || (hevcSurfaceChroma(view) == 1 && imageFormat(view).native == packedVideoFormat(base));
+    }
     if (base == view) return true;
     const auto family = formatFamily(base);
     const auto alias = formatFamily(view);
@@ -3103,9 +3169,17 @@ DeviceReply VulkanDeviceService::State::queryFormat(UINT format)
     query.tiling = VK_IMAGE_TILING_OPTIMAL;
     query.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const auto family = formatFamily(format);
+    const bool packedVideo = packedVideoFormat(format) != VK_FORMAT_UNDEFINED;
+    if (packedVideo) {
+        constexpr auto required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((image & required) != required) return reply;
+        query.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        query.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     if (family.first != family.parent && color) query.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (image & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) query.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (color && (image & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) query.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (color && (!packedVideo || format == DXGI_FORMAT_AYUV) && (image & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+        query.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (!color) {
         query.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         if (sampleLocations) query.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
@@ -3115,11 +3189,16 @@ DeviceReply VulkanDeviceService::State::queryFormat(UINT format)
     const bool plane = format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
         format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     reply.values[color || plane ? 0 : 1] = desc.native;
-    if (color && (properties.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
-        reply.values[2] = desc.native;
     if (image & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) reply.values[3] |= 0x800;
     if (image & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) reply.values[3] |= 0x1000;
     if (image & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) reply.values[3] |= 0x2000;
+    if (packedVideo) {
+        if (format != DXGI_FORMAT_AYUV) reply.values[3] &= 0x800;
+        reply.values[4] = UINT64_C(1) << 1;
+        return reply;
+    }
+    if (color && (properties.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
+        reply.values[2] = desc.native;
     if (image & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) reply.values[3] |= 0x10000;
     if (deviceFeatures.sparseBinding && (color || desc.aspects == VK_IMAGE_ASPECT_DEPTH_BIT)) {
         auto tiled = query;
@@ -3250,6 +3329,11 @@ HRESULT VulkanDeviceService::State::makeImage(Texture &texture, HANDLE handle, V
     query.tiling = VK_IMAGE_TILING_OPTIMAL;
     query.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (!handle) query.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+    if (packedVideoFormat(texture.format)) {
+        if (handle) return DXGI_ERROR_UNSUPPORTED;
+        query.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        query.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     if (texture.sparse) query.flags |= sparseImageFlags;
     if (depth && sampleLocations && texture.samples != VK_SAMPLE_COUNT_1_BIT)
         query.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
@@ -5870,13 +5954,7 @@ DeviceReply VulkanDeviceService::State::prepareDispatches(Batch &batch)
                             }
                             if (!entry) entry = fallbackSamplers[binding.comparison];
                             if (!entry) {
-                                D3D12_SAMPLER_DESC defaults{};
-                                defaults.Filter = binding.comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR :
-                                    D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                                defaults.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                                defaults.AddressU = defaults.AddressV = defaults.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                                defaults.MaxLOD = D3D12_FLOAT32_MAX;
-                                const auto hr = sampler(defaults, 0, entry);
+                                const auto hr = linearSampler(binding.comparison, entry);
                                 if (FAILED(hr)) return failure(hr);
                                 fallbackSamplers[binding.comparison] = entry;
                             }
@@ -6183,23 +6261,25 @@ DeviceReply VulkanDeviceService::State::applyDescriptors(Batch &batch)
     return {};
 }
 
-DeviceReply VulkanDeviceService::State::resolveView(Texture &texture, VkFormat format, VkImageAspectFlags aspect, VkImageView &view)
+DeviceReply VulkanDeviceService::State::resolveView(Texture &texture, VkFormat format, VkImageAspectFlags aspect, VkImageView &view,
+                                                     UINT slice, bool target)
 {
-    auto &cached = texture.resolveViews[{format, aspect}];
+    auto &cached = texture.resolveViews[{format, aspect, slice, target}];
     if (!cached) {
         const bool storage = texture.feedback.format != 0;
         VkFormatProperties features{};
         formatProperties(physical, format, &features);
-        if (!(features.optimalTilingFeatures & (storage ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)))
+        if (!(features.optimalTilingFeatures & (target ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT :
+              storage ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)))
             return failure(DXGI_ERROR_UNSUPPORTED);
         auto usage = vkInfo<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
-        usage.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+        usage.usage = target ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
         auto info = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         info.pNext = &usage;
         info.image = texture.image;
-        info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        info.viewType = slice == UINT_MAX ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         info.format = format;
-        info.subresourceRange = {aspect, 0, 1, 0, texture.layers};
+        info.subresourceRange = {aspect, 0, 1, slice == UINT_MAX ? 0 : slice, slice == UINT_MAX ? texture.layers : 1};
         VkImageView handle = VK_NULL_HANDLE;
         const auto status = createImageView(device, &info, nullptr, &handle);
         if (status != VK_SUCCESS) return result(status);
@@ -6207,6 +6287,134 @@ DeviceReply VulkanDeviceService::State::resolveView(Texture &texture, VkFormat f
     }
     view = cached;
     return {};
+}
+
+DeviceReply VulkanDeviceService::State::prepareVideo(Submission &pending, Copy &copy, const ProcessVideoCommand &command)
+{
+    auto &src = *copy.from, &dst = *copy.to;
+    const auto within = [](const std::int32_t (&r)[4], const Texture &texture) {
+        return r[0] >= 0 && r[1] >= 0 && r[2] > r[0] && r[3] > r[1] &&
+            UINT(r[2]) <= texture.width && UINT(r[3]) <= texture.height;
+    };
+    const bool ten = src.planarFormat == DXGI_FORMAT_P010;
+    const auto mode = command.conversion;
+    const bool pq = mode >= VideoConversion::Pq2020Left;
+    const bool scRgb = mode >= VideoConversion::PqScRgbLeft;
+    if (maxPushDescriptors < 2 || !src.chroma || dst.chroma || (!ten && (pq || src.planarFormat != DXGI_FORMAT_NV12)) ||
+        src.type != VK_IMAGE_TYPE_2D || dst.type != VK_IMAGE_TYPE_2D || dst.samples != VK_SAMPLE_COUNT_1_BIT ||
+        (src.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || !(dst.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+        mode <= VideoConversion::None || mode > VideoConversion::PqScRgbTopLeft || command.preserveAlpha > 1 ||
+        command.sourceSlice >= src.layers || command.destinationSlice >= dst.layers ||
+        !within(command.sourceRect, src) || !within(command.destinationRect, dst) || !within(command.targetRect, dst) ||
+        (scRgb ? dst.format != DXGI_FORMAT_R16G16B16A16_FLOAT : pq ? dst.format != DXGI_FORMAT_R10G10B10A2_UNORM :
+            dst.format != DXGI_FORMAT_R8G8B8A8_UNORM && dst.format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+            dst.format != DXGI_FORMAT_R10G10B10A2_UNORM) ||
+        std::any_of(std::begin(command.background), std::end(command.background), [](float c) { return !std::isfinite(c); }))
+        return failure(E_INVALIDARG);
+
+    copy.video = std::make_shared<VideoDraw>();
+    auto &draw = *copy.video;
+    const auto target = imageFormat(dst.format).native;
+    auto &cached = videoPipelines[{target, command.preserveAlpha != 0}];
+    if (!cached) {
+        auto program = std::make_shared<Pipeline>(*this);
+        program->graphics = std::make_unique<GraphicsState>();
+        VkDescriptorSetLayoutBinding inputs[2]{};
+        for (UINT i = 0; i < 2; ++i)
+            inputs[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        auto set = vkInfo<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        set.bindingCount = 2;
+        set.pBindings = inputs;
+        auto status = createDescriptorSetLayout(device, &set, nullptr, &program->descriptors);
+        if (status != VK_SUCCESS) return result(status);
+        const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(draw.parameters)};
+        auto layout = vkInfo<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        layout.setLayoutCount = layout.pushConstantRangeCount = 1;
+        layout.pSetLayouts = &program->descriptors;
+        layout.pPushConstantRanges = &range;
+        status = createPipelineLayout(device, &layout, nullptr, &program->layout);
+        if (status != VK_SUCCESS) return result(status);
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        for (UINT i = 0; i < 2; ++i) {
+            const auto shader = i ? videoRgbShader() : videoVertexShader();
+            auto &module = i ? program->graphics->fragment : program->graphics->vertex;
+            auto info = vkInfo<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+            info.pCode = shader.words.data();
+            info.codeSize = shader.words.size() * sizeof(UINT);
+            status = createShaderModule(device, &info, nullptr, &module);
+            if (status != VK_SUCCESS) return result(status);
+            stages[i] = vkInfo<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            stages[i].module = module;
+            stages[i].pName = "main";
+        }
+        auto vertex = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+        auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        auto viewport = vkInfo<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+        viewport.viewportCount = viewport.scissorCount = 1;
+        auto raster = vkInfo<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+        raster.lineWidth = 1;
+        auto samples = vkInfo<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+        samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState attachment{};
+        attachment.colorWriteMask = command.preserveAlpha ? 7 : 15;
+        auto blend = vkInfo<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+        blend.attachmentCount = 1;
+        blend.pAttachments = &attachment;
+        const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        auto dynamic = vkInfo<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+        dynamic.dynamicStateCount = 2;
+        dynamic.pDynamicStates = states;
+        auto rendering = vkInfo<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &target;
+        auto info = vkInfo<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+        info.pNext = &rendering;
+        info.layout = program->layout;
+        info.stageCount = 2;
+        info.pStages = stages;
+        info.pVertexInputState = &vertex;
+        info.pInputAssemblyState = &assembly;
+        info.pViewportState = &viewport;
+        info.pRasterizationState = &raster;
+        info.pMultisampleState = &samples;
+        info.pColorBlendState = &blend;
+        info.pDynamicState = &dynamic;
+        status = createGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &program->native);
+        if (status != VK_SUCCESS) return result(status);
+        cached = std::move(program);
+    }
+    draw.pipeline = cached.get();
+    const Sampler *entry = nullptr;
+    auto hr = linearSampler(false, entry);
+    if (FAILED(hr)) return failure(hr);
+    auto &lease = pending.samplerLeases.emplace_back();
+    hr = leaseSampler(*entry, lease);
+    if (FAILED(hr)) return failure(hr);
+    for (UINT i = 0; i < 2; ++i) {
+        auto &plane = i ? *src.chroma : src;
+        auto &input = draw.inputs[i];
+        input.sampler = lease->native;
+        input.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        auto reply = resolveView(plane, imageFormat(plane.format).native, VK_IMAGE_ASPECT_COLOR_BIT,
+            input.imageView, command.sourceSlice);
+        if (reply.status) return reply;
+    }
+    pending.textures.push_back(src.chroma);
+    copy.size = {dst.width, dst.height};
+    copy.clear = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, command.destinationSlice, 1};
+    const auto *rect = command.targetRect;
+    draw.target = {{rect[0], rect[1]}, {UINT(rect[2] - rect[0]), UINT(rect[3] - rect[1])}};
+    for (UINT i = 0; i < 4; ++i) {
+        draw.parameters.source[i] = float(command.sourceRect[i]);
+        draw.parameters.destination[i] = float(command.destinationRect[i]);
+        draw.parameters.background[i] = command.background[i];
+    }
+    draw.parameters.conversion = UINT(mode);
+    draw.parameters.tenBit = ten;
+    return resolveView(dst, target, VK_IMAGE_ASPECT_COLOR_BIT, copy.attachment, command.destinationSlice, true);
 }
 
 DeviceReply VulkanDeviceService::State::prepareFeedback(Batch &batch, const std::shared_ptr<Texture> &opaque,
@@ -7633,10 +7841,18 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             if ((loc.layout != 1 && loc.layout != 2 && loc.layout != PackedDepthStencilCopyLayout) || !loc.physicalWidth || !loc.physicalHeight ||
                 !loc.physicalDepth || !loc.rowPitch || loc.rowPitch % bytes) return false;
             auto columns = loc.physicalWidth, rows = loc.physicalHeight;
+            auto width = loc.width;
             const auto fits = [&] {
                 return columns <= loc.rowPitch / bytes && (!loc.slicePitch ||
                        (UINT64(rows) - 1) * loc.rowPitch + UINT64(columns) * bytes <= loc.slicePitch);
             };
+            if (hevcSurfaceChroma(loc.format) == 2) {
+                if (loc.layout == 2) {
+                    if (!width || (width & 1)) return false;
+                    width /= 2;
+                    columns = width;
+                } else if (!fits() && !(columns & 1)) columns /= 2;
+            }
             if (!fits() && format.block > 1 && loc.layout == 1 && loc.slicePitch) {
                 columns = format.blocks(columns);
                 rows = format.blocks(rows);
@@ -7645,16 +7861,26 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             slicePitch = loc.slicePitch ? loc.slicePitch : UINT64(loc.rowPitch) * rows;
             size = {columns * format.block, rows * format.block, loc.physicalDepth};
             if (loc.layout == 2 || loc.layout == PackedDepthStencilCopyLayout) {
-                if (!loc.width || loc.width > size.width || !loc.height || loc.height > size.height ||
+                if (!width || width > size.width || !loc.height || loc.height > size.height ||
                     !loc.depth || loc.depth > size.depth) return false;
-                size = {loc.width, loc.height, loc.depth};
+                size = {width, loc.height, loc.depth};
             }
             return true;
         };
         VkExtent3D source{}, destination{};
         if (!valid(src, copy.from, srcFormat, image.srcSubresource, source) ||
             !valid(dst, copy.to, dstFormat, image.dstSubresource, destination)) return false;
-        const auto box = cmd.hasBox ? cmd.box : D3D12_BOX{0, 0, 0, source.width, source.height, source.depth};
+        auto box = cmd.hasBox ? cmd.box : D3D12_BOX{0, 0, 0, source.width, source.height, source.depth};
+        auto dstX = cmd.x;
+        if (hevcSurfaceChroma(dst.format) == 2) {
+            if (dstX & 1) return false;
+            dstX /= 2;
+        }
+        if (cmd.hasBox && hevcSurfaceChroma(src.format) == 2) {
+            if ((box.left | box.right) & 1) return false;
+            box.left /= 2;
+            box.right /= 2;
+        }
         const auto axis = [&](UINT begin, UINT end, UINT limit, UINT target, UINT capacity, UINT &extent) {
             if (begin >= end || begin >= limit || target >= capacity ||
                 begin % srcFormat.block || target % dstFormat.block ||
@@ -7669,7 +7895,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             extent = copy.from ? length : written;
             return true;
         };
-        if (!axis(box.left, box.right, source.width, cmd.x, destination.width, image.extent.width) ||
+        if (!axis(box.left, box.right, source.width, dstX, destination.width, image.extent.width) ||
             !axis(box.top, box.bottom, source.height, cmd.y, destination.height, image.extent.height) ||
             box.front >= box.back || box.back > source.depth || cmd.z >= destination.depth ||
             box.back - box.front > destination.depth - cmd.z) return false;
@@ -7680,11 +7906,11 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
         } else if ((copy.from ? copy.from->samples : VK_SAMPLE_COUNT_1_BIT) !=
                    (copy.to ? copy.to->samples : VK_SAMPLE_COUNT_1_BIT)) return false;
         image.srcOffset = {static_cast<int>(box.left), static_cast<int>(box.top), static_cast<int>(box.front)};
-        image.dstOffset = {static_cast<int>(cmd.x), static_cast<int>(cmd.y), static_cast<int>(cmd.z)};
+        image.dstOffset = {static_cast<int>(dstX), static_cast<int>(cmd.y), static_cast<int>(cmd.z)};
         if (copy.from && copy.to) {
             if (!copy.resolve && !copy.prepareImageTransfer()) return false;
             if (copy.from == copy.to && src.offset == dst.offset &&
-                box.left < cmd.x + image.extent.width && cmd.x < box.right &&
+                box.left < dstX + image.extent.width && dstX < box.right &&
                 box.top < cmd.y + image.extent.height && cmd.y < box.bottom &&
                 box.front < cmd.z + image.extent.depth && cmd.z < box.back) return false;
             return copy.from->type == copy.to->type || maintenance5 ||
@@ -7695,7 +7921,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
         buffer = bufferFor(loc.resource);
         if (!buffer || loc.offset > buffer->bytes) return false;
         const auto block = copy.from ? dstFormat.block : srcFormat.block;
-        const auto x = (copy.from ? cmd.x : box.left) / block;
+        const auto x = (copy.from ? dstX : box.left) / block;
         const auto y = (copy.from ? cmd.y : box.top) / block;
         const auto z = copy.from ? cmd.z : box.front;
         const auto start = UINT64(y) * loc.rowPitch + UINT64(x) * bytes;
@@ -7791,6 +8017,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                 case CommandOpcode::CopyResource:
                 case CommandOpcode::CopyTiles:
                 case CommandOpcode::GenerateMips:
+                case CommandOpcode::ProcessVideo:
                 case CommandOpcode::ColorBlit:
                 case CommandOpcode::ResolveSubresource:
                 case CommandOpcode::ResolveSubresourceRegion:
@@ -8368,63 +8595,83 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                     if (!op.clear.aspectMask) continue;
                     op.value.depthStencil = {d.depth, d.stencil};
                 }
-            } else if (opcode == CommandOpcode::DecodeAvc || opcode == CommandOpcode::EncodeFrame) {
-                const bool decode = opcode == CommandOpcode::DecodeAvc;
-                DecodeAvcCommand avc{};
+            } else if (opcode == CommandOpcode::ProcessVideo) {
+                if (extent != sizeof(ProcessVideoCommand)) return failure(E_INVALIDARG);
+                ProcessVideoCommand command{};
+                std::memcpy(&command, data, sizeof(command));
+                op.from = textureFor(command.source);
+                op.to = textureFor(command.destination);
+                if (!op.from || !op.to || readOnly.count(command.destination)) return failure(E_INVALIDARG);
+                auto prepared = prepareVideo(pending, op, command);
+                if (prepared.status) return prepared;
+            } else if (opcode == CommandOpcode::DecodeAvc || opcode == CommandOpcode::DecodeHevc ||
+                       opcode == CommandOpcode::DecodeAv1 || opcode == CommandOpcode::DecodeVp9 || opcode == CommandOpcode::EncodeFrame) {
+                const bool decode = opcode != CommandOpcode::EncodeFrame;
+                VideoFrame frame;
                 EncodeFrameCommand encode{};
                 if (decode) {
-                    if (extent < sizeof(avc)) return failure(E_INVALIDARG);
-                    std::memcpy(&avc, data, sizeof(avc));
-                    if (!avc.sliceCount || avc.referenceCount > 16 ||
-                        extent != sizeof(avc) + UINT64(avc.sliceCount) * sizeof(DxvaSliceRange) +
-                                  avc.referenceCount * sizeof(DxvaAvcReference)) return failure(E_INVALIDARG);
+                    if (!frame.parse(opcode, data, extent)) return failure(E_INVALIDARG);
                 } else {
                     if (extent != sizeof(encode)) return failure(E_INVALIDARG);
                     std::memcpy(&encode, data, sizeof(encode));
                 }
-                const auto found = codecs.find(decode ? avc.decoder : encode.encoder);
+                const auto found = codecs.find(decode ? frame.decoder : encode.encoder);
                 if (found == codecs.end()) return failure(E_INVALIDARG);
                 auto &codec = *found->second.codec;
                 const auto &description = codec.description;
                 const auto videoTexture = [&](ObjectId id, UINT slice) -> std::shared_ptr<Texture> {
                     auto texture = textureFor(id);
-                    if (!texture || !texture->chroma || texture->planarFormat != description.format ||
-                        texture->width < description.width || texture->height < description.height ||
-                        slice >= texture->layers || texture->staged() || texture->chroma->staged()) return {};
+                    if (!texture || texture->height < description.height || slice >= texture->layers || texture->staged())
+                        return {};
+                    if (packedVideoFormat(description.format)) {
+                        if (texture->format != description.format || texture->chroma ||
+                            texture->width < description.width / (hevcSurfaceChroma(description.format) == 2 ? 2 : 1))
+                            return {};
+                    } else if (!texture->chroma || texture->planarFormat != description.format ||
+                        texture->width < description.width || texture->chroma->staged()) return {};
                     return texture;
                 };
-                const auto layer = decode ? avc.outputSlice : encode.inputSlice;
-                const auto texture = videoTexture(decode ? avc.output : encode.input, layer);
-                const auto stream = bufferFor(decode ? avc.bitstream : encode.bitstream);
-                const auto streamOffset = decode ? avc.offset : encode.offset, bytes = decode ? avc.bytes : encode.bytes;
+                const auto layer = decode ? frame.outputSlice : encode.inputSlice;
+                const auto texture = videoTexture(decode ? frame.output : encode.input, layer);
+                const auto stream = bufferFor(decode ? frame.bitstream : encode.bitstream);
+                const auto streamOffset = decode ? frame.offset : encode.offset, bytes = decode ? frame.bytes : encode.bytes;
                 if (!texture || !stream || !bytes || bytes > 64u * 1024 * 1024 || streamOffset > stream->bytes ||
-                    bytes > stream->bytes - streamOffset || (decode && readOnly.count(avc.output)) ||
+                    bytes > stream->bytes - streamOffset || (decode && readOnly.count(frame.output)) ||
                     decode != (description.direction == VideoDirection::Decode)) return failure(E_INVALIDARG);
-                const auto *slices = decode ? reinterpret_cast<const DxvaSliceRange *>(data + sizeof(avc)) : nullptr;
-                std::array<DxvaAvcReference, 16> refs{};
+                const auto metadataBytes = description.codec == videoFourcc('a','v','0','1') ?
+                    sizeof(NativeEncodeAv1Metadata) : sizeof(NativeEncodeMetadata);
                 std::shared_ptr<Buffer> metadata;
+                std::shared_ptr<Texture> grain;
                 if (decode) {
-                    std::memcpy(refs.data(), slices + avc.sliceCount, avc.referenceCount * sizeof(refs[0]));
-                    for (UINT i = 0; i < avc.referenceCount; ++i)
-                        if (!videoTexture(refs[i].texture, refs[i].slice)) return failure(E_INVALIDARG);
+                    if (frame.codec != description.codec) return failure(E_INVALIDARG);
+                    for (UINT i = 0; i < frame.referenceCount; ++i)
+                        if (!videoTexture(frame.references[i].texture, frame.references[i].slice)) return failure(E_INVALIDARG);
+                    if (frame.av1 && frame.av1->grainOutput) {
+                        grain = videoTexture(frame.av1->grainOutput, frame.av1->grainSlice);
+                        if (!grain || !grain->chroma || readOnly.count(frame.av1->grainOutput)) return failure(E_INVALIDARG);
+                        frame.grainY = grain->image;
+                        frame.grainUV = grain->chroma->image;
+                        frame.grainLayer = frame.av1->grainSlice;
+                    }
                 } else {
                     metadata = bufferFor(encode.metadata);
                     if (!metadata || readOnly.count(encode.metadata) || readOnly.count(encode.bitstream) ||
-                        encode.metadataOffset > metadata->bytes || sizeof(NativeEncodeMetadata) > metadata->bytes - encode.metadataOffset ||
+                        encode.metadataOffset > metadata->bytes || metadataBytes > metadata->bytes - encode.metadataOffset ||
                         (encode.reference && !videoTexture(encode.reference, encode.referenceSlice)) ||
                         (encode.reconstruction && !videoTexture(encode.reconstruction, encode.reconstructionSlice)))
                         return failure(E_INVALIDARG);
                     const auto start = stream->offset + streamOffset, info = metadata->offset + encode.metadataOffset;
-                    if (stream->backing == metadata->backing && start < info + sizeof(NativeEncodeMetadata) &&
+                    if (stream->backing == metadata->backing && start < info + metadataBytes &&
                         info < start + bytes) return failure(E_INVALIDARG);
                 }
                 decoded.reset();
                 if (decode) decoded = VideoDecodeStatistics{VideoDecodeStatus::SkipDisplay, 0,
                     description.frameRateNumerator, description.frameRateDenominator, description.bitRate, 0};
                 if (!enabled) continue;
-                if (!texture->initialized || !texture->chroma->initialized) {
-                    pending.textures.push_back(texture);
-                    pending.textures.push_back(texture->chroma);
+                for (const auto &surface : {texture, grain}) {
+                    if (!surface || (surface->initialized && (!surface->chroma || surface->chroma->initialized))) continue;
+                    pending.textures.push_back(surface);
+                    if (surface->chroma) pending.textures.push_back(surface->chroma);
                 }
                 if (!copies.empty() || !pending.textures.empty()) {
                     const auto flushed = flushBatch();
@@ -8437,17 +8684,18 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                     const std::byte *input = nullptr;
                     const auto read = readArguments(stream, streamOffset, bytes, input);
                     if (read.status) return read;
-                    const auto hr = codec.process(&avc, slices, refs.data(), reinterpret_cast<const std::uint8_t *>(input),
-                        nullptr, nullptr, nullptr, texture->image, texture->chroma->image, layer);
+                    frame.data = reinterpret_cast<const std::uint8_t *>(input);
+                    const auto hr = codec.process(&frame, nullptr, nullptr, nullptr, texture->image,
+                        texture->chroma ? texture->chroma->image : VK_NULL_HANDLE, layer);
                     if (FAILED(hr)) return failure(hr);
                     decoded->status = hr == S_OK ? VideoDecodeStatus::Ok : VideoDecodeStatus::Restart;
                 } else {
                     std::shared_ptr<Buffer> resultBuffer;
-                    const auto allocated = stagingBuffer(bytes + sizeof(NativeEncodeMetadata), resultBuffer);
+                    const auto allocated = stagingBuffer(bytes + metadataBytes, resultBuffer);
                     if (FAILED(allocated)) return failure(allocated);
                     auto *output = reinterpret_cast<std::uint8_t *>(resultBuffer->backing->storage);
-                    const auto hr = codec.process(nullptr, nullptr, nullptr, nullptr, &encode, output,
-                        output + sizeof(NativeEncodeMetadata), texture->image, texture->chroma->image, layer);
+                    const auto hr = codec.process(nullptr, &encode, output,
+                        output + metadataBytes, texture->image, texture->chroma->image, layer);
                     if (FAILED(hr)) return failure(hr);
                     NativeEncodeMetadata feedback{};
                     std::memcpy(&feedback, output, sizeof(feedback));
@@ -8456,12 +8704,12 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                         auto &copy = copies.emplace_back();
                         copy.source = resultBuffer;
                         copy.destination = stream;
-                        copy.region = {sizeof(feedback), stream->offset + streamOffset, feedback.bytes};
+                        copy.region = {metadataBytes, stream->offset + streamOffset, feedback.bytes};
                     }
                     auto &copy = copies.emplace_back();
                     copy.source = std::move(resultBuffer);
                     copy.destination = metadata;
-                    copy.region = {0, metadata->offset + encode.metadataOffset, sizeof(feedback)};
+                    copy.region = {0, metadata->offset + encode.metadataOffset, metadataBytes};
                 }
                 continue;
             } else if (opcode == CommandOpcode::BeginQuery || opcode == CommandOpcode::EndQuery) {
@@ -9682,7 +9930,7 @@ DeviceReply VulkanDeviceService::State::encodeBatch(Queue &queue, Batch &batch, 
                 auto attachment = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
                 attachment.imageView = copy.attachment;
                 attachment.imageLayout = general;
-                attachment.loadOp = copy.rectangles.empty() ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                attachment.loadOp = !copy.video && copy.rectangles.empty() ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
                 attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 attachment.clearValue = copy.value;
                 auto rendering = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
@@ -9695,7 +9943,26 @@ DeviceReply VulkanDeviceService::State::encodeBatch(Queue &queue, Batch &batch, 
                 if (copy.clear.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) rendering.pDepthAttachment = &attachment;
                 if (copy.clear.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.pStencilAttachment = &attachment;
                 cmdBeginRenderingKHR(cmd, &rendering);
-                if (!copy.rectangles.empty()) {
+                if (copy.video) {
+                    const auto &video = *copy.video;
+                    const auto &pipeline = *video.pipeline;
+                    VkWriteDescriptorSet bindings[2]{};
+                    for (UINT i = 0; i < 2; ++i) {
+                        auto &binding = bindings[i];
+                        binding.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        binding.dstBinding = i;
+                        binding.descriptorCount = 1;
+                        binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        binding.pImageInfo = &video.inputs[i];
+                    }
+                    cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.native);
+                    cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 2, bindings);
+                    cmdPushConstants(cmd, pipeline.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(video.parameters), &video.parameters);
+                    const VkViewport viewport{0, 0, float(copy.size.width), float(copy.size.height), 0, 1};
+                    cmdSetViewport(cmd, 0, 1, &viewport);
+                    cmdSetScissor(cmd, 0, 1, &video.target);
+                    cmdDraw(cmd, 3, 1, 0, 0);
+                } else if (!copy.rectangles.empty()) {
                     const VkClearAttachment clear{copy.clear.aspectMask, 0, copy.value};
                     clearAttachments(cmd, 1, &clear, static_cast<UINT>(copy.rectangles.size()), copy.rectangles.data());
                 }
@@ -10248,18 +10515,34 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         DeviceReply reply{};
         reply.values[1] = VideoCodecNativeOnly;
         if (encode) {
-            if (description.direction != VideoDirection::Encode || !VideoEncoderConfiguration::validBytes(bytes) ||
+            if (description.direction != VideoDirection::Encode || !VideoEncoderConfiguration::validBytes(bytes,
+                description.codec == videoFourcc('h','v','c','1'), description.codec == videoFourcc('a','v','0','1')) ||
                 (!query && args[2])) return failure(E_INVALIDARG);
             std::memcpy(&config, payload.data() + sizeof(description), bytes);
-        } else if (mode != (query ? VideoPacketMode::Sample : VideoPacketMode::DxvaAvc) ||
-                   description.direction != VideoDirection::Decode || bytes || (query && args[2]))
-            return query ? reply : failure(DXGI_ERROR_UNSUPPORTED);
+            if (driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && description.codec == videoFourcc('h','v','c','1') &&
+                !(config.hevc.flags & EncodeHevcSao))
+                return query ? reply : failure(DXGI_ERROR_UNSUPPORTED);
+        } else {
+            const auto expected = description.codec == videoFourcc('h','v','c','1') ? VideoPacketMode::DxvaHevc :
+                description.codec == videoFourcc('v','p','0','9') ? VideoPacketMode::DxvaVp9 :
+                description.codec == videoFourcc('a','v','0','1') ? VideoPacketMode::DxvaAv1 : VideoPacketMode::DxvaAvc;
+            if (mode != (query ? VideoPacketMode::Sample : expected) ||
+                description.direction != VideoDirection::Decode || bytes || (query && args[2]))
+                return query ? reply : failure(DXGI_ERROR_UNSUPPORTED);
+        }
         auto codec = std::make_unique<VideoCodec>(videoDevice);
         const auto supported = codec->configure(description, config);
         if (query) {
             if (SUCCEEDED(supported)) {
                 reply.values[0] = 1;
                 reply.values[1] |= encode ? VideoCodecNativeEncode : VideoCodecNativeDecodeStatistics;
+                if (!encode && maxPushDescriptors >= 2) reply.values[1] |= VideoCodecRgbProcessing;
+                if (description.codec == videoFourcc('h','v','c','1'))
+                    reply.values[1] |= encode ? VideoCodecNativeHevcEncode : VideoCodecNativeHevc | VideoCodecNativeHevcExtendedReferences;
+                if (packedVideoFormat(description.format)) reply.values[1] |= VideoCodecNativeHevcRangeExtensions;
+                if (description.codec == videoFourcc('a','v','0','1'))
+                    reply.values[1] |= encode ? VideoCodecNativeAv1Encode : VideoCodecNativeAv1;
+                if (description.codec == videoFourcc('v','p','0','9')) reply.values[1] |= VideoCodecNativeVp9;
                 if (args[2]) reply.values[2] = codec->heapBytes;
                 if (encode) std::memcpy(&reply.values[3], &codec->limits, sizeof(codec->limits));
             }
@@ -10283,7 +10566,7 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         auto info = vkInfo<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
         switch (args[1]) {
         case VideoDecodeStatisticsHeap:
-            if (videoDevice.decode == UINT_MAX) return failure(DXGI_ERROR_UNSUPPORTED);
+            if (!videoDevice.decodeOperations) return failure(DXGI_ERROR_UNSUPPORTED);
             info.queryType = VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR;
             heap->stride = sizeof(VideoDecodeStatistics);
             break;
@@ -11061,7 +11344,16 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                 (desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ||
                 (desc.sampleCount & (desc.sampleCount - 1)) || (desc.sampleCount > 1 && textureMipLevels(desc) != 1))
                 return failure(E_INVALIDARG);
-            auto texture = std::make_shared<Texture>(*this, static_cast<UINT>(desc.width), desc.height, desc.format);
+            const auto pixels = hevcSurfaceChroma(desc.format) == 2 ? 2u : 1u;
+            if (packedVideoFormat(desc.format)) {
+                const UINT allowed = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    (desc.format == DXGI_FORMAT_AYUV ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : 0);
+                if (sparse || swizzled || desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.width % pixels ||
+                    !desc.mipLevels || (desc.mipLevels != 1 && desc.format != DXGI_FORMAT_AYUV) ||
+                    desc.sampleCount != 1 || desc.sampleQuality || desc.castableCount || (desc.flags & ~allowed))
+                    return failure(E_INVALIDARG);
+            }
+            auto texture = std::make_shared<Texture>(*this, static_cast<UINT>(desc.width) / pixels, desc.height, desc.format);
             texture->feedback = feedback;
             if (sparse) texture->sparse = std::make_unique<SparseResource>();
             texture->flags = desc.flags;
@@ -11078,18 +11370,7 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
             }
             texture->samples = static_cast<VkSampleCountFlagBits>(desc.sampleCount);
             const auto planes = planarVideoPlanes(desc.format);
-            if (planes == 2) {
-                TextureDescription luma{}, chroma{};
-                if (sparse || !planarTextureDescription(desc, 0, luma) || !planarTextureDescription(desc, 1, chroma))
-                    return failure(E_INVALIDARG);
-                texture->planarFormat = desc.format;
-                texture->format = luma.format;
-                auto &uv = texture->chroma;
-                uv = std::make_shared<Texture>(*this, static_cast<UINT>(chroma.width), chroma.height, chroma.format);
-                uv->layers = texture->layers;
-                uv->flags = texture->flags;
-                texture->residency.chroma = &uv->residency;
-            }
+            if (planes == 2 && (sparse || !texture->splitPlanes(desc))) return failure(E_INVALIDARG);
             if (linear) {
                 const auto format = texture->storageFormat(texture->format);
                 const bool rowMajor = desc.layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -11105,7 +11386,8 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                 auto &plane = layout.planes[0];
                 plane.alignment = 256;
                 plane.blockBytes = static_cast<std::uint8_t>(format.bytes);
-                plane.blockWidth = plane.blockHeight = static_cast<std::uint8_t>(format.block);
+                plane.blockWidth = static_cast<std::uint8_t>(format.block * pixels);
+                plane.blockHeight = static_cast<std::uint8_t>(format.block);
                 for (const auto pitch : {layout.fixedRowPitch, layout.fixedImagePitch}) {
                     if (pitch % format.bytes) return failure(E_INVALIDARG);
                     if (pitch) plane.alignment = static_cast<UINT>(std::min<UINT64>(plane.alignment, pitch & (~pitch + 1)));
@@ -11144,10 +11426,10 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                     VkBufferImageCopy copy{};
                     copy.bufferOffset = heap->offset + args[1] + sub.offset;
                     const auto &planeLayout = layout.planes[sub.plane];
-                    copy.bufferRowLength = static_cast<UINT>(sub.rowPitch / planeLayout.blockBytes * planeLayout.blockWidth);
+                    copy.bufferRowLength = static_cast<UINT>(sub.rowPitch / planeLayout.blockBytes * (planeLayout.blockWidth / pixels));
                     copy.bufferImageHeight = static_cast<UINT>(sub.imagePitch / sub.rowPitch * planeLayout.blockHeight);
                     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, sub.mip, sub.slice, 1};
-                    copy.imageExtent = {static_cast<UINT>(sub.width), static_cast<UINT>(sub.height), static_cast<UINT>(sub.depth)};
+                    copy.imageExtent = {static_cast<UINT>(sub.width) / pixels, static_cast<UINT>(sub.height), static_cast<UINT>(sub.depth)};
                     (sub.plane ? texture->chroma : texture)->linear.push_back(copy);
                 }
                 const auto id = allocateObjectId();
@@ -11350,7 +11632,19 @@ HRESULT VulkanDeviceService::publishSurface(const AsbStandardSurface &surface, c
     auto lease = std::make_shared<PoolPin>(state_->poolOwner, state_->notify, state_->epoch);
     if (!lease->acquireSurface(state_->poolBytes, surface)) return E_INVALIDARG;
     auto image = std::make_shared<State::Texture>(*state_, surface.width, surface.height, surface.format);
-    if (!reserveNativeMemory(account, surface.bytes, image->residency.charge)) return E_OUTOFMEMORY;
+    if (asb_surface_video_format(surface.format)) {
+        image->flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        const TextureDescription desc{surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format,
+            1, 1, 1, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, image->flags};
+        if (!image->splitPlanes(desc)) return E_INVALIDARG;
+        image->chroma->lease = lease;
+        if (!reserveNativeMemory(account, UINT64(surface.row_pitch) * surface.height / 2, image->chroma->residency.charge))
+            return E_OUTOFMEMORY;
+        const auto hr = state_->makeImage(*image->chroma, nullptr);
+        if (FAILED(hr)) return hr;
+    }
+    if (!reserveNativeMemory(account, image->chroma ? UINT64(surface.row_pitch) * surface.height : surface.bytes,
+                             image->residency.charge)) return E_OUTOFMEMORY;
     image->lease = std::move(lease);
     if (!(surface.flags & ASB_SURFACE_UNORDERED_ACCESS)) {
         const auto hr = state_->makeImage(*image, nullptr);

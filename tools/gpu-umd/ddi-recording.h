@@ -61,10 +61,11 @@ struct Device {
     std::once_flag nativeVideoCapsOnce;
     std::atomic<UINT> enabledVideoVersion{0};
     UINT nativeVideoProfiles=0;
-    std::once_flag nativeEncodeCapsOnce;
-    UINT nativeEncodeProfiles=0;
-    UINT encodeSpeedProfiles=0;
-    VideoEncoderLimits encodeLimits{64, 64, 4096, 2160};
+    struct EncoderCaps {
+        std::once_flag once;
+        UINT profiles=0, speedProfiles=0, saoProfiles=0, noSaoProfiles=0;
+        VideoEncoderLimits limits{64, 64, 4096, 2160};
+    } encoders[3];
     std::mutex encodeCapsMutex;
     VideoCodecDescription supportedEncodeDescription{};
     VideoEncoderConfiguration supportedEncodeOptions{};

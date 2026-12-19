@@ -246,7 +246,7 @@ public:
         return topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||
             !(extendedTransportFeatures_&ExtendedTransportFeatureTriangleAdjacencyProjection);
     }
-    bool sharedVideoSupported() const noexcept {return !usesHdv()&&(extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
+    bool sharedVideoSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
     struct Recording { ObjectId remote; const CommandStream &stream; };
     template<class Publish>

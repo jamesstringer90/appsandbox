@@ -34,6 +34,8 @@ constexpr std::uint64_t VideoCodecMftProperties = 1ull << 12;
 constexpr std::uint64_t VideoCodecYuv420Processing = 1ull << 13;
 constexpr std::uint64_t VideoCodecNativeEncode = 1ull << 14;
 constexpr std::uint64_t VideoCodecNativeOnly = 1ull << 15;
+constexpr std::uint64_t VideoCodecNativeHevcEncode = 1ull << 16;
+constexpr std::uint64_t VideoCodecNativeAv1Encode = 1ull << 17;
 struct VideoEncoderLimits {
     std::uint16_t minWidth, minHeight, maxWidth, maxHeight;
 };
@@ -98,6 +100,15 @@ enum VideoEncoderOption : std::uint32_t {
     VideoEncoderMaxQp = 1u << 9,
     VideoEncoderAspectRatio = 1u << 10,
 };
+enum EncodeHevcFlag : std::uint8_t { EncodeHevcSao = 1u, EncodeHevcAmp = 2u };
+struct VideoHevcConfiguration {
+    std::uint8_t minCuLog2, maxCuLog2, minTuLog2, maxTuLog2, interDepth, intraDepth, flags, reserved;
+};
+struct VideoAv1Configuration {
+    std::uint32_t enabled, flags, orderHintBits, reserved;
+};
+constexpr std::uint32_t EncodeAv1Required = 0x1000u | 0x8000u | 0x80000u;
+constexpr std::uint32_t EncodeAv1Supported = EncodeAv1Required | 0x2u | 0x4u | 0x40000u | 0x400000u | 0x800000u;
 struct VideoEncoderConfiguration {
     VideoAvcProfile avcProfile = VideoAvcProfile::Default;
     VideoRateControl rateControl = VideoRateControl::Default;
@@ -106,26 +117,87 @@ struct VideoEncoderConfiguration {
     std::uint32_t aspectWidth = 1, aspectHeight = 1;
     float initialDelayPercent = 90;
     std::uint32_t predictedQp = UINT32_MAX;
+    VideoHevcConfiguration hevc{};
+    VideoAv1Configuration av1{};
 
     static constexpr std::size_t baseBytes = 44;
-    static bool validBytes(std::size_t bytes) noexcept {
+    static bool validBytes(std::size_t bytes, bool hevcEncode = false, bool av1Encode = false) noexcept {
+        if (av1Encode) return !hevcEncode && bytes == sizeof(VideoEncoderConfiguration);
+        if (hevcEncode) return bytes == offsetof(VideoEncoderConfiguration, av1);
         return bytes == baseBytes || bytes == offsetof(VideoEncoderConfiguration, aspectWidth) ||
-            bytes == offsetof(VideoEncoderConfiguration, initialDelayPercent) || bytes == sizeof(VideoEncoderConfiguration);
+            bytes == offsetof(VideoEncoderConfiguration, initialDelayPercent) || bytes == offsetof(VideoEncoderConfiguration, hevc);
     }
     std::size_t wireBytes() const noexcept {
-        if (initialDelayPercent != 90 || predictedQp != UINT32_MAX) return sizeof(*this);
+        if (av1.enabled) return sizeof(*this);
+        if (hevc.minCuLog2) return offsetof(VideoEncoderConfiguration, av1);
+        if (initialDelayPercent != 90 || predictedQp != UINT32_MAX) return offsetof(VideoEncoderConfiguration, hevc);
         return options & VideoEncoderAspectRatio ? offsetof(VideoEncoderConfiguration, initialDelayPercent) :
             options & (VideoEncoderMinQp | VideoEncoderMaxQp) ? offsetof(VideoEncoderConfiguration, aspectWidth) : baseBytes;
     }
 
     bool customized() const noexcept {
-        return avcProfile != VideoAvcProfile::Default || rateControl != VideoRateControl::Default || options;
+        return avcProfile != VideoAvcProfile::Default || rateControl != VideoRateControl::Default || options || hevc.minCuLog2 || av1.enabled;
     }
 };
 static_assert(offsetof(VideoEncoderConfiguration, minQp) == VideoEncoderConfiguration::baseBytes);
 static_assert(offsetof(VideoEncoderConfiguration, aspectWidth) == 52);
 static_assert(offsetof(VideoEncoderConfiguration, initialDelayPercent) == 60);
-static_assert(sizeof(VideoEncoderConfiguration) == 68);
+static_assert(offsetof(VideoEncoderConfiguration, hevc) == 68);
+static_assert(offsetof(VideoEncoderConfiguration, av1) == 76);
+static_assert(sizeof(VideoEncoderConfiguration) == 92);
+
+inline unsigned av1EncodeLevel(const VideoCodecDescription &desc, const VideoEncoderConfiguration &config,
+    std::uint64_t *peak = nullptr) noexcept
+{
+    struct Limit { unsigned level, width, height, samples, rate, kbps; };
+    constexpr Limit limits[] = {
+        {0, 2048, 1152, 147456, 4423680, 1500}, {1, 2816, 1584, 278784, 8363520, 3000},
+        {4, 4352, 2448, 665856, 19975680, 6000}, {5, 5504, 3096, 1065024, 31950720, 10000},
+        {8, 6144, 3456, 2359296, 70778880, 12000}, {9, 6144, 3456, 2359296, 141557760, 20000},
+        {12, 8192, 4352, 8912896, 267386880, 30000}, {13, 8192, 4352, 8912896, 534773760, 40000},
+        {14, 8192, 4352, 8912896, 1069547520, 60000}
+    };
+    if (!desc.width || !desc.height || !desc.frameRateNumerator || !desc.frameRateDenominator ||
+        desc.width > 4096 || desc.height > 2160 || ((desc.width | desc.height) & 7)) return UINT32_MAX;
+    const std::uint64_t samples = desc.width * desc.height;
+    for (const auto &limit : limits) {
+        if (desc.width <= limit.width && desc.height <= limit.height && samples <= limit.samples &&
+            desc.frameRateNumerator <= (limit.level < 8 ? 150ull : 300ull) * desc.frameRateDenominator &&
+            samples * desc.frameRateNumerator <= std::uint64_t(limit.rate) * desc.frameRateDenominator &&
+            desc.bitRate <= limit.kbps * 1000u && config.maxBitRate <= limit.kbps * 1000u) {
+            if (peak) *peak = limit.kbps * 1000u;
+            return limit.level;
+        }
+    }
+    return UINT32_MAX;
+}
+
+inline unsigned hevcEncodeLevel(const VideoCodecDescription &desc, const VideoEncoderConfiguration &config,
+    std::uint64_t *peak = nullptr) noexcept
+{
+    struct Limit { unsigned samples, rate, kbps, cpb; };
+    constexpr Limit limits[] = {
+        {36864, 552960, 128, 350}, {122880, 3686400, 1500, 1500}, {245760, 7372800, 3000, 3000},
+        {552960, 16588800, 6000, 6000}, {983040, 33177600, 10000, 10000}, {2228224, 66846720, 12000, 12000},
+        {2228224, 133693440, 20000, 20000}, {8912896, 267386880, 25000, 25000},
+        {8912896, 534773760, 40000, 40000}, {8912896, 1069547520, 60000, 60000}
+    };
+    if (!desc.width || !desc.height || !desc.frameRateNumerator || !desc.frameRateDenominator ||
+        desc.width > 4096 || desc.height > 2160 || config.hevc.maxCuLog2 != 5) return UINT32_MAX;
+    const auto mask = (1u << config.hevc.maxCuLog2) - 1;
+    const std::uint64_t width = (desc.width + mask) & ~mask, height = (desc.height + mask) & ~mask;
+    for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        const auto &limit = limits[i];
+        if (width * height <= limit.samples && width * width <= 8u * limit.samples && height * height <= 8u * limit.samples &&
+            width * height * desc.frameRateNumerator <= std::uint64_t(limit.rate) * desc.frameRateDenominator &&
+            desc.bitRate <= limit.kbps * 1000u && config.maxBitRate <= limit.kbps * 1000u &&
+            std::uint64_t(config.bufferBytes) * 8 <= limit.cpb * 1000u) {
+            if (peak) *peak = limit.kbps * 1000u;
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
 
 enum VideoCodecFlag : std::uint32_t {
     VideoForceKeyFrame = 1u << 0,
@@ -330,6 +402,14 @@ struct NativeEncodeMetadata {
 };
 static_assert(sizeof(NativeEncodeMetadata) == 96);
 
+struct NativeEncodeAv1Metadata {
+    NativeEncodeMetadata base;
+    std::uint64_t rows, cols, heights[64], widths[64], contextUpdateTileId;
+    std::uint64_t compoundPrediction, loopFilter[18], loopFilterDelta[3], quantization[10], quantizationDelta[2];
+    std::uint64_t cdef[34], segmentation[76], primaryRefFrame, referenceIndices[7];
+};
+static_assert(sizeof(NativeEncodeAv1Metadata) == 2360);
+
 struct EncodeFrameCommand {
     std::uint64_t header;
     std::uint64_t encoder, input, bitstream, metadata;
@@ -337,7 +417,14 @@ struct EncodeFrameCommand {
     std::uint64_t reference, reconstruction;
     std::uint32_t referenceSlice, reconstructionSlice;
     std::uint32_t inputSlice, keyFrame;
-    std::uint32_t pictureOrder, frameNumber, ppsId, idrId, flags, pocType, pocBits, frameBits;
+    std::uint32_t pictureOrder;
+    union { std::uint32_t frameNumber, refreshFrameFlags; };
+    union { std::uint32_t ppsId, referenceIndex; };
+    union { std::uint32_t idrId, primaryRefFrame; };
+    std::uint32_t flags;
+    union { std::uint32_t pocType, txMode; };
+    union { std::uint32_t pocBits, interpolationFilter; };
+    std::uint32_t frameBits;
 };
 static_assert(sizeof(EncodeFrameCommand) == 128);
 

@@ -1,4 +1,4 @@
-#include "video-codec.h"
+#include "video-decoder.h"
 #include "../gpu-worker-mac/dxva-avc.h"
 
 #include <algorithm>
@@ -7,6 +7,68 @@
 #include <vector>
 
 namespace asb {
+
+bool VideoFrame::parse(CommandOpcode opcode, const void *packet, std::size_t length)
+{
+    auto *cursor = static_cast<const std::byte *>(packet);
+    const auto read = [&](void *to, size_t size) {
+        if (size > length) return false;
+        std::memcpy(to, cursor, size);
+        cursor += size;
+        length -= size;
+        return true;
+    };
+    const auto load = [&](auto &cmd, UINT fourcc) {
+        if (!read(&cmd, sizeof(cmd))) return false;
+        decoder = cmd.decoder;
+        bitstream = cmd.bitstream;
+        output = cmd.output;
+        outputSlice = cmd.outputSlice;
+        offset = cmd.offset;
+        bytes = cmd.bytes;
+        codec = fourcc;
+        return bytes && bytes <= 64u * 1024 * 1024;
+    };
+    const auto readSlices = [&](UINT count) {
+        if (!count || count > length / sizeof(DxvaSliceRange) || count > bytes || count > 512u * 512) return false;
+        ranges.resize(count);
+        slices = ranges.data();
+        return read(ranges.data(), count * sizeof(DxvaSliceRange));
+    };
+    if (opcode == CommandOpcode::DecodeAvc) {
+        avc = &avcCommand;
+        if (!load(avcCommand, videoFourcc('a','v','c','1')) || avc->referenceCount > avcRefs.size() ||
+            !readSlices(avc->sliceCount) || !read(avcRefs.data(), avc->referenceCount * sizeof(DxvaAvcReference))) return false;
+        avcReferences = avcRefs.data();
+        referenceCount = avc->referenceCount;
+        for (UINT i = 0; i < referenceCount; ++i) references[i] = {avcRefs[i].texture, avcRefs[i].slice, 0};
+    } else if (opcode == CommandOpcode::DecodeHevc) {
+        hevc = &hevcCommand;
+        if (!load(hevcCommand, videoFourcc('h','v','c','1')) || hevc->referenceCount > hevcRefs.size() ||
+            !readSlices(hevc->sliceCount) || !read(hevcRefs.data(), hevc->referenceCount * sizeof(DxvaHevcReference))) return false;
+        if (length == DxvaHevcRangeExtensionBytes) {
+            if (!read(&range, sizeof(range)) || !std::all_of(cursor, cursor + length, [](std::byte b) { return b == std::byte{}; }))
+                return false;
+            length = 0;
+        }
+        hevcReferences = hevcRefs.data();
+        referenceCount = hevc->referenceCount;
+        for (UINT i = 0; i < referenceCount; ++i) references[i] = {hevcRefs[i].texture, hevcRefs[i].slice, 0};
+    } else if (opcode == CommandOpcode::DecodeVp9) {
+        vp9 = &vp9Command;
+        if (!load(vp9Command, videoFourcc('v','p','0','9'))) return false;
+        for (const auto &ref : vp9->references) if (ref.texture) references[referenceCount++] = ref;
+    } else if (opcode == CommandOpcode::DecodeAv1) {
+        av1 = &av1Command;
+        if (!load(av1Command, videoFourcc('a','v','0','1')) || av1->reserved || av1->tileCount > 4096 ||
+            !readSlices(av1->tileCount) || (!av1->grainOutput && av1->grainSlice) ||
+            (av1->grainOutput && (!(av1->picture.grain.flags & 1u) ||
+                (av1->grainOutput == output && av1->grainSlice == outputSlice)))) return false;
+        for (const auto &ref : av1->references) if (ref.texture) references[referenceCount++] = ref;
+    } else return false;
+    return !length;
+}
+
 namespace {
 
 StdVideoH264LevelIdc decodeLevel(const VideoCodecDescription &description, const DxvaAvcPicture &picture)
@@ -28,8 +90,6 @@ struct DecodeSlots {
     std::array<DxvaAvcReference, 17> retained{};
     StdVideoDecodeH264PictureInfo picture{};
     VkVideoDecodeH264PictureInfoKHR avc{};
-    VkVideoReferenceSlotInfoKHR setup{};
-    VkVideoDecodeInfoKHR command{};
 
     void bind(UINT index, int slot, const VkVideoPictureResourceInfoKHR &resource, const DxvaAvcReference &frame)
     {
@@ -57,6 +117,9 @@ struct VideoDecoder {
     PFN_vkCmdBeginQuery beginQuery;
     PFN_vkCmdEndQuery endQuery;
     VkVideoSessionParametersKHR parameters{};
+    VkVideoReferenceSlotInfoKHR setup{};
+    VkVideoDecodeInfoKHR command{};
+    std::array<VkVideoReferenceSlotInfoKHR, 17> slots{};
     DxvaAvcPicture previous{};
     std::uint8_t previousPps = 0;
     std::array<DxvaAvcReference, 17> active{};
@@ -77,6 +140,20 @@ struct VideoDecoder {
     ~VideoDecoder()
     {
         if (parameters) destroy(device, parameters, nullptr);
+    }
+
+    HRESULT replace(VkVideoSessionKHR session, const void *next)
+    {
+        const VkVideoSessionParametersCreateInfoKHR info{
+            VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, next, 0, VK_NULL_HANDLE, session};
+        VkVideoSessionParametersKHR replacement{};
+        const auto result = create(device, &info, nullptr, &replacement);
+        if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return E_OUTOFMEMORY;
+        if (result == VK_ERROR_DEVICE_LOST) return DXGI_ERROR_DEVICE_REMOVED;
+        if (result != VK_SUCCESS) return E_FAIL;
+        if (parameters) destroy(device, parameters, nullptr);
+        parameters = replacement;
+        return S_OK;
     }
 
     int findSlot(const DxvaAvcReference &ref) const
@@ -141,15 +218,8 @@ struct VideoDecoder {
             VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR, nullptr, 1, &sps, 1, &pps};
         const VkVideoDecodeH264SessionParametersCreateInfoKHR avc{
             VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR, nullptr, 1, 1, &add};
-        const VkVideoSessionParametersCreateInfoKHR info{
-            VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, &avc, 0, VK_NULL_HANDLE, session};
-        VkVideoSessionParametersKHR replacement{};
-        const auto result = create(device, &info, nullptr, &replacement);
-        if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return E_OUTOFMEMORY;
-        if (result == VK_ERROR_DEVICE_LOST) return DXGI_ERROR_DEVICE_REMOVED;
-        if (result != VK_SUCCESS) return E_FAIL;
-        if (parameters) destroy(device, parameters, nullptr);
-        parameters = replacement;
+        const auto status = replace(session, &avc);
+        if (FAILED(status)) return status;
         previous = picture;
         previousPps = ppsId;
         return S_OK;
@@ -166,11 +236,7 @@ HRESULT VideoCodec::decodeAvc(VkCommandBuffer commands, const DecodeAvcCommand &
         !validDxvaAvcPicture(description, cmd.picture) ||
         cmd.sliceCount > std::uint32_t(cmd.picture.macroblockWidth) * cmd.picture.macroblockHeight)
         return E_INVALIDARG;
-    if (!decoder) decoder = std::make_shared<VideoDecoder>(device, deviceProc);
     auto &state = *decoder;
-    if (!state.create || !state.destroy || !state.begin || !state.control || !state.decode || !state.end ||
-        !decodeQuery || !state.resetQuery || !state.beginQuery || !state.endQuery)
-        return DXGI_ERROR_UNSUPPORTED;
     state.offsets.resize(cmd.sliceCount);
     if (data != mapped) std::memcpy(mapped, data, cmd.bytes);
     DxvaAvcSlices frame;
@@ -186,10 +252,6 @@ HRESULT VideoCodec::decodeAvc(VkCommandBuffer commands, const DecodeAvcCommand &
     }
     if (frame.reference != bool(cmd.referencePicture) || frame.frameNumber != cmd.frameNumber ||
         (frame.idr && cmd.referenceCount)) return E_INVALIDARG;
-    const auto padding = (alignment - written % alignment) % alignment;
-    if (padding > capacity - written) return E_INVALIDARG;
-    std::memset(mapped + written, 0, padding);
-
     auto &bindings = state.bindings;
     bindings = {};
     for (UINT i = 0; i < cmd.referenceCount; ++i) {
@@ -221,13 +283,51 @@ HRESULT VideoCodec::decodeAvc(VkCommandBuffer commands, const DecodeAvcCommand &
     picture.PicOrderCnt[1] = cmd.bottomOrder;
     bindings.avc = {VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR, nullptr,
         &picture, cmd.sliceCount, state.offsets.data()};
-    bindings.setup = bindings.slots[cmd.referenceCount];
-    bindings.setup.slotIndex = target;
-    if (coincident) output = dpb[target];
-    bindings.command = {VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, &bindings.avc, 0, bitstream, 0,
-        written + padding, output, &bindings.setup, cmd.referenceCount, cmd.referenceCount ? bindings.slots.data() : nullptr};
+    const auto result = recordDecode(commands, &bindings.avc, written, reset, target,
+        &bindings.metadata[cmd.referenceCount], cmd.referenceCount, bindings.slots.data());
+    if (SUCCEEDED(result)) state.active = bindings.retained;
+    return result;
+}
+
+HRESULT VideoCodec::decodeFrame(VkCommandBuffer commands, const VideoFrame &frame)
+{
+    if (!decoder) decoder = std::make_shared<VideoDecoder>(device, deviceProc);
+    auto &state = *decoder;
+    if (!state.create || !state.destroy || !state.begin || !state.control || !state.decode || !state.end ||
+        !decodeQuery || !state.resetQuery || !state.beginQuery || !state.endQuery)
+        return DXGI_ERROR_UNSUPPORTED;
+    if (frame.avc) return decodeAvc(commands, *frame.avc, frame.slices, frame.avcReferences, frame.data);
+    if (frame.hevc) return decodeHevc(commands, frame);
+    if (frame.vp9) return decodeVp9(commands, frame);
+    if (frame.av1) return decodeAv1(commands, frame);
+    return E_INVALIDARG;
+}
+
+HRESULT VideoCodec::setDecodeParameters(const void *next)
+{
+    return decoder->replace(session, next);
+}
+
+HRESULT VideoCodec::recordDecode(VkCommandBuffer commands, const void *pictureNext, VkDeviceSize written, bool reset,
+                                 UINT target, const void *targetSlotNext, UINT refCount, const VkVideoReferenceSlotInfoKHR *refs)
+{
+    if (!written || written > capacity || target >= slots || refCount > activeReferences ||
+        (refCount && (!refs || reset))) return E_INVALIDARG;
+    const auto padding = (alignment - written % alignment) % alignment;
+    if (padding > capacity - written) return E_INVALIDARG;
+    std::memset(mapped + written, 0, padding);
+
+    auto &state = *decoder;
+    decodedSlot = target;
+    if (refCount) std::copy_n(refs, refCount, state.slots.begin());
+    state.slots[refCount] = {VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, nullptr, -1, &dpb[target]};
+    state.setup = {VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, targetSlotNext, int(target), &dpb[target]};
+    output = coincident && !applyGrain ? dpb[target] : distinctOutput;
+    output.codedExtent = dpb[target].codedExtent;
+    state.command = {VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, pictureNext, 0, bitstream, 0,
+        written + padding, output, &state.setup, refCount, refCount ? state.slots.data() : nullptr};
     const VkVideoBeginCodingInfoKHR begin{VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, nullptr, 0,
-        session, state.parameters, cmd.referenceCount + 1u, bindings.slots.data()};
+        session, state.parameters, refCount + 1, state.slots.data()};
     state.resetQuery(commands, decodeQuery, 0, 1);
     state.begin(commands, &begin);
     if (reset) {
@@ -236,11 +336,10 @@ HRESULT VideoCodec::decodeAvc(VkCommandBuffer commands, const DecodeAvcCommand &
         state.control(commands, &control);
     }
     state.beginQuery(commands, decodeQuery, 0, 0);
-    state.decode(commands, &bindings.command);
+    state.decode(commands, &state.command);
     state.endQuery(commands, decodeQuery, 0);
     const VkVideoEndCodingInfoKHR end{VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR, nullptr, 0};
     state.end(commands, &end);
-    state.active = bindings.retained;
     return S_OK;
 }
 

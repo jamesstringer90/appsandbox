@@ -257,14 +257,15 @@ HRESULT ResourceStorage::allocateSurface(const D3D11DDIARG_CREATERESOURCE &args)
 {
     if (!runtime.handle || !device.kernel || !device.kernel->pfnAllocateCb || !device.kernel->pfnDeallocateCb)
         return E_INVALIDARG;
-    const bool native=!standardSurface(description);
+    const bool sharedVideo = device.transport.sharedVideoSupported() && !device.transport.nativeTextureSupported();
+    const bool native = !standardSurface(description, sharedVideo);
     HRESULT status;
     if(native){
         if(!(args.MiscFlags&D3D10_DDI_RESOURCE_MISC_SHARED)||args.pPrimaryDesc||
             (args.BindFlags&D3D10_DDI_BIND_PRESENT))return DXGI_ERROR_UNSUPPORTED;
         status=device.transport.createTexture(description,identity,&surface);
     }else{
-        status = reserveStandardSurface(device.transport, description, surface);
+        status = reserveStandardSurface(device.transport, description, surface, sharedVideo);
     }
     if(FAILED(status))return status;
     const auto reservation = surface;
@@ -631,9 +632,12 @@ HRESULT ResourceStorage::open(const D3D10DDIARG_OPENRESOURCE &args, D3D10DDI_HRT
     std::memcpy(&surface, args.pOpenAllocationInfo2[0].pPrivateDriverData, sizeof(surface));
     if (!validSurface(surface)) return DXGI_ERROR_UNSUPPORTED;
     if (!device.kernel || !device.kernel->pfnDeallocateCb) return E_INVALIDARG;
-    if(!nativeTextureDescription(surface,description))
+    if (!nativeTextureDescription(surface, description)) {
+        if (asb_surface_video_format(surface.format) && !device.transport.sharedVideoSupported())
+            return DXGI_ERROR_UNSUPPORTED;
         description = {surface.width, surface.height, D3D12_RESOURCE_DIMENSION_TEXTURE2D, surface.format, 1, 1, 1, 0,
             D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS};
+    }
     const auto status = device.transport.importSurface(surface, identity);
     if (FAILED(status)) return status;
     runtime = rt;

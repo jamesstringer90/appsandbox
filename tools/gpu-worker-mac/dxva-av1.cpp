@@ -4,17 +4,8 @@
 #include <iterator>
 
 namespace asb {
+using namespace av1;
 namespace {
-
-constexpr unsigned use128 = 0, intraEdge = 1, interIntra = 2, maskedCompound = 3, warped = 4,
-    dualFilter = 5, jointCompound = 6, screenContent = 7, integerMotion = 8, cdefEnabled = 9,
-    restoration = 10, grainPresent = 11, intraBc = 12, highPrecision = 13, switchableMotion = 14,
-    filterIntra = 15, disableEndCdf = 16, disableCdf = 17, referenceMode = 18, skipMode = 19,
-    reducedTx = 20, superres = 21, useReferenceMvs = 24, enableReferenceMvs = 25;
-
-bool bit(std::uint32_t value, unsigned index) { return (value & (1u << index)) != 0; }
-bool tool(const DxvaAv1Picture &picture, unsigned index) { return bit(picture.coding, index); }
-bool monochrome(const DxvaAv1Picture &picture) { return bit(picture.format, 6); }
 unsigned log2Ceil(unsigned value)
 {
     unsigned result = 0;
@@ -86,10 +77,11 @@ private:
     bool valid_ = true;
 };
 
-std::size_t appendObu(std::vector<std::uint8_t> &sample, unsigned type, const std::vector<std::uint8_t> &payload)
+std::size_t appendObu(std::vector<std::uint8_t> &sample, unsigned type, const std::vector<std::uint8_t> &payload,
+                      std::size_t extra = 0)
 {
     sample.push_back(static_cast<std::uint8_t>((type << 3) | 2));
-    auto length = payload.size();
+    auto length = payload.size() + extra;
     do {
         const auto byte = static_cast<std::uint8_t>(length & 127u);
         length >>= 7;
@@ -102,10 +94,13 @@ std::size_t appendObu(std::vector<std::uint8_t> &sample, unsigned type, const st
 
 unsigned widthBits(unsigned size) { return std::max(1u, log2Ceil(size)); }
 
-bool sequenceHeader(const DxvaAv1Picture &p, std::vector<std::uint8_t> &configuration)
+bool sequenceHeader(const DxvaAv1Picture &p, Av1AccessUnit &unit)
 {
     Av1Writer w;
+    auto &configuration = unit.configuration;
     const unsigned wb = widthBits(p.maxWidth), hb = widthBits(p.maxHeight);
+    unit.widthBits = wb;
+    unit.heightBits = hb;
     w.bits(0, 3);
     w.flag(false);
     w.flag(false);
@@ -166,7 +161,7 @@ bool uniformTiles(const std::uint16_t *sizes, unsigned count, unsigned total, un
     return offset == total;
 }
 
-bool tileInfo(Av1Writer &w, const DxvaAv1Picture &p, unsigned codedWidth, unsigned tileBytes)
+bool tileInfo(Av1Writer &w, const DxvaAv1Picture &p, unsigned codedWidth, unsigned tileBytes, bool &uniform)
 {
     const unsigned sbSize = tool(p, use128) ? 128 : 64;
     const unsigned cols = (codedWidth + sbSize - 1) / sbSize, rows = (p.height + sbSize - 1) / sbSize;
@@ -175,7 +170,7 @@ bool tileInfo(Av1Writer &w, const DxvaAv1Picture &p, unsigned codedWidth, unsign
     const unsigned minTiles = std::max(minCols, log2Ceil((cols * rows + maxArea - 1) / maxArea));
     const unsigned maxCols = log2Ceil(std::min(cols, 64u)), maxRows = log2Ceil(std::min(rows, 64u));
     unsigned colLog = 0, rowLog = 0;
-    bool uniform = false;
+    uniform = false;
     for (unsigned c = minCols; c <= maxCols && !uniform; ++c) {
         if (!uniformTiles(p.tileWidths, p.tileColumns, cols, c)) continue;
         const unsigned minRows = minTiles > c ? minTiles - c : 0;
@@ -347,21 +342,29 @@ int distance(unsigned a, unsigned b, unsigned bits)
     return value < half ? static_cast<int>(value) : static_cast<int>(value) - static_cast<int>(2 * half);
 }
 
-bool skipAllowed(const DxvaAv1Picture &p, const std::array<Av1ReferenceState, 8> &slots, const std::array<std::uint8_t, 7> &refs)
+bool skipAllowed(const DxvaAv1Picture &p, const std::array<Av1ReferenceState, 8> &slots,
+    const std::array<std::uint8_t, 7> &refs, Av1AccessUnit &unit)
 {
-    if (!tool(p, referenceMode) || !p.orderHintBits) return false;
+    if (!p.orderHintBits) return false;
+    const auto hint = [&](int index) { return slots[refs[index]].orderHint; };
     int forward = -1, backward = -1;
-    for (auto ref : refs) {
-        const auto hint = slots[ref].orderHint;
-        const int relative = distance(hint, p.orderHint, p.orderHintBits);
-        if (relative < 0 && (forward < 0 || distance(hint, static_cast<unsigned>(forward), p.orderHintBits) > 0)) forward = hint;
-        if (relative > 0 && (backward < 0 || distance(hint, static_cast<unsigned>(backward), p.orderHintBits) < 0)) backward = hint;
+    for (int i = 0; i < 7; ++i) {
+        const int relative = distance(hint(i), p.orderHint, p.orderHintBits);
+        if (relative > 0) unit.signBias |= static_cast<std::uint8_t>(1u << (i + 1));
+        if (relative < 0 && (forward < 0 || distance(hint(i), hint(forward), p.orderHintBits) > 0)) forward = i;
+        if (relative > 0 && (backward < 0 || distance(hint(i), hint(backward), p.orderHintBits) < 0)) backward = i;
     }
-    if (forward < 0) return false;
-    if (backward >= 0) return true;
-    return std::any_of(refs.begin(), refs.end(), [&](auto ref) {
-        return distance(slots[ref].orderHint, static_cast<unsigned>(forward), p.orderHintBits) < 0;
-    });
+    if (forward < 0 || !tool(p, referenceMode)) return false;
+    if (backward < 0) {
+        for (int i = 0; i < 7; ++i) {
+            if (distance(hint(i), hint(forward), p.orderHintBits) < 0 &&
+                (backward < 0 || distance(hint(i), hint(backward), p.orderHintBits) > 0)) backward = i;
+        }
+        if (backward < 0) return false;
+    }
+    unit.skipFrames[0] = static_cast<std::uint8_t>(1 + std::min(forward, backward));
+    unit.skipFrames[1] = static_cast<std::uint8_t>(1 + std::max(forward, backward));
+    return true;
 }
 
 std::array<std::int32_t, 6> identityMotion() { return {0, 0, 65536, 0, 0, 65536}; }
@@ -470,11 +473,11 @@ bool validDxvaAv1Picture(const VideoCodecDescription &desc, const DxvaAv1Picture
 bool buildDxvaAv1AccessUnit(const VideoCodecDescription &desc, const DxvaAv1Picture &p,
     const DxvaSliceRange *tiles, std::size_t count, const std::uint8_t *data, std::size_t bytes,
     const std::array<Av1ReferenceState, 8> &slots, const std::array<std::uint8_t, 7> &refs,
-    std::uint8_t refresh, bool grain, Av1AccessUnit &unit)
+    std::uint8_t refresh, bool grain, Av1AccessUnit &unit, std::uint8_t *destination, std::size_t capacity)
 {
     unit = {};
     if (!validDxvaAv1Picture(desc, p) || !tiles || !data || count != std::size_t(p.tileColumns) * p.tileRows ||
-        !bytes || bytes > 64u * 1024u * 1024u || !sequenceHeader(p, unit.configuration)) return false;
+        !bytes || bytes > 64u * 1024u * 1024u || !sequenceHeader(p, unit)) return false;
     const unsigned sourceType = p.format & 3u;
     const bool key = sourceType == 0 && bit(p.format, 2);
     const bool switchFrame = sourceType == 3;
@@ -485,12 +488,14 @@ bool buildDxvaAv1AccessUnit(const VideoCodecDescription &desc, const DxvaAv1Pict
     if (!intra && std::any_of(refs.begin(), refs.end(), [&](auto ref) { return ref >= 8 || !slots[ref].surface.texture; })) return false;
     if (key && refresh != 255) return false;
     unsigned tileBytes = 1;
+    std::size_t payload = 0;
     std::vector<DxvaSliceRange> sorted(tiles, tiles + count);
     std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.offset < b.offset; });
     std::size_t tileEnd = 0;
     for (const auto &tile : sorted) {
         if (!tile.bytes || tile.offset < tileEnd || tile.offset > bytes || tile.bytes > bytes - tile.offset) return false;
         tileEnd = std::size_t(tile.offset) + tile.bytes;
+        payload += tile.bytes;
     }
     for (std::size_t i = 0; i < count; ++i) {
         if (i + 1 < count) {
@@ -544,11 +549,10 @@ bool buildDxvaAv1AccessUnit(const VideoCodecDescription &desc, const DxvaAv1Pict
     }
     if (!tool(p, disableCdf)) w.flag(tool(p, disableEndCdf));
     const unsigned codedWidth = (p.width * 8 + p.superresDenominator / 2) / p.superresDenominator;
-    if (!tileInfo(w, p, codedWidth, tileBytes)) return false;
-    bool lossless = false;
-    if (!quantization(w, p, primary, lossless) || !loopFilters(w, p, lossless)) return false;
+    if (!tileInfo(w, p, codedWidth, tileBytes, unit.uniform)) return false;
+    if (!quantization(w, p, primary, unit.lossless) || !loopFilters(w, p, unit.lossless)) return false;
     if (!intra) w.flag(tool(p, referenceMode));
-    if (!intra && skipAllowed(p, slots, refs)) w.flag(tool(p, skipMode));
+    if (!intra && skipAllowed(p, slots, refs, unit)) w.flag(tool(p, skipMode));
     else if (tool(p, skipMode)) return false;
     if (!intra && !resilient) w.flag(tool(p, warped));
     else if (tool(p, warped)) return false;
@@ -558,16 +562,28 @@ bool buildDxvaAv1AccessUnit(const VideoCodecDescription &desc, const DxvaAv1Pict
     w.align();
     if (count > 1) { w.flag(false); w.align(); }
     if (!w.valid()) return false;
+    unit.sample = {0x12, 0};
+    if (key) unit.sample.insert(unit.sample.end(), unit.configuration.begin() + 4, unit.configuration.end());
+    payload += tileBytes * (count - 1);
+    unit.frameStart = appendObu(unit.sample, 6, w.data, payload);
+    unit.tileStart = unit.sample.size();
+    unit.tileBytes = tileBytes;
+    if (destination) {
+        if (unit.tileStart + payload > capacity) return false;
+        std::memcpy(destination, unit.sample.data(), unit.tileStart);
+    } else {
+        unit.sample.resize(unit.tileStart + payload);
+        destination = unit.sample.data();
+    }
+    auto offset = unit.tileStart;
     for (std::size_t i = 0; i < count; ++i) {
         if (i + 1 < count)
             for (unsigned b = 0; b < tileBytes; ++b)
-                w.data.push_back(static_cast<std::uint8_t>((tiles[i].bytes - 1) >> (8 * b)));
-        w.data.insert(w.data.end(), data + tiles[i].offset, data + tiles[i].offset + tiles[i].bytes);
+                destination[offset++] = static_cast<std::uint8_t>((tiles[i].bytes - 1) >> (8 * b));
+        std::memcpy(destination + offset, data + tiles[i].offset, tiles[i].bytes);
+        offset += tiles[i].bytes;
     }
-    unit.sample = {0x12, 0};
-    if (key) unit.sample.insert(unit.sample.end(), unit.configuration.begin() + 4, unit.configuration.end());
-    const auto frameStart = appendObu(unit.sample, 6, w.data);
-    if (unit.refreshBit != SIZE_MAX) unit.refreshBit += frameStart * 8;
+    if (unit.refreshBit != SIZE_MAX) unit.refreshBit += unit.frameStart * 8;
     unit.reference.orderHint = p.orderHintBits ? p.orderHint : 0;
     unit.randomAccess = key;
     unit.refreshAll = key;

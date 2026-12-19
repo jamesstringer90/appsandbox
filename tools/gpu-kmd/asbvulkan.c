@@ -916,10 +916,17 @@ static NTSTATUS create_allocation(HANDLE handle, DXGKARG_CREATEALLOCATION *args)
         RtlCopyMemory(&native, &surface, sizeof(native));
         if (!asb_valid_native_heap(&native) || native.epoch != a->epoch || native.bytes > MAXSIZE_T - PAGE_SIZE)
             return STATUS_INVALID_PARAMETER;
-    } else if (!asb_valid_surface_layout(&surface) || surface.kind != 1 || surface.epoch != a->epoch ||
-               (surface.flags & ~ASB_SURFACE_SIMULTANEOUS_ACCESS) != ASB_SURFACE_RESERVED ||
-               !surface.resource_key || surface.resource_key > MAXULONG || surface.slot >= a->slots)
-        return STATUS_INVALID_PARAMETER;
+    } else {
+        AsbStandardSurface published = surface;
+        published.flags &= ~ASB_SURFACE_RESERVED;
+        if (!asb_valid_surface_layout(&published) || surface.kind != 1 || surface.epoch != a->epoch ||
+            (surface.flags & ~ASB_SURFACE_SIMULTANEOUS_ACCESS) != ASB_SURFACE_RESERVED ||
+            !surface.resource_key || surface.resource_key > MAXULONG || surface.slot >= a->slots)
+            return STATUS_INVALID_PARAMETER;
+        if (asb_surface_video_format(surface.format) &&
+            (!a->header || !(a->header->features & ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO)))
+            return STATUS_NOT_SUPPORTED;
+    }
     Allocation *allocation = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*allocation), ASB_TAG);
     if (!allocation)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1076,6 +1083,8 @@ static NTSTATUS describe_allocation(HANDLE handle, DXGKARG_DESCRIBEALLOCATION *a
     case 65: args->Format = D3DDDIFMT_A8; break;
     case 87: args->Format = D3DDDIFMT_A8R8G8B8; break;
     case 88: args->Format = D3DDDIFMT_X8R8G8B8; break;
+    case 103: args->Format = (D3DDDIFORMAT)MAKEFOURCC('N', 'V', '1', '2'); break;
+    case 104: args->Format = (D3DDDIFORMAT)MAKEFOURCC('P', '0', '1', '0'); break;
     default: return STATUS_NOT_SUPPORTED;
     }
     args->Width = native ? 0 : surface->kind == ASB_SURFACE_KIND_BUFFER ? (UINT)surface->bytes : surface->width;

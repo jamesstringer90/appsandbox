@@ -178,7 +178,7 @@
     <ClCompile Include="src\backend_win\gpu_broker.c">
       <LanguageStandard_C>stdc17</LanguageStandard_C>
     </ClCompile>
-    <ClCompile Include="tools\gpu-worker-win\vulkan-device.cpp;tools\gpu-worker-win\video-codec.cpp;tools\gpu-worker-win\video-device.cpp;tools\gpu-worker-win\video-decode.cpp;tools\gpu-worker-win\video-encode.cpp;tools\gpu-worker-mac\dxva-avc.cpp;tools\gpu-worker-win\spirv.cpp;tools\gpu-worker-win\worker.cpp;tools\transport\command-stream.cpp;tools\transport\worker-pipeline.cpp">
+    <ClCompile Include="tools\gpu-worker-win\vulkan-device.cpp;tools\gpu-worker-win\video-codec.cpp;tools\gpu-worker-win\video-device.cpp;tools\gpu-worker-win\video-decode.cpp;tools\gpu-worker-win\video-hevc.cpp;tools\gpu-worker-win\video-vp9.cpp;tools\gpu-worker-win\video-av1.cpp;tools\gpu-worker-win\video-encode.cpp;tools\gpu-worker-win\video-pack.cpp;tools\gpu-worker-mac\dxva-avc.cpp;tools\gpu-worker-mac\dxva-hevc.cpp;tools\gpu-worker-mac\dxva-av1.cpp;tools\gpu-worker-win\spirv.cpp;tools\gpu-worker-win\worker.cpp;tools\transport\command-stream.cpp;tools\transport\worker-pipeline.cpp">
       <CompileAs>CompileAsCpp</CompileAs>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ExceptionHandling>Sync</ExceptionHandling>

@@ -35,7 +35,7 @@ unsigned ceilLog2(unsigned value)
     return result;
 }
 
-unsigned level(const VideoCodecDescription &desc, const DxvaHevcPicture &picture)
+unsigned level(const VideoCodecDescription &desc, const DxvaHevcPicture &picture, std::uint8_t *index = nullptr)
 {
     struct Limit { unsigned idc, samples; std::uint64_t rate; };
     constexpr Limit limits[] = {{30, 36864, 552960}, {60, 122880, 3686400}, {63, 245760, 7372800},
@@ -50,7 +50,10 @@ unsigned level(const VideoCodecDescription &desc, const DxvaHevcPicture &picture
             samples * desc.frameRateNumerator > limit.rate * desc.frameRateDenominator) continue;
         const auto dpb = samples * 4 <= maximum ? 16u : samples * 2 <= maximum ? 12u :
             samples * 4 <= 3 * maximum ? 8u : 6u;
-        if (picture.maxBufferMinus1 < dpb) return limit.idc;
+        if (picture.maxBufferMinus1 < dpb) {
+            if (index) *index = static_cast<std::uint8_t>(&limit - limits);
+            return limit.idc;
+        }
     }
     return 0;
 }
@@ -522,7 +525,7 @@ bool validDxvaHevcPicture(const VideoCodecDescription &desc, const DxvaHevcPictu
 bool buildDxvaHevcAccessUnit(const VideoCodecDescription &desc, const DxvaHevcPicture &picture,
     const DxvaHevcRangeExtension &extension, const DxvaSliceRange *slices, std::size_t count, const std::uint8_t *data, std::size_t bytes, std::int32_t poc,
     const DxvaHevcReference *references, std::size_t referenceCount, std::uint32_t referenceFlags,
-    DxvaHevcAccessUnit &unit)
+    DxvaHevcAccessUnit &unit, std::vector<std::uint32_t> *annexBOffsets)
 {
     if (!slices || !count || !data || bytes > maxSampleBytes || !validDxvaHevcPicture(desc, picture, extension)) return false;
     const auto ctbCount = ctbs(codedWidth(picture), picture) * ctbs(codedHeight(picture), picture);
@@ -530,6 +533,14 @@ bool buildDxvaHevcAccessUnit(const VideoCodecDescription &desc, const DxvaHevcPi
     ShortTermSet shortTerm;
     if (picture.shortTermSets && !shortTerm.load(poc, references, referenceCount, referenceFlags)) return false;
     DxvaHevcAccessUnit result;
+    const auto prefix = annexBOffsets ? DxvaHevcAccessUnit::annexBPrefixBytes : 4u;
+    if (annexBOffsets) {
+        annexBOffsets->resize(count);
+        result.sample.swap(unit.sample);
+        result.sample.clear();
+        result.sample.reserve(bytes);
+        level(desc, picture, &result.levelIndex);
+    }
     unsigned ppsId = 0, nalType = 0, temporalId = 0;
     std::size_t end = 0;
     for (std::size_t i = 0; i < count; ++i) {
@@ -550,7 +561,7 @@ bool buildDxvaHevcAccessUnit(const VideoCodecDescription &desc, const DxvaHevcPi
         for (auto p = nal + 2; last - p >= 3; ++p)
             if (!p[0] && !p[1] && p[2] == 1) return false;
         RbspReader bits(nal + 2, static_cast<std::size_t>(last - nal - 2));
-        if (bits.bits(1) != (i == 0)) return false;
+        if (bool(bits.bits(1)) != (i == 0)) return false;
         if (irap) bits.bits(1);
         const auto pps = bits.ue();
         if (!bits.valid() || pps > 63 || (i && (pps != ppsId || nalType != type || temporalId != tid))) return false;
@@ -572,6 +583,7 @@ bool buildDxvaHevcAccessUnit(const VideoCodecDescription &desc, const DxvaHevcPi
             } else if (poc) return false;
         }
         if (!bits.valid()) return false;
+        if (!i) result.referenceBit = bits.position();
         ppsId = pps;
         nalType = type;
         temporalId = tid;
@@ -580,17 +592,23 @@ bool buildDxvaHevcAccessUnit(const VideoCodecDescription &desc, const DxvaHevcPi
         result.reference = irap || (type & 1u);
         const auto start = result.sample.size();
         const auto original = static_cast<std::size_t>(last - nal);
-        if (start > maxSampleBytes - 4 || original > maxSampleBytes - 4 - start) return false;
-        result.sample.resize(start + 4);
+        if (start > maxSampleBytes - prefix || original > maxSampleBytes - prefix - start) return false;
+        result.sample.resize(start + prefix);
         if (!dependent && !idr && picture.shortTermSets) {
             result.sample.insert(result.sample.end(), nal, nal + 2);
             if (!rewriteShortTermSlice(nal + 2, last, bits, picture, extension, sliceType, ctbCount, shortTerm, result.sample)) return false;
         } else result.sample.insert(result.sample.end(), nal, last);
         if (result.sample.size() > maxSampleBytes) return false;
-        const auto length = result.sample.size() - start - 4;
-        for (unsigned i = 0; i < 4; ++i) result.sample[start + i] = static_cast<std::uint8_t>(length >> ((3 - i) * 8));
+        if (annexBOffsets) {
+            (*annexBOffsets)[i] = static_cast<std::uint32_t>(start);
+            result.sample[start + prefix - 1] = 1;
+        } else {
+            const auto length = result.sample.size() - start - 4;
+            for (unsigned j = 0; j < 4; ++j) result.sample[start + j] = static_cast<std::uint8_t>(length >> ((3 - j) * 8));
+        }
     }
-    configuration(desc, picture, extension, ppsId, result.configuration);
+    result.ppsId = static_cast<std::uint8_t>(ppsId);
+    if (!annexBOffsets) configuration(desc, picture, extension, ppsId, result.configuration);
     unit = std::move(result);
     return true;
 }

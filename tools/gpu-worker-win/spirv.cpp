@@ -35,7 +35,7 @@ enum Op : Word {
     VectorExtractDynamic = 77, VectorInsertDynamic = 78, CompositeConstruct = 80, CompositeExtract = 81,
     SampledImage = 86, ImageSampleImplicitLod = 87,
     ImageSampleExplicitLod = 88, ImageSampleDrefImplicitLod = 89, ImageSampleDrefExplicitLod = 90,
-    ImageFetch = 95, ImageGather = 96, ImageDrefGather = 97, ImageRead = 98, ImageWrite = 99,
+    ImageFetch = 95, ImageGather = 96, ImageDrefGather = 97, ImageRead = 98, ImageWrite = 99, ImageObject = 100,
     ImageSparseSampleImplicitLod = 305, ImageSparseTexelsResident = 316, ImageSparseRead = 320,
     ImageQuerySizeLod = 103, ImageQuerySize = 104, ImageQueryLod = 105, ImageQueryLevels = 106, ImageQuerySamples = 107,
     ConvertFToU = 109, ConvertFToS = 110, ConvertSToF = 111,
@@ -902,6 +902,36 @@ class Compiler {
         if (b) emit(code, op, {type, result, a, b});
         else emit(code, op, {type, result, a});
         return result;
+    }
+
+    Word floatConstant(float value)
+    {
+        Word bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return constant(bits, Float);
+    }
+
+    Word selectFloat(Word condition, Word yes, Word no)
+    {
+        const auto result = id();
+        emit(code, Select, {Float, result, condition, yes, no});
+        return result;
+    }
+
+    Word floatPower(Word value, float power)
+    {
+        if (!glsl) glsl = id();
+        const auto result = id();
+        emit(code, ExtInst, {Float, result, glsl, 26, value, floatConstant(power)});
+        return result;
+    }
+
+    Word srgbChannel(Word linear)
+    {
+        const auto low = operation(FLessEqual, Boolean, linear, floatConstant(0.0031308f));
+        const auto power = floatPower(linear, 1.0f / 2.4f);
+        const auto curve = operation(FSub, Float, operation(FMul, Float, power, floatConstant(1.055f)), floatConstant(0.055f));
+        return selectFloat(low, operation(FMul, Float, linear, floatConstant(12.92f)), curve);
     }
 
     Word packRgb9e5(std::array<Word, 3> rgb)
@@ -5993,6 +6023,236 @@ public:
         finish();
     }
 
+    void videoVertex()
+    {
+        baseTypes();
+        const auto vec = vectorType(Float, 4), position = id();
+        emit(globals, Variable, {pointerType(vec, 3), position, 3});
+        emit(decorations, Decorate, {position, 11, 0});
+        emit(code, Function, {Void, Main, 0, Signature});
+        emit(code, Label, {id()});
+        const auto vertex = operation(Load, Uint, builtinVariable(42, Uint));
+        const auto coordinate = [&](Word index) {
+            return selectFloat(operation(IEqual, Boolean, vertex, constant(index)), floatConstant(3), floatConstant(-1));
+        };
+        const auto value = id();
+        emit(code, CompositeConstruct, {vec, value, coordinate(1), coordinate(2), floatConstant(0), floatConstant(1)});
+        emit(code, Store, {position, value});
+        emit(code, Return, {});
+        emit(code, FunctionEnd, {});
+        finish();
+    }
+
+    void videoRgb()
+    {
+        baseTypes();
+        declarePushConstants();
+        glsl = id();
+        const auto vec = vectorType(Float, 4), xy = vectorType(Float, 2), color = id();
+        emit(globals, Variable, {pointerType(vec, 3), color, 3});
+        emit(decorations, Decorate, {color, 30, 0});
+        emit(code, Function, {Void, Main, 0, Signature});
+        emit(code, Label, {id()});
+        const auto field = [&](Word index) {
+            const auto pointer = id();
+            emit(code, AccessChain, {pushPointer, pointer, push, constant(0), constant(index)});
+            return operation(Load, Uint, pointer);
+        };
+        const auto channel = [&](Word vector, Word index) {
+            const auto result = id();
+            emit(code, CompositeExtract, {Float, result, vector, index});
+            return result;
+        };
+        const auto outputPixel = [&](Word red, Word green, Word blue, Word alpha) {
+            const auto value = id();
+            emit(code, CompositeConstruct, {vec, value, red, green, blue, alpha});
+            emit(code, Store, {color, value});
+            emit(code, Return, {});
+        };
+        const auto add = [&](Word a, Word b) { return operation(FAdd, Float, a, b); };
+        const auto sub = [&](Word a, Word b) { return operation(FSub, Float, a, b); };
+        const auto mul = [&](Word a, Word b) { return operation(FMul, Float, a, b); };
+        const auto divide = [&](Word a, Word b) { return operation(FDiv, Float, a, b); };
+        const auto clamp = [&](Word value, Word lo, Word hi) {
+            const auto result = id();
+            emit(code, ExtInst, {Float, result, glsl, 43, value, lo, hi});
+            return result;
+        };
+        const auto zero = floatConstant(0), half = floatConstant(0.5f), one = floatConstant(1);
+        Word source[4], destination[4], background[4];
+        for (Word i = 0; i < 4; ++i) {
+            source[i] = operation(Bitcast, Float, field(i));
+            destination[i] = operation(Bitcast, Float, field(i + 4));
+            background[i] = operation(Bitcast, Float, field(i + 8));
+        }
+        const auto coord = operation(Load, vec, builtinVariable(15, vec));
+        const Word pos[] = {channel(coord, 0), channel(coord, 1)};
+        const auto contains = [&](Word axis) {
+            return operation(LogicalAnd, Boolean, operation(FGreaterEqual, Boolean, pos[axis], destination[axis]),
+                             operation(FLess, Boolean, pos[axis], destination[axis + 2]));
+        };
+        const auto inside = operation(LogicalAnd, Boolean, contains(0), contains(1));
+        const auto draw = id(), fill = id();
+        emit(code, SelectionMerge, {draw, 0});
+        emit(code, BranchConditional, {inside, draw, fill});
+        emit(code, Label, {fill});
+        outputPixel(background[0], background[1], background[2], background[3]);
+        emit(code, Label, {draw});
+
+        const auto mode = field(12), ten = operation(INotEqual, Boolean, field(13), constant(0));
+        const auto limited = operation(INotEqual, Boolean, mode, constant(Word(VideoConversion::Bt709Full)));
+        const auto pq = operation(UGreaterEqual, Boolean, mode, constant(Word(VideoConversion::Pq2020Left)));
+        const auto scRgb = operation(UGreaterEqual, Boolean, mode, constant(Word(VideoConversion::PqScRgbLeft)));
+        const auto top = operation(LogicalOr, Boolean,
+            operation(IEqual, Boolean, mode, constant(Word(VideoConversion::Pq2020TopLeft))),
+            operation(IEqual, Boolean, mode, constant(Word(VideoConversion::PqScRgbTopLeft))));
+        const Resource plane{0, 0, 0, 0, 0, false, UINT32_MAX, 9, 2};
+        const auto texture = imageType(plane), combined = id();
+        emit(types, TypeSampledImage, {combined, texture});
+        const auto binding = [&](Word index) {
+            const auto variable = id();
+            emit(globals, Variable, {pointerType(combined, 0), variable, 0});
+            emit(decorations, Decorate, {variable, 34, 0});
+            emit(decorations, Decorate, {variable, 33, index});
+            return operation(Load, combined, variable);
+        };
+        const auto luma = binding(0), chroma = binding(1);
+        imageCapabilities.insert(50);
+        const auto size = operation(ImageQuerySizeLod, vectorType(Uint, 2), operation(ImageObject, texture, luma), constant(0));
+        const auto dimensions = operation(ConvertUToF, xy, size);
+        Word position[2];
+        for (Word axis = 0; axis < 2; ++axis) {
+            const auto low = source[axis], high = source[axis + 2];
+            const auto t = divide(sub(pos[axis], destination[axis]), sub(destination[axis + 2], destination[axis]));
+            const auto mixed = id();
+            emit(code, ExtInst, {Float, mixed, glsl, 46, low, high, t});
+            position[axis] = clamp(mixed, add(low, half), sub(high, half));
+        }
+        const auto sample = [&](Word planeSampler, Word x, Word y) {
+            const auto point = id(), value = id();
+            emit(code, CompositeConstruct, {xy, point, x, y});
+            const auto normalized = operation(FDiv, xy, point, dimensions);
+            emit(code, ImageSampleExplicitLod, {vec, value, planeSampler, normalized, 2, zero});
+            return value;
+        };
+        const auto ySample = sample(luma, position[0], position[1]);
+        const auto uv = sample(chroma, add(position[0], half), add(position[1], selectFloat(top, half, zero)));
+        const auto scale = selectFloat(ten, floatConstant(65535.0f / 64.0f), floatConstant(255));
+        const auto depth = selectFloat(ten, floatConstant(4), one);
+        const auto high = selectFloat(ten, floatConstant(1023), floatConstant(255));
+        const auto bias = selectFloat(limited, mul(floatConstant(16), depth), zero);
+        const auto y = divide(sub(mul(channel(ySample, 0), scale), bias), selectFloat(limited, mul(floatConstant(219), depth), high));
+        const auto neutral = mul(floatConstant(128), depth);
+        const auto range = selectFloat(limited, mul(floatConstant(224), depth), high);
+        const auto u = divide(sub(mul(channel(uv, 0), scale), neutral), range);
+        const auto v = divide(sub(mul(channel(uv, 1), scale), neutral), range);
+        const auto kr = selectFloat(pq, floatConstant(0.2627f), floatConstant(0.2126f));
+        const auto kb = selectFloat(pq, floatConstant(0.0593f), floatConstant(0.0722f));
+        const auto r = add(y, mul(mul(floatConstant(2), sub(one, kr)), v));
+        const auto b = add(y, mul(mul(floatConstant(2), sub(one, kb)), u));
+        const auto g = divide(sub(sub(y, mul(kr, r)), mul(kb, b)), sub(sub(one, kr), kb));
+        const auto hdr = id(), sdr = id(), pass = id(), convert = id();
+        emit(code, SelectionMerge, {sdr, 0});
+        emit(code, BranchConditional, {pq, hdr, sdr});
+        emit(code, Label, {hdr});
+        emit(code, SelectionMerge, {convert, 0});
+        emit(code, BranchConditional, {scRgb, convert, pass});
+        emit(code, Label, {pass});
+        outputPixel(r, g, b, background[3]);
+        emit(code, Label, {convert});
+        const auto pqLinear = [&](Word value) {
+            const auto p = floatPower(clamp(value, zero, one), 32.0f / 2523.0f);
+            const auto numerator = id();
+            emit(code, ExtInst, {Float, numerator, glsl, 40, sub(p, floatConstant(3424.0f / 4096.0f)), zero});
+            const auto denominator = sub(floatConstant(2413.0f / 128.0f), mul(floatConstant(2392.0f / 128.0f), p));
+            return mul(floatConstant(125), floatPower(divide(numerator, denominator), 16384.0f / 2610.0f));
+        };
+        const auto lr = pqLinear(r), lg = pqLinear(g), lb = pqLinear(b);
+        const auto transform = [&](float cr, float cg, float cb) {
+            return add(add(mul(lr, floatConstant(cr)), mul(lg, floatConstant(cg))), mul(lb, floatConstant(cb)));
+        };
+        outputPixel(transform(1.660491f, -0.587641f, -0.072850f), transform(-0.124550f, 1.132900f, -0.008349f),
+                    transform(-0.018151f, -0.100579f, 1.118730f), background[3]);
+        emit(code, Label, {sdr});
+        const auto bt709 = [&](Word value) {
+            const auto gamma = clamp(value, zero, one);
+            const auto linear = floatPower(divide(add(gamma, floatConstant(0.099f)), floatConstant(1.099f)), 1.0f / 0.45f);
+            return srgbChannel(selectFloat(operation(FLess, Boolean, gamma, floatConstant(0.081f)),
+                                           divide(gamma, floatConstant(4.5f)), linear));
+        };
+        outputPixel(bt709(r), bt709(g), bt709(b), background[3]);
+        emit(code, FunctionEnd, {});
+        finish();
+    }
+
+    void videoPack(Word format)
+    {
+        output.groupSize = {8, 8, 1};
+        baseTypes();
+        emit(code, Function, {Void, Main, 0, Signature});
+        emit(code, Label, {id()});
+        const Resource luma{0, 0, 0, 0, 0, false, UINT32_MAX, 9, 2};
+        const Resource chroma{0, 0, 1, 0, 1, false, UINT32_MAX, 9, 2};
+        Resource target{1, 0, 0, 0, 2, false, UINT32_MAX, 9, 2};
+        target.imageFormat = format == DXGI_FORMAT_Y210 ? 10 : format == DXGI_FORMAT_Y410 ? 11 : 4;
+        if (target.imageFormat != 4) imageCapabilities.insert(49);
+        const Resource params{2, 0, 0, 0, 3, true};
+        const auto width = operation(Load, Uint, address(params, constant(0)));
+        const auto height = operation(Load, Uint, address(params, constant(1)));
+        const auto x = builtin(28, 0), y = builtin(28, 1);
+        const auto inside = operation(LogicalAnd, Boolean, operation(ULess, Boolean, x, width),
+                                      operation(ULess, Boolean, y, height));
+        const auto body = id(), done = id();
+        emit(code, SelectionMerge, {done, 0});
+        emit(code, BranchConditional, {inside, body, done});
+        emit(code, Label, {body});
+        const auto planeY = imageDescriptor(luma, ImageAccess::Read);
+        const auto planeUV = imageDescriptor(chroma, ImageAccess::Read);
+        const auto packed = imageDescriptor(target, ImageAccess::Write);
+        const auto vec = vectorType(Float, 4);
+        const auto coord = [&](Word column) {
+            const auto at = id();
+            emit(code, CompositeConstruct, {vectorType(Uint, 2), at, column, y});
+            return at;
+        };
+        const auto fetch = [&](Word image, Word position) {
+            const auto pixel = id();
+            emit(code, ImageFetch, {vec, pixel, image, position, 2, constant(0)});
+            return pixel;
+        };
+        const auto channel = [&](Word pixel, Word component) {
+            const auto result = id();
+            emit(code, CompositeExtract, {Float, result, pixel, component});
+            return result;
+        };
+        const auto pos = coord(x), uv = fetch(planeUV, pos), u = channel(uv, 0), v = channel(uv, 1);
+        auto value = id();
+        if (format == DXGI_FORMAT_YUY2 || format == DXGI_FORMAT_Y210) {
+            const auto left = operation(IAdd, Uint, x, x);
+            const auto a = channel(fetch(planeY, coord(left)), 0);
+            const auto b = channel(fetch(planeY, coord(operation(IAdd, Uint, left, constant(1)))), 0);
+            emit(code, CompositeConstruct, {vec, value, a, u, b, v});
+            if (format == DXGI_FORMAT_Y210) {
+                const float scale = 65472.0f / 65535.0f;
+                Word bits;
+                std::memcpy(&bits, &scale, sizeof(bits));
+                const auto factor = constant(bits, Float), factors = id();
+                emit(code, CompositeConstruct, {vec, factors, factor, factor, factor, factor});
+                value = operation(FMul, vec, value, factors);
+            }
+        } else {
+            const auto a = channel(fetch(planeY, pos), 0), one = constant(0x3f800000, Float);
+            if (format == DXGI_FORMAT_AYUV) emit(code, CompositeConstruct, {vec, value, v, u, a, one});
+            else emit(code, CompositeConstruct, {vec, value, u, a, v, one});
+        }
+        emit(code, ImageWrite, {packed, pos, value});
+        emit(code, Branch, {done});
+        emit(code, Label, {done});
+        emit(code, Return, {});
+        emit(code, FunctionEnd, {});
+        finish();
+    }
+
     void rgb9e5Transfer(Word shape, bool store)
     {
         output.groupSize = shape == 6 ? std::array<Word, 3>{64, 1, 1} : std::array<Word, 3>{8, 8, 1};
@@ -6071,11 +6331,6 @@ public:
         emit(code, CompositeConstruct, {Vector3, coord, operation(IAdd, Uint, x, parameter(0)),
                                         operation(IAdd, Uint, y, parameter(1)), parameter(2)});
         const auto type = source.sampleType(), vector = vectorType(type, 4);
-        const auto number = [&](float value) {
-            Word bits;
-            std::memcpy(&bits, &value, sizeof(bits));
-            return constant(bits, Float);
-        };
         const bool average = mode == D3D12_RESOLVE_MODE_AVERAGE;
         const Word minimum = type == Float ? 79 : type == Uint ? 38 : 39;
         const Word maximum = type == Float ? 80 : type == Uint ? 41 : 42;
@@ -6093,7 +6348,7 @@ public:
             }
         }
         if (average) {
-            const auto n = type == Float ? number(float(sampleCount)) : constant(sampleCount, type);
+            const auto n = type == Float ? floatConstant(float(sampleCount)) : constant(sampleCount, type);
             const auto divisor = id();
             emit(code, CompositeConstruct, {vector, divisor, n, n, n, n});
             value = operation(type == Float ? FDiv : type == Sint ? SDiv : UDiv, vector, value, divisor);
@@ -6104,11 +6359,7 @@ public:
                 const auto linear = id();
                 emit(code, CompositeExtract, {Float, linear, value, i});
                 if (i == 3) { channels[i] = linear; continue; }
-                const auto lowRange = operation(FLessEqual, Boolean, linear, number(0.0031308f)), power = id();
-                emit(code, ExtInst, {Float, power, glsl, 26, linear, number(1.0f / 2.4f)});
-                const auto curve = operation(FSub, Float, operation(FMul, Float, power, number(1.055f)), number(0.055f));
-                channels[i] = id();
-                emit(code, Select, {Float, channels[i], lowRange, operation(FMul, Float, linear, number(12.92f)), curve});
+                channels[i] = srgbChannel(linear);
             }
             value = id();
             emit(code, CompositeConstruct, {vector, value, channels[0], channels[1], channels[2], channels[3]});
@@ -6117,7 +6368,7 @@ public:
             if (format == ResolveType::Depth24) {
                 const auto depth = id(), rounded = id();
                 emit(code, CompositeExtract, {Float, depth, value, 0});
-                emit(code, ExtInst, {Float, rounded, glsl, 2, operation(FMul, Float, depth, number(16777215.0f))});
+                emit(code, ExtInst, {Float, rounded, glsl, 2, operation(FMul, Float, depth, floatConstant(16777215.0f))});
                 result = operation(ConvertFToU, Uint, rounded);
             } else result = packRgb9e5(value);
             value = id();
@@ -6537,6 +6788,34 @@ SpirvShader feedbackResolveShader(bool encode, bool minMip, bool clear)
     layout.arguments = {{D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0}, {D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0},
                         {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 0, layout.argumentBytes}};
     Compiler(dxil::ModuleText(""), ShaderStage::Compute, 0, layout, shader, nullptr).feedbackResolve(encode, minMip, clear);
+    return shader;
+}
+
+SpirvShader videoVertexShader()
+{
+    SpirvShader shader;
+    RootSignatureLayout layout;
+    Compiler(dxil::ModuleText(""), ShaderStage::Vertex, 0, layout, shader, nullptr).videoVertex();
+    return shader;
+}
+
+SpirvShader videoRgbShader()
+{
+    SpirvShader shader;
+    RootSignatureLayout layout;
+    layout.argumentBytes = 16 * sizeof(Word);
+    Compiler(dxil::ModuleText(""), ShaderStage::Fragment, 0, layout, shader, nullptr).videoRgb();
+    return shader;
+}
+
+SpirvShader videoPackShader(Word format)
+{
+    SpirvShader shader;
+    RootSignatureLayout layout;
+    layout.argumentBytes = 8;
+    layout.arguments = {{D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 0}, {D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 0},
+                        {D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0}, {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 0, 8}};
+    Compiler(dxil::ModuleText(""), ShaderStage::Compute, 0, layout, shader, nullptr).videoPack(format);
     return shader;
 }
 
