@@ -424,7 +424,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)releaseHeldKeys;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
-- (BOOL)canMatchWindowSize;
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes;
 - (void)updateDisplaySize:(BOOL)follow;
 - (void)flushDisplaySize;
 - (void)scheduleDisplaySize;
@@ -447,7 +447,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
     pthread_mutex_t   _fbLock;
     BOOL              _matchWindowPreferred, _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
-    BOOL              _resizeSupported, _refreshSupported, _hasDisplayFrame, _displaySizing;
+    BOOL              _windowsGuest, _resizeSupported, _smallModes, _refreshSupported, _hasDisplayFrame, _displaySizing;
     uint32_t          _guestRefresh;
     uint32_t          _guestSizeMode, _displayGeneration;
     uint64_t          _displaySession;
@@ -591,9 +591,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
     _name = [name copy];
     _vmId = vmId;
+    AsbVmMac *vm = asb_mac_vm_find_by_id(vmId);
+    _windowsGuest = vm && !strcasecmp(vm->os_type, "Windows");
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
     window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.gridDidShow = ^{ [weakSelf updateDisplaySize:NO]; };
     window.vmId = self.vmId;
     _transport = transport;
     if (metalGpu)
@@ -683,16 +686,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self saveDisplaySettings];
 }
 
-- (BOOL)canMatchWindowSize {
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes {
     pthread_mutex_lock(&_inputLock);
     BOOL ready = !_stop && _displayFd >= 0 && _resizeSupported && _hasDisplayFrame;
+    if (smallModes) *smallModes = ready && _smallModes;
     pthread_mutex_unlock(&_inputLock);
     return ready;
 }
 
 - (void)toggleMatchWindowSize:(id)sender {
     (void)sender;
-    if (![self canMatchWindowSize]) return;
+    if (![self canMatchWindowSize:NULL]) return;
     _matchWindowPreferred = !_matchWindowPreferred;
     [self updateDisplaySize:YES];
     [self saveDisplaySettings];
@@ -701,12 +705,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)updateDisplaySize:(BOOL)follow {
     if (_stop) return;
     if (follow) _followDisplaySize = YES;
-    BOOL ready = [self canMatchWindowSize];
-    _matchWindow = _matchWindowPreferred && ready;
+    BOOL smallModes;
+    BOOL ready = [self canMatchWindowSize:&smallModes];
+    DisplayWindowSize minimum = display_window_minimum(_windowsGuest, smallModes);
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    _matchWindow = (_matchWindowPreferred || grid) && ready;
     _adjustingDisplaySize = YES;
-    self.window.contentMinSize = _matchWindow
-        ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MIN_WIDTH, DISPLAY_MIN_HEIGHT)] : _normalMinSize;
-    self.window.contentMaxSize = _matchWindow
+    self.window.contentMinSize = _matchWindow && !grid
+        ? [self.view convertSizeFromBacking:NSMakeSize(minimum.width, minimum.height)] : _normalMinSize;
+    self.window.contentMaxSize = _matchWindow && !grid
         ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MAX_WIDTH, DISPLAY_MAX_HEIGHT)] : _normalMaxSize;
     _adjustingDisplaySize = NO;
     if (self.view.inLiveResize || self.window.isMiniaturized || _fullscreenSizing) return;
@@ -721,15 +728,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL resizeWindow = NO;
     if (_matchWindow) {
         NSSize pixels = [self.view convertSizeToBacking:self.view.bounds.size];
-        width = (uint32_t)fmax(DISPLAY_MIN_WIDTH, fmin(DISPLAY_MAX_WIDTH, round(pixels.width)));
-        height = (uint32_t)fmax(DISPLAY_MIN_HEIGHT, fmin(DISPLAY_MAX_HEIGHT, round(pixels.height)));
+        DisplayWindowSize size = display_window_size((uint32_t)round(pixels.width), (uint32_t)round(pixels.height),
+                                                     minimum, grid && _windowsGuest && smallModes);
+        width = size.width;
+        height = size.height;
         resizeWindow = fabs(pixels.width - width) > 0.5 || fabs(pixels.height - height) > 0.5;
         _followDisplaySize = NO;
     } else if (_followDisplaySize && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         resizeWindow = YES;
         _followDisplaySize = NO;
     }
-    if (resizeWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
+    if (resizeWindow && !grid && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         _adjustingDisplaySize = YES;
         [self.window setContentSize:[self.view convertSizeFromBacking:NSMakeSize(width, height)]];
         _adjustingDisplaySize = NO;
@@ -809,8 +818,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
                                       action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
     match.target = self;
-    match.enabled = [self canMatchWindowSize];
-    match.state = match.enabled && _matchWindowPreferred ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    BOOL ready = [self canMatchWindowSize:NULL];
+    match.enabled = !grid && ready;
+    match.state = ready && (grid || _matchWindowPreferred) ? NSControlStateValueOn : NSControlStateValueOff;
     if (_gpuSocketPath.length) {
         BOOL checked;
         NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
@@ -821,19 +832,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
     sas.target = self;
     sas.enabled = asb_mac_vm_sas_supported(self.vmId);
-}
-
-- (void)showTitlebarMenuAtPoint:(NSPoint)point {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    menu.autoenablesItems = NO;
-    [(AsbViewerWindow *)self.window populateViewerMenu:menu];
-    _trackingMenus++;
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
-    [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
-    if (_trackingMenus) _trackingMenus--;
-    [self updateKeyboardCapture];
-    [self updateMouseCapture];
 }
 
 - (void)sendSas:(id)sender {
@@ -874,7 +872,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [NSApp activateIgnoringOtherApps:YES];
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
-            [self showTitlebarMenuAtPoint:screenPoint];
+            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
+                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
             return nil;
         }
     }
@@ -1306,12 +1305,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     self.userClosed = NO;
     [self setClipboardSyncEnabled:NSApp.isActive && self.window.isKeyWindow && !self.window.isMiniaturized];
     asb_events_changed();
-    [self showWindow:nil];
-    /* Bring the window to the front. The headless daemon is an Accessory app, so its window would
-       otherwise open behind the active app; activating brings it forward and gives it key focus.
-       Harmless in the GUI (already the active app). Mirrors VzDisplayWindow.showDisplay. */
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.window makeKeyAndOrderFront:nil];
+    if (!((AsbViewerWindow *)self.window).inGrid) {
+        [self showWindow:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
     [self.window makeFirstResponder:self.view];
 
     /* Start the ch2 (frame) + ch3 (input) reader threads + the 60 Hz render timer. On a REOPEN (the
@@ -1876,6 +1874,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                     _resizeSupported = packet.status == 0 && (packet.reserved & required) == required &&
                         packet.slot <= DISPLAY_SIZE_WINDOW && packet.width && packet.height &&
                         packet.width <= DISPLAY_MAX_WIDTH && packet.height <= DISPLAY_MAX_HEIGHT;
+                    _smallModes = (packet.reserved & DISPLAY_GPU_CAP_SMALL_MODES) != 0;
                     _guestSizeMode = packet.slot;
                     _refreshSupported = _resizeSupported && (packet.reserved & DISPLAY_GPU_CAP_REFRESH) &&
                         packet.handle >= DISPLAY_MIN_REFRESH && packet.handle <= DISPLAY_MAX_REFRESH;

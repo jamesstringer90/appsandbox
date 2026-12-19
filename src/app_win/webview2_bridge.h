@@ -35,10 +35,11 @@ BOOL webview2_init(HWND parent, HINSTANCE hInstance);
 void webview2_post(const wchar_t *json);
 
 /* Flush queued messages. Call when JS signals it is ready. */
-void webview2_flush_queue(void);
+void webview2_mark_ready(void);
 
 /* Resize the WebView2 to fill the parent's client area. */
 void webview2_resize(HWND parent);
+BOOL webview2_handle_input(HWND,UINT,WPARAM,LPARAM);
 
 /* Clean up WebView2 resources. */
 void webview2_cleanup(void);

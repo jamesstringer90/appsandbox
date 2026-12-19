@@ -44,6 +44,7 @@ typedef struct {
     AsbVmId template_source;
     BOOL    running;
     BOOL    starting;
+    BOOL    autostart_pending;
     uint64_t run_id;
     BOOL    shutting_down;
     BOOL    display_suppressed;
@@ -87,6 +88,7 @@ AsbVmMac    *asb_mac_vm_get(int index);
 AsbVmMac    *asb_mac_vm_find(const char *name);
 AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
+BOOL asb_mac_vm_is_starting(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);
 NSArray<NSDictionary *> *asb_mac_templates(void);
@@ -171,6 +173,9 @@ BOOL asb_mac_have_gui_session(void);
  * binds the in-process framebuffer directly (no frame channel / display driver),
  * so readiness is simply running && agent_online -- nothing to probe. */
 int  asb_mac_open_display(AsbVmId vm_id);
+@class NSWindow;
+void asb_mac_set_grid_host(NSWindow *host);
+void asb_mac_place_display(AsbVmId vm_id, NSRect frame);
 
 /* Close the VM's display window if open (no-op otherwise). */
 void asb_mac_close_display(AsbVmId vm_id);

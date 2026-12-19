@@ -525,7 +525,7 @@ static BOOL VddValidResize(VDD_SWAP_PROC* proc, const DisplayGpuPacket& request)
                              request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
-         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT));
+         (request.width >= DISPLAY_MIN_WINDOWS_WIDTH && request.height >= DISPLAY_MIN_WINDOWS_HEIGHT));
 }
 
 static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
@@ -679,7 +679,7 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
     packet.version = DISPLAY_GPU_VERSION;
     packet.slot = slot;
     if (type == DISPLAY_GPU_CAPS) {
-        packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE : 0;
+        packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE | DISPLAY_GPU_CAP_SMALL_MODES : 0;
         packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT | proc->outputRange;
         if (proc->pOwner->hDisplayWork && (!asb_transport_is_ivshmem() ||
             InterlockedCompareExchange(&proc->pOwner->directRefreshSupported, 0, 0))) {

@@ -4,6 +4,7 @@
 #include <wsl/winadapter.h>
 #include <directx/d3d12.h>
 #include <drm_fourcc.h>
+#include <xf86drm.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -72,6 +73,7 @@ struct display_gpu {
     DXGI_FORMAT format;
     bool pq;
     bool hdr_capable;
+    bool small_modes;
     bool connected;
     bool direct;
     bool direct_hdr;
@@ -245,6 +247,11 @@ struct display_gpu *display_gpu_create(int drm_fd)
     }
     struct display_gpu *gpu = calloc(1, sizeof(*gpu));
     if (!gpu) return NULL;
+    drmVersionPtr version = drmGetVersion(drm_fd);
+    if (version) {
+        gpu->small_modes = version->version_major == 1 && version->version_minor >= 3;
+        drmFreeVersion(version);
+    }
     gpu->hdr_capable = (query.capabilities & ASB_DRM_GPU_CAP_HDR10) != 0;
     gpu->drm_fd = fcntl(drm_fd, F_DUPFD_CLOEXEC, 0);
     gpu->dxg_fd = open("/dev/dxg", O_RDWR | O_CLOEXEC);
@@ -413,8 +420,10 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
         .slot = size_mode,
     };
     if (pq) packet.reserved |= DISPLAY_GPU_COLOR_PQ;
-    if (resize && (query->reserved & DISPLAY_GPU_CAP_RESIZE))
+    if (resize && (query->reserved & DISPLAY_GPU_CAP_RESIZE)) {
         packet.reserved |= DISPLAY_GPU_CAP_RESIZE;
+        if (gpu->small_modes) packet.reserved |= DISPLAY_GPU_CAP_SMALL_MODES;
+    }
     if (resize && refresh && (query->reserved & DISPLAY_GPU_CAP_REFRESH)) {
         packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
         packet.handle = refresh;

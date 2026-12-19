@@ -375,11 +375,7 @@ AgentOverlay *agent_overlay_create(HWND render,HWND notify,UINT take_message,UIN
     s->options_message=options_message;
     s->state=s->x=s->y=-1;s->finished=TRUE;s->dpi=1;
     wcscpy_s(s->context_json,ARRAYSIZE(s->context_json),L"{}");
-    hr=DCompositionCreateDevice(NULL,&ASB_IID_DCOMP_DEVICE,(void**)&s->device);
-    if (SUCCEEDED(hr)) hr=s->device->lpVtbl->CreateTargetForHwnd(s->device,render,TRUE,&s->target);
-    if (SUCCEEDED(hr)) hr=s->device->lpVtbl->CreateVisual(s->device,&s->visual);
-    if (SUCCEEDED(hr)) hr=s->target->lpVtbl->SetRoot(s->target,s->visual);
-    if (SUCCEEDED(hr)) hr=s->device->lpVtbl->Commit(s->device);
+    hr=asb_dcomp_create_root(render,&s->device,&s->target,&s->visual);
     if (FAILED(hr)) { overlay_error(s,L"DirectComposition initialization",hr);agent_overlay_destroy(s);return NULL; }
     GetModuleFileNameW(NULL,path,ARRAYSIZE(path));
     slash=wcsrchr(path,L'\\');

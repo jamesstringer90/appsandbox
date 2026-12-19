@@ -2,6 +2,7 @@
 #import "file_explorer.h"
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Carbon/Carbon.h>
 #include "headless_vm.h"
 #include "../core/file_transfer.h"
 #include "asb_events.h"
@@ -54,6 +55,13 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbViewerWindow {
     NSInteger _fullscreenTransition;
+    NSColor *_gridBackground;
+    BOOL _gridOpaque;
+    CAShapeLayer *_gridMask;
+    id _gridDragMonitor;
+    NSWindowLevel _gridDragLevel;
+    CGAffineTransform _gridTransform;
+    CGFloat _gridDragScale;
 }
 - (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backing defer:(BOOL)defer {
     self = [super initWithContentRect:rect styleMask:style backing:backing defer:defer];
@@ -66,12 +74,133 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     return self;
 }
 
+- (BOOL)canBecomeKeyWindow {
+    return _inGrid || super.canBecomeKeyWindow;
+}
+
+- (void)placeInGrid:(NSWindow *)host frame:(NSRect)frame {
+    if (self.viewerFullscreen) [self setFullscreenEnabled:NO];
+    if (_fullscreenTransition || self.viewerFullscreen || self.attachedSheet) return;
+    BOOL entering = !_inGrid;
+    if (self.gridWillResize && !NSIsEmptyRect(frame) && (entering || !NSEqualSizes(frame.size, self.frame.size)))
+        self.gridWillResize(frame.size);
+    if (entering) {
+        _inGrid = YES;
+        if (self.isMiniaturized) [self deminiaturize:nil];
+        [self orderOut:nil];
+        self.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
+        self.styleMask = NSWindowStyleMaskBorderless;
+        self.hasShadow = NO;
+        self.contentMinSize = NSZeroSize;
+    }
+    if (NSIsEmptyRect(frame)) {
+        [self setGridPanelRect:NSZeroRect dragVmId:0];
+        [self orderOut:nil];
+        return;
+    }
+    BOOL showing = entering || !self.visible;
+    if (!NSEqualRects(frame, self.frame)) [self setFrame:frame display:YES];
+    if (self.parentWindow != host) [host addChildWindow:self ordered:NSWindowAbove];
+    if (!self.visible) [self orderFront:nil];
+    if (showing && self.gridDidShow) self.gridDidShow();
+}
+
+- (void)moveGridPreview {
+    NSWindow *host = self.parentWindow;
+    if (!host || !_gridDragMonitor) return;
+    NSRect area = [host convertRectToScreen:host.contentLayoutRect];
+    NSPoint mouse = NSEvent.mouseLocation;
+    NSSize size = self.frame.size;
+    CGFloat w = size.width * _gridDragScale, h = size.height * _gridDragScale;
+    CGFloat x = MIN(MAX(mouse.x - w * 0.5, NSMinX(area)), NSMaxX(area) - w);
+    CGFloat y = MIN(MAX(mouse.y - h - 12, NSMinY(area)), NSMaxY(area) - h);
+    [self setFrameOrigin:NSMakePoint(round(x - (size.width - w) * 0.5), round(y - (size.height - h) * 0.5))];
+}
+
+- (void)setGridPanelRect:(NSRect)rect dragVmId:(uint64_t)dragVmId {
+    if (!_inGrid) return;
+    BOOL showing = !NSIsEmptyRect(rect);
+    BOOL dragging = dragVmId && dragVmId == self.vmId && self.isVisible;
+    BOOL ignore = showing || dragVmId;
+    if (self.ignoresMouseEvents != ignore) self.ignoresMouseEvents = ignore;
+    NSView *view = self.contentView;
+    CALayer *layer = view.layer;
+    BOOL overlaps = showing && NSIntersectsRect(self.frame, rect);
+    if (!overlaps && !_gridMask && !dragging && !_gridDragMonitor) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!_gridMask && !_gridDragMonitor) {
+        _gridBackground = self.backgroundColor;
+        _gridOpaque = self.opaque;
+        self.opaque = NO;
+        self.backgroundColor = NSColor.clearColor;
+    }
+    if (_gridDragMonitor && !dragging) {
+        [NSEvent removeMonitor:_gridDragMonitor];
+        _gridDragMonitor = nil;
+        layer.affineTransform = _gridTransform;
+        self.level = _gridDragLevel;
+        self.hasShadow = NO;
+    }
+    if (overlaps) {
+        if (!_gridMask) {
+            _gridMask = [CAShapeLayer layer];
+            _gridMask.fillRule = kCAFillRuleEvenOdd;
+            layer.mask = _gridMask;
+        }
+        NSRect local = [view convertRect:[self convertRectFromScreen:rect] fromView:nil];
+        _gridMask.frame = layer.bounds;
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathAddRect(path, NULL, layer.bounds);
+        CGPathAddRoundedRect(path, NULL, [view convertRectToLayer:local], 9, 9);
+        _gridMask.path = path;
+        CGPathRelease(path);
+    } else if (_gridMask) {
+        layer.mask = nil;
+        _gridMask = nil;
+    }
+    if (dragging) {
+        if (!_gridDragMonitor) {
+            _gridTransform = layer.affineTransform;
+            __weak AsbViewerWindow *weakSelf = self;
+            _gridDragMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *event) {
+                [weakSelf moveGridPreview];
+                return event;
+            }];
+            _gridDragLevel = self.level;
+            self.level = MAX(_gridDragLevel, self.parentWindow.level) + 1;
+            self.hasShadow = YES;
+            [self orderFront:nil];
+        }
+        NSSize size = layer.bounds.size;
+        CGFloat scale = MIN(1, MIN(320 / size.width, 190 / size.height));
+        _gridDragScale = scale;
+        CGFloat dx = (0.5 - layer.anchorPoint.x) * size.width * (1 - scale);
+        CGFloat dy = (0.5 - layer.anchorPoint.y) * size.height * (1 - scale);
+        layer.affineTransform = CGAffineTransformConcat(_gridTransform, CGAffineTransformMake(scale, 0, 0, scale, dx, dy));
+        [self moveGridPreview];
+    } else if (!overlaps) {
+        self.backgroundColor = _gridBackground;
+        self.opaque = _gridOpaque;
+        _gridBackground = nil;
+    }
+    [CATransaction commit];
+}
+
+- (void)close {
+    if (_inGrid) {
+        [self setGridPanelRect:NSZeroRect dragVmId:0];
+        [self.parentWindow removeChildWindow:self];
+    }
+    [super close];
+}
+
 - (BOOL)viewerFullscreen {
     return (self.styleMask & NSWindowStyleMaskFullScreen) != 0;
 }
 
 - (BOOL)canChangeFullscreen {
-    return !_fullscreenTransition && self.isVisible && !self.isMiniaturized && !self.attachedSheet && self.screen;
+    return !_inGrid && !_fullscreenTransition && self.isVisible && !self.isMiniaturized && !self.attachedSheet && self.screen;
 }
 
 - (void)toggleFullScreen:(id)sender {
@@ -125,7 +254,217 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 }
 
 - (void)dealloc {
+    if (_gridDragMonitor) [NSEvent removeMonitor:_gridDragMonitor];
     [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+@end
+
+@implementation AsbVmMenuPanel {
+    __weak AsbViewerWindow *_viewer;
+    NSArray<NSMenuItem *> *_items;
+    void (^_select)(NSString *);
+    id _outsideClick;
+    NSButton *_highlight;
+}
+
+static AsbVmMenuPanel *activeVmMenu;
+
++ (void)showInWindow:(NSWindow *)host atPoint:(NSPoint)point alignRight:(BOOL)alignRight
+              viewer:(AsbViewerWindow *)viewer actions:(NSArray<NSDictionary *> *)actions
+              select:(void (^)(NSString *))select {
+    [activeVmMenu dismiss];
+    if (!host.visible || !host.screen || host.attachedSheet) return;
+    NSMenu *options = [NSMenu new];
+    options.autoenablesItems = NO;
+    [viewer populateViewerMenu:options];
+    NSMutableArray<NSMenuItem *> *items = [options.itemArray mutableCopy];
+    for (NSDictionary *entry in actions) {
+        if (items.count && ([entry[@"action"] isEqual:@"log"] || [items.lastObject.representedObject isEqual:@"log"]))
+            [items addObject:NSMenuItem.separatorItem];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry[@"label"] action:nil keyEquivalent:@""];
+        item.enabled = YES;
+        item.representedObject = entry[@"action"];
+        [items addObject:item];
+    }
+    if (!items.count) return;
+    NSFont *font = [NSFont systemFontOfSize:13];
+    NSRect area = NSInsetRect(host.screen.visibleFrame, 6, 6);
+    CGFloat topInset = viewer ? 29 : 6;
+    CGFloat width = 206, height = topInset + 6;
+    NSInteger rows = 0;
+    for (NSMenuItem *item in items) {
+        width = MAX(width, ceil([item.title sizeWithAttributes:@{NSFontAttributeName:font}].width) + 48);
+        if (item.isSeparatorItem) height += 9;
+        else rows++;
+    }
+    CGFloat rowHeight = MIN(28, floor((NSHeight(area) - height) / MAX(1, rows)));
+    height += rows * rowHeight;
+    CGFloat x = alignRight ? point.x - width : point.x;
+    CGFloat y = point.y - height;
+    if (y < NSMinY(area) && point.y + height <= NSMaxY(area)) y = point.y;
+    NSRect frame = NSMakeRect(MIN(MAX(x, NSMinX(area)), NSMaxX(area) - width),
+                              MIN(MAX(y, NSMinY(area)), NSMaxY(area) - height), width, height);
+    AsbVmMenuPanel *panel = [[self alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered defer:NO];
+    activeVmMenu = panel;
+    panel->_viewer = viewer;
+    panel->_items = items;
+    panel->_select = [select copy];
+    panel.releasedWhenClosed = NO;
+    panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
+    panel.level = host.level + 1;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = YES;
+    panel.acceptsMouseMovedEvents = YES;
+    panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSView *view = panel.contentView;
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = [NSColor colorWithSRGBRed:0.13 green:0.134 blue:0.15 alpha:1].CGColor;
+    view.layer.cornerRadius = 9;
+    view.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+    view.layer.borderWidth = 1;
+    if (viewer) {
+        NSTextField *heading = [NSTextField labelWithString:@"Window Options"];
+        heading.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+        heading.textColor = [NSColor colorWithWhite:1 alpha:0.67];
+        heading.frame = NSMakeRect(15, height - 24, width - 30, 16);
+        [view addSubview:heading];
+    }
+    CGFloat top = height - topInset;
+    NSInteger index = 0;
+    for (NSMenuItem *item in items) {
+        NSInteger tag = index++;
+        if (item.isSeparatorItem) {
+            NSBox *line = [NSBox new];
+            line.boxType = NSBoxSeparator;
+            line.frame = NSMakeRect(10, top - 5, width - 20, 1);
+            [view addSubview:line];
+            top -= 9;
+            continue;
+        }
+        top -= rowHeight;
+        NSButton *button = [NSButton buttonWithTitle:item.title target:panel action:@selector(choose:)];
+        button.bordered = NO;
+        button.alignment = NSTextAlignmentLeft;
+        button.enabled = item.enabled;
+        button.tag = tag;
+        button.frame = NSMakeRect(6, top, width - 12, rowHeight);
+        button.wantsLayer = YES;
+        button.layer.cornerRadius = 5;
+        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+        style.firstLineHeadIndent = 24;
+        NSColor *color = [item.representedObject isEqual:@"delete"] || [item.representedObject isEqual:@"stop"]
+            ? [NSColor colorWithSRGBRed:1 green:0.53 blue:0.53 alpha:1] : NSColor.whiteColor;
+        button.attributedTitle = [[NSAttributedString alloc] initWithString:item.title attributes:@{
+            NSFontAttributeName:font, NSParagraphStyleAttributeName:style,
+            NSForegroundColorAttributeName:item.enabled ? color : [color colorWithAlphaComponent:0.4]}];
+        [button setAccessibilityLabel:item.title];
+        if (item.state == NSControlStateValueOn) {
+            NSTextField *tick = [NSTextField labelWithString:@"✓"];
+            tick.frame = NSMakeRect(7, floor((rowHeight - 18) / 2), 16, 18);
+            tick.textColor = [NSColor colorWithSRGBRed:0.54 green:0.73 blue:1 alpha:item.enabled ? 1 : 0.5];
+            [button addSubview:tick];
+            [button setAccessibilityValue:@YES];
+        }
+        [view addSubview:button];
+    }
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSWindow *owner in (viewer && viewer != host ? @[host, viewer] : @[host])) {
+        for (NSNotificationName name in @[NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification,
+                                          NSWindowDidMoveNotification, NSWindowDidResizeNotification])
+            [center addObserver:panel selector:@selector(ownerChanged:) name:name object:owner];
+    }
+    if (viewer.inGrid)
+        [center addObserver:panel selector:@selector(ownerChanged:) name:NSWindowDidChangeOcclusionStateNotification object:viewer];
+    [center addObserver:panel selector:@selector(ownerChanged:) name:NSApplicationDidResignActiveNotification object:NSApp];
+    __weak AsbVmMenuPanel *weakPanel = panel;
+    panel->_outsideClick = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
+        handler:^NSEvent *(NSEvent *event) {
+            AsbVmMenuPanel *menu = weakPanel;
+            if (!menu || event.window == menu) return event;
+            [menu dismiss];
+            return nil;
+        }];
+    [panel makeKeyAndOrderFront:nil];
+}
+
+- (BOOL)canBecomeKeyWindow { return YES; }
+
+- (void)ownerChanged:(NSNotification *)notification {
+    (void)notification;
+    [self dismiss];
+}
+
+- (void)resignKeyWindow {
+    [super resignKeyWindow];
+    [self dismiss];
+}
+
+- (void)dismiss {
+    if (activeVmMenu != self || !_outsideClick) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [NSEvent removeMonitor:_outsideClick];
+    _outsideClick = nil;
+    [self orderOut:nil];
+    activeVmMenu = nil;
+}
+
+- (void)choose:(NSButton *)button {
+    NSMenuItem *item = _items[button.tag];
+    AsbViewerWindow *viewer = _viewer;
+    void (^select)(NSString *) = _select;
+    [self dismiss];
+    if (viewer.inGrid && !viewer.visible) return;
+    if (item.representedObject) {
+        if (select) select(item.representedObject);
+    } else if (viewer && !viewer.attachedSheet && item.target) {
+        NSMenu *current = [NSMenu new];
+        current.autoenablesItems = NO;
+        [viewer populateViewerMenu:current];
+        for (NSMenuItem *option in current.itemArray) {
+            if (option.action == item.action && option.target == item.target && option.enabled && option.state == item.state) {
+                [NSApp sendAction:option.action to:option.target from:option];
+                break;
+            }
+        }
+    }
+}
+
+- (void)highlight:(NSButton *)button {
+    _highlight.layer.backgroundColor = nil;
+    _highlight = button;
+    button.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.1].CGColor;
+}
+
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeMouseMoved) {
+        NSButton *hover = nil;
+        for (NSView *view in self.contentView.subviews) {
+            if ([view isKindOfClass:NSButton.class] && [(NSButton *)view isEnabled] && NSPointInRect(event.locationInWindow, view.frame))
+                hover = (NSButton *)view;
+        }
+        if (_highlight != hover) [self highlight:hover];
+    } else if (event.type == NSEventTypeKeyDown) {
+        if (event.keyCode == kVK_Escape) { [self dismiss]; return; }
+        if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [_highlight performClick:nil]; return; }
+        if (event.keyCode == kVK_DownArrow || event.keyCode == kVK_UpArrow || event.keyCode == kVK_Tab) {
+            BOOL back = event.keyCode == kVK_UpArrow || (event.keyCode == kVK_Tab && (event.modifierFlags & NSEventModifierFlagShift));
+            NSArray *views = self.contentView.subviews;
+            NSInteger count = views.count;
+            NSInteger i = _highlight ? [views indexOfObject:_highlight] : (back ? 0 : count - 1);
+            for (NSInteger n = 0; n < count; n++) {
+                i = (i + (back ? -1 : 1) + count) % count;
+                NSButton *button = views[i];
+                if ([button isKindOfClass:NSButton.class] && button.enabled) {
+                    [self highlight:button];
+                    break;
+                }
+            }
+            return;
+        }
+    }
+    [super sendEvent:event];
 }
 @end
 
