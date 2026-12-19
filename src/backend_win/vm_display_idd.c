@@ -39,7 +39,7 @@
 
 #include "vm_display_idd.h"
 #include "asb_core.h"
-#include "../core/protocol.h"
+#include "../core/input_router.h"
 #include "../core/api_json.h"
 #include "../../tools/transport/asb_automation.h"
 #include "vm_clipboard.h"
@@ -283,8 +283,7 @@ struct VmDisplayIdd {
     UINT                    shared_refresh_rate;
     UINT                    shared_width;
     UINT                    shared_height;
-    UINT                    display_width;
-    UINT                    display_height;
+    volatile LONG           received_size;
     UINT                    guest_size_mode;
     UINT                    size_mode;
     BOOL                    match_window_preferred;
@@ -680,7 +679,7 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
         d->raw_absolute_valid = FALSE;
     }
     ReleaseSRWLockExclusive(&g_mouse_capture_lock);
-    if (sync_absolute && d->frame_width && d->frame_height) {
+    if (sync_absolute && InterlockedCompareExchange(&d->received_size, 0, 0)) {
         if (d->mouse_version >= INPUT_MOUSE_VERSION) {
             if (++d->mouse_sync_id == 0) ++d->mouse_sync_id;
             d->mouse_sync_origin = pt;
@@ -986,55 +985,36 @@ static void compute_letterbox(UINT client_w, UINT client_h,
 }
 
 /* Map window client coordinates to VM framebuffer coordinates */
-static void window_to_vm_coords(HWND hwnd, int wx, int wy,
-                                 UINT vm_w, UINT vm_h, BOOL normalized,
-                                 UINT *vx, UINT *vy)
+static BOOL window_to_vm_coords(HWND hwnd, POINT point, UINT width, UINT height,
+                                double *x, double *y)
 {
     RECT rc;
     float vp_x, vp_y, vp_w, vp_h;
-    float local_x, local_y;
-
-    GetClientRect(hwnd, &rc);
-    compute_letterbox((UINT)rc.right, (UINT)rc.bottom, vm_w, vm_h,
+    if (!GetClientRect(hwnd, &rc) || IsRectEmpty(&rc)) return FALSE;
+    compute_letterbox((UINT)rc.right, (UINT)rc.bottom, width, height,
                       &vp_x, &vp_y, &vp_w, &vp_h);
 
-    if (vp_w <= 0 || vp_h <= 0) {
-        *vx = 0;
-        *vy = 0;
-        return;
-    }
-
-    local_x = ((float)wx - vp_x) / vp_w;
-    local_y = ((float)wy - vp_y) / vp_h;
-
-    if (local_x < 0) local_x = 0;
-    if (local_y < 0) local_y = 0;
-    if (local_x > 1) local_x = 1;
-    if (local_y > 1) local_y = 1;
-    *vx = (UINT)(local_x * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : vm_w));
-    *vy = (UINT)(local_y * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : vm_h));
-    if (!normalized) {
-        if (*vx >= vm_w) *vx = vm_w - 1;
-        if (*vy >= vm_h) *vy = vm_h - 1;
-    }
+    if (vp_w <= 0 || vp_h <= 0) return FALSE;
+    *x = (point.x + 0.5 - vp_x) / vp_w;
+    *y = (point.y + 0.5 - vp_y) / vp_h;
+    return TRUE;
 }
 
-static void send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
+static void send_mouse_move(VmDisplayIdd *d, POINT point, UINT frame_size)
 {
     UINT width = LOWORD(frame_size), height = HIWORD(frame_size);
-    UINT vx, vy;
-    if (!width || !height) return;
+    double x, y;
+    if (!window_to_vm_coords(d->render_hwnd, point, width, height, &x, &y)) return;
     AcquireSRWLockExclusive(&d->input_lock);
-    BOOL normalized = d->mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION;
-    window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
-    send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ? INPUT_MOUSE_NORMALIZED : 0);
+    InputPacket packet = asb_mouse_move(x, y, width, height, d->mouse_version);
+    send_input_locked(d, packet.type, packet.param1, packet.param2, packet.param3);
     ReleaseSRWLockExclusive(&d->input_lock);
 }
 
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
 {
     POINT point;
-    UINT frame_size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
+    UINT frame_size = (UINT)InterlockedCompareExchange(&d->received_size, 0, 0);
     UINT width = LOWORD(frame_size), height = HIWORD(frame_size);
     if (d->stop || !d->frame_connected || !d->input_focused ||
         d->input_menu_active || d->input_sizing || d->relative_mouse ||
@@ -1068,9 +1048,21 @@ static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
         }
     }
     d->mouse_sync_pending = FALSE;
-    ScreenToClient(d->render_hwnd, &point);
-    send_mouse_move(d, point.x, point.y, frame_size);
+    if (ScreenToClient(d->render_hwnd, &point)) send_mouse_move(d, point, frame_size);
     SetCursor(d->guest_cursor ? d->guest_cursor : LoadCursorW(NULL, IDC_ARROW));
+}
+
+static void idd_pointer_event_position(VmDisplayIdd *d, UINT msg, LPARAM lp)
+{
+    if (d->relative_mouse) return;
+    if (d->mouse_sync_pending) {
+        if (msg != WM_MOUSEMOVE) idd_resume_absolute_mouse(d, NULL);
+        return;
+    }
+    POINT point = { (SHORT)LOWORD(lp), (SHORT)HIWORD(lp) };
+    if (msg == WM_MOUSEWHEEL && !ScreenToClient(d->render_hwnd, &point)) return;
+    UINT size = (UINT)InterlockedCompareExchange(&d->received_size, 0, 0);
+    send_mouse_move(d, point, size);
 }
 
 static void idd_poll_mouse_position(VmDisplayIdd *d)
@@ -1633,8 +1625,6 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
             if (d->shared_pending < 0) d->shared_pending = (int)index;
             else d->shared_queued = (int)index;
             if (first_frame) {
-                BOOL size_changed = d->display_width != d->shared_width ||
-                    d->display_height != d->shared_height;
                 if (d->frame_buf) HeapFree(GetProcessHeap(), 0, d->frame_buf);
                 d->frame_buf = NULL;
                 if (d->frame_srv) d->frame_srv->lpVtbl->Release(d->frame_srv);
@@ -1644,9 +1634,9 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
                 d->frame_width = d->shared_width;
                 d->frame_height = d->shared_height;
                 d->frame_stride = d->frame_width * 4;
-                d->display_width = d->shared_width;
-                d->display_height = d->shared_height;
-                PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, size_changed, 0);
+                LONG size = MAKELONG(d->frame_width, d->frame_height);
+                BOOL changed = InterlockedExchange(&d->received_size, size) != size;
+                PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, changed, 0);
             }
             d->shared_next = (index + 1) % DISPLAY_GPU_SLOTS;
             d->frame_dirty = TRUE;
@@ -2175,8 +2165,6 @@ static BOOL d3d_init(VmDisplayIdd *d)
     /* Create device and swap chain */
     ZeroMemory(&scd, sizeof(scd));
     scd.BufferCount                        = 2;
-    scd.BufferDesc.Width                   = DEFAULT_WIDTH;
-    scd.BufferDesc.Height                  = DEFAULT_HEIGHT;
     scd.BufferDesc.Format                  = DXGI_FORMAT_B8G8R8A8_UNORM;
     scd.BufferUsage                        = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.OutputWindow                       = d->render_hwnd;
@@ -3320,9 +3308,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             }
 
             d->frame_dirty = TRUE;
-            if (d->display_width != d->frame_width || d->display_height != d->frame_height) {
-                d->display_width = d->frame_width;
-                d->display_height = d->frame_height;
+            LONG size = MAKELONG(d->frame_width, d->frame_height);
+            if (InterlockedExchange(&d->received_size, size) != size) {
                 PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, TRUE, 0);
             }
             LeaveCriticalSection(&d->frame_cs);
@@ -3772,11 +3759,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (d && d->grid_panel && msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) return 0;
     if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
     if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
-
-    if (d && d->mouse_sync_pending &&
-        (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
-         msg == WM_MBUTTONDOWN || msg == WM_MOUSEWHEEL))
-        idd_resume_absolute_mouse(d, NULL);
 
     switch (msg) {
     case WM_IDD_GRID:
@@ -4299,10 +4281,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!d->relative_mouse && !d->cursor_visible)
                 idd_update_relative_mouse(d);
 
-            if (!d->relative_mouse && !d->mouse_sync_pending) {
-                UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-                send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
-            }
+            idd_pointer_event_position(d, msg, lp);
         }
         return 0;
 
@@ -4334,49 +4313,29 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     /* ---- Mouse button/wheel forwarding (only when cursor is in render area) ---- */
-    case WM_LBUTTONDOWN:
-        if (d && d->mouse_in) {
-            if (d->render_hwnd) SetCapture(d->render_hwnd);
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_LEFT, 1, 0);
-            d->mouse_buttons |= 1u << INPUT_BTN_LEFT;
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+        BOOL down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+        UINT button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? INPUT_BTN_LEFT :
+                      (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? INPUT_BTN_RIGHT : INPUT_BTN_MIDDLE;
+        UINT bit = 1u << button;
+        if (msg == WM_LBUTTONUP) ReleaseCapture();
+        if (d && (d->mouse_in || (!down && (d->mouse_buttons & bit)))) {
+            if (msg == WM_LBUTTONDOWN && d->render_hwnd) SetCapture(d->render_hwnd);
+            idd_pointer_event_position(d, msg, lp);
+            send_input(d, INPUT_MOUSE_BUTTON, button, down, 0);
+            if (down) d->mouse_buttons |= bit;
+            else d->mouse_buttons &= ~bit;
         }
         return 0;
-    case WM_LBUTTONUP:
-        ReleaseCapture();
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_LEFT)))) {
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_LEFT, 0, 0);
-            d->mouse_buttons &= ~(1u << INPUT_BTN_LEFT);
-        }
-        return 0;
-
-    case WM_RBUTTONDOWN:
-        if (d && d->mouse_in) {
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_RIGHT, 1, 0);
-            d->mouse_buttons |= 1u << INPUT_BTN_RIGHT;
-        }
-        return 0;
-    case WM_RBUTTONUP:
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_RIGHT)))) {
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_RIGHT, 0, 0);
-            d->mouse_buttons &= ~(1u << INPUT_BTN_RIGHT);
-        }
-        return 0;
-
-    case WM_MBUTTONDOWN:
-        if (d && d->mouse_in) {
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_MIDDLE, 1, 0);
-            d->mouse_buttons |= 1u << INPUT_BTN_MIDDLE;
-        }
-        return 0;
-    case WM_MBUTTONUP:
-        if (d && (d->mouse_in || (d->mouse_buttons & (1u << INPUT_BTN_MIDDLE)))) {
-            send_input(d, INPUT_MOUSE_BUTTON, INPUT_BTN_MIDDLE, 0, 0);
-            d->mouse_buttons &= ~(1u << INPUT_BTN_MIDDLE);
-        }
-        return 0;
+    }
 
     case WM_MOUSEWHEEL:
-        if (d && d->mouse_in) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
+        if (d && d->mouse_in) {
+            idd_pointer_event_position(d, msg, lp);
+            send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
+        }
         return 0;
 
     /* ---- Keyboard input forwarding (gated on window activation) ----

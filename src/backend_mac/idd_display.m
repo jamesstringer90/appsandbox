@@ -51,7 +51,7 @@
 #include <sys/stat.h>
 #include <mach/mach_time.h>
 #include "../../tools/transport/asb_transport.h"   /* ASB_CH_DISPLAY/INPUT/AUDIO/CLIPBOARD[_READER], AsbCursor, ASB_CURSOR_MAGIC */
-#include "../core/protocol.h"
+#include "../core/input_router.h"
 #include "../../tools/transport/asb_gpu_display.h"
 
 enum { DirectReceiveToDraw,DirectDrawableWait,DirectViewerGpu,
@@ -1104,10 +1104,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
         [self fallbackMousePosition];
         return;
     }
-    NSPoint point = NSMakePoint(frame.origin.x + (double)x / (gw - 1) * frame.size.width,
-        CGRectGetMaxY(frame) - (double)y / (gh - 1) * frame.size.height);
-    point.x = fmin(point.x, NSMaxX(bounds) - fmin(1.0, bounds.size.width * 0.5));
-    point.y = fmin(point.y, NSMaxY(bounds) - fmin(1.0, bounds.size.height * 0.5));
+    NSPoint point = NSMakePoint(frame.origin.x + (x + 0.5) * frame.size.width / gw,
+        CGRectGetMaxY(frame) - (y + 0.5) * frame.size.height / gh);
     NSPoint screen = [self.window convertPointToScreen:[self.view convertPoint:point toView:nil]];
     pthread_mutex_lock(&_inqLock);
     matches = _inputReady && _inputConnection == connection &&
@@ -1749,12 +1747,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_hasMove) {
         _hasMove = 0;
         pthread_mutex_lock(&_inqLock);
-        BOOL normalized = _mouseVersion >= INPUT_MOUSE_NORMALIZED_VERSION;
-        InputPacket pkt = { INPUT_MAGIC, INPUT_MOUSE_MOVE,
-            (uint32_t)(_moveX * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveWidth - 1)),
-            (uint32_t)(_moveY * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveHeight - 1)),
-            normalized ? INPUT_MOUSE_NORMALIZED : 0 };
-        if (_inputReady && !_stop) [self enqueueInputLocked:pkt];
+        if (_inputReady && !_stop)
+            [self enqueueInputLocked:asb_mouse_move(_moveX, _moveY, _moveWidth, _moveHeight, _mouseVersion)];
         pthread_mutex_unlock(&_inqLock);
     }
 }
@@ -3131,8 +3125,8 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (!o) return;
     NSRect b = self.bounds;
     if (b.size.width < 1 || b.size.height < 1) return;
-    uint32_t gw = [o frameWidth]  ? [o frameWidth]  : 1920;
-    uint32_t gh = [o frameHeight] ? [o frameHeight] : 1080;
+    uint32_t gw = [o frameWidth], gh = [o frameHeight];
+    if (!gw || !gh) return;
     /* Invert the SAME letterbox the renderer uses (mirrors window_to_vm_coords): map the click into the
        letterboxed rect, not the whole view, so the cursor lands on the correct VM pixel and a click in a
        bar clamps to the frame edge (Windows behavior). */
@@ -3140,22 +3134,28 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (lb.size.width < 1 || lb.size.height < 1) return;
     double nx = (p.x - lb.origin.x) / lb.size.width;
     double ny = (lb.origin.y + lb.size.height - p.y) / lb.size.height;   /* y-up view -> top-down guest */
-    if (nx < 0) nx = 0; if (nx > 1) nx = 1;
-    if (ny < 0) ny = 0; if (ny > 1) ny = 1;
     [o recordMoveX:nx y:ny width:gw height:gh];
 }
 - (void)mouseMoved:(NSEvent *)e        { [self recordMove:e]; }
 - (void)mouseDragged:(NSEvent *)e      { [self recordMove:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self recordMove:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self recordMove:e]; }
-- (void)mouseDown:(NSEvent *)e  { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:1 p3:0]; }
-- (void)mouseUp:(NSEvent *)e    { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:0 p3:0]; }
-- (void)rightMouseDown:(NSEvent *)e { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:1 p3:0]; }
-- (void)rightMouseUp:(NSEvent *)e   { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:0 p3:0]; }
-- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:1 p3:0]; } }
-- (void)otherMouseUp:(NSEvent *)e   { if (e.buttonNumber == 2) { [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:0 p3:0]; } }
+- (void)sendMouseButton:(NSEvent *)e down:(BOOL)down
+{
+    if (e.buttonNumber < 0 || e.buttonNumber > INPUT_BTN_MIDDLE) return;
+    [self recordMove:e];
+    [self.owner flushMove];
+    [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)e.buttonNumber p2:down p3:0];
+}
+- (void)mouseDown:(NSEvent *)e      { [self sendMouseButton:e down:YES]; }
+- (void)mouseUp:(NSEvent *)e        { [self sendMouseButton:e down:NO]; }
+- (void)rightMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)rightMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
+- (void)otherMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)otherMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
 - (void)scrollWheel:(NSEvent *)e
 {
+    [self recordMove:e];
     [self.owner flushMove];
     double dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 10.0;
     int32_t delta = (int32_t)(dy * 12.0);
