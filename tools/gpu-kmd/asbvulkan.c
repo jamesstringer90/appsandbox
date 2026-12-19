@@ -1298,10 +1298,15 @@ static NTSTATUS calibrate(HANDLE adapter, UINT32 node, UINT32 engine, DXGKARG_CA
         KeReleaseSpinLock(&a->clockLock, irql);
         return STATUS_RETRY;
     }
+    const UINT64 elapsed = now > cpu ? now - cpu : 0;
+    const UINT64 advance = elapsed * (sample.client / anchor.qpc_frequency) +
+        elapsed * (sample.client % anchor.qpc_frequency) / anchor.qpc_frequency;
+    if (advance > MAXULONGLONG - sample.object)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
     RtlZeroMemory(clock, sizeof(*clock));
     clock->GpuFrequency = sample.client;
-    clock->GpuClockCounter = sample.object;
-    clock->CpuClockCounter = cpu;
+    clock->GpuClockCounter = sample.object + advance;
+    clock->CpuClockCounter = cpu + elapsed;
     return STATUS_SUCCESS;
 }
 
