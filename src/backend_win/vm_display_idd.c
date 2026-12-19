@@ -3312,6 +3312,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     d->shared_offered = TRUE;
 #ifdef ASB_VULKAN_WORKER
                     if (d->hdv_worker) {
+                        LeaveCriticalSection(&d->frame_cs);
                         const HRESULT hr = idd_shared_direct(d, s, &packet);
                         d->hdv_caps = packet;
                         if (hr == S_OK) {
