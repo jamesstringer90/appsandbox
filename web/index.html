@@ -223,10 +223,11 @@
             <div class="create-line">
                 <div class="create-field">
                     <label for="gpu-mode">Graphics</label>
-                    <select id="gpu-mode">
+                    <select id="gpu-mode" aria-describedby="template-gpu-hint">
                         <option value="0">None</option>
                         <option value="1" selected>Default GPU</option>
                     </select>
+                    <span class="host-info" id="template-gpu-hint" hidden>Template builds use Software (WARP).</span>
                 </div>
                 <div class="create-field" id="gpu-memory-row" style="display:none">
                     <label for="gpu-memory-size" id="gpu-memory-label">Dedicated GPU memory (MiB)</label>

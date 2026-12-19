@@ -445,6 +445,7 @@ function updateMacCreateGpu() {
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
     var select = document.getElementById('gpu-mode');
+    document.getElementById('template-gpu-hint').hidden = !isWindows || !!document.getElementById('template-select').value;
     select.options[0].hidden = isWindows;
     select.options[0].disabled = isWindows;
     select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
@@ -752,14 +753,13 @@ document.getElementById('disk-location-overlay').addEventListener('click', funct
 /* ---- Create buttons state ---- */
 
 function createGpu(isTemplate) {
-    if (isTemplate && hostBridge.isMac && createGpuAutomatic) return {gpuMode: 1, gpuId: ''};
+    if (isTemplate && hostBridge.isMac && selectedOsType() === 'windows11') return {gpuMode: 1, gpuId: ''};
     return selectedGpu('gpu-mode');
 }
 
 function createValidationError(isTemplate) {
     var osType = selectedOsType();
     if (hostBridge.isMac && createGpu(isTemplate).gpuId === metalGpuId) {
-        if (isTemplate) return 'Select Software (WARP) to build a template.';
         var memoryError = metalMemoryError('');
         if (memoryError) return memoryError;
     }
