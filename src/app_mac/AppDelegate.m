@@ -229,7 +229,7 @@ static NSImage *menuBarLogo(void) {
         AsbVmMac *vm = asb_mac_vm_get(i);
         if (!vm || vm->template_ready) continue;
         count++;
-        NSString *state = asb_mac_vm_is_building(vm) ? @"Building" : asb_mac_vm_is_starting(vm) ? @"Starting"
+        NSString *state = asb_mac_vm_is_building(vm) ? @"Building" : vm->starting ? @"Starting"
                          : !vm->running ? @"Stopped" : vm->shutting_down ? @"Shutting down"
                          : !vm->install_complete ? @"Installing" : !vm->agent_online ? @"Booting" : @"Running";
         NSNumber *vmId = @(vm->unique_id);
@@ -272,7 +272,7 @@ static NSImage *menuBarLogo(void) {
     AsbVmMac *vm = asb_mac_vm_find_by_id([item.representedObject unsignedLongLongValue]);
     if (!vm) return NO;
     switch (item.tag) {
-        case VmMenuStart: return vm->disk_built && !vm->template_ready && !vm->running && !asb_mac_vm_is_starting(vm);
+        case VmMenuStart: return vm->disk_built && !vm->template_ready && !vm->running && !vm->starting;
         case VmMenuConnect:
             return !vm->is_template && vm->running && !vm->shutting_down && vm->agent_online &&
                    (strcasecmp(vm->os_type, "Windows") != 0 || vm->idd_ready);

@@ -44,7 +44,6 @@ typedef struct {
     AsbVmId template_source;
     BOOL    running;
     BOOL    starting;
-    BOOL    autostart_pending;
     uint64_t run_id;
     BOOL    shutting_down;
     BOOL    display_suppressed;
@@ -88,7 +87,6 @@ AsbVmMac    *asb_mac_vm_get(int index);
 AsbVmMac    *asb_mac_vm_find(const char *name);
 AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
-BOOL asb_mac_vm_is_starting(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);
 NSArray<NSDictionary *> *asb_mac_templates(void);

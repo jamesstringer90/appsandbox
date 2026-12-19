@@ -1658,7 +1658,7 @@ static int handle_request(int fd, HttpReq *r) {
             int count = asb_mac_vm_count();
             for (int i = 0; i < count; i++) {
                 AsbVmMac *v = asb_mac_vm_get(i);
-                if (v && (v->running || asb_mac_vm_is_starting(v) || asb_mac_vm_is_building(v)))
+                if (v && (v->running || v->starting || asb_mac_vm_is_building(v)))
                     [active addObject:@(v->name)];
             }
         });

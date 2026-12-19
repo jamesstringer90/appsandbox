@@ -1288,21 +1288,16 @@ static BOOL disk_image_attached(NSString *path) {
  * documented "create() is async and auto-starts". The wait for the disk to be
  * released runs OFF the main queue (so the run loop stays live), then the start
  * is marshalled back to main. No-op if the VM was deleted or already started. */
-static void autostart_after_install(AsbVmMac *vm, NSURL *diskURL) {
-    AsbVmId vm_id = vm->unique_id;
-    vm->autostart_pending = YES;
-    post_list_changed();
+static void autostart_after_install(AsbVmId vm_id, NSURL *diskURL) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20.0];
         while (disk_image_attached(diskURL.path) && [deadline timeIntervalSinceNow] > 0)
             usleep(300000);
         dispatch_async(dispatch_get_main_queue(), ^{
             int i = vm_index_of(vm_id);
-            if (i < 0) return;
-            g_vms[i].autostart_pending = NO;
-            if (g_vms[i].running || g_vms[i].starting) return;
+            if (i < 0 || g_vms[i].running) return;
             post_log("[%s] Install complete -- starting VM.", g_vms[i].name);
-            if (asb_mac_vm_start(vm_id) != BACKEND_OK) post_list_changed();
+            asb_mac_vm_start(g_vms[i].unique_id);
         });
     });
 }
@@ -1386,7 +1381,8 @@ static void finish_install(int idx, NSError *error) {
             return;
         }
         post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[i].unique_id, 100, "Configuring macOS");
-        autostart_after_install(&g_vms[i], diskURL);   /* boot once the disk is free */
+        post_list_changed();
+        autostart_after_install(vm_id, diskURL);   /* boot once the disk is free */
     }];
 
     post_list_changed();
@@ -1506,7 +1502,8 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                 strlcpy(g_vms[j].install_status, "Installing Windows", sizeof(g_vms[j].install_status));
                 save_vm_state_json(&g_vms[j]);
                 post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[j].unique_id, 0, "Installing Windows");
-                autostart_after_install(&g_vms[j], [VmDir diskImageURLFor:nsName]);
+                post_list_changed();
+                autostart_after_install(vm_id, [VmDir diskImageURLFor:nsName]);
             }];
         });
     });
@@ -1541,7 +1538,8 @@ static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) 
             strlcpy(g_vms[j].install_status, "Configuring Ubuntu", sizeof(g_vms[j].install_status));
             if (!save_vm_list()) return;
             post_event(CORE_VM_EVENT_INSTALL_STATUS, vm_id, 100, "Configuring Ubuntu");
-            autostart_after_install(&g_vms[j], disk);
+            post_list_changed();
+            autostart_after_install(vm_id, disk);
         }];
 }
 
@@ -2019,7 +2017,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
     if (!vm_id) return BACKEND_ERR_INVALID_ARG;
     int idx = vm_index_of(vm_id);
     if (idx < 0) return BACKEND_ERR_NOT_FOUND;
-    if (g_vms[idx].resizing_disk || g_vms[idx].autostart_pending) return BACKEND_ERR_NOT_READY;
+    if (g_vms[idx].resizing_disk) return BACKEND_ERR_NOT_READY;
     char name[sizeof(g_vms[idx].name)];
     strlcpy(name, g_vms[idx].name, sizeof(name));
     if (g_vms[idx].template_ready) return BACKEND_ERR_INVALID_ARG;
@@ -2688,12 +2686,9 @@ void asb_mac_set_headless(BOOL headless) {
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm) {
     return !vm->disk_built && vm->install_progress >= 0;
 }
-BOOL asb_mac_vm_is_starting(const AsbVmMac *vm) {
-    return vm->starting || vm->autostart_pending;
-}
 const char *asb_mac_vm_state(const AsbVmMac *vm) {
     if (asb_mac_vm_is_building(vm)) return "building";
-    if (asb_mac_vm_is_starting(vm)) return "booting";
+    if (vm->starting) return "booting";
     if (!vm->running) return "stopped";
     if (vm->shutting_down) return "stopping";
     if (!vm->install_complete) return "installing";
@@ -2735,7 +2730,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"displayReady":    @(vm->idd_ready),
         @"displayOpen":     @((BOOL)(vm->display != nil && !vm->display.userClosed)),
         @"running":         @(vm->running),
-        @"starting":        @(asb_mac_vm_is_starting(vm)),
+        @"starting":        @(vm->starting),
         @"shuttingDown":    @(vm->shutting_down),
         @"agentOnline":     @(vm->agent_online),
         @"agentVersion":    @(version),
