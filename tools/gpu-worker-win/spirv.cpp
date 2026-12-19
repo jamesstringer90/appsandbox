@@ -5750,7 +5750,7 @@ public:
         finish();
     }
 
-    void transformWords(bool remapStripCut)
+    void transformWords(WordTransform transform)
     {
         output.groupSize = {64, 1, 1};
         baseTypes();
@@ -5764,9 +5764,43 @@ public:
         emit(code, SelectionMerge, {done, 0});
         emit(code, BranchConditional, {active, body, done});
         emit(code, Label, {body});
-        const auto element = address(buffer, index), value = operation(Load, Uint, element);
-        emit(code, Store, {element, remapStripCut ? operation(IAdd, Uint, value, constant(StripCutBias)) :
-            operation(BitwiseAnd, Uint, value, constant(0x00ffffff))});
+        if (transform == WordTransform::StripCut || transform == WordTransform::Depth24 || transform == WordTransform::OpaqueBgrx) {
+            const auto element = address(buffer, index), value = operation(Load, Uint, element);
+            emit(code, Store, {element, transform == WordTransform::StripCut ? operation(IAdd, Uint, value, constant(StripCutBias)) :
+                transform == WordTransform::OpaqueBgrx ? operation(BitwiseOr, Uint, value, constant(0xff000000)) :
+                operation(BitwiseAnd, Uint, value, constant(0x00ffffff))});
+        } else {
+            const bool pack = transform == WordTransform::Pack24 || transform == WordTransform::Pack32;
+            const bool wide = transform == WordTransform::Pack32 || transform == WordTransform::Unpack32;
+            const auto depthBase = operation(IMul, Uint, count, constant(wide ? 8 : 4));
+            const auto stencilBase = operation(IMul, Uint, count, constant(wide ? 12 : 8));
+            const auto stencil = address(buffer, operation(IAdd, Uint, stencilBase, index));
+            auto stamps = pack ? operation(Load, Uint, stencil) : constant(0);
+            const auto first = operation(IMul, Uint, index, constant(4));
+            for (Word lane = 0; lane < 4; ++lane) {
+                const auto pixel = operation(IAdd, Uint, first, constant(lane));
+                const auto depth = address(buffer, operation(IAdd, Uint, depthBase, pixel));
+                const auto offset = wide ? operation(IMul, Uint, pixel, constant(2)) : pixel;
+                const auto packed = address(buffer, offset);
+                const auto extra = wide ? address(buffer, operation(IAdd, Uint, offset, constant(1))) : packed;
+                const auto shift = constant(lane * 8);
+                auto value = operation(Load, Uint, pack ? depth : packed);
+                if (!wide) value = operation(BitwiseAnd, Uint, value, constant(0x00ffffff));
+                if (pack) {
+                    const auto byte = operation(BitwiseAnd, Uint, operation(ShiftRightLogical, Uint, stamps, shift), constant(255));
+                    if (wide) emit(code, Store, {extra, byte});
+                    else value = operation(BitwiseOr, Uint, value, operation(ShiftLeftLogical, Uint, byte, constant(24)));
+                    emit(code, Store, {packed, value});
+                } else {
+                    const auto raw = operation(Load, Uint, extra);
+                    const auto byte = wide ? operation(BitwiseAnd, Uint, raw, constant(255)) :
+                        operation(ShiftRightLogical, Uint, raw, constant(24));
+                    stamps = operation(BitwiseOr, Uint, stamps, operation(ShiftLeftLogical, Uint, byte, shift));
+                    emit(code, Store, {depth, value});
+                }
+            }
+            if (!pack) emit(code, Store, {stencil, stamps});
+        }
         emit(code, Branch, {done});
         emit(code, Label, {done});
         emit(code, Return, {});
@@ -6474,13 +6508,13 @@ SpirvShader queryReductionShader()
     return shader;
 }
 
-SpirvShader transformWordsShader(bool remapStripCut)
+SpirvShader transformWordsShader(WordTransform transform)
 {
     SpirvShader shader;
     RootSignatureLayout layout;
     layout.argumentBytes = 8;
     layout.arguments = {{D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0}, {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 0, 8}};
-    Compiler(dxil::ModuleText(""), ShaderStage::Compute, 0, layout, shader, nullptr).transformWords(remapStripCut);
+    Compiler(dxil::ModuleText(""), ShaderStage::Compute, 0, layout, shader, nullptr).transformWords(transform);
     return shader;
 }
 

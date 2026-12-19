@@ -42,6 +42,14 @@
       "optional": [ "AppSandboxVAD.pdb" ]
     },
     {
+      "productName": "App Sandbox Virtual Gamepad",
+      "cabFolder": "AppSandboxPad",
+      "cabName": "AppSandboxPad.cab",
+      "sourceDir": "..\\..\\bin\\Release\\drivers",
+      "required": [ "AppSandboxPad.sys", "AppSandboxPad.inf", "AppSandboxPad.cat" ],
+      "optional": [ "AppSandboxPad.pdb" ]
+    },
+    {
       "productName": "App Sandbox Shared Memory Driver",
       "cabFolder": "AppSandboxSHM",
       "cabName": "AppSandboxSHM.cab",

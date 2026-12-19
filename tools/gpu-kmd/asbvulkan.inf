@@ -5,7 +5,7 @@ ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
 CatalogFile=asbvulkan.cat
 PnpLockdown=1
-DriverVer=12/01/2026,0.1.15.0
+DriverVer=12/18/2026,0.1.18.0
 
 [Manufacturer]
 %Provider%=Devices,NTamd64.10.0...18362
@@ -35,7 +35,7 @@ asb_umd12.dll
 asb-dxcompiler-x64.dll
 
 [Graphics]
-HKR,,UserModeDriverName,0x00010000,"<>","<>","<>","%13%\asb_umd12.dll"
+HKR,,UserModeDriverName,0x00010000,"<>","<>","%13%\asb_umd12.dll","%13%\asb_umd12.dll"
 
 [Vulkan.NT.HW]
 AddReg=Interrupts

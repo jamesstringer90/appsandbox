@@ -61,12 +61,12 @@ private:
     std::vector<Client> retiredDevices_;
     std::unordered_map<std::uint64_t, PreparedExternalHeap> preparedExternalHeaps_;
     std::unordered_map<std::uint64_t,SystemHeap> systemHeaps_;
-    struct SharedHeap {
+    struct SharedAllocation {
         std::uint64_t owner,bytes;
-        std::shared_ptr<NativeSharedHeap> backing;
+        std::shared_ptr<NativeSharedAllocation> backing;
         bool published=false;
     };
-    std::unordered_map<std::uint64_t,SharedHeap> sharedHeaps_;
+    std::unordered_map<std::uint64_t,SharedAllocation> sharedAllocations_;
     struct PendingPipeline;
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::unique_ptr<PendingPipeline>> pendingPipelines_;
     SubmissionQueue::CompletionWake pipelineWake_;

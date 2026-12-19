@@ -1,6 +1,6 @@
 /*
  * decompress_common -- shared primitives for the WIM codecs (xpress.c, lzx.c):
- * a 16-bit-little-endian, MSB-first input bitstream and a single-level
+ * a 16-bit-little-endian, MSB-first input bitstream and a
  * canonical-Huffman decode table, as required by the LZX/XPRESS bitstream
  * format. See docs/appsandbox/codecs/lzx.md.
  */
@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include <stdlib.h>
+#include <string.h>
 
 /* ---- input bitstream: 16-bit LE coding units, bits consumed MSB-first ---- */
 typedef struct {
@@ -56,53 +56,76 @@ static inline unsigned bs_bytes_left(const bitstream_t *bs) {
     return (unsigned)(bs->end - bs->next);
 }
 
-/* ---- canonical Huffman decode table ----
- * Single-level table of 2^max_len entries; each entry packs (symbol<<16)|len.
- * Codewords are assigned in canonical (length, symbol) order, MSB-first. */
-typedef struct { uint32_t *table; unsigned max_len; } huff_t;
+#define HUFF_ROOT_BITS 10
+#define HUFF_MAX_BITS 16
+#define HUFF_MAX_SYMS 512
 
-/* Build from per-symbol code lengths (0 = unused). Returns 0/-1. */
+typedef struct {
+    uint16_t table[1u << HUFF_ROOT_BITS];
+    uint16_t symbols[HUFF_MAX_SYMS];
+    unsigned limit[HUFF_MAX_BITS + 1];
+    unsigned symbol_end[HUFF_MAX_BITS + 1];
+    unsigned bits, max_len;
+} huff_t;
+
 static inline int huff_build(huff_t *h, const uint8_t *lens, unsigned n, unsigned max_len) {
-    h->max_len = max_len;
-    size_t tsz = (size_t)1 << max_len;
-    h->table = (uint32_t *)malloc(tsz * sizeof(uint32_t));
-    if (!h->table) return -1;
-    for (size_t i = 0; i < tsz; i++) h->table[i] = 0;     /* len 0 => invalid */
-
-    unsigned counts[33] = { 0 };
+    if (n > HUFF_MAX_SYMS || !max_len || max_len > HUFF_MAX_BITS) return -1;
+    unsigned counts[HUFF_MAX_BITS + 1] = { 0 };
+    unsigned longest = 1;
     for (unsigned s = 0; s < n; s++) {
-        if (lens[s] > max_len) { free(h->table); h->table = NULL; return -1; }
-        counts[lens[s]]++;
+        unsigned len = lens[s];
+        if (len > max_len) return -1;
+        if (len > longest) longest = len;
+        counts[len]++;
     }
-    counts[0] = 0;
-    /* Reject over-subscribed code-length sets (Kraft inequality): a malformed set
-     * whose codewords exceed the 2^max_len code space would overflow next_code[] and
-     * write past the table (heap OOB). Incomplete (under-subscribed) sets are tolerated. */
-    { int left = 1;
-      for (unsigned l = 1; l <= max_len; l++) { left <<= 1; left -= (int)counts[l];
-          if (left < 0) { free(h->table); h->table = NULL; return -1; } } }
-    uint32_t code = 0, next_code[33], total = 0;
-    for (unsigned l = 1; l <= max_len; l++) { next_code[l] = code; code = (code + counts[l]) << 1; total += counts[l]; }
-    if (total == 0) return 0;                              /* empty code: decode sym 0, 0 bits */
-
+    h->max_len = max_len;
+    h->bits = longest < HUFF_ROOT_BITS ? longest : HUFF_ROOT_BITS;
+    unsigned next[HUFF_MAX_BITS + 1], code = 0, count = 0;
+    for (unsigned len = 1; len <= max_len; len++) {
+        code <<= 1;
+        if (code + counts[len] > (1u << len)) return -1;
+        if (len <= h->bits) {
+            next[len] = code;
+        } else {
+            next[len] = count;
+            count += counts[len];
+            h->limit[len] = code + counts[len];
+            h->symbol_end[len] = count;
+        }
+        code += counts[len];
+        if (len == h->bits)
+            memset(h->table + code, 0, ((1u << len) - code) * sizeof *h->table);
+    }
     for (unsigned s = 0; s < n; s++) {
-        unsigned l = lens[s];
-        if (!l) continue;
-        uint32_t c    = next_code[l]++;
-        uint32_t base = c << (max_len - l);
-        uint32_t cnt  = 1u << (max_len - l);
-        uint32_t entry = ((uint32_t)s << 16) | l;
-        for (uint32_t k = 0; k < cnt; k++) h->table[base + k] = entry;
+        unsigned len = lens[s];
+        if (!len) continue;
+        unsigned i = next[len]++;
+        if (len > h->bits) {
+            h->symbols[i] = (uint16_t)s;
+        } else {
+            unsigned width = 1u << (h->bits - len);
+            uint16_t entry = (uint16_t)((s << 5) | len);
+            for (unsigned k = 0; k < width; k++) h->table[i * width + k] = entry;
+        }
     }
     return 0;
 }
-static inline void huff_free(huff_t *h) { free(h->table); h->table = NULL; }
 
 static inline unsigned huff_decode(bitstream_t *bs, const huff_t *h) {
     bs_ensure(bs, h->max_len);
-    uint32_t e = h->table[bs_peek(bs, h->max_len)];
-    bs_remove(bs, e & 0xffff);
-    return e >> 16;
+    unsigned value = h->table[bs_peek(bs, h->bits)];
+    if (value) {
+        bs_remove(bs, value & 31);
+        return value >> 5;
+    }
+    for (unsigned len = h->bits + 1; len <= h->max_len; len++) {
+        unsigned code = bs_peek(bs, len);
+        if (code < h->limit[len]) {
+            bs_remove(bs, len);
+            return h->symbols[h->symbol_end[len] - (h->limit[len] - code)];
+        }
+    }
+    return 0;
 }
 
 /* Overlap-safe LZ copy (offset may be < len). */

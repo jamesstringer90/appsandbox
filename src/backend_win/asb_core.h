@@ -188,6 +188,8 @@ ASB_API BOOL    asb_vm_agent_online(AsbVm vm);
 ASB_API BOOL    asb_vm_idd_ready(AsbVm vm);
 ASB_API int     asb_vm_display_monitor_state(AsbVm vm);
 ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled);
+ASB_API int     asb_vm_display_hdr_state(AsbVm vm);
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled);
 ASB_API BOOL    asb_vm_sas_supported(AsbVm vm);
 ASB_API HRESULT asb_vm_send_sas(AsbVm vm);
 ASB_API void    asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed);

@@ -40,8 +40,11 @@ inline void applyPoolFeatures(DeviceReply &reply, const AsbSurfacePoolHeader &he
     reply.values[5] |= ExtendedTransportFeatureWriteCombineMapping;
     if (header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY)
         reply.values[5] |= ExtendedTransportFeatureSystemMemory;
-    if (nativeAllocation && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION))
+    if (nativeAllocation && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION)) {
         reply.values[5] |= ExtendedTransportFeatureNativeAllocation;
+        if (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE)
+            reply.values[5] |= ExtendedTransportFeatureNativeTexture;
+    }
     if (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO)
         reply.values[5] |= ExtendedTransportFeatureSharedVideo;
 }

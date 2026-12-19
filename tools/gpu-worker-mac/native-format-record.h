@@ -43,6 +43,11 @@ static_assert(offsetof(DXGIFormatRecord, clearSwizzle) == 0x48);
 static_assert(offsetof(DXGIFormatRecord, clearWidths) == 0x4c);
 static_assert(offsetof(DXGIFormatRecord, textureBufferAlignment) == 0x50);
 
+inline bool packedRgbTextureFormat(std::uint32_t format)
+{
+    return format==DXGI_FORMAT_R8G8_B8G8_UNORM||format==DXGI_FORMAT_G8R8_G8B8_UNORM;
+}
+
 inline bool rgb96TextureFormat(std::uint32_t format)
 {
     return format>=DXGI_FORMAT_R32G32B32_TYPELESS&&format<=DXGI_FORMAT_R32G32B32_SINT;

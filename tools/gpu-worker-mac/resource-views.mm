@@ -262,37 +262,11 @@ std::uint32_t bufferViewLogicalStride(const ViewDescription &d)
     return projectBufferFormat(d,false).stride;
 }
 
-static bool makeBufferRenderTarget(const BufferResource &resource,NativeView &view)
-{
-    const auto &d=view.description;
-    if(d.flags||!d.elementCount||!(resource.resourceFlags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))return false;
-    const auto &row=formatRecord(static_cast<DXGI_FORMAT>(d.format));
-    const auto stride=row.ordinaryCastClass;
-    if(!stride||!row.primaryPixelFormat||!(row.flags&0x1000u)||d.firstElement>UINT64_MAX/stride)return false;
-    const auto first=d.firstElement*stride,bytes=std::uint64_t(d.elementCount)*stride;
-    if(first>resource.length||bytes>resource.length-first||first>UINT64_MAX-resource.baseOffset)return false;
-    const auto offset=resource.baseOffset+first;
-    const auto alignment=[resource.native.device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
-    if(!alignment||(alignment&(alignment-1))||offset%alignment||bytes>UINT64_MAX-(alignment-1))return false;
-    const auto pitch=(bytes+alignment-1)&-std::uint64_t(alignment);
-    if(offset>resource.native.length||pitch>resource.native.length-offset)return false;
-    auto descriptor=[MTLTextureDescriptor new];
-    descriptor.textureType=MTLTextureType2D;descriptor.pixelFormat=row.primaryPixelFormat;
-    descriptor.width=d.elementCount;descriptor.height=1;descriptor.resourceOptions=resource.native.resourceOptions;
-    descriptor.usage=MTLTextureUsageRenderTarget;descriptor.allowGPUOptimizedContents=NO;
-    view.texture=[resource.native newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
-    [descriptor release];
-    if(!view.texture)return false;
-    view.record[0]=view.identity;view.record[1]=d.resource;view.record[2]=d.flags;
-    return true;
-}
-
 static bool makeBufferViewInternal(const BufferResource &resource, const BufferResource *counter, NativeView &view,
     id<MTLTextureViewPool> pool,NSUInteger index)
 {
     const auto &d = view.description;
-    if (d.kind == ViewKind::DepthStencil || d.dimension != 1)return false;
-    if(d.kind==ViewKind::RenderTarget)return !counter&&!pool&&makeBufferRenderTarget(resource,view);
+    if (d.dimension != 1 || (d.kind != ViewKind::ShaderResource && d.kind != ViewKind::UnorderedAccess))return false;
     const bool raw = (d.flags & 1) != 0;
     const bool typed = d.format && !raw;
     const auto [stride,nativeFormat]=projectBufferFormat(d,pool!=nil);
@@ -421,7 +395,15 @@ bool makeTextureView(id<MTLTexture> texture, NativeView &view,bool packed4444)
         return false;
     const auto &swizzleRow=packed4444&&d.format==DXGI_FORMAT_B4G4R4A4_UNORM?
         formatRecord(DXGI_FORMAT_R8G8B8A8_UNORM):row;
-    const auto swizzle = shaderRead ? shaderSwizzle(swizzleRow, d.components) : MTLTextureSwizzleChannelsDefault;
+    auto swizzle = shaderRead ? shaderSwizzle(swizzleRow, d.components) : MTLTextureSwizzleChannelsDefault;
+    const auto minimumLOD = shaderRead ? viewMinimumLOD(d) : 0.0f;
+    if (minimumLOD > levels.length - 1) {
+        const auto missing = [](MTLTextureSwizzle channel) {
+            return channel == MTLTextureSwizzleOne ? MTLTextureSwizzleOne : MTLTextureSwizzleZero;
+        };
+        swizzle = MTLTextureSwizzleChannelsMake(missing(swizzle.red), missing(swizzle.green),
+            missing(swizzle.blue), missing(swizzle.alpha));
+    }
     if(!nativeFamily10Features(texture.device)){
         switch(type){
         case MTLTextureType1D:case MTLTextureType1DArray:case MTLTextureType2D:
@@ -451,7 +433,7 @@ bool makeTextureView(id<MTLTexture> texture, NativeView &view,bool packed4444)
         view.record[1] = view.texture.gpuResourceID._impl;
         if (shaderRead) {
             std::uint32_t minLOD;
-            std::memcpy(&minLOD, &d.minLOD, sizeof(minLOD));
+            std::memcpy(&minLOD, &minimumLOD, sizeof(minLOD));
             view.record[2] = minLOD;
         }
     }

@@ -2,6 +2,7 @@
 #include "command-stream.h"
 #include <algorithm>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 namespace asb {
@@ -122,7 +123,7 @@ inline bool visitTextureTileCopies(const CopyTilesCommand &c,const SparseTileLay
                 copy.box={static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x+width),
                     static_cast<UINT>(y+height),1};
             }
-            if(!emit(copy))return false;
+            if(!emit(copy,run,i))return false;
             linearOffset+=SparsePageBytes;
         }
     }
@@ -188,12 +189,22 @@ bool visitSparseCopies(const SparseTileLayoutBase &destination,const SparseTileL
     if(destination.buffer!=source.buffer)return false;
     std::vector<SparseTileRun> src,dst;
     if(!expandSparseRegion(source,copy.source,copy.size,src)||!expandSparseRegion(destination,copy.destination,copy.size,dst))return false;
+    if(src.empty()||dst.empty())return src.empty()&&dst.empty();
+    const bool same=&destination==&source;
+    const auto position=[](const SparseTileRun &run){return std::tie(run.slice,run.level,run.z,run.y,run.x);};
+    if(same&&position(src.front())==position(dst.front()))return true;
+    const bool reverse=same&&position(src.front())<position(dst.front());
     std::size_t s=0,d=0;std::uint32_t so=0,doff=0;
     while(s<src.size()&&d<dst.size()){
-        const auto &a=src[s],&b=dst[d];const auto count=std::min(a.count-so,b.count-doff);
+        const auto &a=src[reverse?src.size()-1-s:s],&b=dst[reverse?dst.size()-1-d:d];
+        auto count=std::min(a.count-so,b.count-doff);
+        if(same&&a.slice==b.slice&&a.level==b.level&&a.z==b.z&&a.y==b.y){
+            const auto x=a.x+(reverse?a.count-so:so),y=b.x+(reverse?b.count-doff:doff);
+            if(x!=y)count=std::min(count,x<y?y-x:x-y);
+        }
         if((source.firstPacked<source.mipLevels&&a.level==source.firstPacked)!=
             (destination.firstPacked<destination.mipLevels&&b.level==destination.firstPacked))return false;
-        emit(a,so,b,doff,count);
+        emit(a,reverse?a.count-so-count:so,b,reverse?b.count-doff-count:doff,count);
         so+=count;doff+=count;
         if(so==a.count){++s;so=0;}if(doff==b.count){++d;doff=0;}
     }

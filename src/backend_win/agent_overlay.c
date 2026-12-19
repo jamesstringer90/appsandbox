@@ -212,9 +212,9 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
     else if (!wcscmp(text,L"exit_fullscreen") && s->fullscreen && !IsRectEmpty(&s->exit_bounds))
         PostMessageW(s->notify,s->fullscreen_message,FALSE,0);
     else if (s->fullscreen && !IsRectEmpty(&s->exit_bounds) && !wcscmp(text,L"viewer_options"))
-        PostMessageW(s->notify,s->options_message,6,0);
+        PostMessageW(s->notify,s->options_message,(WPARAM)-1,0);
     else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14) &&
-        text[14]>=L'0' && text[14]<=L'5' && !text[15])
+        text[14]>=L'0' && text[14]<=L'9' && !text[15])
         PostMessageW(s->notify,s->options_message,text[14]-L'0',0);
     else if (!wcscmp(text,L"take_control") && active(s)) {
         s->state=ASB_CONTROL_USER;
@@ -435,11 +435,12 @@ BOOL agent_overlay_hit_test(AgentOverlay *s,POINT point)
         (s->fullscreen && (PtInRect(&s->exit_bounds,point) || PtInRect(&s->options_bounds,point))));
 }
 
-void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked)
+void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked,BOOL windowsGuest)
 {
     wchar_t json[100];
     if (!agent_overlay_is_ready(s)) return;
-    swprintf_s(json,ARRAYSIZE(json),L"{\"type\":\"viewer_options\",\"enabled\":%u,\"checked\":%u}",enabled,checked);
+    swprintf_s(json,ARRAYSIZE(json),L"{\"type\":\"viewer_options\",\"enabled\":%u,\"checked\":%u,\"windowsGuest\":%s}",
+        enabled,checked,windowsGuest?L"true":L"false");
     s->webview->lpVtbl->PostWebMessageAsJson(s->webview,json);
 }
 

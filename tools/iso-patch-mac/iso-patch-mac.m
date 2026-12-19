@@ -17,6 +17,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <crt_externs.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <copyfile.h>
@@ -1298,36 +1299,71 @@ static int stage_guest_source(void *context, const char *source, const char *des
     return result;
 }
 
-static int download_ubuntu_package(const char *url, const char *path) {
+void prefetch_log(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    emit_log([[NSString alloc] initWithFormat:@(format) arguments:args]);
+    va_end(args);
+}
+
+int prefetch_http_attempt(const char *url, const char *path, char *reason, size_t capacity) {
     check_cancelled();
     @autoreleasepool {
         NSURL *source = [NSURL URLWithString:@(url)];
-        if (!source) return -1;
+        if (!source) {
+            snprintf(reason, capacity, "Invalid URL");
+            return -1;
+        }
         dispatch_semaphore_t complete = dispatch_semaphore_create(0);
         __block NSData *downloaded = nil;
-        __block NSString *failure = nil;
+        __block NSError *failure = nil;
         __block NSInteger status = 0;
         NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithURL:source
             completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
                 if ([response isKindOfClass:NSHTTPURLResponse.class]) status = [(NSHTTPURLResponse *)response statusCode];
                 if (!error && status == 200) downloaded = data;
-                else failure = error.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+                else failure = error;
                 dispatch_semaphore_signal(complete);
             }];
         [task resume];
         for (int elapsed = 0; elapsed < 180; ++elapsed) {
             if (dispatch_semaphore_wait(complete, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0) {
                 if (failure) {
-                    emit_log(failure);
-                    return status >= 400 ? (int)status : -1;
+                    snprintf(reason, capacity, "%s %ld: %s", failure.domain.UTF8String,
+                             (long)failure.code, failure.localizedDescription.UTF8String);
+                    if ([failure.domain isEqualToString:NSURLErrorDomain]) {
+                        switch (failure.code) {
+                            case NSURLErrorTimedOut:
+                            case NSURLErrorCannotFindHost:
+                            case NSURLErrorDNSLookupFailed:
+                            case NSURLErrorCannotConnectToHost:
+                            case NSURLErrorNetworkConnectionLost:
+                            case NSURLErrorNotConnectedToInternet:
+                            case NSURLErrorBadServerResponse:
+                            case NSURLErrorCannotParseResponse:
+                                return PREFETCH_TRANSIENT;
+                        }
+                    }
+                    return -1;
                 }
-                return downloaded.length && [downloaded writeToFile:@(path) atomically:YES] ? 0 : -1;
+                if (status != 200) {
+                    snprintf(reason, capacity, "HTTP %ld", (long)status);
+                    return status ? (int)status : PREFETCH_TRANSIENT;
+                }
+                if (!downloaded.length) {
+                    snprintf(reason, capacity, "Empty response");
+                    return PREFETCH_TRANSIENT;
+                }
+                NSError *writeError = nil;
+                if ([downloaded writeToFile:@(path) options:NSDataWritingAtomic error:&writeError]) return 0;
+                snprintf(reason, capacity, "%s", writeError.localizedDescription.UTF8String ?: "File write failed");
+                return -1;
             }
             check_cancelled();
         }
         [task cancel];
-        emit_log(@"Ubuntu download timed out");
-        return -1;
+        snprintf(reason, capacity, "Ubuntu download timed out");
+        return PREFETCH_TRANSIENT;
     }
 }
 
@@ -1345,7 +1381,7 @@ static int hash_ubuntu_package(const char *path, char *hex) {
 static int download_ubuntu_source(const char *url, const char *path) {
     char source[320];
     int length = snprintf(source, sizeof(source), "https://" UBUNTU_SOURCE_HOST "%s", url);
-    return length < 0 || length >= sizeof(source) ? -1 : download_ubuntu_package(source, path);
+    return length < 0 || length >= sizeof(source) ? -1 : prefetch_http_download(source, path);
 }
 
 static BOOL write_ubuntu_esp(blockio_t *disk, gpt_linux_layout_t layout, NSString *loader,
@@ -1441,9 +1477,9 @@ static int cmd_build_ubuntu(int argc, char **argv) {
         emit_status(@"Preparing Ubuntu GPU userspace packages");
         if (ubuntu_archive_mkdir(runtime.fileSystemRepresentation) != 0 ||
             ubuntu_prefetch_mesa(client.fileSystemRepresentation, ASB_LINUX_MESA_TAG_A,
-                g_worker_tmp.fileSystemRepresentation, 0, download_ubuntu_package, hash_ubuntu_package) != 0 ||
+                g_worker_tmp.fileSystemRepresentation, 0, prefetch_http_download, hash_ubuntu_package) != 0 ||
             ubuntu_prefetch_wsl_deps(runtime.fileSystemRepresentation, g_worker_tmp.fileSystemRepresentation,
-                ubuntu_mac_tar, download_ubuntu_package) != 0) {
+                ubuntu_mac_tar, prefetch_http_download) != 0) {
             sqfs_close(media.rootfs);
             emit_error(@"Could not prepare the Ubuntu GPU userspace packages");
             return 1;
@@ -1455,7 +1491,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     if (![fm createDirectoryAtPath:apt withIntermediateDirectories:NO attributes:nil error:nil] ||
         ubuntu_prefetch_build_deps(UBUNTU_CODENAME, media.kernel_version, apt.fileSystemRepresentation,
             NULL, g_worker_tmp.fileSystemRepresentation, &media, UBUNTU_BOOT_QEMU,
-            download_ubuntu_package, hash_ubuntu_package) != 0) {
+            prefetch_http_download, hash_ubuntu_package) != 0) {
         sqfs_close(media.rootfs);
         emit_error(@"Could not prepare the Ubuntu guest build packages");
         return 1;
@@ -1852,6 +1888,7 @@ static int cmd_build_windows(int argc, char **argv) {
     /* Our signed drivers (VDD + VAD + ivshmem SHM) + their certs, from the signed payload. Existence-gated. */
     const char *drv[] = { "AppSandboxVDD.inf", "AppSandboxVDD.dll", "AppSandboxVDD.cat", "AppSandboxVDD.cer",
                           "AppSandboxVAD.inf", "AppSandboxVAD.sys", "AppSandboxVAD.cat", "AppSandboxVAD.cer",
+                          "AppSandboxPad.inf", "AppSandboxPad.sys", "AppSandboxPad.cat", "AppSandboxPad.cer",
                           "AppSandboxSHM.inf", "AppSandboxSHM.sys", "AppSandboxSHM.cat", "AppSandboxSHM.cer" };
     for (size_t i = 0; i < sizeof(drv)/sizeof(drv[0]); i++) {
         NSString *src = [drvDir stringByAppendingPathComponent:@(drv[i])];

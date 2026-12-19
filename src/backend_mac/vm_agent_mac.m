@@ -1,5 +1,6 @@
 #import "vm_agent_mac.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "../../tools/transport/asb_files.h"
 #import "asb_ivshmem_transport.h"
 #import "vm_plan9_mac.h"
@@ -29,6 +30,7 @@
 @property (nonatomic, copy)   NSString *vmName;
 @property (nonatomic, assign) BOOL online;
 @property (atomic, assign) NSInteger displayMonitorState;
+@property (atomic, assign) NSInteger displayHdrState;
 @property (atomic, assign) BOOL sasSupported;
 @property (nonatomic, assign) uint64_t lastHeartbeatMs;
 @property (nonatomic, assign) BOOL stopRequested;
@@ -48,6 +50,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -62,6 +65,7 @@
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
         _cmdCond = [[NSCondition alloc] init];
         _displayMonitorState = -1;
+        _displayHdrState = -1;
     }
     return self;
 }
@@ -477,6 +481,11 @@
         self.sasSupported = !strcmp(line + 4, "supported");
         return;
     }
+    int hdr;
+    if (display_hdr_parse(line, &hdr)) {
+        self.displayHdrState = hdr;
+        return;
+    }
     if (strncmp(line, "display_monitor:", 16) == 0) {
         self.displayMonitorState = !strcmp(line + 16, "enabled") ? 1 :
             !strcmp(line + 16, "disabled") ? 0 : -1;
@@ -537,6 +546,10 @@
     if (!self.online) return nil;
 
     [_cmdCond lock];
+    if (timeoutSec == 0 && _cmdPending) {
+        [_cmdCond unlock];
+        return nil;
+    }
     _cmdPending = [cmd copy];
     _cmdResponse = nil;
     _cmdReady = NO;
@@ -605,6 +618,7 @@
 
 - (void)setOnlineOnMain:(BOOL)online {
     if (!online) self.displayMonitorState = -1;
+    if (!online) self.displayHdrState = -1;
     if (!online) self.sasSupported = NO;
     if (self.online == online) return;
     self.online = online;

@@ -190,14 +190,26 @@ static int parse_url(const wchar_t *url,
     return 0;
 }
 
+static int winhttp_failure(wchar_t *reason, size_t capacity, const wchar_t *operation)
+{
+    DWORD error = GetLastError();
+    swprintf_s(reason, capacity, L"%s failed: %lu", operation, error);
+    if (error == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || error == ERROR_WINHTTP_TIMEOUT ||
+        error == ERROR_WINHTTP_CONNECTION_ERROR || error == ERROR_WINHTTP_CANNOT_CONNECT ||
+        error == ERROR_WINHTTP_NAME_NOT_RESOLVED || error == ERROR_WINHTTP_RESEND_REQUEST)
+        return PREFETCH_TRANSIENT;
+    return -1;
+}
+
 /* HTTP GET <url> -> file. Returns 0 on success. Uses a persistent
  * connection per-call (simple; for one-shot fetches this is fine). */
-int prefetch_http_download(const wchar_t *url, const wchar_t *out_path)
+static int prefetch_http_attempt(const wchar_t *url, const wchar_t *out_path,
+                                 wchar_t *reason, size_t capacity)
 {
     wchar_t host[256], path[2048];
     INTERNET_PORT port = 443;
     if (parse_url(url, host, ARRAYSIZE(host), &port, path, ARRAYSIZE(path)) != 0) {
-        log_err(L"prefetch: bad URL: %s", url);
+        wcscpy_s(reason, capacity, L"bad URL");
         return -1;
     }
 
@@ -205,35 +217,44 @@ int prefetch_http_download(const wchar_t *url, const wchar_t *out_path)
                                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) { log_err(L"prefetch: WinHttpOpen failed: %lu", GetLastError()); return -1; }
+    if (!hSession) return winhttp_failure(reason, capacity, L"WinHttpOpen");
 
     int rc = -1;
     HINTERNET hConn = WinHttpConnect(hSession, host, port, 0);
-    if (!hConn) { log_err(L"prefetch: WinHttpConnect %s:%u failed: %lu", host, port, GetLastError()); goto cleanup_sess; }
+    if (!hConn) {
+        rc = winhttp_failure(reason, capacity, L"WinHttpConnect");
+        goto cleanup_sess;
+    }
 
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL,
                                         WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
                                         WINHTTP_FLAG_SECURE);
-    if (!hReq) { log_err(L"prefetch: WinHttpOpenRequest failed: %lu", GetLastError()); goto cleanup_conn; }
+    if (!hReq) {
+        rc = winhttp_failure(reason, capacity, L"WinHttpOpenRequest");
+        goto cleanup_conn;
+    }
 
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        log_err(L"prefetch: WinHttpSendRequest %s failed: %lu", url, GetLastError());
+        rc = winhttp_failure(reason, capacity, L"WinHttpSendRequest");
         goto cleanup_req;
     }
     if (!WinHttpReceiveResponse(hReq, NULL)) {
-        log_err(L"prefetch: WinHttpReceiveResponse failed: %lu", GetLastError());
+        rc = winhttp_failure(reason, capacity, L"WinHttpReceiveResponse");
         goto cleanup_req;
     }
 
     /* Status code check. */
     DWORD status = 0, statusLen = sizeof(status);
-    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen,
-                        WINHTTP_NO_HEADER_INDEX);
+    if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen,
+                             WINHTTP_NO_HEADER_INDEX)) {
+        rc = winhttp_failure(reason, capacity, L"WinHttpQueryHeaders");
+        goto cleanup_req;
+    }
     if (status != 200) {
-        log_err(L"prefetch: HTTP %lu for %s", status, url);
+        swprintf_s(reason, capacity, L"HTTP %lu", status);
         rc = status ? (int)status : -1;
         goto cleanup_req;
     }
@@ -241,43 +262,77 @@ int prefetch_http_download(const wchar_t *url, const wchar_t *out_path)
     HANDLE hFile = CreateFileW(out_path, GENERIC_WRITE, 0, NULL,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
-        log_err(L"prefetch: CreateFileW(%s) failed: %lu", out_path, GetLastError());
+        _snwprintf_s(reason, capacity, _TRUNCATE, L"CreateFileW failed: %lu for %s", GetLastError(), out_path);
         goto cleanup_req;
     }
 
     BYTE buf[16384];
-    DWORD total = 0;
+    BOOL received = FALSE;
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hReq, &avail)) {
-            log_err(L"prefetch: WinHttpQueryDataAvailable failed: %lu", GetLastError());
-            CloseHandle(hFile); goto cleanup_req;
+            rc = winhttp_failure(reason, capacity, L"WinHttpQueryDataAvailable");
+            goto cleanup_file;
         }
         if (avail == 0) break;
         DWORD n = avail > sizeof(buf) ? sizeof(buf) : avail;
         DWORD read = 0;
         if (!WinHttpReadData(hReq, buf, n, &read)) {
-            log_err(L"prefetch: WinHttpReadData failed: %lu", GetLastError());
-            CloseHandle(hFile); goto cleanup_req;
+            rc = winhttp_failure(reason, capacity, L"WinHttpReadData");
+            goto cleanup_file;
         }
         if (read == 0) break;
         DWORD wrote = 0;
         if (!WriteFile(hFile, buf, read, &wrote, NULL) || wrote != read) {
-            log_err(L"prefetch: WriteFile failed: %lu", GetLastError());
-            CloseHandle(hFile); goto cleanup_req;
+            swprintf_s(reason, capacity, L"WriteFile failed: %lu", GetLastError());
+            goto cleanup_file;
         }
-        total += read;
+        received = TRUE;
     }
-    CloseHandle(hFile);
+    if (!received) {
+        wcscpy_s(reason, capacity, L"Empty response");
+        rc = PREFETCH_TRANSIENT;
+        goto cleanup_file;
+    }
     rc = 0;
 
+cleanup_file:
+    CloseHandle(hFile);
+    if (rc != 0) DeleteFileW(out_path);
 cleanup_req:  WinHttpCloseHandle(hReq);
 cleanup_conn: WinHttpCloseHandle(hConn);
 cleanup_sess: WinHttpCloseHandle(hSession);
     return rc;
 }
 
+#define prefetch_log log_msg
+#define prefetch_error log_err
+#else
+#define prefetch_error prefetch_log
 #endif
+
+int prefetch_http_download(const sqfs_path_char *url, const sqfs_path_char *out_path)
+{
+    const int max_retries = 4;
+    for (int attempt = 1; ; attempt++) {
+        sqfs_path_char reason[256] = {0};
+        int rc = prefetch_http_attempt(url, out_path, reason, sizeof(reason) / sizeof(reason[0]));
+        if (rc == 0) return 0;
+        int retryable = rc == PREFETCH_TRANSIENT || rc == 408 || rc == 429 || (rc >= 500 && rc < 600);
+        if (!retryable || attempt > max_retries) {
+            prefetch_error(PREFETCH_TEXT("prefetch: %s (attempt %d/%d) %s"),
+                           reason, attempt, max_retries + 1, url);
+            return rc == PREFETCH_TRANSIENT ? -1 : rc;
+        }
+        prefetch_log(PREFETCH_TEXT("prefetch: %s (attempt %d/%d, retry in 1s) %s"),
+                     reason, attempt, max_retries + 1, url);
+#ifdef _WIN32
+        Sleep(1000);
+#else
+        sleep(1);
+#endif
+    }
+}
 
 /* ====================================================================
  * Packages parser + dep closure walker.
@@ -925,7 +980,6 @@ static int prefetch_from_mirror(const char *codename, const char *kernel_ver,
             a = prefetch_format(url, PREFETCH_PATH_MAX,
                                 PREFETCH_TEXT(PREFETCH_PATH_FRAGMENT "/" PREFETCH_TOKEN_FRAGMENT),
                                 mirror, index_path);
-            LOG_I("prefetch: GET %s", index_path);
             if (a < 0 || a >= PREFETCH_PATH_MAX || download(url, pkgs_xz) != 0) {
                 LOG_E("prefetch: download Packages.xz failed");
                 goto cleanup;
@@ -1047,7 +1101,6 @@ static int prefetch_from_mirror(const char *codename, const char *kernel_ver,
                             PREFETCH_TEXT(PREFETCH_PATH_FRAGMENT "/" PREFETCH_TOKEN_FRAGMENT),
                             mirror, fn_utf8);
         b = prefetch_format(dst, PREFETCH_PATH_MAX, PREFETCH_LOCAL_PATH, out_dir, basename);
-        LOG_I("prefetch: GET %s", basename);
         if (a < 0 || b < 0 || a >= PREFETCH_PATH_MAX || b >= PREFETCH_PATH_MAX ||
             download(url, dst) != 0) {
             LOG_E("prefetch: download %s failed", basename);

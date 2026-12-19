@@ -118,7 +118,6 @@ static ssize_t send_all(int fd, const void *buf, size_t len)
 
 struct capture_ctx {
     int fd;
-    uint32_t fb_id_last;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
@@ -134,7 +133,6 @@ static void drm_release_fb(struct capture_ctx *c)
         c->mem = NULL; c->mem_size = 0;
     }
     if (c->dma_fd >= 0) { close(c->dma_fd); c->dma_fd = -1; }
-    c->fb_id_last = 0;
     c->width = c->height = c->stride = 0;
 }
 
@@ -154,8 +152,6 @@ static void drm_free_fb(int fd, drmModeFB2 *fb)
     drmModeFreeFB2(fb);
 }
 
-/* Find the active primary-plane framebuffer and map it for read.
- * Re-maps only when the fb_id changes (compositor flipped to a new buffer). */
 static int drm_acquire_fb(struct capture_ctx *c)
 {
     int rc = -1;
@@ -194,15 +190,7 @@ static int drm_acquire_fb(struct capture_ctx *c)
             }
         }
 
-        /* Same fb as last frame? Reuse the existing mapping. */
-        if (p->fb_id == c->fb_id_last && c->mem) {
-            drmModeFreePlane(p);
-            rc = 0;
-            goto out;
-        }
-
-        uint32_t fb_id = p->fb_id;
-        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, fb_id);
+        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, p->fb_id);
         drmModeFreePlane(p);
         if (!fb2) continue;
 
@@ -228,6 +216,14 @@ static int drm_acquire_fb(struct capture_ctx *c)
             continue;
         }
         drm_free_fb(c->fd, fb2);
+        struct stat current, previous;
+        if (c->mem && c->width == width && c->height == height && c->stride == pitch &&
+            fstat(dma_fd, &current) == 0 && fstat(c->dma_fd, &previous) == 0 &&
+            current.st_dev == previous.st_dev && current.st_ino == previous.st_ino) {
+            close(dma_fd);
+            rc = 0;
+            goto out;
+        }
         size_t size = (size_t)pitch * height;
         void *m = mmap(NULL, size, PROT_READ, MAP_SHARED, dma_fd, 0);
         if (m == MAP_FAILED) {
@@ -236,7 +232,6 @@ static int drm_acquire_fb(struct capture_ctx *c)
         }
 
         drm_release_fb(c);
-        c->fb_id_last = fb_id;
         c->width  = width;
         c->height = height;
         c->stride = pitch;
@@ -789,7 +784,7 @@ static int display_resize(int fd, int client_fd, struct display_config *config,
     reply.status = EINVAL;
     if (supported && request->session == session && request->slot <= DISPLAY_SIZE_WINDOW &&
         (!request->handle || (config->current.refresh &&
-         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_REFRESH)) &&
+         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request->width >= 64 && request->height >= 64 &&
         request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT &&
         (request->slot == DISPLAY_SIZE_GUEST ||

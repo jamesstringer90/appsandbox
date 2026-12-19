@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A5B4D0000000000000000010 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000000; };
+        A5B4D0000000000000000015 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000005; };
+        A5B4D0000000000000000016 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000006; };
         A5F110000000000000000001 = {isa = PBXBuildFile; fileRef = A5F110000000000000000011; };
         A5F110000000000000000002 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
         A5F110000000000000000003 = {isa = PBXBuildFile; fileRef = A5F110000000000000000012; };
@@ -214,6 +217,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+        A5B4D0000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "src/backend_mac/vm_gamepad.m"; sourceTree = SOURCE_ROOT; };
+        A5B4D0000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/backend_mac/vm_gamepad.h"; sourceTree = SOURCE_ROOT; };
+        A5B4D0000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/core/gamepad.h"; sourceTree = SOURCE_ROOT; };
+        A5B4D0000000000000000005 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
+        A5B4D0000000000000000006 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreHaptics.framework; path = System/Library/Frameworks/CoreHaptics.framework; sourceTree = SDKROOT; };
         A5F110000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = file_transfer.c; sourceTree = "<group>"; };
         A5F110000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files.c; sourceTree = SOURCE_ROOT; };
         A5F110000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools/transport/asb_files_posix.c; sourceTree = SOURCE_ROOT; };
@@ -384,6 +392,8 @@
                 A5B100000000000000000004  ,
 				4013000000000000000000BB /* Metal.framework in Frameworks */,
 				4017000000000000000000BB /* IOKit.framework in Frameworks */,
+				A5B4D0000000000000000015,
+				A5B4D0000000000000000016,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
 				4015000000000000000000BB /* AudioToolbox.framework in Frameworks */,
 			);
@@ -585,6 +595,9 @@
                 A5B2A0000000000000000007,
                 A5B2A0000000000000000009,
                 A5B2A000000000000000000B,
+                A5B4D0000000000000000000,
+                A5B4D0000000000000000001,
+                A5B4D0000000000000000002,
                 A5B2A000000000000000000D,
                 A5B2A000000000000000000E,
                 A5B2A000000000000000000F,
@@ -640,6 +653,8 @@
                 A5B100000000000000000005  ,
 				3004000000000000000000AA /* Metal.framework */,
 				3017000000000000000000BB /* IOKit.framework */,
+				A5B4D0000000000000000005,
+				A5B4D0000000000000000006,
 				3005000000000000000000AA /* Security.framework */,
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
@@ -979,6 +994,7 @@
                 A5B2A0000000000000000008,
                 A5B2A000000000000000000A,
                 A5B2A000000000000000000C,
+                A5B4D0000000000000000010,
                 A5B2A0000000000000000011,
 
 				2028000000000000000000BB /* asb_core_mac.m in Sources */,

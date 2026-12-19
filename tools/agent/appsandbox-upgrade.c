@@ -14,7 +14,7 @@
 #define PATH_CAP 1024
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-enum { AGENT_FILE_COUNT = 6, DEVCON_FILE = 6, SHM_FILE_START = 13, SHM_DRIVER = 2 };
+enum { AGENT_FILE_COUNT = 6, DEVCON_FILE = AGENT_FILE_COUNT, PAD_DRIVER = 2, SHM_DRIVER = 3, DRIVER_FILE_COUNT = 3 };
 #if defined(_M_ARM64)
 #define GUEST_MACHINE IMAGE_FILE_MACHINE_ARM64
 #else
@@ -28,6 +28,7 @@ static const wchar_t *files[] = {
     L"drivers\\devcon.exe",
     L"drivers\\AppSandboxVDD.inf", L"drivers\\AppSandboxVDD.cat", L"drivers\\AppSandboxVDD.dll",
     L"drivers\\AppSandboxVAD.inf", L"drivers\\AppSandboxVAD.cat", L"drivers\\AppSandboxVAD.sys",
+    L"drivers\\AppSandboxPad.inf", L"drivers\\AppSandboxPad.cat", L"drivers\\AppSandboxPad.sys",
     L"drivers\\AppSandboxSHM.inf", L"drivers\\AppSandboxSHM.cat", L"drivers\\AppSandboxSHM.sys"
 };
 
@@ -43,8 +44,11 @@ typedef struct {
 static Driver drivers[] = {
     { L"Root\\AppSandboxVDD", L"drivers\\AppSandboxVDD.inf", {0}, {0}, 0, FALSE, FALSE, FALSE },
     { L"Root\\AppSandboxVAD", L"drivers\\AppSandboxVAD.inf", {0}, {0}, 0, FALSE, FALSE, FALSE },
+    { L"Root\\AppSandboxPad", L"drivers\\AppSandboxPad.inf", {0}, {0}, 0, FALSE, FALSE, FALSE },
     { L"PCI\\VEN_1AF4&DEV_1110&SUBSYS_11001AF4&REV_01", L"drivers\\AppSandboxSHM.inf", {0}, {0}, 0, FALSE, FALSE, FALSE }
 };
+
+C_ASSERT(COUNT(files) == DEVCON_FILE + 1 + COUNT(drivers) * DRIVER_FILE_COUNT);
 
 static FILE *log_file;
 
@@ -317,7 +321,7 @@ static BOOL inspect_driver(Driver *driver, const wchar_t *windows)
 static BOOL update_driver(const wchar_t *devcon, const wchar_t *inf, Driver *driver, BOOL *reboot)
 {
     wchar_t args[PATH_CAP * 2];
-    if (swprintf_s(args, COUNT(args), L"update \"%ls\" \"%ls\"", inf, driver->hardware_id) < 0) return FALSE;
+    if (swprintf_s(args, COUNT(args), L"%ls \"%ls\" \"%ls\"", driver->present ? L"update" : L"install", inf, driver->hardware_id) < 0) return FALSE;
     DWORD code = run_tool(devcon, args);
     if (code == 1) *reboot = TRUE;
     return code <= 1;
@@ -452,7 +456,8 @@ int wmain(int argc, wchar_t **argv)
         const wchar_t *name = wcsrchr(drivers[i].inf, L'\\') + 1;
         if (!drivers[i].present) {
             version_row(name, i == SHM_DRIVER ? L"Not applicable" : L"Not installed", package);
-            if (i != SHM_DRIVER) compatible = FALSE;
+            if (i == PAD_DRIVER) up_to_date = FALSE;
+            else if (i != SHM_DRIVER) compatible = FALSE;
             continue;
         }
         format_version(current, drivers[i].version);
@@ -526,11 +531,11 @@ int wmain(int argc, wchar_t **argv)
             report(L"Guest driver configuration changed. Run the upgrade again.");
             goto done;
         }
-        if (!drivers[i].present) {
+        if (!drivers[i].present && i == SHM_DRIVER) {
             report(L"Shared-memory PCI device not present; skipping its driver.");
             continue;
         }
-        report(L"Installed driver: %ls (%ls, %ls)", drivers[i].hardware_id, drivers[i].instance, drivers[i].previous);
+        if (drivers[i].present) report(L"Installed driver: %ls (%ls, %ls)", drivers[i].hardware_id, drivers[i].instance, drivers[i].previous);
         if (!path_join(path, staged, drivers[i].inf) ||
             !driver_version(path, &installed) || installed != target) goto done;
         SP_INF_SIGNER_INFO_W signer = {0};
@@ -550,7 +555,8 @@ int wmain(int argc, wchar_t **argv)
     }
     stopped = TRUE;
     for (size_t i = 0; i < COUNT(files); ++i) {
-        if (i >= SHM_FILE_START && !drivers[SHM_DRIVER].present) continue;
+        if (i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == SHM_DRIVER &&
+            !drivers[SHM_DRIVER].present) continue;
         if (!replace_named(staged, live, files[i], guid)) {
             report(L"Could not replace %ls (error %lu).", files[i], GetLastError());
             goto rollback;
@@ -558,7 +564,7 @@ int wmain(int argc, wchar_t **argv)
         changed[i] = TRUE;
     }
     for (size_t i = 0; i < COUNT(drivers); ++i) {
-        if (!drivers[i].present) continue;
+        if (!drivers[i].present && i == SHM_DRIVER) continue;
         drivers[i].attempted = TRUE;
         BOOL driver_reboot = FALSE;
         if (!path_join(path, staged, drivers[i].inf) ||
@@ -569,7 +575,7 @@ int wmain(int argc, wchar_t **argv)
             check.hardware_id = drivers[i].hardware_id;
             if (!inspect_driver(&check, windows) || !check.present ||
                 !check.started || check.version != target ||
-                _wcsicmp(check.instance, drivers[i].instance)) {
+                (drivers[i].present && _wcsicmp(check.instance, drivers[i].instance))) {
                 report(L"New driver binding could not be verified: %ls", drivers[i].hardware_id);
                 goto rollback;
             }
@@ -588,8 +594,18 @@ rollback:
     report(L"Upgrade failed. Restoring previous guest components.");
     if (stop_agent(service)) {
         for (size_t i = 0; i < COUNT(drivers); ++i) {
-            if (drivers[i].attempted && !update_driver(devcon, drivers[i].previous, &drivers[i], &reboot))
-                restored = FALSE;
+            if (!drivers[i].attempted) continue;
+            if (drivers[i].present) {
+                if (!update_driver(devcon, drivers[i].previous, &drivers[i], &reboot)) restored = FALSE;
+            } else {
+                if (swprintf_s(args, COUNT(args), L"remove \"%ls\"", drivers[i].hardware_id) < 0) {
+                    restored = FALSE;
+                    continue;
+                }
+                DWORD code = run_tool(devcon, args);
+                if (code == 1) reboot = TRUE;
+                if (code > 1) restored = FALSE;
+            }
         }
         for (size_t i = 0; i < COUNT(files); ++i) {
             if (!changed[i]) continue;

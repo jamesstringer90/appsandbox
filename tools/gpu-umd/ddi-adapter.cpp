@@ -263,13 +263,6 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     auto *adapter = static_cast<Adapter *>(handle.pDrvPrivate);
     if (!adapter || !caps || !caps->pData)
         return E_INVALIDARG;
-    const auto projectionAvailable=[&]{
-        const auto &transport=adapter->queryTransport;
-        return transport.forcedRasterCoverageSupported()&&transport.rasterSamplePatternSupported()&&
-            transport.projectedWireframeSupported()&&transport.composedGeometryRasterSupported()&&
-            transport.aliasedGeometryRasterSupported()&&transport.sampleBroadcastSupported()&&
-            (transport.noOutputSampleCounts()&0xdu)==0xdu;
-    };
     const auto typedUavFormatsAvailable=[&]{
         if(adapter->typedUavFormatsKnown)return adapter->typedUavFormatsAvailable;
         constexpr DXGI_FORMAT required[]={
@@ -298,15 +291,11 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         auto &transport=adapter->queryTransport;
         if(FAILED(transport.open()))return D3D12DDI_3DPIPELINELEVEL_11_0;
         bool unified=false,tiled=false;std::uint64_t maximum=0,features=0;
-        const bool projected=projectionAvailable();
         if(FAILED(transport.queryDeviceInfo(unified,maximum,tiled,&features)))
-            return projected?D3D12DDI_3DPIPELINELEVEL_11_1:D3D12DDI_3DPIPELINELEVEL_11_0;
-        constexpr auto native=NativeFeatureTargetIndependentRasterization|NativeFeatureLogicOperation;
-        if(!projected&&(!transport.sampleBroadcastSupported()||(features&native)!=native))
-            return D3D12DDI_3DPIPELINELEVEL_11_0;
-        if(!transport.tiledResourcesTier2(features)||!(features&NativeFeatureSamplerReduction)||
+            return transport.projectedRasterizationSupported()?D3D12DDI_3DPIPELINELEVEL_11_1:D3D12DDI_3DPIPELINELEVEL_11_0;
+        if(!transport.rasterization11_1Supported(features))return D3D12DDI_3DPIPELINELEVEL_11_0;
+        if(!transport.tiledResourcesTier2(features)||!transport.samplerReductionSupported(features)||
             !(features&(NativeFeatureDxilShaders|NativeFeatureShaderModel60))||
-            (!(features&NativeFeaturePointMipReduction)&&!transport.pointMipReductionSupported())||
             !typedUavFormatsAvailable())return D3D12DDI_3DPIPELINELEVEL_11_1;
         return D3D12DDI_3DPIPELINELEVEL_12_0;
     };
@@ -484,7 +473,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         if(!adapter->queryTransport.interface102Supported())return DXGI_ERROR_UNSUPPORTED;
         D3D12DDI_OPTIONS_DATA_0102 value{};
         value.SupportedSampleCountsWithNoOutputs=adapter->queryTransport.noOutputSampleCounts();
-        if(projectionAvailable())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
+        if(adapter->queryTransport.projectedRasterizationSupported())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
         value.MaxSamplerDescriptorHeapSize=adapter->queryTransport.samplerHeapCapacity();
         value.MaxSamplerDescriptorHeapSizeWithStaticSamplers=adapter->queryTransport.samplerHeapCapacity(true);
         value.MaxViewDescriptorHeapSize=D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
@@ -647,7 +636,7 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (!device)
         return;
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (FAILED(status)) {
         device->error(status);
         return;
@@ -713,7 +702,7 @@ void APIENTRY checkMultisample(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT
         return;
     }
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (SUCCEEDED(status)){
         // UNKNOWN queries native attachment-less raster capability, not
         // a format record. Tiled resources require actual native layout

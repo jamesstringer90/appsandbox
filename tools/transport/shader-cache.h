@@ -122,16 +122,16 @@ template<bool Worker> struct ShaderDiskCache {
     }
     static void pruneShaderCache(std::size_t bytesWritten)
     {
-        static std::atomic<std::uint64_t> writes{0};
-        if constexpr(Worker){
-            constexpr std::uint64_t interval=UINT64_C(256)*1024*1024;
-            const auto before=writes.fetch_add(bytesWritten,std::memory_order_relaxed);
-            if(before&&before/interval==(before+bytesWritten)/interval)return;
-        }else if(writes.fetch_add(1,std::memory_order_relaxed)%128)return;
+        constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
+        constexpr auto interval=budget/16;
+        static std::atomic<std::uint64_t> written{0};
+        const auto previous=written.fetch_add(bytesWritten,std::memory_order_relaxed);
+        if(previous&&previous/interval==(previous+bytesWritten)/interval)return;
         const auto directory=shaderCacheDirectory();
         if(directory.empty())return;
         WIN32_FIND_DATAW data{};
-        const auto search=FindFirstFileW((directory+L"\\*.shader").c_str(),&data);
+        const auto search=FindFirstFileExW((directory+L"\\*.shader").c_str(),FindExInfoBasic,&data,
+            FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
         if(search==INVALID_HANDLE_VALUE)return;
         struct Record {std::wstring name;std::uint64_t bytes,time;};
         std::vector<Record> records;
@@ -147,7 +147,6 @@ template<bool Worker> struct ShaderDiskCache {
             }while(FindNextFileW(search,&data));
         }catch(const std::bad_alloc &){FindClose(search);return;}
         FindClose(search);
-        constexpr std::uint64_t budget=UINT64_C(4)*1024*1024*1024;
         if(total<=budget)return;
         std::sort(records.begin(),records.end(),[](const auto &a,const auto &b){return a.time<b.time;});
         for(const auto &record:records){

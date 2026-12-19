@@ -22,6 +22,7 @@ struct NativeTextureStorage {
     void retain() const {[primary retain];[chroma retain];[ownedHeap retain];}
     void release() const {[primary release];[chroma release];[ownedHeap release];}
 };
+bool palettizedVideoFormat(std::uint32_t format);
 std::uint32_t packedVideoStorageFormat(std::uint32_t format);
 unsigned videoPixelsPerTexel(std::uint32_t format);
 bool nativePacked4444(const TextureDescription &);

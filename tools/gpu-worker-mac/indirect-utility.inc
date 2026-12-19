@@ -21,6 +21,13 @@ struct PrepareArgs {
 static bool valid_compute_grid(uint x,uint y,uint z,uint limit) {
     return )metal" ASB_METAL_STRING(ASB_D3D12_VALID_COMPUTE_GRID(x,y,z,limit)) R"metal(;
 }
+kernel void prepare_stream_draw(device const ulong* filled [[buffer(0)]],
+    device uint4* arguments [[buffer(1)]],constant ulong& limit [[buffer(2)]],
+    constant uint2& layout [[buffer(3)]]) {
+    const ulong end=min(filled[0],limit);
+    const ulong vertices=end>layout.x&&layout.y?(end-layout.x)/layout.y:0;
+    arguments[0]=uint4(uint(min(vertices,ulong(0xffffffffu))),1,0,0);
+}
 kernel void prepare_product_bindings(device const uint* input [[buffer(0)]],
     device const uint* countBuffer [[buffer(1)]],
     device const uint* baseline [[buffer(2)]],
@@ -42,8 +49,9 @@ kernel void prepare_product_bindings(device const uint* input [[buffer(0)]],
     for (uint i = 0; i < args.patchCount; ++i) {
         const Patch patch = patches[i];
         if(patch.kind==1)dst[patch.outputWord]=threadIndex;
-        else if(!patch.kind){
+        else if(!patch.kind||patch.kind==4){
             for(uint j=0;j<patch.count;++j)dst[patch.outputWord+j]=src[patch.inputWord+j];
+            if(patch.kind==4&&!(dst[patch.outputWord]|dst[patch.outputWord+1]))dst[patch.outputWord+2]=0;
         }else{
             const ulong address=ulong(src[patch.inputWord])|(ulong(src[patch.inputWord+1])<<32);
             uint lo=0,hi=args.sparseRangeCount;
@@ -151,12 +159,27 @@ kernel void encode_indexed_icb(device ICBContainer &container [[buffer(0)]],
     }
 }
 
+struct CaptureLayout { uint vertices,records,stride; };
+static uint4 stream_capture_header(CaptureLayout layout,uint primitives,uint instances)
+{
+    const uint perInstance=min(primitives,layout.records/layout.vertices)*layout.vertices;
+    const uint draws=perInstance?min(instances,1u+(layout.records-1u)/perInstance):0;
+    return uint4(perInstance,layout.records,layout.stride,draws);
+}
 struct PrimitiveAssemblyArgs {
     uint count,instances,baseVertex,baseInstance;
-    uint elementBytes,stripCut,vertices,meshStride;
-    uint blockCount,predicated,fan,firstVertex;
+    uint elementBytes,stripCut;
+    ushort vertices,outputVertices;
+    uint meshStride;
+    uint blockCount,predicated,mode,firstVertex;
     ulong sourceOffset,sourceLength;
+    CaptureLayout capture;
 };
+enum : uint { AssemblyFan=1,AssemblyList=2 };
+static bool assembly_uses_segment_prefix(constant PrimitiveAssemblyArgs& a)
+{
+    return a.vertices==6||(a.mode==AssemblyList&&a.vertices>1);
+}
 static uint assembly_index(device const uchar* source,constant PrimitiveAssemblyArgs& a,uint pos)
 {
     if(!a.elementBytes)return a.firstVertex+pos;
@@ -171,11 +194,19 @@ static bool assembly_cut(device const uchar* source,constant PrimitiveAssemblyAr
 {
     return a.stripCut!=0&&assembly_index(source,a,pos)==(a.stripCut==1?0xffffu:0xffffffffu);
 }
-static uint2 assembly_candidate(device const uchar* source,constant PrimitiveAssemblyArgs& a,
+static uint2 assembly_cut_position(device const uchar* source,constant PrimitiveAssemblyArgs& a,
     device const uint* predicate,uint pos)
 {
     if(pos>=a.count||(a.predicated&&!predicate[0]))return uint2(0);
+    return uint2(0,assembly_cut(source,a,pos)?pos+1:0);
+}
+static uint2 assembly_candidate(device const uchar* source,constant PrimitiveAssemblyArgs& a,
+    device const uint* predicate,uint pos,uint segment=0)
+{
+    if(pos>=a.count||(a.predicated&&!predicate[0]))return uint2(0);
     if(assembly_cut(source,a,pos))return uint2(0,pos+1);
+    if(a.mode==AssemblyList)return uint2((pos-segment)%a.vertices==a.vertices-1,0);
+    if(a.vertices==6)return uint2(pos>=segment&&pos-segment>=5&&((pos-segment)&1u),0);
     if(pos+1<a.vertices)return uint2(0);
     for(uint j=1;j<a.vertices;++j)
         if(assembly_cut(source,a,pos-j))return uint2(0);
@@ -198,13 +229,37 @@ static uint2 assembly_scan(threadgroup uint2* scratch,uint2 value,uint lane,uint
     }
     return value;
 }
+kernel void summarize_list_cuts(device const ushort* source [[buffer(0)]],device uchar* cuts [[buffer(1)]],
+    constant uint2& range [[buffer(2)]],uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])
+{
+    const uint start=group*range.y,end=min(start+range.y,range.x);
+    bool found=false;
+    for(uint pos=start+lane;pos<end;pos+=width)found|=source[pos]==0xffffu;
+    const bool cut=simd_any(found);
+    if(!lane)cuts[group]=uchar(cut);
+}
 kernel void summarize_strip(device const uchar* source [[buffer(0)]],device uint2* summaries [[buffer(1)]],
     constant PrimitiveAssemblyArgs& a [[buffer(2)]],device const uint* predicate [[buffer(3)]],
     uint lane [[thread_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])
 {
     threadgroup uint2 scratch[256];
     const uint pos=group*width+lane;
-    const uint2 total=assembly_scan(scratch,assembly_candidate(source,a,predicate,pos),lane,width);
+    const uint2 total=assembly_scan(scratch,assembly_uses_segment_prefix(a)?assembly_cut_position(source,a,predicate,pos):
+        assembly_candidate(source,a,predicate,pos),lane,width);
+    if(lane==width-1)summaries[group]=total;
+}
+kernel void summarize_segments(device const uchar* source [[buffer(0)]],device uint2* summaries [[buffer(1)]],
+    constant PrimitiveAssemblyArgs& a [[buffer(2)]],device const uint* predicate [[buffer(3)]],
+    device const uint2* cuts [[buffer(4)]],uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],uint width [[threads_per_threadgroup]])
+{
+    threadgroup uint2 scratch[256];
+    const uint pos=group*width+lane;
+    const uint2 cut=assembly_scan(scratch,assembly_cut_position(source,a,predicate,pos),lane,width);
+    const uint segment=max(cut.y,group?cuts[group-1].y:0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 total=assembly_scan(scratch,assembly_candidate(source,a,predicate,pos,segment),lane,width);
     if(lane==width-1)summaries[group]=total;
 }
 kernel void prefix_strip(device uint2* level [[buffer(0)]],device uint2* parent [[buffer(1)]],
@@ -231,15 +286,42 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
 {
     threadgroup uint2 scratch[256];
     const uint pos=group*width+lane;
-    const uint2 candidate=assembly_candidate(source,a,predicate,pos);
+    uint segment=0;
+    if(assembly_uses_segment_prefix(a)){
+        const uint2 cut=assembly_scan(scratch,assembly_cut_position(source,a,predicate,pos),lane,width);
+        segment=max(cut.y,group?prefixes[group-1].y:0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint2 candidate=assembly_candidate(source,a,predicate,pos,segment);
     const uint2 local=assembly_scan(scratch,candidate,lane,width);
     const uint2 prefix=assembly_combine(local,group?prefixes[group-1]:uint2(0));
     if(candidate.x){
-        const ulong dst=ulong(prefix.x-1)*a.vertices;
-        if(a.vertices==2){
+        const ulong dst=ulong(prefix.x-1)*a.outputVertices;
+        if(a.vertices!=a.outputVertices){
+            const uint start=pos-5;
+            const bool reverse=a.mode!=AssemblyList&&(((start-segment)/2)&1u);
+            indices[dst]=assembly_index(source,a,start);
+            indices[dst+1]=assembly_index(source,a,start+(reverse?4:2));
+            indices[dst+2]=assembly_index(source,a,start+(reverse?2:4));
+        }else if(a.mode==AssemblyList||a.vertices==4){
+            const uint start=pos-(a.vertices-1);
+            for(uint i=0;i<a.vertices;++i)indices[dst+i]=assembly_index(source,a,start+i);
+        }else if(a.vertices==6){
+            const uint start=pos-5;
+            const uint previous=start==segment?start+1:start-2;
+            const bool next=pos<a.count-2&&!assembly_cut(source,a,pos+1)&&!assembly_cut(source,a,pos+2);
+            const uint following=next?pos+1:pos;
+            const bool reverse=((start-segment)/2)&1u;
+            indices[dst]=assembly_index(source,a,start);
+            indices[dst+1]=assembly_index(source,a,reverse?start+3:previous);
+            indices[dst+2]=assembly_index(source,a,start+(reverse?4:2));
+            indices[dst+3]=assembly_index(source,a,following);
+            indices[dst+4]=assembly_index(source,a,start+(reverse?2:4));
+            indices[dst+5]=assembly_index(source,a,reverse?previous:start+3);
+        }else if(a.vertices==2){
             indices[dst]=assembly_index(source,a,pos-1);
             indices[dst+1]=assembly_index(source,a,pos);
-        }else if(a.fan){
+        }else if(a.mode==AssemblyFan){
             indices[dst]=assembly_index(source,a,pos-1);
             indices[dst+1]=assembly_index(source,a,pos);
             indices[dst+2]=assembly_index(source,a,prefix.y);
@@ -251,10 +333,11 @@ kernel void emit_strip(device const uchar* source [[buffer(0)]],device const uin
         }
     }
     if(pos==0){
-        const uint count=prefixes[a.blockCount-1].x*a.vertices;
+        const uint count=prefixes[a.blockCount-1].x*a.outputVertices;
         draw[0]=count;draw[1]=a.instances;draw[2]=0;draw[3]=a.baseVertex;draw[4]=a.baseInstance;
         draw[8]=a.meshStride?(count/a.meshStride+uint(count%a.meshStride!=0)):0;
         draw[9]=a.instances;draw[10]=1;
+        if(a.capture.vertices)reinterpret_cast<device uint4*>(draw+12)[0]=stream_capture_header(a.capture,prefixes[a.blockCount-1].x,a.instances);
     }
 }
 )metal"

@@ -15,6 +15,7 @@
 #undef BOOL
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -57,7 +58,8 @@ struct BufferResource {
     // A shared-arena span may be reused only after all actual native
     // submissions and aliases have retired this span's ownership token.
     std::shared_ptr<void> sliceLifetime{};
-    bool transportAnchor = false;
+    using TransportSlices = std::vector<std::weak_ptr<void>>;
+    std::shared_ptr<TransportSlices> transportAnchor{};
     std::shared_ptr<DescriptorViewPools> descriptorPools{};
     // Actual D3D12_RESOURCE_FLAGS on a logical placed/reserved buffer,
     // independent of any native parent allocation shared by other buffers.
@@ -73,6 +75,7 @@ struct BufferResource {
     bool descriptorCompactSparse=false;
     bool descriptorDeferredMetadata=false;
     std::uint64_t descriptorMetadataRecord[3]{};
+    std::shared_ptr<std::atomic<std::uint32_t>> restartFreeVersion{};
 };
 using BufferTable = std::unordered_map<std::uint64_t, BufferResource>;
 class BufferAddressIndex {
@@ -226,7 +229,7 @@ public:
     SubmissionResult submit(std::vector<RecordingRange> recording,std::shared_ptr<SubmissionInputs> inputs);
     SubmissionResult submitWaits(const std::vector<NativeWait> &waits);
     SubmissionResult submitSurfaceBlit(id<MTLTexture> source, id<MTLTexture> destination,
-        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits);
+        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits,bool opaque);
     SubmissionResult submitSparseMappings(const std::function<void(id<MTL4CommandQueue>)> &encode,
         const std::vector<id<MTLAllocation>> &resources,const std::shared_ptr<MetalDevice> &,
         const std::vector<SparseResidencyOperation> &,NativeMemoryLeases);
@@ -267,8 +270,9 @@ private:
         const GraphicsPipelineTable &graphicsPipelines, const ViewTable &views, const QueryTable &queries,
         const SparseTable &sparse,const MappedTextureTable &mappedTextures);
     SubmissionResult submitWaitsNow(const std::vector<NativeWait> &waits);
-    SubmissionResult submitSurfaceBlitNow(id<MTLTexture> source, id<MTLTexture> destination,
-        const std::vector<NativeBlitRegion> &regions, const std::vector<NativeWait> &waits);
+    struct RetainedSurfaces;
+    SubmissionResult submitSurfaceBlitNow(const std::shared_ptr<RetainedSurfaces> &surfaces,
+        const std::vector<NativeWait> &waits);
     SubmissionResult submitSparseMappingsNow(const std::function<void(id<MTL4CommandQueue>)> &encode,
         std::shared_ptr<void> lifetime,const std::shared_ptr<MetalDevice> &,
         const std::vector<SparseResidencyOperation> &);
@@ -291,6 +295,7 @@ private:
     std::size_t reservedPreparations_=0,activePreparations_=0;
     id<MTLCommandQueue> queue_;
     std::vector<std::unique_ptr<PreparationContext>> idleContexts_;
+    std::unique_ptr<ResolvePipelines> surfaceBlitPipelines_;
     id<MTLSharedEvent> completion_;
     id<MTLSharedEvent> execution_=nil;
     MTLSharedEventListener *completionListener_=nil;

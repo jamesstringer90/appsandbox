@@ -375,8 +375,10 @@ class HdvWorker {
         if (!reply.status && request.opcode == static_cast<std::uint32_t>(DeviceOperation::ExecuteRecordings) &&
             (control_->capabilities & ASB_HDV_GPU_CLOCK))
             sampleClock();
-        if (!reply.status && request.opcode == static_cast<std::uint32_t>(DeviceOperation::CreateDevice))
+        if (!reply.status && request.opcode == static_cast<std::uint32_t>(DeviceOperation::CreateDevice)) {
             applyPoolFeatures(reply, header_, client.nativeHeaps);
+            reply.values[5] = hdvWireFeatures(reply.values[5]);
+        }
         return reply;
     }
 

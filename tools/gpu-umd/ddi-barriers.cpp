@@ -219,9 +219,7 @@ void APIENTRY resolveTexture(D3D12DDI_HCOMMANDLIST lh, D3D12DDI_HRESOURCE dst, U
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        auto &c = stream.reserveCommand<ResolveTextureCommand>(CommandOpcode::ResolveSubresource);
-        c.destination = destination; c.source = source;
-        c.destinationSubresource = dstSub; c.sourceSubresource = srcSub; c.format = static_cast<UINT>(format);
+        stream.ResolveSubresource(destination, dstSub, source, srcSub, format);
     });
 }
 

@@ -153,6 +153,14 @@ if [[ -d "$QDIR" ]]; then
     done
     codesign --verify --strict -R '=anchor apple and identifier "com.apple.libmetalirconverter"' \
         "$GPU_HOST/libmetalirconverter.dylib"
+    {
+        cat THIRD-PARTY-NOTICES.md
+        for file in LICENSE vendor/mesa-d3d12/MESA-LICENSE.txt vendor/microsoft-DirectX-Headers/LICENSE \
+                    vendor/microsoft-gdeflate/LICENSE vendor/dxilconv/LICENSE.TXT vendor/xxhash-v0.8.1/LICENSE; do
+            printf '\n--- %s ---\n\n' "$file"
+            cat "$file"
+        done
+    } > "$APP_PATH/Contents/Resources/THIRD-PARTY-NOTICES.txt"
     # re-seal the app bundle so CodeResources covers the re-signed qemu (preserve the app's own
     # entitlements/identifier/flags; nested frameworks keep their existing Developer ID signatures).
     codesign --force --options runtime --timestamp \

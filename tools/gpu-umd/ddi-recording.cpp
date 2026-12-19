@@ -112,9 +112,9 @@ void APIENTRY resetCommandList(D3D12DDI_HCOMMANDLIST list,
     recording->stream.reset();
     recording->descriptorHeapIdentities.clear();
     recording->graphProgram.reset();
-    recording->patchPipeline.reset();recording->patchPipelines.clear();
+    recording->topologyPipeline.reset();recording->topologyPipelines.clear();
     recording->videoHeaps.clear();
-    recording->patchTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    recording->primitiveTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 
     recording->renderPassActive=false;recording->renderPassResolves.clear();
     recording->pool = recorder->pool;
@@ -152,7 +152,8 @@ void APIENTRY draw(D3D12DDI_HCOMMANDLIST list, UINT vertices, UINT instances,
 {
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
-            if(recording->patchPipeline)preparePatchDraw(*recording);
+            if(recording->topologyPipeline&&recording->primitiveTopology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)
+                prepareTopologyDraw(*recording);
             stream.DrawInstanced(vertices, instances, firstVertex, firstInstance);
         });
 }
@@ -162,7 +163,8 @@ void APIENTRY drawIndexed(D3D12DDI_HCOMMANDLIST list, UINT indices, UINT instanc
 {
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
-            if(recording->patchPipeline)preparePatchDraw(*recording);
+            if(recording->topologyPipeline&&recording->primitiveTopology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)
+                prepareTopologyDraw(*recording);
             stream.DrawIndexedInstanced(indices, instances, firstIndex, baseVertex, firstInstance);
         });
 }
@@ -191,7 +193,7 @@ void APIENTRY executeBundle(D3D12DDI_HCOMMANDLIST callerHandle,D3D12DDI_HCOMMAND
     caller->record([&](CommandStream &stream){
         if(caller->device->transport.viewInstancingSupported())stream.SetViewInstanceMask(0);
         stream.append(bundle->stream);
-        replayPatchTopology(*caller,*bundle);
+        replayPipelineTopology(*caller,*bundle);
         for(auto identity:bundle->descriptorHeapIdentities)
             if(std::find(caller->descriptorHeapIdentities.begin(),caller->descriptorHeapIdentities.end(),identity)==caller->descriptorHeapIdentities.end())
                 caller->descriptorHeapIdentities.push_back(identity);
@@ -208,7 +210,7 @@ void APIENTRY setTopology(D3D12DDI_HCOMMANDLIST list, D3D12DDI_PRIMITIVE_TOPOLOG
     if (auto *recording = static_cast<CommandList *>(list.pDrvPrivate))
         recording->record([&](CommandStream &stream) {
             stream.IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
-            bindPatchTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
+            bindPrimitiveTopology(*recording,static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
         });
 }
 
@@ -227,17 +229,13 @@ void APIENTRY setVertexBuffers(D3D12DDI_HCOMMANDLIST h, UINT first, UINT count, 
     auto *list = static_cast<CommandList *>(h.pDrvPrivate);
     if (!list || !count || !views) return;
     static_assert(VertexInputSlots == D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+    static_assert(sizeof(D3D12DDI_VERTEX_BUFFER_VIEW) == sizeof(D3D12_VERTEX_BUFFER_VIEW));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, BufferLocation) == offsetof(D3D12_VERTEX_BUFFER_VIEW, BufferLocation));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, SizeInBytes) == offsetof(D3D12_VERTEX_BUFFER_VIEW, SizeInBytes));
+    static_assert(offsetof(D3D12DDI_VERTEX_BUFFER_VIEW, StrideInBytes) == offsetof(D3D12_VERTEX_BUFFER_VIEW, StrideInBytes));
     if (first > VertexInputSlots || count > VertexInputSlots - first) { list->error(E_INVALIDARG); return; }
     list->record([&](CommandStream &stream) {
-        const auto bytes = count * sizeof(D3D12_VERTEX_BUFFER_VIEW);
-        auto &packet = stream.reserveCommand<VertexBuffersCommand>(CommandOpcode::IASetVertexBuffers,
-            sizeof(VertexBuffersCommand) + bytes);
-        packet.first = first; packet.count = count; packet.present = 1;
-        auto *target = reinterpret_cast<std::byte *>(&packet) + sizeof(packet);
-        for (UINT i = 0; i < count; ++i) {
-            const D3D12_VERTEX_BUFFER_VIEW view{views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
-            std::memcpy(target + i * sizeof(view), &view, sizeof(view));
-        }
+        stream.IASetVertexBuffers(first, count, views);
     });
 }
 namespace {
@@ -247,10 +245,7 @@ template<class T> void setRaster(D3D12DDI_HCOMMANDLIST h, UINT count, const T *v
     if (!list) return;
     if (count > 16 || (count && !values)) { list->error(E_INVALIDARG); return; }
     list->record([&](CommandStream &stream) {
-        const auto bytes = count * sizeof(T);
-        auto &packet = stream.reserveCommand<RasterCountCommand>(opcode, sizeof(RasterCountCommand) + bytes);
-        packet.count = count;
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + 12, values, bytes);
+        stream.SetRasterState(opcode, count, values);
     });
 }
 }
@@ -373,16 +368,9 @@ static void clearUAV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_GPU_DESCRIPTOR_HANDLE gpu
     if(feedback&&opcode!=CommandOpcode::ClearUnorderedAccessViewUint){list->error(E_INVALIDARG);return;}
     if(feedback)count=0;
     list->record([&](CommandStream &stream) {
-        auto &command = stream.reserveCommand<ClearUAVCommand>(opcode,
-            sizeof(ClearUAVCommand) + std::uint64_t(count) * sizeof(D3D12_RECT));
-        command.gpuDescriptor = gpu.ptr;
-        command.resource = resource->identity;
-        std::memcpy(command.descriptor, descriptor, sizeof(descriptor));
-        if(feedback)std::memset(command.values,0,sizeof(command.values));
-        else std::memcpy(command.values, values, sizeof(command.values));
-        command.count = count;
-        if (count) std::memcpy(reinterpret_cast<std::byte *>(&command) + sizeof(command),
-            rects, std::size_t(count) * sizeof(D3D12_RECT));
+        const UINT zero[4]{};
+        stream.ClearUnorderedAccessView(opcode, gpu.ptr, resource->identity, descriptor,
+            feedback ? zero : values, count, rects);
     });
 }
 void APIENTRY clearUAVUint(D3D12DDI_HCOMMANDLIST h, D3D12DDI_GPU_DESCRIPTOR_HANDLE gpu,
@@ -407,12 +395,7 @@ void APIENTRY clearRTV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE h
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
-        auto &packet = stream.reserveCommand<ClearColorCommand>(CommandOpcode::ClearRenderTargetView,
-            sizeof(ClearColorCommand) + bytes);
-        packet.view = view.view; packet.count = count;
-        std::memcpy(packet.color, color, sizeof(packet.color));
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + 36, rects, static_cast<SIZE_T>(bytes));
+        stream.ClearRenderTargetView(view.view, color, count, rects);
     });
 }
 void APIENTRY clearDSV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE handle, UINT flags, FLOAT depth,
@@ -425,11 +408,7 @@ void APIENTRY clearDSV(D3D12DDI_HCOMMANDLIST h, D3D12DDI_CPU_DESCRIPTOR_HANDLE h
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        const auto bytes = std::uint64_t(count) * sizeof(D3D12_RECT);
-        auto &packet = stream.reserveCommand<ClearDepthCommand>(CommandOpcode::ClearDepthStencilView,
-            sizeof(ClearDepthCommand) + bytes);
-        packet.view = view.view; packet.flags = flags; packet.depth = depth; packet.stencil = stencil; packet.count = count;
-        if (bytes) std::memcpy(reinterpret_cast<std::byte *>(&packet) + sizeof(packet), rects, static_cast<SIZE_T>(bytes));
+        stream.ClearDepthStencilView(view.view, flags, depth, stencil, count, rects);
     });
 }
 
@@ -672,11 +651,10 @@ void APIENTRY copyTiles(D3D12DDI_HCOMMANDLIST lh,D3D12DDI_HRESOURCE rh,
     }
     if(!size->NumTiles)return;
     list->record([&](CommandStream &stream){
-        auto &packet=stream.reserveCommand<CopyTilesCommand>(CommandOpcode::CopyTiles);
-        packet.resource=resource->identity;packet.buffer=buffer->identity;packet.bufferOffset=offset;
-        packet.start={coord->X,coord->Y,coord->Z,coord->Subresource};
-        packet.size={size->NumTiles,size->UseBox!=FALSE,size->Width,size->Height,size->Depth};
-        packet.flags=static_cast<UINT>(flags);packet.format=resource->description.format;
+        stream.CopyTiles(resource->identity,buffer->identity,offset,
+            {coord->X,coord->Y,coord->Z,coord->Subresource},
+            {size->NumTiles,size->UseBox!=FALSE,size->Width,size->Height,size->Depth},
+            static_cast<UINT>(flags),resource->description.format);
     });
 }
 
@@ -1047,7 +1025,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         descriptorHeapIdentities.erase(std::unique(descriptorHeapIdentities.begin(),descriptorHeapIdentities.end()),descriptorHeapIdentities.end());
         const auto published=publishPendingTypedViews(*device,descriptorHeapIdentities);
         if(FAILED(published)){device->error(published);return;}
-        std::vector<GpuPvTransport::InlineRecording> recordings;
+        std::vector<GpuPvTransport::Recording> recordings;
         std::vector<std::shared_ptr<PublishedRecording>> leases;
         std::vector<std::byte> payload;
         recordings.reserve(count);
@@ -1063,26 +1041,25 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
                 const auto result = publish(list);
                 if (FAILED(result)) { device->error(result); return; }
             }
-            recordings.push_back({list.remote ? list.remote->identity : 0, &list.stream});
+            recordings.push_back({list.remote ? list.remote->identity : 0, list.stream});
         }
-        UINT inlineCount = count;
-        auto status = GpuPvTransport::encodeInline(recordings.data(), count, payload);
-        if (FAILED(status)) { device->error(status); return; }
-        if (status == S_FALSE) {
-            if (count > ASB_GPU_RPC_DATA_CAP / sizeof(ObjectId)) { device->error(E_INVALIDARG); return; }
-            inlineCount = 0;
-            payload.resize(count * sizeof(ObjectId));
-        }
-        for (UINT i = 0; i < count; ++i) {
-            auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
-            if (!inlineCount) {
+        UINT inlineCount = 0;
+        auto status = GpuPvTransport::encodeRecordings(recordings.data(), count, payload, inlineCount,
+            [&](UINT i, ObjectId &id) -> HRESULT {
+                auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
                 if (!list.remote) {
-                    status = publish(list);
-                    if (FAILED(status)) { device->error(status); return; }
+                    const auto result = publish(list);
+                    if (FAILED(result)) return result;
                 }
-                std::memcpy(payload.data() + i * sizeof(ObjectId), &list.remote->identity, sizeof(ObjectId));
+                id = list.remote->identity;
+                return S_OK;
+            });
+        if (FAILED(status)) { device->error(status); return; }
+        if (queue->scheduler) {
+            for (UINT i = 0; i < count; ++i) {
+                auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
+                if (list.remote) leases.push_back(list.remote);
             }
-            if (list.remote && queue->scheduler) leases.push_back(list.remote);
         }
         std::uint64_t completion = 0;
         const auto id = queue->state->identity;

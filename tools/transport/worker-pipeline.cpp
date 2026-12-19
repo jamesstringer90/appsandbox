@@ -384,11 +384,12 @@ bool updateShader(ShaderTable &shaders, const DeviceRequest &request, const std:
             bool(flags&QueryVariantMeshNoCull)==meshCull||!(flags&QueryVariantMeshPrimitiveCounts)))return false;
         if(meshCull&&!(flags&QueryVariantMeshCapture))return false;
         if(stage==ShaderStage::Geometry){
-            constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask;
+            constexpr auto geometryFlags=QueryVariantGeometryMaximumMask|QueryVariantGeometryPositionMask|QueryVariantGeometryClipMask;
+            const auto clips=(flags&QueryVariantGeometryClipMask)>>QueryVariantGeometryClipShift;
             const auto maximum=(flags&QueryVariantGeometryMaximumMask)>>QueryVariantGeometryMaximumShift;
             const auto positions=(flags&QueryVariantGeometryPositionMask)>>QueryVariantGeometryPositionShift;
             if((flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~geometryFlags)||
-                bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return false;
+                clips>QueryGeometryMaxClipDistances||(clips&&!positions)||bool(maximum)!=bool(positions)||maximum>1024||(positions&&!(flags&QueryVariantStreamPrimitiveMask)))return false;
         }else if(stage==ShaderStage::Mesh){
             if(flags&(QueryVariantAmplificationBound|QueryVariantAmplificationCountMask)&~QueryVariantMeshCullCapture)
                 return false;

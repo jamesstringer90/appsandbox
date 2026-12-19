@@ -15,6 +15,13 @@
 typedef int (*ubuntu_prefetch_download_t)(const sqfs_path_char *url, const sqfs_path_char *path);
 typedef int (*ubuntu_prefetch_hash_t)(const sqfs_path_char *path, char *hex_out);
 
+enum { PREFETCH_TRANSIENT = -2 };
+int prefetch_http_download(const sqfs_path_char *url, const sqfs_path_char *path);
+#ifndef _WIN32
+int prefetch_http_attempt(const char *url, const char *path, char *reason, size_t capacity);
+void prefetch_log(const char *format, ...);
+#endif
+
 int ubuntu_prefetch_build_deps(const char *codename, const char *kernel_ver,
                                 const sqfs_path_char *out_dir, const sqfs_path_char *mirror,
                                 const sqfs_path_char *iso_root, const ubuntu_media_t *media,
@@ -48,7 +55,6 @@ int do_prefetch_build_deps(const wchar_t *codename,
                            const wchar_t *iso_root,
                            const ubuntu_media_t *media);
 
-int prefetch_http_download(const wchar_t *url, const wchar_t *out_path);
 int prefetch_sha256_file(const wchar_t *path, char *hex_out);
 #endif
 

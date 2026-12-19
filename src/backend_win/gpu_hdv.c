@@ -30,6 +30,7 @@ static const UINT64 doorbell_flags =
 struct AsbGpuHdv {
     HCS_SYSTEM vm;
 #ifdef ASB_VULKAN_WORKER
+    CO_MTA_USAGE_COOKIE mta;
     AsbGpuBroker *worker;
     AsbGpuHdv *next;
     LUID adapter;
@@ -352,6 +353,7 @@ static void free_gpu(AsbGpuHdv *gpu)
 {
 #ifdef ASB_VULKAN_WORKER
     asb_gpu_broker_close(gpu->worker);
+    if (gpu->mta) CoDecrementMTAUsage(gpu->mta);
 #endif
     if (gpu->interrupt) CloseHandle(gpu->interrupt);
     if (gpu->doorbell) CloseHandle(gpu->doorbell);
@@ -506,6 +508,8 @@ static HRESULT register_device(AsbGpuHdv *gpu)
     hr = start_worker(gpu);
     if (FAILED(hr))
         return hr;
+    hr = CoIncrementMTAUsage(&gpu->mta);
+    if (FAILED(hr)) return hr;
     hr = initialize(gpu->vm, &gpu->host);
     if (FAILED(hr))
         return hr;

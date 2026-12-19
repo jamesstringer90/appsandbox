@@ -1,14 +1,16 @@
 #include "ddi-video.h"
+#include "video-decode-av1.h"
+#include "video-decode-avc.h"
+#include "video-decode-hevc.h"
+#include "video-decode-vp9.h"
+#include "video-decode-profiles.h"
+#include "video-process.h"
 #include "ddi-barriers.h"
 #include "ddi-fences.h"
 #include "ddi-indirect.h"
 #include "ddi-queries.h"
 #include "ddi-resources.h"
 
-#pragma warning(push)
-#pragma warning(disable: 4201)
-#include <dxva.h>
-#pragma warning(pop)
 #include <cstring>
 #include <iterator>
 #include <type_traits>
@@ -36,44 +38,6 @@ struct VideoProcessor {
     float background[4];
 };
 
-constexpr GUID noEncryption{0x1b81bed0, 0xa0c7, 0x11d3, {0xb9, 0x84, 0, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
-constexpr UINT maxBitstreamBytes = 64u * 1024 * 1024;
-
-struct DecodeProfile {
-    GUID guid;
-    std::uint32_t codec;
-    DXGI_FORMAT format;
-    VideoPacketMode mode;
-    UINT maxPictures;
-    DXGI_FORMAT alternate = DXGI_FORMAT_UNKNOWN;
-};
-
-constexpr DecodeProfile profiles[]{
-    {{0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}},
-        videoFourcc('a','v','c','1'), DXGI_FORMAT_NV12, VideoPacketMode::DxvaAvc, 17},
-    {{0x463707f8, 0xa1d0, 0x4585, {0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e}},
-        videoFourcc('v','p','0','9'), DXGI_FORMAT_NV12, VideoPacketMode::DxvaVp9, 9},
-    {{0xa4c749ef, 0x6ecf, 0x48aa, {0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7}},
-        videoFourcc('v','p','0','9'), DXGI_FORMAT_P010, VideoPacketMode::DxvaVp9, 9},
-    {{0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}},
-        videoFourcc('h','v','c','1'), DXGI_FORMAT_NV12, VideoPacketMode::DxvaHevc, 17},
-    {{0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}},
-        videoFourcc('h','v','c','1'), DXGI_FORMAT_P010, VideoPacketMode::DxvaHevc, 17},
-    {{0x0bac4fe5, 0x1532, 0x4429, {0xa8, 0x54, 0xf8, 0x4d, 0xe0, 0x49, 0x53, 0xdb}},
-        videoFourcc('h','v','c','1'), DXGI_FORMAT_Y210, VideoPacketMode::DxvaHevc, 17, DXGI_FORMAT_YUY2},
-    {{0x4008018f, 0xf537, 0x4b36, {0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33}},
-        videoFourcc('h','v','c','1'), DXGI_FORMAT_AYUV, VideoPacketMode::DxvaHevc, 17},
-    {{0x0dabeffa, 0x4458, 0x4602, {0xbc, 0x03, 0x07, 0x95, 0x65, 0x9d, 0x61, 0x7c}},
-        videoFourcc('h','v','c','1'), DXGI_FORMAT_Y410, VideoPacketMode::DxvaHevc, 17},
-    {{0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}},
-        videoFourcc('a','v','0','1'), DXGI_FORMAT_NV12, VideoPacketMode::DxvaAv1, 9, DXGI_FORMAT_P010},
-};
-
-bool profileFormat(const DecodeProfile &profile, DXGI_FORMAT format)
-{
-    return format != DXGI_FORMAT_UNKNOWN && (profile.format == format || profile.alternate == format);
-}
-
 const DecodeProfile *enabledProfile(Device &device, const GUID &id)
 {
     if (nativeVideoFeatureVersion(device)) {
@@ -90,99 +54,15 @@ const DecodeProfile *decodeConfiguration(Device &device, const D3D12DDI_VIDEO_DE
         enabledProfile(device, config.DecodeProfile) : nullptr;
 }
 
-VideoCodecDescription codecDescription(const DecodeProfile &profile, DXGI_FORMAT format, UINT width, UINT height,
-    DXGI_RATIONAL rate, UINT bitRate)
-{
-    if (!rate.Numerator) rate = {30, 1};
-    return {VideoDirection::Decode, profile.codec, static_cast<std::uint32_t>(format), width, height,
-        rate.Numerator, rate.Denominator, bitRate};
-}
-
-bool supports(GpuPvTransport &transport, const DecodeProfile &profile, UINT width, UINT height,
-    DXGI_RATIONAL rate, UINT bitRate, std::uint64_t required = 0, DXGI_FORMAT output = DXGI_FORMAT_UNKNOWN,
-    std::uint64_t *available = nullptr)
-{
-    const auto format = output == DXGI_FORMAT_UNKNOWN ? profile.format : output;
-    if (!profileFormat(profile, format)) return false;
-    bool supported = false;
-    const auto features = required | VideoCodecNativeDecodeStatistics |
-        (profile.mode == VideoPacketMode::DxvaHevc && hevcSurfaceChroma(format) != 1 ? VideoCodecNativeHevcRangeExtensions : 0) |
-        (profile.mode == VideoPacketMode::DxvaVp9 ? VideoCodecNativeVp9 :
-         profile.mode == VideoPacketMode::DxvaHevc ? VideoCodecNativeHevc :
-         profile.mode == VideoPacketMode::DxvaAv1 ? VideoCodecNativeAv1 : 0);
-    return SUCCEEDED(transport.queryVideoCodec(codecDescription(profile, format, width, height, rate, bitRate), supported, features, available)) &&
-        supported;
-}
-
 template<class T> T *capsData(const D3D12DDIARG_VIDEO_GETCAPS_0020 &args)
 {
     return args.DataSize == sizeof(T) ? static_cast<T *>(args.pData) : nullptr;
 }
 
-bool sameRate(DXGI_RATIONAL a, DXGI_RATIONAL b)
-{
-    if (!a.Numerator || !b.Numerator)
-        return !a.Numerator && !b.Numerator;
-    return a.Denominator && b.Denominator &&
-        std::uint64_t(a.Numerator) * b.Denominator == std::uint64_t(b.Numerator) * a.Denominator;
-}
-
-bool processDimensions(UINT width, UINT height)
-{
-    return width && height && width <= 8192 && height <= 8192 && !((width | height) & 1u);
-}
-
-bool processFormats(const Device &device, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 destination)
-{
-    if (source.ColorSpace != destination.ColorSpace ||
-        (destination.Format != DXGI_FORMAT_NV12 && destination.Format != DXGI_FORMAT_P010)) return false;
-    if (source.Format != destination.Format) {
-        if (!(device.nativeVideoFeatures & VideoCodecYuv420Processing)) return false;
-        if (destination.Format == DXGI_FORMAT_P010) {
-            if (source.Format != DXGI_FORMAT_Y210 && source.Format != DXGI_FORMAT_Y410) return false;
-        } else if (source.Format != DXGI_FORMAT_P010 && source.Format != DXGI_FORMAT_AYUV &&
-                   source.Format != DXGI_FORMAT_YUY2) return false;
-    }
-    switch (source.ColorSpace) {
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
-    case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709:
-    case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020:
-        return true;
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
-    case DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
-        return destination.Format == DXGI_FORMAT_P010;
-    default: return false;
-    }
-}
-
-VideoConversion processRgb(const Device &device, D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source,
-    D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 destination)
-{
-    if (!(device.nativeVideoFeatures & VideoCodecRgbProcessing)) return VideoConversion::None;
-    const bool planar = source.Format == DXGI_FORMAT_NV12 || source.Format == DXGI_FORMAT_P010;
-    if (planar && destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
-        (destination.Format == DXGI_FORMAT_B8G8R8A8_UNORM || destination.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-            destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) {
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709) return VideoConversion::Bt709Limited;
-        if (source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709) return VideoConversion::Bt709Full;
-    }
-    if (source.Format != DXGI_FORMAT_P010) return VideoConversion::None;
-    const bool left = source.ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
-    if (!left && source.ColorSpace != DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020)
-        return VideoConversion::None;
-    if (destination.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-        destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-        return left ? VideoConversion::Pq2020Left : VideoConversion::Pq2020TopLeft;
-    if (destination.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-        destination.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-        return left ? VideoConversion::PqScRgbLeft : VideoConversion::PqScRgbTopLeft;
-    return VideoConversion::None;
-}
+using video::sameRate;
+using video::processDimensions;
+using video::processFormats;
+using video::processRgb;
 
 bool processRanges(const D3D12DDI_VIDEO_SIZE_RANGE_0032 &source, const D3D12DDI_VIDEO_SIZE_RANGE_0032 &destination)
 {
@@ -198,15 +78,15 @@ bool supportedProcessor(Device &device, UINT node, const D3D12DDI_VIDEO_PROCESS_
     const D3D12DDI_VIDEO_PROCESSOR_INPUT_STREAM_DESC_0043 *input, UINT count, bool protectedSession)
 {
     if (node > 1 || !input || count != 1 || protectedSession || !nativeVideoFeatureVersion(device)) return false;
-    const D3D12DDI_VIDEO_FORMAT_DESCRIPTION_0020 source{input->Format, input->ColorSpace}, destination{output.Format, output.ColorSpace};
-    const bool rgb = processRgb(device, source, destination) != VideoConversion::None;
+    const video::VideoFormat source{input->Format, input->ColorSpace}, destination{output.Format, output.ColorSpace};
+    const bool rgb = processRgb(device.nativeVideoFeatures & VideoCodecRgbProcessing, source, destination) != VideoConversion::None;
     const auto &src = input->SourceSizeRange, &dst = input->DestinationSizeRange;
     const bool dimensions = rgb ? src.MinWidth && src.MinHeight && dst.MinWidth && dst.MinHeight &&
         src.MinWidth <= src.MaxWidth && src.MinHeight <= src.MaxHeight &&
         dst.MinWidth <= dst.MaxWidth && dst.MinHeight <= dst.MaxHeight &&
         src.MaxWidth <= 8192 && src.MaxHeight <= 8192 && dst.MaxWidth <= 8192 && dst.MaxHeight <= 8192 :
         processRanges(src, dst);
-    return (rgb || processFormats(device, source, destination)) && dimensions && sameRate(input->FrameRate, output.FrameRate) &&
+    return (rgb || processFormats(source, destination, device.nativeVideoFeatures & VideoCodecYuv420Processing)) && dimensions && sameRate(input->FrameRate, output.FrameRate) &&
         input->StereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO && !output.EnableStereo &&
         input->DeinterlaceMode == D3D12DDI_VIDEO_PROCESS_DEINTERLACE_FLAG_0020_NONE && !input->EnableOrientation &&
         !input->EnableAutoProcessing && !input->FilterFlags && !input->EnableAlphaBlending && !input->LumaKey.Enable &&
@@ -587,8 +467,10 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         if (available && profile->mode == VideoPacketMode::DxvaAv1)
             data->ConfigurationFlags = D3D12DDI_VIDEO_DECODE_CONFIGURATION_FLAG_0020_POST_PROCESSING_SUPPORTED;
         data->DecodeTier = !available ? D3D12DDI_VIDEO_DECODE_TIER_0020_NOT_SUPPORTED :
-            (profile->mode == VideoPacketMode::DxvaHevc && device->nativeHevcExtendedReferences) ||
-            profile->mode == VideoPacketMode::DxvaAv1 ? D3D12DDI_VIDEO_DECODE_TIER_0020_2 : D3D12DDI_VIDEO_DECODE_TIER_0020_1;
+            profile->mode == VideoPacketMode::DxvaAvc || profile->mode == VideoPacketMode::DxvaVp9 ||
+            profile->mode == VideoPacketMode::DxvaAv1 ||
+            (profile->mode == VideoPacketMode::DxvaHevc && device->nativeHevcExtendedReferences) ?
+                D3D12DDI_VIDEO_DECODE_TIER_0020_2 : D3D12DDI_VIDEO_DECODE_TIER_0020_1;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_BITSTREAM_ENCRYPTION_SCHEME_COUNT: {
@@ -648,13 +530,15 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         if (!data || data->NodeIndex) return E_INVALIDARG;
         const auto width = data->InputSample.Width, height = data->InputSample.Height;
         const bool native = nativeVideoFeatureVersion(*device) != 0;
-        const bool rgb = native && processRgb(*device, data->InputSample.Format, data->OutputFormat) != VideoConversion::None;
+        const bool rgb = native && processRgb(device->nativeVideoFeatures & VideoCodecRgbProcessing, {data->InputSample.Format.Format, data->InputSample.Format.ColorSpace},
+            {data->OutputFormat.Format, data->OutputFormat.ColorSpace}) != VideoConversion::None;
         const bool available = native && processDimensions(width, height) &&
             data->InputFieldType == D3D12DDI_VIDEO_FIELD_TYPE_0020_NONE &&
             data->InputStereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO &&
             data->OutputStereoFormat == D3D12DDI_VIDEO_FRAME_STEREO_FORMAT_0020_MONO &&
             sameRate(data->InputFrameRate, data->OutputFrameRate) &&
-            (rgb || processFormats(*device, data->InputSample.Format, data->OutputFormat));
+            (rgb || processFormats({data->InputSample.Format.Format, data->InputSample.Format.ColorSpace},
+                {data->OutputFormat.Format, data->OutputFormat.ColorSpace}, device->nativeVideoFeatures & VideoCodecYuv420Processing));
         data->SupportFlags = available ? D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_SUPPORTED :
             D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_NONE;
         data->ScaleSupport = {};
@@ -782,7 +666,7 @@ HRESULT APIENTRY createProcessor(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREA
         args->hDrvProtectedResourceSession.pDrvPrivate != nullptr)) return DXGI_ERROR_UNSUPPORTED;
     const auto &in = *args->pInputStreams;
     const auto &out = args->OutputStream;
-    auto conversion = processRgb(*device, {in.Format, in.ColorSpace}, {out.Format, out.ColorSpace});
+    auto conversion = processRgb(device->nativeVideoFeatures & VideoCodecRgbProcessing, {in.Format, in.ColorSpace}, {out.Format, out.ColorSpace});
     if (conversion == VideoConversion::None && in.Format != out.Format)
         conversion = VideoConversion::Yuv420;
     ::new (output.pDrvPrivate) VideoProcessor{device, in.Format, out.Format, in.SourceSizeRange, in.DestinationSizeRange,
@@ -826,11 +710,7 @@ void APIENTRY processFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEOPROCESSO
     const auto &src = input->Transform.SourceRectangle;
     const auto &dst = input->Transform.DestinationRectangle;
     const auto &target = output->TargetRectangle;
-    const auto within = [](const RECT &r, const Resource &texture) {
-        return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top &&
-            UINT64(r.right) <= texture.description.width && UINT(r.bottom) <= texture.description.height;
-    };
-    if (!within(src, *source) || !within(dst, *destination) || !within(target, *destination))
+    if (!video::validProcessRects(source->description, destination->description, src, dst, target))
         return list->error(DXGI_ERROR_UNSUPPORTED);
     const auto inRange = [](const RECT &rect, const D3D12DDI_VIDEO_SIZE_RANGE_0032 &r) {
         const auto width = UINT(rect.right - rect.left), height = UINT(rect.bottom - rect.top);
@@ -840,25 +720,12 @@ void APIENTRY processFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEOPROCESSO
         return list->error(DXGI_ERROR_UNSUPPORTED);
     if ((processor->conversion == VideoConversion::None || processor->conversion == VideoConversion::Yuv420) &&
         (((src.left | src.top | src.right | src.bottom | dst.left | dst.top | dst.right | dst.bottom) & 1) ||
-        dst.left != target.left || dst.top != target.top || dst.right != target.right || dst.bottom != target.bottom ||
-        src.right - src.left != dst.right - dst.left || src.bottom - src.top != dst.bottom - dst.top))
+        !video::processCopyFits(src, dst, target)))
         return list->error(DXGI_ERROR_UNSUPPORTED);
     if (processor->conversion != VideoConversion::None) {
         list->record([&](CommandStream &stream) {
-            auto &packet = stream.reserveCommand<ProcessVideoCommand>(CommandOpcode::ProcessVideo);
-            packet.source = source->identity;
-            packet.destination = destination->identity;
-            packet.sourceSlice = in.Subresource;
-            packet.destinationSlice = out.Subresource;
-            packet.conversion = processor->conversion;
-            packet.preserveAlpha = processor->preserveAlpha;
-            const auto writeRect = [](const RECT &r, std::int32_t (&values)[4]) {
-                values[0] = r.left; values[1] = r.top; values[2] = r.right; values[3] = r.bottom;
-            };
-            writeRect(src, packet.sourceRect);
-            writeRect(dst, packet.destinationRect);
-            writeRect(target, packet.targetRect);
-            std::memcpy(packet.background, processor->background, sizeof(packet.background));
+            video::recordProcess(stream, source->identity, destination->identity, in.Subresource, out.Subresource,
+                processor->conversion, processor->preserveAlpha, src, dst, target, processor->background);
         });
         return;
     }
@@ -886,6 +753,30 @@ bool validSurface(const Resource *resource, const VideoDecodeHeapState &heap, UI
         subresource < resource->description.depthOrArraySize && !resource->sparseTotalTiles;
 }
 
+template<class Reference, std::size_t N>
+bool resolveDecodeReferences(const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 &input,
+    const VideoDecodeHeapState &heap, const Resource &output, UINT outputSlice,
+    const std::array<std::uint8_t, N> &indices, std::array<Reference, N> &references, std::size_t count = N)
+{
+    const auto &refs = input.ReferenceFrames;
+    if (refs.NumTexture2Ds > 128 || count > N) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto index = indices[i];
+        if (index == 0xff) continue;
+        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds) return false;
+        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
+        const auto slice = refs.pSubresources ? refs.pSubresources[index] : 0u;
+        if (!validSurface(reference, heap, slice) ||
+            (reference == &output && slice == outputSlice) ||
+            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
+                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
+            return false;
+        references[i].texture = reference->identity;
+        references[i].slice = slice;
+    }
+    return true;
+}
+
 ObjectId ensureVideoSession(CommandList &list, const VideoDecoder &decoder, const VideoDecodeHeap &heap, VideoPacketMode mode)
 {
     std::lock_guard<std::mutex> lock(heap->mutex);
@@ -911,19 +802,10 @@ void decodeAv1(CommandList &list, const VideoDecoder &decoder, const VideoDecode
     const Resource &destination, const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 &input,
     const D3D12DDI_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS_0041_1 &output, const DecodeArgument &params, const DecodeArgument &slices)
 try {
-    if (params.bytes != sizeof(DXVA_PicParams_AV1) || !slices.bytes || slices.bytes % sizeof(DXVA_Tile_AV1))
-        return list.error(E_INVALIDARG);
-    DXVA_PicParams_AV1 picture{};
-    std::memcpy(&picture, params.data, sizeof(picture));
-    const auto count = slices.bytes / sizeof(DXVA_Tile_AV1);
-    if (picture.seq_profile || picture.bitdepth != (heap->description.format == DXGI_FORMAT_P010 ? 10 : 8) ||
-        !picture.format.subsampling_x || !picture.format.subsampling_y || !picture.tiles.cols || !picture.tiles.rows ||
-        picture.tiles.cols > 64 || picture.tiles.rows > 64 || count != UINT(picture.tiles.cols) * picture.tiles.rows ||
-        !picture.width || !picture.height || picture.width > picture.max_width || picture.height > picture.max_height ||
-        picture.max_width > heap->description.width || picture.max_height > heap->description.height)
-        return list.error(E_INVALIDARG);
-    std::uint16_t grainFlags = 0;
-    std::memcpy(&grainFlags, &picture.film_grain, sizeof(grainFlags));
+    const auto &compressed = input.CompressedBitstream;
+    Av1DecodeFrame frame;
+    const auto status = frame.prepare(heap->description, params.data, params.bytes, slices.data, slices.bytes, compressed.Size);
+    if (FAILED(status)) return list.error(status);
     const Resource *referenceOutput = &destination;
     UINT referenceSlice = output.OutputSubresource;
     ObjectId grainOutput = 0;
@@ -932,355 +814,41 @@ try {
         const auto &conversion = output.ConversionArguments;
         referenceOutput = static_cast<const Resource *>(conversion.hDrvReferenceTexture2D.pDrvPrivate);
         referenceSlice = conversion.ReferenceSubresource;
-        if (!validSurface(referenceOutput, *heap, referenceSlice) || !(grainFlags & 1u) ||
+        if (!validSurface(referenceOutput, *heap, referenceSlice) || !frame.applyGrain ||
             (referenceOutput == &destination && referenceSlice == output.OutputSubresource) ||
-            conversion.OutputWidth != picture.width || conversion.OutputHeight != picture.height ||
+            conversion.OutputWidth != frame.picture.width || conversion.OutputHeight != frame.picture.height ||
             conversion.OutputColorSpace != conversion.DecodeColorSpace) return list.error(DXGI_ERROR_UNSUPPORTED);
         grainOutput = destination.identity;
         grainSlice = output.OutputSubresource;
     }
-    DxvaAv1Picture p{};
-    p.width = picture.width; p.height = picture.height;
-    p.maxWidth = picture.max_width; p.maxHeight = picture.max_height;
-    p.coding = picture.coding.CodingParamToolFlags & 0x07ffffffu;
-    p.superresDenominator = picture.superres_denom;
-    p.bitDepth = picture.bitdepth; p.profile = picture.seq_profile;
-    p.format = picture.format.FormatAndPictureInfoFlags & 0x7fu;
-    p.primaryReference = picture.primary_ref_frame; p.orderHint = picture.order_hint;
-    p.orderHintBits = picture.order_hint_bits; p.interpolation = picture.interp_filter;
-    p.tileColumns = picture.tiles.cols; p.tileRows = picture.tiles.rows;
-    p.contextUpdateTile = picture.tiles.context_update_id;
-    std::memcpy(p.tileWidths, picture.tiles.widths, sizeof(p.tileWidths));
-    std::memcpy(p.tileHeights, picture.tiles.heights, sizeof(p.tileHeights));
-    static_assert(sizeof(p.motion) == sizeof(picture.frame_refs));
-    static_assert(sizeof(p.loop) == sizeof(picture.loop_filter));
-    static_assert(sizeof(p.quantization) == sizeof(picture.quantization));
-    static_assert(sizeof(p.segmentation) == sizeof(picture.segmentation));
-    static_assert(sizeof(p.grain) == sizeof(picture.film_grain));
-    std::memcpy(p.motion, picture.frame_refs, sizeof(p.motion));
-    for (auto &motion : p.motion) { motion.flags &= 7u; motion.reserved = 0; }
-    std::memcpy(&p.loop, &picture.loop_filter, sizeof(p.loop));
-    p.loop.flags &= 15u; p.loop.reserved = 0;
-    std::memcpy(&p.quantization, &picture.quantization, sizeof(p.quantization));
-    p.quantization.flags &= 7u; p.quantization.reserved = 0;
-    std::uint8_t cdefFlags = 0;
-    std::memcpy(&cdefFlags, &picture.cdef, sizeof(cdefFlags));
-    p.cdef = cdefFlags & 15u;
-    std::memcpy(p.cdefY, picture.cdef.y_strengths, sizeof(p.cdefY));
-    std::memcpy(p.cdefUV, picture.cdef.uv_strengths, sizeof(p.cdefUV));
-    std::memcpy(&p.segmentation, &picture.segmentation, sizeof(p.segmentation));
-    p.segmentation.flags &= 15u;
-    std::memset(p.segmentation.reserved, 0, sizeof(p.segmentation.reserved));
-    std::memcpy(&p.grain, &picture.film_grain, sizeof(p.grain));
-    p.grain.flags &= 0x1fffu; p.grain.reserved = 0;
-    const auto &refs = input.ReferenceFrames;
-    if (refs.NumTexture2Ds > 128) return list.error(E_INVALIDARG);
     std::array<DxvaVp9Reference, 8> references{};
-    for (unsigned slot = 0; slot != references.size(); ++slot) {
-        const auto index = picture.RefFrameMapTextureIndex[slot];
-        if (index == 255) continue;
-        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds)
-            return list.error(E_INVALIDARG);
-        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-        const auto slice = refs.pSubresources ? refs.pSubresources[index] : 0u;
-        if (!validSurface(reference, *heap, slice) ||
-            (reference == referenceOutput && slice == referenceSlice) ||
-            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
-            return list.error(E_INVALIDARG);
-        references[slot] = {reference->identity, slice, 0};
-    }
-    const auto &compressed = input.CompressedBitstream;
-    std::vector<DxvaSliceRange> ranges(count);
-    const auto *raw = static_cast<const std::byte *>(slices.data);
-    for (UINT i = 0; i != count; ++i) {
-        DXVA_Tile_AV1 tile{};
-        std::memcpy(&tile, raw + i * sizeof(tile), sizeof(tile));
-        if (tile.row >= p.tileRows || tile.column >= p.tileColumns || tile.anchor_frame != 255 ||
-            !tile.DataSize || tile.DataOffset > compressed.Size || tile.DataSize > compressed.Size - tile.DataOffset)
-            return list.error(E_INVALIDARG);
-        auto &range = ranges[UINT(tile.row) * p.tileColumns + tile.column];
-        if (range.bytes) return list.error(E_INVALIDARG);
-        range = {tile.DataOffset, tile.DataSize};
-    }
+    if (!resolveDecodeReferences(input, *heap, *referenceOutput, referenceSlice, frame.referenceIndices, references))
+        return list.error(E_INVALIDARG);
     list.record([&](CommandStream &stream) {
         const auto session = ensureVideoSession(list, decoder, heap, VideoPacketMode::DxvaAv1);
         if (!session) return;
-        const auto tileBytes = ranges.size() * sizeof(DxvaSliceRange);
-        auto &packet = stream.reserveCommand<DecodeAv1Command>(CommandOpcode::DecodeAv1, sizeof(DecodeAv1Command) + tileBytes);
-        packet.decoder = session;
-        packet.bitstream = source.identity;
-        packet.output = referenceOutput->identity;
-        packet.grainOutput = grainOutput;
-        packet.offset = compressed.Offset;
-        packet.bytes = compressed.Size;
-        packet.outputSlice = referenceSlice;
-        packet.grainSlice = grainSlice;
-        packet.tileCount = static_cast<UINT>(count);
-        packet.picture = p;
-        std::memcpy(packet.references, references.data(), sizeof(packet.references));
-        std::memcpy(reinterpret_cast<std::byte *>(&packet) + sizeof(packet), ranges.data(), tileBytes);
+        frame.record(stream, session, source.identity, compressed.Offset, compressed.Size, referenceOutput->identity,
+            referenceSlice, grainOutput, grainSlice, references);
     });
 } catch (const std::bad_alloc &) { list.error(E_OUTOFMEMORY); }
-
-void decodeVp9(CommandList &list, const VideoDecoder &decoder, const VideoDecodeHeap &heap, const Resource &source,
-    const Resource &destination, const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 &input,
-    UINT outputSubresource, const DecodeArgument &params, const DecodeArgument &slices)
-{
-    if (params.bytes != sizeof(DXVA_PicParams_VP9) || slices.bytes != sizeof(DXVA_Slice_VPx_Short))
-        return list.error(E_INVALIDARG);
-    DXVA_PicParams_VP9 picture{};
-    DXVA_Slice_VPx_Short slice{};
-    std::memcpy(&picture, params.data, sizeof(picture));
-    std::memcpy(&slice, slices.data, sizeof(slice));
-    const bool ten = heap->description.format == DXGI_FORMAT_P010;
-    if (picture.profile != (ten ? 2 : 0) || picture.BitDepthMinus8Luma != (ten ? 2 : 0) ||
-        picture.BitDepthMinus8Chroma != picture.BitDepthMinus8Luma || !picture.subsampling_x ||
-        !picture.subsampling_y || picture.extra_plane || picture.width != heap->description.width ||
-        picture.height != heap->description.height || picture.CurrPic.bPicEntry == 0xff)
-        return list.error(DXGI_ERROR_UNSUPPORTED);
-    const auto &compressed = input.CompressedBitstream;
-    if (slice.wBadSliceChopping || slice.BSNALunitDataLocation > compressed.Size ||
-        slice.SliceBytesInBuffer > compressed.Size - slice.BSNALunitDataLocation ||
-        slice.SliceBytesInBuffer <= picture.uncompressed_header_size_byte_aligned ||
-        picture.first_partition_size > slice.SliceBytesInBuffer - picture.uncompressed_header_size_byte_aligned)
-        return list.error(E_INVALIDARG);
-    const auto &refs = input.ReferenceFrames;
-    if (refs.NumTexture2Ds > 128) return list.error(E_INVALIDARG);
-    std::array<DxvaVp9Reference, 8> references{};
-    if (picture.frame_type) {
-        for (UINT slot = 0; slot < references.size(); ++slot) {
-            const auto entry = picture.ref_frame_map[slot];
-            if (entry.bPicEntry == 0xff) continue;
-            const UINT index = entry.Index7Bits;
-            if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds || !refs.pSubresources)
-                return list.error(E_INVALIDARG);
-            const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-            if (!validSurface(reference, *heap, refs.pSubresources[index]) ||
-                (reference == &destination && refs.pSubresources[index] == outputSubresource) ||
-                (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                    refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
-                return list.error(E_INVALIDARG);
-            references[slot] = {reference->identity, refs.pSubresources[index], 0};
-        }
-    }
-    list.record([&](CommandStream &stream) {
-        const auto session = ensureVideoSession(list, decoder, heap, VideoPacketMode::DxvaVp9);
-        if (!session) return;
-        auto &packet = stream.reserveCommand<DecodeVp9Command>(CommandOpcode::DecodeVp9);
-        packet.decoder = session;
-        packet.bitstream = source.identity;
-        packet.output = destination.identity;
-        packet.offset = compressed.Offset + slice.BSNALunitDataLocation;
-        packet.bytes = slice.SliceBytesInBuffer;
-        packet.outputSlice = outputSubresource;
-        packet.flags = static_cast<std::uint8_t>((picture.frame_type ? DxvaVp9Inter : 0) |
-            (picture.show_frame ? DxvaVp9ShowFrame : 0) | (picture.intra_only ? DxvaVp9IntraOnly : 0));
-        std::memcpy(packet.references, references.data(), sizeof(packet.references));
-    });
-}
 
 void decodeHevc(CommandList &list, const VideoDecoder &decoder, const VideoDecodeHeap &heap, const Resource &source,
     const Resource &destination, const D3D12DDI_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS_0032 &input,
     UINT outputSubresource, const DecodeArgument &params, const DecodeArgument &matrix, const DecodeArgument &slices)
 {
-    const auto expectedChroma = hevcSurfaceChroma(heap->description.format);
-    const bool rext = expectedChroma != 1;
-    const bool hasRange = params.bytes == sizeof(DXVA_PicParams_HEVC_RangeExt);
-    if ((!hasRange && (rext || params.bytes != sizeof(DXVA_PicParams_HEVC))) || !slices.bytes ||
-        slices.bytes % sizeof(DXVA_Slice_HEVC_Short) || (matrix.data && matrix.bytes != sizeof(DXVA_Qmatrix_HEVC)))
-        return list.error(E_INVALIDARG);
-    DXVA_PicParams_HEVC picture{};
-    std::memcpy(&picture, params.data, sizeof(picture));
-    DxvaHevcRangeExtension rangeExtension{};
-    if (rext) {
-        DXVA_PicParams_HEVC_RangeExt native{};
-        std::memcpy(&native, params.data, sizeof(native));
-        if (native.ReservedBits9 || (native.dwRangeExtensionFlags & ~0x7ffu)) return list.error(E_INVALIDARG);
-        rangeExtension.flags = native.dwRangeExtensionFlags;
-        rangeExtension.chromaQpDepth = native.diff_cu_chroma_qp_offset_depth;
-        rangeExtension.saoLumaScale = native.log2_sao_offset_scale_luma;
-        rangeExtension.saoChromaScale = native.log2_sao_offset_scale_chroma;
-        rangeExtension.transformSkipLog2Minus2 = native.log2_max_transform_skip_block_size_minus2;
-        rangeExtension.chromaQpListLengthMinus1 = native.chroma_qp_offset_list_len_minus1;
-        std::memcpy(rangeExtension.cbQpOffset, native.cb_qp_offset_list, sizeof(rangeExtension.cbQpOffset));
-        std::memcpy(rangeExtension.crQpOffset, native.cr_qp_offset_list, sizeof(rangeExtension.crQpOffset));
-    }
-    if (picture.chroma_format_idc != expectedChroma || picture.separate_colour_plane_flag || picture.CurrPic.bPicEntry == 0xff ||
-        picture.bit_depth_luma_minus8 != hevcSurfaceDepth(heap->description.format) ||
-        picture.bit_depth_chroma_minus8 != picture.bit_depth_luma_minus8 || picture.num_short_term_ref_pic_sets > 64 ||
-        picture.num_long_term_ref_pics_sps || picture.ucNumDeltaPocsOfRefRpsIdx > 16 ||
-        (picture.num_short_term_ref_pic_sets && !list.device->nativeHevcExtendedReferences))
-        return list.error(DXGI_ERROR_UNSUPPORTED);
-    if (picture.ReservedBits1 || picture.ReservedBits2 || picture.ReservedBits3 || picture.ReservedBits4 ||
-        !picture.PicWidthInMinCbsY || !picture.PicHeightInMinCbsY || (picture.scaling_list_enabled_flag && !matrix.data) ||
-        picture.sps_max_dec_pic_buffering_minus1 >= heap->maxPictures)
-        return list.error(E_INVALIDARG);
-    DxvaHevcPicture projected{};
-    projected.codingTools = picture.dwCodingParamToolFlags;
-    projected.pictureTools = picture.dwCodingSettingPicturePropertyFlags;
-    projected.minBlockColumns = picture.PicWidthInMinCbsY;
-    projected.minBlockRows = picture.PicHeightInMinCbsY;
-    projected.depthMinus8 = static_cast<std::uint8_t>(picture.bit_depth_luma_minus8);
-    projected.pocLsbMinus4 = static_cast<std::uint8_t>(picture.log2_max_pic_order_cnt_lsb_minus4);
-    projected.maxBufferMinus1 = picture.sps_max_dec_pic_buffering_minus1;
-    projected.minBlockLog2Minus3 = picture.log2_min_luma_coding_block_size_minus3;
-    projected.largerBlockLog2 = picture.log2_diff_max_min_luma_coding_block_size;
-    projected.minTransformLog2Minus2 = picture.log2_min_transform_block_size_minus2;
-    projected.largerTransformLog2 = picture.log2_diff_max_min_transform_block_size;
-    projected.transformDepthInter = picture.max_transform_hierarchy_depth_inter;
-    projected.transformDepthIntra = picture.max_transform_hierarchy_depth_intra;
-    projected.shortTermSets = picture.num_short_term_ref_pic_sets;
-    projected.longTermSets = picture.num_long_term_ref_pics_sps;
-    if (projected.shortTermSets) projected.predictionDeltaPocs = picture.ucNumDeltaPocsOfRefRpsIdx;
-    projected.defaultL0Minus1 = picture.num_ref_idx_l0_default_active_minus1;
-    projected.defaultL1Minus1 = picture.num_ref_idx_l1_default_active_minus1;
-    projected.columnsMinus1 = picture.num_tile_columns_minus1;
-    projected.rowsMinus1 = picture.num_tile_rows_minus1;
-    projected.qpDeltaDepth = picture.diff_cu_qp_delta_depth;
-    projected.parallelMergeMinus2 = picture.log2_parallel_merge_level_minus2;
-    projected.noReordering = static_cast<std::uint8_t>(picture.NoPicReorderingFlag);
-    projected.initialQp = picture.init_qp_minus26;
-    projected.cbQp = picture.pps_cb_qp_offset;
-    projected.crQp = picture.pps_cr_qp_offset;
-    projected.beta = picture.pps_beta_offset_div2;
-    projected.tc = picture.pps_tc_offset_div2;
-    std::memcpy(projected.columnWidthsMinus1, picture.column_width_minus1, sizeof(projected.columnWidthsMinus1));
-    std::memcpy(projected.rowHeightsMinus1, picture.row_height_minus1, sizeof(projected.rowHeightsMinus1));
-    if (picture.scaling_list_enabled_flag) {
-        DXVA_Qmatrix_HEVC scaling{};
-        std::memcpy(&scaling, matrix.data, sizeof(scaling));
-        std::memcpy(projected.scaling4x4, scaling.ucScalingLists0, sizeof(projected.scaling4x4));
-        std::memcpy(projected.scaling8x8, scaling.ucScalingLists1, sizeof(projected.scaling8x8));
-        std::memcpy(projected.scaling16x16, scaling.ucScalingLists2, sizeof(projected.scaling16x16));
-        std::memcpy(projected.scaling32x32, scaling.ucScalingLists3, sizeof(projected.scaling32x32));
-        std::memcpy(projected.scalingDc16x16, scaling.ucScalingListDCCoefSizeID2, sizeof(projected.scalingDc16x16));
-        std::memcpy(projected.scalingDc32x32, scaling.ucScalingListDCCoefSizeID3, sizeof(projected.scalingDc32x32));
-    }
-    const auto count = static_cast<UINT>(slices.bytes / sizeof(DXVA_Slice_HEVC_Short));
-    if (count > UINT(projected.minBlockColumns) * projected.minBlockRows) return list.error(E_INVALIDARG);
-    const auto &refs = input.ReferenceFrames;
-    if (refs.NumTexture2Ds > 128) return list.error(E_INVALIDARG);
-    std::array<DxvaHevcReference, DxvaHevcMaxReferences> references{};
-    std::array<unsigned, DxvaHevcMaxReferences> compact{};
-    compact.fill(DxvaHevcMaxReferences);
-    std::uint32_t current = 0, longTerm = 0;
-    UINT referenceCount = 0;
-    for (UINT i = 0; i != std::size(picture.RefPicList); ++i) {
-        const auto entry = picture.RefPicList[i];
-        if (entry.Index7Bits == 0x7f) continue;
-        const auto index = entry.Index7Bits;
-        if (index >= refs.NumTexture2Ds || !refs.hDrvTexture2Ds || !refs.pSubresources)
-            return list.error(E_INVALIDARG);
-        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-        if (!validSurface(reference, *heap, refs.pSubresources[index]) ||
-            (reference == &destination && refs.pSubresources[index] == outputSubresource) ||
-            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input.hDrvVideoDecoderHeap.pDrvPrivate))
-            return list.error(E_INVALIDARG);
-        compact[i] = referenceCount;
-        if (entry.AssociatedFlag) longTerm |= 1u << referenceCount;
-        references[referenceCount++] = {reference->identity, picture.PicOrderCntValList[i], refs.pSubresources[index]};
-    }
-    unsigned setIndex = 0;
-    for (const auto *set : {picture.RefPicSetStCurrBefore, picture.RefPicSetStCurrAfter, picture.RefPicSetLtCurr}) {
-        bool ended = false;
-        std::int64_t previous = picture.CurrPicOrderCntVal;
-        for (unsigned i = 0; i != 8; ++i) {
-            const auto entry = set[i];
-            if (entry == 0xff) { ended = true; continue; }
-            if (entry >= compact.size() || compact[entry] >= referenceCount) return list.error(E_INVALIDARG);
-            if (!projected.shortTermSets) continue;
-            const auto bit = 1u << compact[entry];
-            const auto poc = references[compact[entry]].poc;
-            if (ended || (current & bit) || ((longTerm & bit) != 0) != (setIndex == 2) ||
-                (setIndex == 0 && poc >= previous) || (setIndex == 1 && poc <= previous))
-                return list.error(E_INVALIDARG);
-            previous = poc;
-            current |= bit;
-        }
-        ++setIndex;
-    }
     const auto &compressed = input.CompressedBitstream;
-    const auto *raw = static_cast<const std::byte *>(slices.data);
-    std::uint64_t last = 0;
-    for (UINT i = 0; i < count; ++i) {
-        DXVA_Slice_HEVC_Short slice{};
-        std::memcpy(&slice, raw + i * sizeof(slice), sizeof(slice));
-        if (slice.wBadSliceChopping || slice.BSNALunitDataLocation < last || slice.SliceBytesInBuffer < 6 ||
-            slice.BSNALunitDataLocation > compressed.Size || slice.SliceBytesInBuffer > compressed.Size - slice.BSNALunitDataLocation)
-            return list.error(E_INVALIDARG);
-        last = std::uint64_t(slice.BSNALunitDataLocation) + slice.SliceBytesInBuffer;
-    }
+    HevcDecodeFrame frame;
+    const auto status = frame.prepare(heap->description, heap->maxPictures, list.device->nativeHevcExtendedReferences,
+        params.data, params.bytes, matrix.data, matrix.bytes, slices.data, slices.bytes, compressed.Size);
+    if (FAILED(status)) return list.error(status);
+    if (!resolveDecodeReferences(input, *heap, destination, outputSubresource,
+            frame.referenceIndices, frame.references, frame.referenceCount))
+        return list.error(E_INVALIDARG);
     list.record([&](CommandStream &stream) {
         const auto session = ensureVideoSession(list, decoder, heap, VideoPacketMode::DxvaHevc);
-        if (!session) return;
-        const auto rangeBytes = std::uint64_t(count) * sizeof(DxvaSliceRange);
-        const auto referenceBytes = std::uint64_t(referenceCount) * sizeof(DxvaHevcReference);
-        auto &packet = stream.reserveCommand<DecodeHevcCommand>(CommandOpcode::DecodeHevc,
-            sizeof(DecodeHevcCommand) + rangeBytes + referenceBytes + (rext ? DxvaHevcRangeExtensionBytes : 0));
-        packet.decoder = session;
-        packet.bitstream = source.identity;
-        packet.output = destination.identity;
-        packet.offset = compressed.Offset;
-        packet.bytes = compressed.Size;
-        packet.outputSlice = outputSubresource;
-        packet.sliceCount = count;
-        packet.picture = projected;
-        packet.poc = picture.CurrPicOrderCntVal;
-        packet.referenceCount = referenceCount;
-        if (projected.shortTermSets) packet.referenceFlags = current | (longTerm << DxvaHevcMaxReferences);
-        auto *ranges = reinterpret_cast<std::byte *>(&packet) + sizeof(packet);
-        for (UINT i = 0; i < count; ++i) {
-            DXVA_Slice_HEVC_Short slice{};
-            std::memcpy(&slice, raw + i * sizeof(slice), sizeof(slice));
-            const DxvaSliceRange range{slice.BSNALunitDataLocation, slice.SliceBytesInBuffer};
-            std::memcpy(ranges + i * sizeof(range), &range, sizeof(range));
-        }
-        std::memcpy(ranges + rangeBytes, references.data(), static_cast<std::size_t>(referenceBytes));
-        if (rext) std::memcpy(ranges + rangeBytes + referenceBytes, &rangeExtension, sizeof(rangeExtension));
+        if (session) frame.record(stream, session, source.identity, compressed.Offset, compressed.Size,
+            destination.identity, outputSubresource);
     });
-}
-
-HRESULT projectPicture(const DXVA_PicParams_H264 &picture, const DXVA_Qmatrix_H264 &matrix, const VideoDecodeHeapState &heap,
-    DxvaAvcPicture &projected)
-{
-    if (picture.field_pic_flag || picture.MbaffFrameFlag || !picture.frame_mbs_only_flag ||
-        picture.residual_colour_transform_flag || picture.sp_for_switch_flag || picture.chroma_format_idc != 1 ||
-        picture.bit_depth_luma_minus8 || picture.bit_depth_chroma_minus8 || picture.num_slice_groups_minus1 ||
-        picture.pic_order_cnt_type == 1 || picture.NonExistingFrameFlags || (picture.Reserved16Bits & 15) > 3)
-        return DXGI_ERROR_UNSUPPORTED;
-    if (picture.wFrameWidthInMbsMinus1 != (heap.description.width - 1) / 16 ||
-        picture.wFrameHeightInMbsMinus1 != (heap.description.height - 1) / 16 ||
-        picture.log2_max_frame_num_minus4 > 12 || picture.pic_order_cnt_type > 2 ||
-        (!picture.pic_order_cnt_type && picture.log2_max_pic_order_cnt_lsb_minus4 > 12) ||
-        picture.num_ref_frames > 16 || picture.num_ref_idx_l0_active_minus1 >= 32 ||
-        picture.num_ref_idx_l1_active_minus1 >= 32 || picture.weighted_bipred_idc > 2)
-        return E_INVALIDARG;
-    projected.macroblockWidth = static_cast<std::uint16_t>(picture.wFrameWidthInMbsMinus1 + 1);
-    projected.macroblockHeight = static_cast<std::uint16_t>(picture.wFrameHeightInMbsMinus1 + 1);
-    projected.referenceFrames = static_cast<std::uint8_t>((std::min)(UINT(picture.num_ref_frames), heap.maxPictures - 1));
-    projected.frameNumberBits = static_cast<std::uint8_t>(picture.log2_max_frame_num_minus4 + 4);
-    projected.orderCountType = picture.pic_order_cnt_type;
-    projected.orderCountBits = picture.pic_order_cnt_type ? 0 : static_cast<std::uint8_t>(picture.log2_max_pic_order_cnt_lsb_minus4 + 4);
-    projected.defaultReferencesL0 = static_cast<std::uint8_t>(picture.num_ref_idx_l0_active_minus1 + 1);
-    projected.defaultReferencesL1 = static_cast<std::uint8_t>(picture.num_ref_idx_l1_active_minus1 + 1);
-    projected.weightedBipred = static_cast<std::uint8_t>(picture.weighted_bipred_idc);
-    projected.initialQp = picture.pic_init_qp_minus26;
-    projected.initialQs = picture.pic_init_qs_minus26;
-    projected.chromaQpOffset = picture.chroma_qp_index_offset;
-    projected.secondChromaQpOffset = picture.second_chroma_qp_index_offset;
-    if (picture.entropy_coding_mode_flag) projected.flags |= DxvaAvcCabac;
-    if (picture.pic_order_present_flag) projected.flags |= DxvaAvcBottomFieldOrder;
-    if (picture.direct_8x8_inference_flag) projected.flags |= DxvaAvcDirect8x8;
-    if (picture.transform_8x8_mode_flag) projected.flags |= DxvaAvcTransform8x8;
-    if (picture.weighted_pred_flag) projected.flags |= DxvaAvcWeightedPrediction;
-    if (picture.deblocking_filter_control_present_flag) projected.flags |= DxvaAvcDeblockingControl;
-    if (picture.constrained_intra_pred_flag) projected.flags |= DxvaAvcConstrainedIntra;
-    if (picture.redundant_pic_cnt_present_flag) projected.flags |= DxvaAvcRedundantPicture;
-    std::memcpy(projected.scaling4x4, matrix.bScalingLists4x4, sizeof(projected.scaling4x4));
-    std::memcpy(projected.scaling8x8, matrix.bScalingLists8x8, sizeof(projected.scaling8x8));
-    return S_OK;
 }
 
 void APIENTRY decodeFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEODECODER_0020 decoderHandle,
@@ -1367,82 +935,30 @@ void APIENTRY decodeFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEODECODER_0
         decodeHevc(*list, decoder, heap, *source, *decodeOutput, *input, decodeSlice, params, matrix, slices);
         return copyDisplayOutput();
     }
-    if (!avc) {
-        decodeVp9(*list, decoder, heap, *source, *decodeOutput, *input, decodeSlice, params, slices);
-        return copyDisplayOutput();
-    }
-    if (params.bytes != sizeof(DXVA_PicParams_H264) || matrix.bytes != sizeof(DXVA_Qmatrix_H264) || !slices.bytes ||
-        slices.bytes % sizeof(DXVA_Slice_H264_Short)) return list->error(E_INVALIDARG);
-    DXVA_PicParams_H264 picture{};
-    DXVA_Qmatrix_H264 scaling{};
-    std::memcpy(&picture, params.data, sizeof(picture));
-    std::memcpy(&scaling, matrix.data, sizeof(scaling));
-    DxvaAvcPicture projected{};
-    const auto projection = projectPicture(picture, scaling, *heap, projected);
-    if (FAILED(projection)) return list->error(projection);
-    const auto count = static_cast<UINT>(slices.bytes / sizeof(DXVA_Slice_H264_Short));
-    if (count > UINT(projected.macroblockWidth) * projected.macroblockHeight) return list->error(E_INVALIDARG);
-
-    const auto &refs = input->ReferenceFrames;
-    if (refs.NumTexture2Ds > 128 || (picture.UsedForReferenceFlags && (!refs.hDrvTexture2Ds || !refs.pSubresources)))
-        return list->error(E_INVALIDARG);
-    std::array<DxvaAvcReference, 16> references{};
-    std::uint16_t referenceCount = 0;
-    for (UINT i = 0; i < 16; ++i) {
-        const auto used = (picture.UsedForReferenceFlags >> (2 * i)) & 3u;
-        if (!used) continue;
-        const UINT index = picture.RefFrameList[i].Index7Bits;
-        if (used != 3 || index >= refs.NumTexture2Ds || referenceCount + 1u >= heap->maxPictures)
+    if (avc) {
+        AvcDecodeFrame frame;
+        const auto status = frame.prepare(heap->description, heap->maxPictures, params.data, params.bytes,
+            matrix.data, matrix.bytes, slices.data, slices.bytes, compressed.Size);
+        if (FAILED(status)) return list->error(status);
+        if (!resolveDecodeReferences(*input, *heap, *decodeOutput, decodeSlice,
+                frame.referenceIndices, frame.references, frame.referenceCount))
             return list->error(E_INVALIDARG);
-        const auto *reference = static_cast<const Resource *>(refs.hDrvTexture2Ds[index].pDrvPrivate);
-        if (!validSurface(reference, *heap, refs.pSubresources[index]) ||
-            (reference == decodeOutput && refs.pSubresources[index] == decodeSlice) ||
-            (refs.hDrvVideoDecoderHeaps && refs.hDrvVideoDecoderHeaps[index].pDrvPrivate &&
-                refs.hDrvVideoDecoderHeaps[index].pDrvPrivate != input->hDrvVideoDecoderHeap.pDrvPrivate))
+        list->record([&](CommandStream &stream) {
+            const auto session = ensureVideoSession(*list, decoder, heap, VideoPacketMode::DxvaAvc);
+            if (session) frame.record(stream, session, source->identity, compressed.Offset, compressed.Size,
+                decodeOutput->identity, decodeSlice);
+        });
+    } else {
+        Vp9DecodeFrame frame;
+        const auto status = frame.prepare(heap->description, params.data, params.bytes, slices.data, slices.bytes, compressed.Size);
+        if (FAILED(status)) return list->error(status);
+        if (!resolveDecodeReferences(*input, *heap, *decodeOutput, decodeSlice, frame.referenceIndices, frame.references))
             return list->error(E_INVALIDARG);
-        references[referenceCount++] = {reference->identity, picture.FieldOrderCntList[i][0],
-            picture.FieldOrderCntList[i][1], refs.pSubresources[index], picture.FrameNumList[i],
-            static_cast<std::uint8_t>(picture.RefFrameList[i].AssociatedFlag), 0};
+        list->record([&](CommandStream &stream) {
+            const auto session = ensureVideoSession(*list, decoder, heap, VideoPacketMode::DxvaVp9);
+            if (session) frame.record(stream, session, source->identity, compressed.Offset, decodeOutput->identity, decodeSlice);
+        });
     }
-    const auto *raw = static_cast<const std::byte *>(slices.data);
-    std::uint64_t last = 0;
-    for (UINT i = 0; i < count; ++i) {
-        DXVA_Slice_H264_Short slice{};
-        std::memcpy(&slice, raw + i * sizeof(slice), sizeof(slice));
-        if (slice.wBadSliceChopping || slice.BSNALunitDataLocation < last || slice.SliceBytesInBuffer < 5 ||
-            slice.BSNALunitDataLocation > compressed.Size || slice.SliceBytesInBuffer > compressed.Size - slice.BSNALunitDataLocation)
-            return list->error(E_INVALIDARG);
-        last = std::uint64_t(slice.BSNALunitDataLocation) + slice.SliceBytesInBuffer;
-    }
-    list->record([&](CommandStream &stream) {
-        const auto session = ensureVideoSession(*list, decoder, heap, VideoPacketMode::DxvaAvc);
-        if (!session) return;
-        const auto rangeBytes = std::uint64_t(count) * sizeof(DxvaSliceRange);
-        const auto referenceBytes = std::uint64_t(referenceCount) * sizeof(DxvaAvcReference);
-        auto &packet = stream.reserveCommand<DecodeAvcCommand>(CommandOpcode::DecodeAvc,
-            sizeof(DecodeAvcCommand) + rangeBytes + referenceBytes);
-        packet.decoder = session;
-        packet.bitstream = source->identity;
-        packet.output = decodeOutput->identity;
-        packet.offset = compressed.Offset;
-        packet.bytes = compressed.Size;
-        packet.outputSlice = decodeSlice;
-        packet.sliceCount = count;
-        packet.picture = projected;
-        packet.topOrder = picture.CurrFieldOrderCnt[0];
-        packet.bottomOrder = picture.CurrFieldOrderCnt[1];
-        packet.frameNumber = picture.frame_num;
-        packet.referenceCount = referenceCount;
-        packet.referencePicture = static_cast<std::uint8_t>(picture.RefPicFlag);
-        auto *ranges = reinterpret_cast<std::byte *>(&packet) + sizeof(packet);
-        for (UINT i = 0; i < count; ++i) {
-            DXVA_Slice_H264_Short slice{};
-            std::memcpy(&slice, raw + i * sizeof(slice), sizeof(slice));
-            const DxvaSliceRange range{slice.BSNALunitDataLocation, slice.SliceBytesInBuffer};
-            std::memcpy(ranges + i * sizeof(range), &range, sizeof(range));
-        }
-        std::memcpy(ranges + rangeBytes, references.data(), static_cast<std::size_t>(referenceBytes));
-    });
     copyDisplayOutput();
 }
 

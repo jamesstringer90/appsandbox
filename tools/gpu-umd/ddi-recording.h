@@ -26,7 +26,7 @@ namespace ddi {
 
 struct DescriptorHeap;
 struct QueueScheduler;
-struct PatchPipelineState;
+struct PipelineTopologyState;
 struct Pipeline;
 struct VideoHeapState;
 
@@ -45,6 +45,9 @@ struct WorkGraphProgramDescription {
     std::vector<std::pair<std::string,std::uint32_t>> nodeIds;
     std::vector<std::uint32_t> nodeRecordBytes;
 };
+using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
+using ViewRecords = std::map<ViewKey,NativeViewRecord>;
+
 struct Device {
     D3D12DDI_HRTDEVICE runtime{};
     D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 callbacks{};
@@ -67,13 +70,9 @@ struct Device {
     VideoEncoderConfiguration supportedEncodeOptions{};
     std::uint64_t nativeVideoFeatures=0;
     bool nativeHevcExtendedReferences=false;
-    std::mutex formatMutex;
-    std::array<FormatInfo,192> formatCache{};
-    std::bitset<192> cachedFormats{};
     std::shared_mutex descriptorMutex;
     std::map<std::uintptr_t, DescriptorHeap *> descriptorHeaps;
-    using ViewKey = std::array<std::byte, sizeof(ViewDescription)>;
-    std::map<ViewKey,NativeViewRecord> viewRecords;
+    ViewRecords viewRecords;
     std::unordered_set<ObjectId> liveTypedViewResources;
     std::mutex metaCommandMutex;
     ObjectId gdeflatePipeline=0;
@@ -83,19 +82,6 @@ struct Device {
     std::map<ObjectId,std::weak_ptr<Pipeline>> genericPrograms;
     std::mutex queueMutex;
     std::vector<std::shared_ptr<QueueScheduler>> scheduledQueues;
-
-    // Device format records are immutable native capabilities. D3D12Core
-    // asks each format about dozens of sample counts during device
-    // initialization; query the same actual host record only once.
-    HRESULT queryFormat(UINT format,FormatInfo &info)
-    {
-        if(format>=formatCache.size())return transport.queryFormatInfo(format,info);
-        std::lock_guard<std::mutex> guard(formatMutex);
-        if(cachedFormats[format]){info=formatCache[format];return S_OK;}
-        const auto status=transport.queryFormatInfo(format,info);
-        if(SUCCEEDED(status)){formatCache[format]=info;cachedFormats.set(format);}
-        return status;
-    }
 
     void error(HRESULT status, const char *where = __builtin_FUNCTION(), UINT line = __builtin_LINE()) const
     {
@@ -166,10 +152,10 @@ struct CommandList {
     bool renderPassActive = false;
     std::vector<ResolveRegionCommand> renderPassResolves;
     std::vector<ObjectId> descriptorHeapIdentities;
-    D3D_PRIMITIVE_TOPOLOGY patchTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D_PRIMITIVE_TOPOLOGY primitiveTopology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     std::shared_ptr<const WorkGraphProgramDescription> graphProgram;
-    std::shared_ptr<PatchPipelineState> patchPipeline;
-    std::vector<std::shared_ptr<PatchPipelineState>> patchPipelines;
+    std::shared_ptr<PipelineTopologyState> topologyPipeline;
+    std::vector<std::shared_ptr<PipelineTopologyState>> topologyPipelines;
     std::vector<std::shared_ptr<VideoHeapState>> videoHeaps;
 
 

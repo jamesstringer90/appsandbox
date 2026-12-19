@@ -88,7 +88,8 @@ HRESULT translateRayShader(const std::vector<std::uint8_t> &dxil, const std::str
                            const RootSignatureLayout &global, const RootSignatureLayout *local, SpirvShader &output,
                            bool maximalReconvergence, UINT firstBinding, bool nullDescriptors, UINT texelLimit);
 SpirvShader queryReductionShader();
-SpirvShader transformWordsShader(bool remapStripCut);
+enum class WordTransform { StripCut, Depth24, OpaqueBgrx, Pack24, Unpack24, Pack32, Unpack32, Count };
+SpirvShader transformWordsShader(WordTransform transform);
 SpirvShader swizzleCopyShader();
 SpirvShader atomicCopy32Shader();
 enum class ResolveType { Float, Uint, Sint, Srgb, Depth24, Rgb9e5 };

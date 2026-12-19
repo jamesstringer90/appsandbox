@@ -42,8 +42,9 @@ bool accumulateVisibility(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint
 bool resolveVisibility(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t type,std::uint32_t first,
     std::uint32_t count,id<MTLBuffer> destination,NSUInteger offset,id<MTLFence>,bool wait);
 bool resetStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,NSUInteger offset,id<MTLFence>,bool wait);
+enum class GeometryStatisticsMode : std::uint32_t { None, Emissions, Synthetic, CullDistance };
 bool accumulateStatistics(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t index,id<MTLBuffer>,
-    id<MTLFence>,bool wait,bool geometryEmissions=false,bool syntheticGeometry=false);
+    id<MTLFence>,bool wait,GeometryStatisticsMode=GeometryStatisticsMode::None);
 bool resolveStatistics(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t type,std::uint32_t first,
     std::uint32_t count,id<MTLBuffer> destination,NSUInteger offset,id<MTLFence>,bool wait);
 bool resetStreamOutput(id<MTLCommandBuffer>,const NativeQueryHeap &,std::uint32_t index,
@@ -64,8 +65,12 @@ struct StreamOutputCompaction {
     std::uint32_t rawPrimitives,primitiveVertices,markerSlot,markerOffset;
     std::uint32_t declaredMask,boundMask,groupCount,directCapture;
     std::uint32_t sourceOffsets[4],markerValue;
+    std::uint32_t skippedWords[4][4];
+    std::uint64_t domainPayload;
+    std::uint32_t domainStride,domainRecords,packed;
 };
-bool initializeStreamOutputCapture(id<MTLCommandBuffer>,id<MTLBuffer>,std::uint32_t records,std::uint32_t stride,id<MTLFence>,bool wait);
+bool initializeStreamOutputCapture(id<MTLCommandBuffer>,id<MTLBuffer>,std::uint32_t records,std::uint32_t stride,
+    std::uint32_t instances,id<MTLFence>,bool wait,id<MTLBuffer> indirect,NSUInteger offset);
 id<MTLComputePipelineState> newStreamOutputCompactionPipeline(id<MTLDevice>,bool scatter);
 bool compactStreamOutput(id<MTLCommandBuffer>,id<MTLComputePipelineState> scan,id<MTLComputePipelineState> scatter,
     StreamOutputCompaction,id<MTLBuffer> snapshot,const std::vector<id<MTLResource>> &,id<MTLFence>);
@@ -99,7 +104,7 @@ struct GraphicsStatisticsDraw {
     std::vector<std::uint32_t> lookup{},primitiveIndices{};
 };
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &,const void *indices,std::size_t bytes,
-    std::uint32_t elementBytes,std::uint32_t stripCut);
+    std::uint32_t elementBytes,std::uint32_t stripCut,bool capturePositions);
 std::uint32_t graphicsInputPrimitiveCount(const GraphicsStatisticsDraw &);
 bool graphicsStatisticsSize(const GraphicsStatisticsDraw &,std::uint64_t &bytes);
 bool initializeGraphicsStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,const GraphicsStatisticsDraw &,
@@ -111,6 +116,7 @@ struct MeshStatisticsDraw {
     std::uint32_t geometryStream=UINT32_MAX;
     std::uint64_t iaVertices=0,iaPrimitives=0;
     bool capturesCull=false;
+    std::uint32_t clipCount=0;
 };
 bool meshStatisticsSize(const MeshStatisticsDraw &,std::uint64_t &bytes,std::uint32_t &stride);
 bool initializeMeshStatistics(id<MTLCommandBuffer>,id<MTLBuffer>,const MeshStatisticsDraw &,id<MTLFence>,bool wait);

@@ -29,6 +29,7 @@
 #include "p9copy.h"
 #include "gl_vk_provision.h"
 #include "display_settings.h"
+#include "../../src/core/protocol.h"
 #include "../transport/asb_transport.h"
 #include "../transport/asb_files.h"
 
@@ -868,7 +869,13 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
     }
 
     if (failed_shares == 0 && video_dir[0] && !gpu_copy_cancelled(state)) {
-        const HRESULT status = provision_video_decoder(video_dir, FALSE);
+        HRESULT status = provision_video_decoder(video_dir, FALSE);
+        for (int attempt = 0; metal_dir[0] && status == DXGI_ERROR_NOT_FOUND &&
+                attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+            if (WaitForSingleObject(g_stop_event, 500) != WAIT_TIMEOUT || gpu_copy_cancelled(state))
+                break;
+            status = provision_video_decoder(video_dir, FALSE);
+        }
         if (FAILED(status)) {
             agent_log("GPU video codec registration failed (0x%08lx).", (unsigned long)status);
             failed_shares++;
@@ -1774,7 +1781,7 @@ done:
 }
 
 static HANDLE g_display_process;
-static HANDLE g_display_stop;
+static HANDLE g_display_events[ASB_DISPLAY_EVENT_COUNT];
 static DWORD g_display_session = 0xFFFFFFFF;
 
 static BOOL display_helper_path(wchar_t *path, DWORD capacity)
@@ -1803,9 +1810,10 @@ static void report_display_monitor(AsbConn *client)
 
 static void close_display_helper(void)
 {
+    HANDLE stop = g_display_events[ASB_DISPLAY_STOP];
     if (g_display_process) {
         if (WaitForSingleObject(g_display_process, 0) != WAIT_OBJECT_0) {
-            if (!g_display_stop || !SetEvent(g_display_stop) ||
+            if (!stop || !SetEvent(stop) ||
                 WaitForSingleObject(g_display_process, 3000) != WAIT_OBJECT_0) {
                 agent_log("Display monitor: graceful stop failed, terminating.");
                 TerminateProcess(g_display_process, 0);
@@ -1818,9 +1826,9 @@ static void close_display_helper(void)
         g_display_process = NULL;
     }
     g_display_session = 0xFFFFFFFF;
-    if (g_display_stop) {
-        CloseHandle(g_display_stop);
-        g_display_stop = NULL;
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i) {
+        if (g_display_events[i]) CloseHandle(g_display_events[i]);
+        g_display_events[i] = NULL;
     }
 }
 
@@ -1834,14 +1842,14 @@ static void stop_display_monitor(void)
 static void ensure_display_monitor(void)
 {
     HANDLE cur_token = NULL, dup_token = NULL;
-    HANDLE stop_event = NULL;
+    HANDLE events[ASB_DISPLAY_EVENT_COUNT] = {0};
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    wchar_t exe_path[MAX_PATH], cmd[MAX_PATH + 80];
+    wchar_t exe_path[MAX_PATH], cmd[MAX_PATH + 112 + 21 * ASB_DISPLAY_EVENT_COUNT];
     DWORD session_id;
 
     AcquireSRWLockExclusive(&g_display_lock);
-    if (!g_display_monitor_enabled || WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) goto done;
+    if (WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) goto done;
     session_id = WTSGetActiveConsoleSessionId();
     if (g_display_process && g_display_session == session_id &&
         WaitForSingleObject(g_display_process, 0) != WAIT_OBJECT_0) goto done;
@@ -1857,10 +1865,19 @@ static void ensure_display_monitor(void)
         agent_log("Hyper-V display helper not found.");
         goto done;
     }
-    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!stop_event) goto done;
-    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --stop-event %lu:%llu", exe_path,
-               GetCurrentProcessId(), (unsigned long long)(ULONG_PTR)stop_event);
+    int used = swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --stop-event %lu", exe_path, GetCurrentProcessId());
+    if (used < 0) goto done;
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i) {
+        events[i] = CreateEventW(NULL, i < ASB_DISPLAY_HDR_DISABLE, FALSE, NULL);
+        if (!events[i]) goto done;
+        int length = swprintf_s(cmd + used, ARRAYSIZE(cmd) - used, L":%llu",
+                                (unsigned long long)(ULONG_PTR)events[i]);
+        if (length < 0) goto done;
+        used += length;
+    }
+    if (wcscat_s(cmd, ARRAYSIZE(cmd), asb_transport_is_ivshmem() ?
+        (g_display_monitor_enabled ? L" --metal-display-mode" : L" --metal-display-mode-only") :
+        (g_display_monitor_enabled ? L" --monitor-hdr" : L" --monitor-hdr-only"))) goto done;
 
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &cur_token)) {
         agent_log("Hyper-V display: OpenProcessToken failed (%lu).", GetLastError());
@@ -1890,16 +1907,33 @@ static void ensure_display_monitor(void)
         goto done;
     }
     g_display_process = pi.hProcess;
-    g_display_stop = stop_event;
-    stop_event = NULL;
+    memcpy(g_display_events, events, sizeof(events));
+    ZeroMemory(events, sizeof(events));
     g_display_session = session_id;
     CloseHandle(pi.hThread);
     agent_log("Display monitor: spawned PID %lu in session %lu.", pi.dwProcessId, session_id);
 done:
-    if (stop_event) CloseHandle(stop_event);
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i)
+        if (events[i]) CloseHandle(events[i]);
     if (dup_token) CloseHandle(dup_token);
     if (cur_token) CloseHandle(cur_token);
     ReleaseSRWLockExclusive(&g_display_lock);
+}
+
+static int display_hdr_state(int requested)
+{
+    int state = -1;
+    AcquireSRWLockShared(&g_display_lock);
+    if (g_display_process && g_display_events[ASB_DISPLAY_HDR_ON] &&
+        WaitForSingleObject(g_display_process, 0) == WAIT_TIMEOUT) {
+        if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_ON], 0) == WAIT_OBJECT_0) state = 1;
+        else if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_OFF], 0) == WAIT_OBJECT_0) state = 0;
+        if (requested >= 0 && state >= 0 && requested != state &&
+            !SetEvent(g_display_events[requested ? ASB_DISPLAY_HDR_ENABLE : ASB_DISPLAY_HDR_DISABLE]))
+            state = -1;
+    }
+    ReleaseSRWLockShared(&g_display_lock);
+    return state;
 }
 
 static DWORD set_display_monitor_enabled(BOOL enabled)
@@ -1909,12 +1943,13 @@ static DWORD set_display_monitor_enabled(BOOL enabled)
     DWORD result = display_helper_path(path, ARRAYSIZE(path)) ?
         asb_display_settings_save(enabled) : ERROR_NOT_SUPPORTED;
     if (result == ERROR_SUCCESS) {
+        BOOL changed = g_display_monitor_enabled != (enabled != FALSE);
         g_display_monitor_enabled = enabled != FALSE;
-        if (!g_display_monitor_enabled) close_display_helper();
+        if (changed) close_display_helper();
     }
     ReleaseSRWLockExclusive(&g_display_lock);
-    if (result == ERROR_SUCCESS && enabled) {
-        ensure_vdd_running();
+    if (result == ERROR_SUCCESS) {
+        if (enabled) ensure_vdd_running();
         ensure_display_monitor();
     }
     return (DWORD)result;
@@ -2055,6 +2090,7 @@ static void handle_client(AsbConn *client)
     DWORD device_check_interval = 20000; /* ms between VDD/Hyper-V device checks */
     DWORD last_heartbeat;
     DWORD last_device_check;
+    int last_hdr = -1;
 
     agent_log("Client connected.");
     g_client_sock = client;
@@ -2099,6 +2135,11 @@ static void handle_client(AsbConn *client)
         int ret;
         DWORD now;
 
+        int hdr = display_hdr_state(-1);
+        if (hdr != last_hdr) {
+            if (send_line(client, display_hdr_report(hdr)) <= 0) break;
+            last_hdr = hdr;
+        }
         ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
         if (ret < 0) break;
 
@@ -2133,6 +2174,7 @@ static void handle_client(AsbConn *client)
         /* Extract sequence tag (e.g. "42:ping" → tag="42:", cmd="ping") */
         {
             char *cmd = buf;
+            int hdr_requested;
             char tag[32] = {0};
             char *colon = strchr(buf, ':');
             if (colon && colon > buf && colon - buf < 16) {
@@ -2314,6 +2356,10 @@ static void handle_client(AsbConn *client)
                 sprintf_s(response, sizeof(response), "error:sas:%lu", result);
                 REPLY(response);
             }
+        }
+        else if (display_hdr_request(cmd, &hdr_requested)) {
+            int state = display_hdr_state(hdr_requested);
+            REPLY(state < 0 ? "error:display_hdr:unsupported" : "ok");
         }
         else if (!strcmp(cmd, "display_monitor:0") || !strcmp(cmd, "display_monitor:1")) {
             DWORD result = set_display_monitor_enabled(cmd[16] == '1');

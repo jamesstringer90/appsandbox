@@ -698,6 +698,7 @@ static void do_connect_idd(int idx)
     if (idx < 0 || idx >= asb_vm_count()) return;
     v = asb_vm_instance(asb_vm_get(idx));
     if (!v || !v->running) { ui_log(L"VM \"%s\" is not running.", v ? v->name : L"?"); return; }
+    if (v->shutdown_requested) return;
     if (g_idd_displays[idx] && vm_display_idd_is_active(g_idd_displays[idx])) {
         vm_display_idd_focus(g_idd_displays[idx]);
         return;

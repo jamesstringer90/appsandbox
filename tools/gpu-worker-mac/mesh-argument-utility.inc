@@ -5,22 +5,28 @@ struct MeshRecord {
     uint threadgroupsPerGrid[3];
     uint pad;
     uint uniforms[6];
-    uint unused[6];
+    uint unused[2];
+    uint4 captureHeader;
 };
 struct AddressRange { ulong address,length; };
-struct Layout { uint strideWords, dynamicIndex, indexWord, rangeCount, minimumVertices, overlap; };
+struct Layout {
+    uint strideWords, dynamicIndex, indexWord, rangeCount, minimumVertices, overlap;
+    CaptureLayout capture;
+    uint patchWidth;
+};
 
-kernel void convert_mesh_arguments(constant uint* draws [[buffer(0)]],
+kernel void convert_mesh_arguments(device uint* draws [[buffer(0)]],
     constant uint* uniforms [[buffer(1)]], device MeshRecord* output [[buffer(2)]],
     constant Layout& layout [[buffer(3)]],
     device const AddressRange* ranges [[buffer(6)]],
     uint tid [[thread_position_in_grid]]) {
-    constant uint* draw=draws+ulong(tid)*layout.strideWords;
+    device uint* draw=draws+ulong(tid)*layout.strideWords;
+    if(layout.patchWidth)draw[0]-=draw[0]%layout.patchWidth;
     device MeshRecord& dst=output[tid];
     for(uint n=0;n<6;n++)dst.uniforms[n]=uniforms[n];
     bool valid=draw[0]>=layout.minimumVertices && draw[1]!=0;
     if(valid && layout.dynamicIndex) {
-        constant uint* view=draw+layout.indexWord;
+        device const uint* view=draw+layout.indexWord;
         const uint element=view[3]==42?4:view[3]==57?2:0;
         if(!element)valid=false;
         else {
@@ -43,6 +49,10 @@ kernel void convert_mesh_arguments(constant uint* draws [[buffer(0)]],
                 dst.uniforms[4]=uint(address);dst.uniforms[5]=uint(address>>32);
             }
         }
+    }
+    if(layout.capture.vertices){
+        const uint primitives=valid?(draw[0]-layout.overlap)/(layout.minimumVertices-layout.overlap):0;
+        dst.captureHeader=stream_capture_header(layout.capture,primitives,draw[1]);
     }
     if(!valid){
         dst.threadgroupsPerGrid[0]=dst.threadgroupsPerGrid[1]=dst.threadgroupsPerGrid[2]=0;

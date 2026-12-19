@@ -141,7 +141,8 @@ void APIENTRY executeIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDSIG
         list->error(E_INVALIDARG); return;
     }
     list->record([&](CommandStream &stream) {
-        if(list->patchPipeline)preparePatchDraw(*list);
+        if(list->topologyPipeline&&list->primitiveTopology>=D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)
+            prepareTopologyDraw(*list);
         auto &packet = stream.reserveCommand<ExecuteIndirectCommand>(CommandOpcode::ExecuteIndirect,
             sizeof(ExecuteIndirectCommand) + std::uint64_t(signature->arguments.size()) * sizeof(IndirectArgument));
         packet.root = signature->root;

@@ -25,21 +25,53 @@ struct ProgramShader {
     std::vector<std::uint8_t> bytecode;
     std::vector<ShaderOutputWire> signature;
 };
+struct PipelineShaderInput {
+    const std::vector<std::uint8_t> *bytecode = nullptr;
+    bool streamOutputOnly = false;
+    const std::vector<std::uint8_t> *streamSource = nullptr;
+    bool nativeSampling = false;
+    std::shared_ptr<const void> owner;
+};
+inline void projectStreamOutputRasterization(GraphicsPipelineDescription &d, bool pixelShader, bool legacy) noexcept
+{
+    if (d.streamOutput.count && !pixelShader && !d.depth.depthEnable && !d.depth.stencilEnable &&
+        !d.depth.depthBounds && (legacy || (!d.colorCount && !d.depthFormat)))
+        d.streamOutput.rasterizedStream = UINT32_MAX;
+}
+#if defined(_WIN32)
+class GraphicsPipelineBuild {
+public:
+    explicit GraphicsPipelineBuild(GpuPvTransport &);
+    ~GraphicsPipelineBuild();
+    HRESULT start(const GraphicsPipelineDescription &, const std::vector<std::byte> &,
+        std::uint32_t, const std::array<PipelineShaderInput,8> &, bool adjacency);
+    HRESULT resolve();
+    ObjectId identity() const { return identity_; }
+private:
+    struct Work;
+    GpuPvTransport &transport_;
+    std::unique_ptr<Work> pending_;
+    ObjectId identity_ = 0;
+    HRESULT status_ = E_PENDING;
+};
+#endif
+HRESULT publishComputePipelineShared(GpuPvTransport &, const std::vector<std::uint8_t> &, ObjectId,
+    const std::vector<std::byte> &, std::uint32_t, ObjectId &);
 struct CachedPipeline;
 struct Pipeline {
     Device *device;
     ObjectId identity;
     std::shared_ptr<const CachedPipeline> cache;
-    std::shared_ptr<PatchPipelineState> patch;
+    std::shared_ptr<PipelineTopologyState> patch;
     ~Pipeline();
 };
 
 HRESULT createGenericProgramPipeline(Device &,const D3D12DDI_GENERIC_PROGRAM_DESC_0108 &,
     const std::array<const ProgramShader *,8> &,RootSignature &,UINT,std::shared_ptr<Pipeline> &);
 
-void bindPatchTopology(CommandList &,D3D_PRIMITIVE_TOPOLOGY);
-void preparePatchDraw(CommandList &);
-void replayPatchTopology(CommandList &,const CommandList &);
+void bindPrimitiveTopology(CommandList &,D3D_PRIMITIVE_TOPOLOGY);
+void prepareTopologyDraw(CommandList &);
+void replayPipelineTopology(CommandList &,const CommandList &);
 
 SIZE_T APIENTRY pipelineLibrarySize(D3D12DDI_HDEVICE,const D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 *);
 HRESULT APIENTRY createPipelineLibrary(D3D12DDI_HDEVICE,const D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 *,D3D12DDI_HPIPELINELIBRARY);

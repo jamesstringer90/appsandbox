@@ -18,6 +18,7 @@
  */
 
 #include "asb_transport.h"
+#include "protocol.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,12 +43,13 @@
 #include <sys/wait.h>
 
 #include <linux/vm_sockets.h>
+#include <systemd/sd-bus.h>
 #include "asb_files.h"
 #include "asb_files_posix.h"
 
 /* ---- Constants ---- */
 
-#define ASB_AGENT_VERSION       "0.1.15"
+#define ASB_AGENT_VERSION       "0.1.18"
 #define AGENT_PORT              1
 #define HEARTBEAT_INTERVAL_SEC  5
 #define LINE_BUF_MAX            4096
@@ -435,11 +437,130 @@ static void send_reply(int fd, const char *tag, const char *msg)
     }
 }
 
+#define MUTTER_DISPLAY "org.gnome.Mutter.DisplayConfig"
+#define MUTTER_PATH "/org/gnome/Mutter/DisplayConfig"
+#define MUTTER_BT2100 1u
+
+struct display_session {
+    pthread_mutex_t lock;
+    sd_bus *bus;
+    uid_t uid;
+    int hdr;
+};
+
+struct display_properties {
+    int current, hdr_supported;
+    uint32_t color_mode, rgb_range, layout;
+};
+
+static int read_display_properties(sd_bus_message *m, struct display_properties *props)
+{
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") <= 0) return -1;
+    while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+        const char *key;
+        if (sd_bus_message_read(m, "s", &key) <= 0) return -1;
+        if (!strcmp(key, "supported-color-modes")) {
+            const uint32_t *modes;
+            size_t bytes;
+            if (sd_bus_message_enter_container(m, 'v', "au") <= 0 ||
+                sd_bus_message_read_array(m, 'u', (const void **)&modes, &bytes) <= 0 ||
+                sd_bus_message_exit_container(m) < 0) return -1;
+            for (size_t i = 0; i < bytes / sizeof(*modes); i++)
+                if (modes[i] == MUTTER_BT2100) props->hdr_supported = 1;
+        } else if (!strcmp(key, "is-current")) {
+            if (sd_bus_message_read(m, "v", "b", &props->current) <= 0) return -1;
+        } else if (!strcmp(key, "color-mode") || !strcmp(key, "rgb-range") || !strcmp(key, "layout-mode")) {
+            uint32_t *value = !strcmp(key, "color-mode") ? &props->color_mode :
+                              !strcmp(key, "rgb-range") ? &props->rgb_range : &props->layout;
+            if (sd_bus_message_read(m, "v", "u", value) <= 0) return -1;
+        } else if (sd_bus_message_skip(m, "v") < 0) return -1;
+        if (sd_bus_message_exit_container(m) < 0) return -1;
+    }
+    return sd_bus_message_exit_container(m);
+}
+
+static int display_hdr_state(sd_bus *bus, sd_bus_message *m, int requested)
+{
+    uint32_t serial, transform;
+    const char *connector, *vendor, *product, *logical, *mode = NULL;
+    int32_t x, y;
+    double scale;
+    int primary;
+    struct display_properties props = {.color_mode = UINT32_MAX};
+    if (sd_bus_message_read(m, "u", &serial) <= 0 ||
+        sd_bus_message_enter_container(m, 'a', "((ssss)a(siiddada{sv})a{sv})") <= 0 ||
+        sd_bus_message_enter_container(m, 'r', "(ssss)a(siiddada{sv})a{sv}") <= 0 ||
+        sd_bus_message_read(m, "(ssss)", &connector, &vendor, &product, NULL) <= 0 ||
+        strcmp(vendor, "ASB") || strcmp(product, "AppSandbox") ||
+        sd_bus_message_enter_container(m, 'a', "(siiddada{sv})") <= 0) return -1;
+    while (sd_bus_message_enter_container(m, 'r', "siiddada{sv}") > 0) {
+        const char *name;
+        props.current = 0;
+        if (sd_bus_message_read(m, "s", &name) <= 0 ||
+            sd_bus_message_skip(m, "iiddad") < 0 ||
+            read_display_properties(m, &props) < 0 ||
+            sd_bus_message_exit_container(m) < 0) return -1;
+        if (props.current) mode = name;
+    }
+    if (!mode || sd_bus_message_exit_container(m) < 0 ||
+        read_display_properties(m, &props) < 0 ||
+        sd_bus_message_exit_container(m) < 0 || sd_bus_message_exit_container(m) < 0 ||
+        !props.hdr_supported || props.color_mode == UINT32_MAX ||
+        sd_bus_message_read(m, "a(iiduba(ssss)a{sv})", 1, &x, &y, &scale, &transform, &primary,
+                            1, &logical, NULL, NULL, NULL, 0) <= 0 ||
+        strcmp(connector, logical) || read_display_properties(m, &props) < 0) return -1;
+
+    int active = props.color_mode == MUTTER_BT2100;
+    if (requested < 0 || requested == active) return active;
+    if (!props.layout || !props.rgb_range) return -1;
+    int rc = sd_bus_call_method(bus, MUTTER_DISPLAY, MUTTER_PATH, MUTTER_DISPLAY,
+        "ApplyMonitorsConfig", NULL, NULL, "uua(iiduba(ssa{sv}))a{sv}",
+        serial, 1u, 1, x, y, scale, transform, primary, 1, connector, mode,
+        2, "color-mode", "u", requested ? MUTTER_BT2100 : 0u,
+        "rgb-range", "u", props.rgb_range, 1, "layout-mode", "u", props.layout);
+    if (rc < 0) agent_log("HDR change failed: %s", strerror(-rc));
+    return rc < 0 ? -1 : active;
+}
+
+static int update_display_hdr(struct display_session *session, int fd, uid_t uid, int requested)
+{
+    pthread_mutex_lock(&session->lock);
+    if (session->uid != uid) {
+        session->bus = sd_bus_close_unref(session->bus);
+        session->uid = uid;
+    }
+    if (uid && !session->bus && access("/dev/dxg", F_OK) == 0) {
+        char target[32];
+        snprintf(target, sizeof(target), "%u@.host", (unsigned)uid);
+        if (sd_bus_open_user_machine(&session->bus, target) >= 0)
+            sd_bus_set_method_call_timeout(session->bus, 1000000);
+    }
+    int state = -1;
+    while (session->bus) {
+        sd_bus_message *m = NULL;
+        if (sd_bus_call_method(session->bus, MUTTER_DISPLAY, MUTTER_PATH, MUTTER_DISPLAY,
+                               "GetCurrentState", NULL, &m, "") < 0) {
+            session->bus = sd_bus_close_unref(session->bus);
+            break;
+        }
+        state = display_hdr_state(session->bus, m, requested);
+        sd_bus_message_unref(m);
+        if (requested < 0 || state < 0 || state == requested) break;
+        requested = -1;
+    }
+    if (state != session->hdr) {
+        send_line(fd, display_hdr_report(state));
+        session->hdr = state;
+    }
+    pthread_mutex_unlock(&session->lock);
+    return state;
+}
+
 /* ---- Heartbeat thread ---- */
 
 static void *heartbeat_thread(void *arg)
 {
-    (void)arg;
+    struct display_session *display = arg;
     int idd_last = 0;   /* last reported display-driver readiness (so we only send on change) */
     while (!g_stop) {
         /* Sleep first so the very first heartbeat is at +5s, after hello. */
@@ -465,6 +586,7 @@ static void *heartbeat_thread(void *arg)
                 send_line(fd, ready ? "idd_status:ok" : "idd_status:not_found");
                 idd_last = ready;
             }
+            update_display_hdr(display, fd, ready ? uid : 0, -1);
         }
     }
     return NULL;
@@ -1104,6 +1226,7 @@ static void handle_gpu_query_response(int fd, int n_shares)
 
 static void handle_client(int fd)
 {
+    struct display_session display = {.lock = PTHREAD_MUTEX_INITIALIZER, .hdr = -1};
     pthread_t hb;
     int       hb_started = 0;
     char      line[LINE_BUF_MAX];
@@ -1121,7 +1244,7 @@ static void handle_client(int fd)
 
     if (asb_transport_is_ivshmem() && send_line(fd, "gpu_query") < 0) goto out;
 
-    if (pthread_create(&hb, NULL, heartbeat_thread, NULL) != 0) {
+    if (pthread_create(&hb, NULL, heartbeat_thread, &display) != 0) {
         agent_log("heartbeat: pthread_create failed: %s", strerror(errno));
     } else {
         hb_started = 1;
@@ -1131,6 +1254,7 @@ static void handle_client(int fd)
         int   n;
         char  tag[32] = "";
         const char *cmd;
+        int hdr_requested;
         char *colon;
 
         n = recv_line(fd, line, sizeof(line));
@@ -1176,6 +1300,10 @@ static void handle_client(int fd)
         else if (strncmp(cmd, "ssh_deploy_key ", 15) == 0) {
             send_reply(fd, tag, deploy_ssh_key(cmd + 15) ? "ssh_key_deployed" : "ssh_key_failed");
         }
+        else if (display_hdr_request(cmd, &hdr_requested)) {
+            int state = update_display_hdr(&display, fd, find_graphical_session_uid(), hdr_requested);
+            send_reply(fd, tag, state < 0 ? "error:display_hdr:unsupported" : "ok");
+        }
         else if (strcmp(cmd, "idd_connect") == 0) {
             /* Mirror Windows handle_idd_connect (tools/agent/agent.c:1485):
              * kill+respawn the helper so a fresh CLDY handshake happens
@@ -1207,6 +1335,8 @@ out:
         /* heartbeat thread checks g_client_fd and exits on its own */
         pthread_join(hb, NULL);
     }
+    sd_bus_close_unref(display.bus);
+    pthread_mutex_destroy(&display.lock);
 }
 
 /* ---- Listener setup ---- */
