@@ -121,10 +121,10 @@ static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, B
     } else {
         dtd[3] = 0x10;
         edid[24] &= ~2;
-        if (count == 1) {
-            VddWrite16(edid + 12, width);
-            VddWrite16(edid + 14, height);
-        }
+    }
+    if (count == 1) {
+        VddWrite16(edid + 12, width);
+        VddWrite16(edid + 14, height);
     }
     if (hdr) {
         static const BYTE chromaticity[] = { 0x78, 0xb1, 181, 74, 43, 204, 33, 11, 80, 84 };
