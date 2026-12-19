@@ -72,12 +72,6 @@ struct NativeAv1Frame {
 };
 using NativeVideoFrame = std::variant<NativeAvcFrame, NativeVp9Frame, NativeHevcFrame, NativeAv1Frame, EncodeFrameCommand>;
 
-struct NativeEncodeMetadata {
-    std::uint64_t errors, averageQp, intraUnits, interUnits, skippedUnits, motionX, motionY;
-    std::uint64_t bytes, subregions, sliceBytes, paddingBytes, headerBits;
-};
-static_assert(sizeof(NativeEncodeMetadata) == 96);
-
 class VideoCodec : public std::enable_shared_from_this<VideoCodec> {
 public:
     static bool supports(const VideoCodecDescription &description, bool probeSession = true);

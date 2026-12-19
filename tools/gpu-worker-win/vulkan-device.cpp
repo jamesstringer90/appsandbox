@@ -11,6 +11,7 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_win32.h>
 #include "raytracing-geometry.h"
+#include "video-codec.h"
 #include <DirectXPackedVector.h>
 #include <chrono>
 #include <cmath>
@@ -234,6 +235,7 @@ template<class T> T vkInfo(VkStructureType type)
 }
 
 struct VulkanContext {
+    VideoDevice videoDevice;
     LUID luid{};
     HMODULE loader = nullptr;
     VkInstance instance = VK_NULL_HANDLE;
@@ -1038,6 +1040,7 @@ struct VulkanDeviceService::State : VulkanContext {
     };
     struct QueryHeap : NativeQueryPool {
         std::vector<QueryRange> queryRange;
+        std::vector<VideoDecodeStatistics> statistics;
         Residency residency;
         VkQueryType type;
         UINT stride = sizeof(UINT64);
@@ -1046,6 +1049,7 @@ struct VulkanDeviceService::State : VulkanContext {
         using NativeQueryPool::NativeQueryPool;
         bool accepts(UINT query) const
         {
+            if (type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) return residency.available() && query == VideoDecodeStatisticsQuery;
             return residency.available() && (type == VK_QUERY_TYPE_OCCLUSION ?
                 query <= D3D12_QUERY_TYPE_BINARY_OCCLUSION : type == VK_QUERY_TYPE_TIMESTAMP ?
                 query == D3D12_QUERY_TYPE_TIMESTAMP : type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ?
@@ -1055,6 +1059,11 @@ struct VulkanDeviceService::State : VulkanContext {
         }
     };
     std::unordered_map<ObjectId, std::shared_ptr<QueryHeap>> queryHeaps;
+    struct CodecSession {
+        std::unique_ptr<VideoCodec> codec;
+        NativeMemoryLease charge;
+    };
+    std::unordered_map<ObjectId, CodecSession> codecs;
 
     struct Submission {
         std::map<Allocation *, StructureMap> builds;
@@ -1256,6 +1265,7 @@ struct VulkanDeviceService::State : VulkanContext {
         if (device && deviceWaitIdle) deviceWaitIdle(device);
         queues.clear();
         queryHeaps.clear();
+        codecs.clear();
         stateObjects.clear();
         pipelines.clear();
         queryReduction.reset();
@@ -1570,6 +1580,7 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     bool robustImages = false, robustImages2 = false, robustBuffers2 = false, vertexRanges = false;
     bool insufficientMemory = false, unalignedVertices = false;
     UINT64 sharedBytes = 0;
+    std::vector<VkExtensionProperties> available;
     for (std::size_t index = 0; index < adapters.size(); ++index) {
         const auto candidate = adapters[index];
         auto identity = vkInfo<VkPhysicalDeviceIDProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
@@ -1595,7 +1606,7 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
         status = extensions(candidate, nullptr, &extensionCount, nullptr);
         if (status != VK_SUCCESS)
             return result(status);
-        std::vector<VkExtensionProperties> available(extensionCount);
+        available.resize(extensionCount);
         if (!extensionCount || extensions(candidate, nullptr, &extensionCount, available.data()) != VK_SUCCESS ||
             !std::all_of(extensionsRequired.begin(), extensionsRequired.end(), [&](const char *name) {
                 return std::any_of(available.begin(), available.end(), [&](const auto &item) {
@@ -2152,6 +2163,8 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     queueInfo.queueFamilyIndex = queueFamily;
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
+    std::vector<VkDeviceQueueCreateInfo> deviceQueues{queueInfo};
+    videoDevice.discover(instance, physical, instanceProc, queueFamily, available, extensionsRequired, deviceQueues);
     auto enabled = features12;
     auto dynamic = vkInfo<VkPhysicalDeviceDynamicRenderingFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
     dynamic.dynamicRendering = VK_TRUE;
@@ -2416,6 +2429,12 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
         drawParameters.pNext = dynamic.pNext;
         dynamic.pNext = &drawParameters;
     }
+    auto synchronization = vkInfo<VkPhysicalDeviceSynchronization2Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
+    if (videoDevice.available()) {
+        synchronization.synchronization2 = VK_TRUE;
+        synchronization.pNext = dynamic.pNext;
+        dynamic.pNext = &synchronization;
+    }
     enabled.pNext = &dynamic;
     enabled.timelineSemaphore = VK_TRUE;
     enabled.bufferDeviceAddress = VK_TRUE;
@@ -2424,8 +2443,8 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     deviceInfo.pEnabledFeatures = &deviceFeatures;
     deviceInfo.enabledExtensionCount = static_cast<UINT>(extensionsRequired.size());
     deviceInfo.ppEnabledExtensionNames = extensionsRequired.data();
-    deviceInfo.queueCreateInfoCount = 1;
-    deviceInfo.pQueueCreateInfos = &queueInfo;
+    deviceInfo.queueCreateInfoCount = static_cast<UINT>(deviceQueues.size());
+    deviceInfo.pQueueCreateInfos = deviceQueues.data();
     status = logical(physical, &deviceInfo, nullptr, &device);
     if (status != VK_SUCCESS)
         return result(status);
@@ -2570,6 +2589,8 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     ASB_VK_LOAD(getQueue, vkGetDeviceQueue);
 #undef ASB_VK_LOAD
     getQueue(device, queueFamily, 0, &nativeQueue);
+    videoDevice.device = device;
+    videoDevice.deviceProc = deviceProc;
     return {};
 }
 
@@ -7701,6 +7722,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
         footprint.imageExtent = image.extent;
         return true;
     };
+    std::optional<VideoDecodeStatistics> decoded;
     for (const auto &range : ranges) {
         if (!range.bytes || range.offset > range.bytes->size() ||
             (range.length != SIZE_MAX && range.length > range.bytes->size() - range.offset))
@@ -7721,6 +7743,7 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
             graph.reset();
             graphBinding = {};
             enabled = true;
+            decoded.reset();
             computeTables.clear();
             graphicsTables.clear();
             computeSignature.reset();
@@ -8345,6 +8368,102 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                     if (!op.clear.aspectMask) continue;
                     op.value.depthStencil = {d.depth, d.stencil};
                 }
+            } else if (opcode == CommandOpcode::DecodeAvc || opcode == CommandOpcode::EncodeFrame) {
+                const bool decode = opcode == CommandOpcode::DecodeAvc;
+                DecodeAvcCommand avc{};
+                EncodeFrameCommand encode{};
+                if (decode) {
+                    if (extent < sizeof(avc)) return failure(E_INVALIDARG);
+                    std::memcpy(&avc, data, sizeof(avc));
+                    if (!avc.sliceCount || avc.referenceCount > 16 ||
+                        extent != sizeof(avc) + UINT64(avc.sliceCount) * sizeof(DxvaSliceRange) +
+                                  avc.referenceCount * sizeof(DxvaAvcReference)) return failure(E_INVALIDARG);
+                } else {
+                    if (extent != sizeof(encode)) return failure(E_INVALIDARG);
+                    std::memcpy(&encode, data, sizeof(encode));
+                }
+                const auto found = codecs.find(decode ? avc.decoder : encode.encoder);
+                if (found == codecs.end()) return failure(E_INVALIDARG);
+                auto &codec = *found->second.codec;
+                const auto &description = codec.description;
+                const auto videoTexture = [&](ObjectId id, UINT slice) -> std::shared_ptr<Texture> {
+                    auto texture = textureFor(id);
+                    if (!texture || !texture->chroma || texture->planarFormat != description.format ||
+                        texture->width < description.width || texture->height < description.height ||
+                        slice >= texture->layers || texture->staged() || texture->chroma->staged()) return {};
+                    return texture;
+                };
+                const auto layer = decode ? avc.outputSlice : encode.inputSlice;
+                const auto texture = videoTexture(decode ? avc.output : encode.input, layer);
+                const auto stream = bufferFor(decode ? avc.bitstream : encode.bitstream);
+                const auto streamOffset = decode ? avc.offset : encode.offset, bytes = decode ? avc.bytes : encode.bytes;
+                if (!texture || !stream || !bytes || bytes > 64u * 1024 * 1024 || streamOffset > stream->bytes ||
+                    bytes > stream->bytes - streamOffset || (decode && readOnly.count(avc.output)) ||
+                    decode != (description.direction == VideoDirection::Decode)) return failure(E_INVALIDARG);
+                const auto *slices = decode ? reinterpret_cast<const DxvaSliceRange *>(data + sizeof(avc)) : nullptr;
+                std::array<DxvaAvcReference, 16> refs{};
+                std::shared_ptr<Buffer> metadata;
+                if (decode) {
+                    std::memcpy(refs.data(), slices + avc.sliceCount, avc.referenceCount * sizeof(refs[0]));
+                    for (UINT i = 0; i < avc.referenceCount; ++i)
+                        if (!videoTexture(refs[i].texture, refs[i].slice)) return failure(E_INVALIDARG);
+                } else {
+                    metadata = bufferFor(encode.metadata);
+                    if (!metadata || readOnly.count(encode.metadata) || readOnly.count(encode.bitstream) ||
+                        encode.metadataOffset > metadata->bytes || sizeof(NativeEncodeMetadata) > metadata->bytes - encode.metadataOffset ||
+                        (encode.reference && !videoTexture(encode.reference, encode.referenceSlice)) ||
+                        (encode.reconstruction && !videoTexture(encode.reconstruction, encode.reconstructionSlice)))
+                        return failure(E_INVALIDARG);
+                    const auto start = stream->offset + streamOffset, info = metadata->offset + encode.metadataOffset;
+                    if (stream->backing == metadata->backing && start < info + sizeof(NativeEncodeMetadata) &&
+                        info < start + bytes) return failure(E_INVALIDARG);
+                }
+                decoded.reset();
+                if (decode) decoded = VideoDecodeStatistics{VideoDecodeStatus::SkipDisplay, 0,
+                    description.frameRateNumerator, description.frameRateDenominator, description.bitRate, 0};
+                if (!enabled) continue;
+                if (!texture->initialized || !texture->chroma->initialized) {
+                    pending.textures.push_back(texture);
+                    pending.textures.push_back(texture->chroma);
+                }
+                if (!copies.empty() || !pending.textures.empty()) {
+                    const auto flushed = flushBatch();
+                    if (flushed.status) return flushed;
+                } else {
+                    const auto drained = drain();
+                    if (drained.status) return drained;
+                }
+                if (decode) {
+                    const std::byte *input = nullptr;
+                    const auto read = readArguments(stream, streamOffset, bytes, input);
+                    if (read.status) return read;
+                    const auto hr = codec.process(&avc, slices, refs.data(), reinterpret_cast<const std::uint8_t *>(input),
+                        nullptr, nullptr, nullptr, texture->image, texture->chroma->image, layer);
+                    if (FAILED(hr)) return failure(hr);
+                    decoded->status = hr == S_OK ? VideoDecodeStatus::Ok : VideoDecodeStatus::Restart;
+                } else {
+                    std::shared_ptr<Buffer> resultBuffer;
+                    const auto allocated = stagingBuffer(bytes + sizeof(NativeEncodeMetadata), resultBuffer);
+                    if (FAILED(allocated)) return failure(allocated);
+                    auto *output = reinterpret_cast<std::uint8_t *>(resultBuffer->backing->storage);
+                    const auto hr = codec.process(nullptr, nullptr, nullptr, nullptr, &encode, output,
+                        output + sizeof(NativeEncodeMetadata), texture->image, texture->chroma->image, layer);
+                    if (FAILED(hr)) return failure(hr);
+                    NativeEncodeMetadata feedback{};
+                    std::memcpy(&feedback, output, sizeof(feedback));
+                    if (feedback.bytes > bytes) return failure(E_UNEXPECTED);
+                    if (feedback.bytes) {
+                        auto &copy = copies.emplace_back();
+                        copy.source = resultBuffer;
+                        copy.destination = stream;
+                        copy.region = {sizeof(feedback), stream->offset + streamOffset, feedback.bytes};
+                    }
+                    auto &copy = copies.emplace_back();
+                    copy.source = std::move(resultBuffer);
+                    copy.destination = metadata;
+                    copy.region = {0, metadata->offset + encode.metadataOffset, sizeof(feedback)};
+                }
+                continue;
             } else if (opcode == CommandOpcode::BeginQuery || opcode == CommandOpcode::EndQuery) {
                 QueryCommand q{};
                 if (extent != sizeof(q)) return failure(E_INVALIDARG);
@@ -8355,6 +8474,13 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                 op.query = it->second.get();
                 op.first = q.index;
                 const bool begin = opcode == CommandOpcode::BeginQuery;
+                if (q.type == VideoDecodeStatisticsQuery) {
+                    if (begin || !decoded) return failure(E_INVALIDARG);
+                    if (!enabled) continue;
+                    op.query->statistics[q.index] = *decoded;
+                    op.query->written[q.index] = true;
+                    continue;
+                }
                 if (op.query->type != VK_QUERY_TYPE_TIMESTAMP) {
                     const UINT index = op.query->type == VK_QUERY_TYPE_OCCLUSION ? UINT(Occlusion) :
                         op.query->type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? UINT(PipelineStats) :
@@ -8395,6 +8521,20 @@ DeviceReply VulkanDeviceService::State::executeLists(Queue &queue, const std::ve
                 const auto last = UINT64(q.first) + q.count;
                 if (last > op.query->written.size() ||
                     UINT64(q.count) * op.query->stride > op.destination->bytes - q.offset) return failure(E_INVALIDARG);
+                if (q.type == VideoDecodeStatisticsQuery) {
+                    if (!enabled) continue;
+                    if (readOnly.count(q.destination) ||
+                        std::find(op.query->written.begin() + q.first, op.query->written.begin() + last, false) !=
+                        op.query->written.begin() + last) return failure(E_INVALIDARG);
+                    const auto size = UINT64(q.count) * sizeof(VideoDecodeStatistics);
+                    const auto hr = stagingBuffer(size, op.source);
+                    if (FAILED(hr)) return failure(hr);
+                    std::memcpy(op.source->backing->storage, op.query->statistics.data() + q.first, size);
+                    op.region = {0, op.destination->offset + q.offset, size};
+                    op.query = nullptr;
+                    append(std::move(op));
+                    continue;
+                }
                 if (op.query->type != VK_QUERY_TYPE_TIMESTAMP) {
                     const UINT stride = op.query->stride;
                     const UINT fields = stride / sizeof(UINT64);
@@ -9962,7 +10102,7 @@ DeviceReply VulkanDeviceService::State::release(ObjectId id)
         return {};
     }
     if (buffers.erase(id) || recordings.erase(id) || shaders.erase(id) || roots.erase(id) ||
-        pipelines.erase(id) || stateObjects.erase(id) || imageViews.erase(id) || queryHeaps.erase(id))
+        pipelines.erase(id) || stateObjects.erase(id) || imageViews.erase(id) || queryHeaps.erase(id) || codecs.erase(id))
         return {};
     return failure(E_INVALIDARG);
 }
@@ -9990,6 +10130,7 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         DeviceReply reply{};
         reply.values[0] = deviceId;
         reply.values[1] = VulkanDeviceService::transportFeatures;
+        if (videoDevice.available()) reply.values[1] |= TransportFeatureVideoCodec;
         if (deviceFeatures.tessellationShader) reply.values[1] |= TransportFeaturePatchTopology;
         if (mixedSamples) reply.values[1] |= TransportFeatureSampleBroadcast;
         if (deviceFeatures.geometryShader) reply.values[1] |= TransportFeatureLineExpansion;
@@ -10092,6 +10233,47 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
             outputs ? entries + inputs : nullptr, outputs, patches ? entries + inputs + outputs : nullptr, patches, output, reusable);
         return FAILED(status) ? failure(status) : DeviceReply{};
     }
+    case DeviceOperation::QueryVideoCodec:
+    case DeviceOperation::OpenVideoCodec: {
+        const bool query = operation == DeviceOperation::QueryVideoCodec;
+        const auto mode = static_cast<VideoPacketMode>(args[1]);
+        const bool encode = mode == VideoPacketMode::NativeEncode;
+        if (args[0] != deviceId || payload.size() < sizeof(VideoCodecDescription) ||
+            args[2] > (query ? 1u : VideoDecodeRealtimeSpecified | VideoDecodeRealtime) ||
+            std::any_of(args + 3, args + 8, [](auto value) { return value != 0; })) return failure(E_INVALIDARG);
+        VideoCodecDescription description{};
+        std::memcpy(&description, payload.data(), sizeof(description));
+        const auto bytes = payload.size() - sizeof(description);
+        VideoEncoderConfiguration config{};
+        DeviceReply reply{};
+        reply.values[1] = VideoCodecNativeOnly;
+        if (encode) {
+            if (description.direction != VideoDirection::Encode || !VideoEncoderConfiguration::validBytes(bytes) ||
+                (!query && args[2])) return failure(E_INVALIDARG);
+            std::memcpy(&config, payload.data() + sizeof(description), bytes);
+        } else if (mode != (query ? VideoPacketMode::Sample : VideoPacketMode::DxvaAvc) ||
+                   description.direction != VideoDirection::Decode || bytes || (query && args[2]))
+            return query ? reply : failure(DXGI_ERROR_UNSUPPORTED);
+        auto codec = std::make_unique<VideoCodec>(videoDevice);
+        const auto supported = codec->configure(description, config);
+        if (query) {
+            if (SUCCEEDED(supported)) {
+                reply.values[0] = 1;
+                reply.values[1] |= encode ? VideoCodecNativeEncode : VideoCodecNativeDecodeStatistics;
+                if (args[2]) reply.values[2] = codec->heapBytes;
+                if (encode) std::memcpy(&reply.values[3], &codec->limits, sizeof(codec->limits));
+            }
+            return reply;
+        }
+        if (FAILED(supported)) return failure(supported);
+        NativeMemoryLease charge;
+        if (!reserveNativeMemory(account, codec->heapBytes, charge)) return failure(E_OUTOFMEMORY);
+        const auto opened = codec->open(charge.get());
+        if (FAILED(opened)) return failure(opened);
+        reply.values[0] = allocateObjectId();
+        codecs.emplace(reply.values[0], CodecSession{std::move(codec), std::move(charge)});
+        return reply;
+    }
     case DeviceOperation::CreateQueue:
         return payload.empty() && args[0] == deviceId ? newQueue(args[1]) : failure(E_INVALIDARG);
     case DeviceOperation::CreateQueryHeap: {
@@ -10100,6 +10282,11 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         auto heap = std::make_shared<QueryHeap>(*this);
         auto info = vkInfo<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
         switch (args[1]) {
+        case VideoDecodeStatisticsHeap:
+            if (videoDevice.decode == UINT_MAX) return failure(DXGI_ERROR_UNSUPPORTED);
+            info.queryType = VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR;
+            heap->stride = sizeof(VideoDecodeStatistics);
+            break;
         case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
             if (!deviceFeatures.occlusionQueryPrecise) return failure(DXGI_ERROR_UNSUPPORTED);
             info.queryType = VK_QUERY_TYPE_OCCLUSION;
@@ -10129,7 +10316,9 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         if (!reserveNativeMemory(account, UINT64(info.queryCount) * heap->stride, heap->residency.charge))
             return failure(E_OUTOFMEMORY);
         heap->written.resize(info.queryCount);
-        if (heap->type != VK_QUERY_TYPE_TIMESTAMP) {
+        if (heap->type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+            heap->statistics.resize(info.queryCount);
+        } else if (heap->type != VK_QUERY_TYPE_TIMESTAMP) {
             heap->queryRange.resize(info.queryCount);
         } else {
             const auto status = createQueryPool(device, &info, nullptr, &heap->pool);

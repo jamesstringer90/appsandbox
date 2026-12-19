@@ -26,6 +26,16 @@ struct DxvaAvcAccessUnit {
     std::uint16_t frameNumber = 0;
 };
 
+struct DxvaAvcSlices {
+    const std::uint8_t *nal = nullptr;
+    std::size_t length = 0, end = 0;
+    bool idr = false, reference = false, intra = true;
+    std::uint16_t frameNumber = 0, idrPictureId = 0;
+    std::uint8_t pps = 0;
+
+    bool next(const DxvaAvcPicture &, const DxvaSliceRange &, const std::uint8_t *, std::size_t bytes) noexcept;
+};
+
 bool validDxvaAvcPicture(const VideoCodecDescription &, const DxvaAvcPicture &) noexcept;
 bool buildDxvaAvcAccessUnit(const VideoCodecDescription &, const DxvaAvcPicture &,
     const DxvaSliceRange *, std::size_t count, const std::uint8_t *, std::size_t bytes, DxvaAvcAccessUnit &);

@@ -16,7 +16,7 @@ HRESULT APIENTRY createQueryHeap(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_QU
 {
     auto *device = static_cast<Device *>(h.pDrvPrivate);
     if (!device || !args || !qh.pDrvPrivate || !args->Count || args->NodeMask > 1) return E_INVALIDARG;
-    if (args->Type == D3D12DDI_QUERY_HEAP_TYPE_0020_VIDEO_DECODE_STATISTICS && !nativeVideoFeatureVersion(*device))
+    if (args->Type == D3D12DDI_QUERY_HEAP_TYPE_0020_VIDEO_DECODE_STATISTICS && !decodeProfileMask(*device))
         return DXGI_ERROR_UNSUPPORTED;
     ObjectId identity = 0;
     const auto status = device->transport.createQueryHeap(static_cast<UINT>(args->Type), args->Count, identity);

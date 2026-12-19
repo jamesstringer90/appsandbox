@@ -33,6 +33,12 @@ constexpr std::uint64_t VideoCodecMftEncodeConfiguration = 1ull << 11;
 constexpr std::uint64_t VideoCodecMftProperties = 1ull << 12;
 constexpr std::uint64_t VideoCodecYuv420Processing = 1ull << 13;
 constexpr std::uint64_t VideoCodecNativeEncode = 1ull << 14;
+constexpr std::uint64_t VideoCodecNativeOnly = 1ull << 15;
+struct VideoEncoderLimits {
+    std::uint16_t minWidth, minHeight, maxWidth, maxHeight;
+};
+static_assert(sizeof(VideoEncoderLimits) == sizeof(std::uint64_t));
+
 enum VideoDecodeSessionOption : std::uint64_t {
     VideoDecodeRealtimeSpecified = 1ull << 0,
     VideoDecodeRealtime = 1ull << 1,
@@ -317,6 +323,12 @@ enum EncodeAvcFlag : std::uint32_t {
     EncodeAvcRetirePrevious = 1u, EncodeAvcTransform8x8 = 2u, EncodeAvcCabac = 4u,
     EncodeAvcOverrideReferenceCount = 8u,
 };
+
+struct NativeEncodeMetadata {
+    std::uint64_t errors, averageQp, intraUnits, interUnits, skippedUnits, motionX, motionY;
+    std::uint64_t bytes, subregions, sliceBytes, paddingBytes, headerBits;
+};
+static_assert(sizeof(NativeEncodeMetadata) == 96);
 
 struct EncodeFrameCommand {
     std::uint64_t header;

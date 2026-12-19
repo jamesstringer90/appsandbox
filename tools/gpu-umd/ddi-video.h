@@ -15,6 +15,7 @@ struct VideoHeapState {
 };
 
 UINT nativeVideoFeatureVersion(Device &);
+UINT decodeProfileMask(Device &);
 bool nativeEncodeFormat(Device &, DXGI_FORMAT);
 bool encoderDescription(D3D12DDI_VIDEO_ENCODER_CODEC_0080, const D3D12DDI_VIDEO_ENCODER_PROFILE_DESC_0080_2 &,
     DXGI_FORMAT, VideoCodecDescription &, VideoEncoderConfiguration &);

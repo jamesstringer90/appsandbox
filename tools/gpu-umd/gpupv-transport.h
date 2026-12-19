@@ -273,7 +273,8 @@ public:
     HRESULT queryCompletion(std::uint64_t queue,std::uint64_t &completion,const MappedBuffer &mapped,std::uint64_t required);
     HRESULT release(std::uint64_t object);
     HRESULT queryVideoCodec(const VideoCodecDescription &, bool &, std::uint64_t requiredFeatures = 0,
-        std::uint64_t *availableFeatures = nullptr, const void *configuration = nullptr, UINT bytes = 0, std::uint64_t *properties = nullptr);
+        std::uint64_t *availableFeatures = nullptr, const void *configuration = nullptr, UINT bytes = 0,
+        std::uint64_t *properties = nullptr, VideoEncoderLimits *limits = nullptr);
     HRESULT importVideoBuffer(std::uint64_t gpuAddress, std::uint64_t bytes, ObjectId &);
     HRESULT openVideoCodec(const VideoCodecDescription &, const void *configuration, UINT bytes, ObjectId &,
         std::int32_t *nativeStatus = nullptr, VideoPacketMode mode = VideoPacketMode::Sample, std::uint64_t decodeOptions = 0);

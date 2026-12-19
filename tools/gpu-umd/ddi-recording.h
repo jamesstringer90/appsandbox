@@ -59,12 +59,12 @@ struct Device {
     GpuPvTransport transport;
     UINT64 interfaceVersion=0;
     std::once_flag nativeVideoCapsOnce;
-    UINT nativeVideoVersion=0;
     std::atomic<UINT> enabledVideoVersion{0};
     UINT nativeVideoProfiles=0;
     std::once_flag nativeEncodeCapsOnce;
     UINT nativeEncodeProfiles=0;
     UINT encodeSpeedProfiles=0;
+    VideoEncoderLimits encodeLimits{64, 64, 4096, 2160};
     std::mutex encodeCapsMutex;
     VideoCodecDescription supportedEncodeDescription{};
     VideoEncoderConfiguration supportedEncodeOptions{};

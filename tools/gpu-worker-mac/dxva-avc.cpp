@@ -416,8 +416,8 @@ bool avcProbeConfiguration(const VideoCodecDescription &desc, std::vector<std::u
     picture.frameNumberBits = picture.orderCountBits = 4;
     picture.defaultReferencesL0 = picture.defaultReferencesL1 = 1;
     picture.flags = DxvaAvcDirect8x8 | DxvaAvcDeblockingControl;
-    for (auto &row : picture.scaling4x4) std::fill(std::begin(row), std::end(row), 16);
-    for (auto &row : picture.scaling8x8) std::fill(std::begin(row), std::end(row), 16);
+    for (auto &row : picture.scaling4x4) std::fill(std::begin(row), std::end(row), std::uint8_t{16});
+    for (auto &row : picture.scaling8x8) std::fill(std::begin(row), std::end(row), std::uint8_t{16});
     if (!validDxvaAvcPicture(desc, picture)) return false;
     parameterSets(desc, picture, 0, configuration);
     return !configuration.empty();
@@ -446,6 +446,42 @@ bool validDxvaAvcPicture(const VideoCodecDescription &desc, const DxvaAvcPicture
     return complete(picture.scaling4x4) && (!(picture.flags & DxvaAvcTransform8x8) || complete(picture.scaling8x8));
 }
 
+bool DxvaAvcSlices::next(const DxvaAvcPicture &picture, const DxvaSliceRange &slice, const std::uint8_t *data,
+    std::size_t bytes) noexcept
+{
+    if (!data || slice.offset < end || slice.offset > bytes || slice.bytes > bytes - slice.offset || slice.bytes < 5)
+        return false;
+    const auto *first = data + slice.offset, *last = first + slice.bytes;
+    const auto *start = first;
+    while (start != last && !*start) ++start;
+    if (start - first < 2 || start == last || *start++ != 1 || last - start < 2) return false;
+    while (last != start && !last[-1]) --last;
+    if (last - start < 2 || (*start & 0x80)) return false;
+    const unsigned type = *start & 31u;
+    const bool isReference = (*start & 0x60) != 0;
+    if ((type != 1 && type != 5) || (type == 5 && !isReference) ||
+        (end && ((type == 5) != idr || isReference != reference))) return false;
+    for (auto p = start + 1; last - p >= 3; ++p)
+        if (!p[0] && !p[1] && p[2] == 1) return false;
+    RbspReader prefix(start + 1, static_cast<std::size_t>(last - start - 1));
+    std::uint32_t firstBlock = 0, sliceType = 0, ppsId = 0, number = 0, idrId = 0;
+    if (!prefix.ue(firstBlock) || firstBlock >= std::uint32_t(picture.macroblockWidth) * picture.macroblockHeight ||
+        !prefix.ue(sliceType) || sliceType > 9 || sliceType % 5 > 2 ||
+        !prefix.ue(ppsId) || ppsId > 255 || !prefix.bits(picture.frameNumberBits, number) ||
+        (type == 5 && (!prefix.ue(idrId) || idrId > UINT16_MAX || sliceType % 5 != 2)) ||
+        (end && (pps != ppsId || number != frameNumber || idrId != idrPictureId))) return false;
+    pps = static_cast<std::uint8_t>(ppsId);
+    idr = type == 5;
+    reference = isReference;
+    intra = intra && sliceType % 5 == 2;
+    frameNumber = static_cast<std::uint16_t>(number);
+    idrPictureId = static_cast<std::uint16_t>(idrId);
+    nal = start;
+    length = static_cast<std::size_t>(last - start);
+    end = std::size_t(slice.offset) + slice.bytes;
+    return true;
+}
+
 bool buildDxvaAvcAccessUnit(const VideoCodecDescription &desc, const DxvaAvcPicture &picture,
     const DxvaSliceRange *slices, std::size_t count, const std::uint8_t *data, std::size_t bytes, DxvaAvcAccessUnit &unit)
 {
@@ -453,42 +489,19 @@ bool buildDxvaAvcAccessUnit(const VideoCodecDescription &desc, const DxvaAvcPict
         count > std::size_t(picture.macroblockWidth) * picture.macroblockHeight || !validDxvaAvcPicture(desc, picture))
         return false;
     DxvaAvcAccessUnit result;
-    std::size_t end = 0;
-    unsigned pps = 0;
+    DxvaAvcSlices frame;
     for (std::size_t i = 0; i < count; ++i) {
-        const auto &slice = slices[i];
-        if (slice.offset < end || slice.offset > bytes || slice.bytes > bytes - slice.offset || slice.bytes < 5)
-            return false;
-        end = std::size_t(slice.offset) + slice.bytes;
-        const auto *first = data + slice.offset, *last = data + end;
-        const auto *nal = first;
-        while (nal != last && !*nal) ++nal;
-        if (nal - first < 2 || nal == last || *nal++ != 1 || last - nal < 2) return false;
-        while (last != nal && !last[-1]) --last;
-        if (last - nal < 2 || (*nal & 0x80)) return false;
-        const unsigned type = *nal & 31u;
-        const bool reference = (*nal & 0x60) != 0;
-        if ((type != 1 && type != 5) || (type == 5 && !reference) ||
-            (i && ((type == 5) != result.idr || reference != result.reference))) return false;
-        for (auto p = nal + 1; last - p >= 3; ++p)
-            if (!p[0] && !p[1] && p[2] == 1) return false;
-        RbspReader prefix(nal + 1, static_cast<std::size_t>(last - nal - 1));
-        std::uint32_t firstBlock = 0, sliceType = 0, ppsId = 0, frameNumber = 0;
-        if (!prefix.ue(firstBlock) || firstBlock >= std::uint32_t(picture.macroblockWidth) * picture.macroblockHeight ||
-            !prefix.ue(sliceType) || sliceType > 9 || sliceType % 5 > 2 ||
-            !prefix.ue(ppsId) || ppsId > 255 || !prefix.bits(picture.frameNumberBits, frameNumber) ||
-            (i && (pps != ppsId || frameNumber != result.frameNumber))) return false;
-        pps = ppsId;
-        result.idr = type == 5;
-        result.reference = reference;
-        result.frameNumber = static_cast<std::uint16_t>(frameNumber);
-        const auto length = static_cast<std::size_t>(last - nal);
+        if (!frame.next(picture, slices[i], data, bytes)) return false;
+        const auto length = frame.length;
         if (result.sample.size() > maxSampleBytes - 4 || length > maxSampleBytes - 4 - result.sample.size()) return false;
         result.sample.insert(result.sample.end(), {static_cast<std::uint8_t>(length >> 24),
             static_cast<std::uint8_t>(length >> 16), static_cast<std::uint8_t>(length >> 8), static_cast<std::uint8_t>(length)});
-        result.sample.insert(result.sample.end(), nal, last);
+        result.sample.insert(result.sample.end(), frame.nal, frame.nal + length);
     }
-    parameterSets(desc, picture, pps, result.configuration);
+    result.idr = frame.idr;
+    result.reference = frame.reference;
+    result.frameNumber = frame.frameNumber;
+    parameterSets(desc, picture, frame.pps, result.configuration);
     unit = std::move(result);
     return true;
 }

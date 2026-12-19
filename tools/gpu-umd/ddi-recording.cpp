@@ -1026,7 +1026,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
         const auto published=publishPendingTypedViews(*device,descriptorHeapIdentities);
         if(FAILED(published)){device->error(published);return;}
         std::vector<GpuPvTransport::Recording> recordings;
-        std::vector<std::shared_ptr<PublishedRecording>> leases;
+        std::vector<std::shared_ptr<void>> leases;
         std::vector<std::byte> payload;
         recordings.reserve(count);
         const auto publish = [&](CommandList &list) {
@@ -1059,6 +1059,7 @@ void APIENTRY executeLists(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
             for (UINT i = 0; i < count; ++i) {
                 auto &list = *static_cast<CommandList *>(lists[i].pDrvPrivate);
                 if (list.remote) leases.push_back(list.remote);
+                if (!list.videoHeaps.empty()) leases.insert(leases.end(), list.videoHeaps.begin(), list.videoHeaps.end());
             }
         }
         std::uint64_t completion = 0;

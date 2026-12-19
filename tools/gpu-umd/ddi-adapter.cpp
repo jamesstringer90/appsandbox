@@ -675,9 +675,9 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     // validates canonical format families and each typed alias.
     *support&=legalFormatFlags(format,device->interfaceVersion>=D3D12DDI_SUPPORTED_0107);
     if (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010) {
-        if (nativeVideoFeatureVersion(*device))
+        if (decodeProfileMask(*device))
             *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT | D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
-    } else if (hevcSurfaceChroma(format) != 1 && nativeVideoFeatureVersion(*device) &&
+    } else if (hevcSurfaceChroma(format) != 1 && decodeProfileMask(*device) &&
                (device->nativeVideoFeatures & VideoCodecYuv420Processing)) {
         *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
     }

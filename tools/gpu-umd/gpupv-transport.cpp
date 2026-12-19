@@ -1274,7 +1274,8 @@ HRESULT GpuPvTransport::trimShaderObjects(std::unique_lock<std::mutex> &lock)
 }
 
 HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description, bool &supported,
-    std::uint64_t requiredFeatures, std::uint64_t *availableFeatures, const void *configuration, UINT bytes, std::uint64_t *properties)
+    std::uint64_t requiredFeatures, std::uint64_t *availableFeatures, const void *configuration, UINT bytes,
+    std::uint64_t *properties, VideoEncoderLimits *limits)
 {
     supported = false;
     if (availableFeatures) *availableFeatures = 0;
@@ -1294,9 +1295,13 @@ HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description
             status = call(DeviceOperation::QueryVideoCodec, args, payload.data(), static_cast<UINT>(payload.size()), reply);
         }
         if (SUCCEEDED(status)) {
+            if ((reply.values[1] & VideoCodecNativeOnly) &&
+                !(requiredFeatures & (VideoCodecNativeDecodeStatistics | VideoCodecNativeEncode))) return S_OK;
             if (availableFeatures) *availableFeatures = reply.values[1];
             supported = reply.values[0] == 1 && (reply.values[1] & requiredFeatures) == requiredFeatures;
             if (properties && supported) *properties = reply.values[2];
+            if (limits && supported && mode == VideoPacketMode::NativeEncode && reply.values[3])
+                std::memcpy(limits, &reply.values[3], sizeof(*limits));
         }
         return status;
     } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }

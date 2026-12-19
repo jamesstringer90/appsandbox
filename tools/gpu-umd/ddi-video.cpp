@@ -40,10 +40,9 @@ struct VideoProcessor {
 
 const DecodeProfile *enabledProfile(Device &device, const GUID &id)
 {
-    if (nativeVideoFeatureVersion(device)) {
-        for (UINT i = 0; i != std::size(profiles); ++i)
-            if ((device.nativeVideoProfiles & (1u << i)) && profiles[i].guid == id) return profiles + i;
-    }
+    const auto mask = decodeProfileMask(device);
+    for (UINT i = 0; i != std::size(profiles); ++i)
+        if ((mask & (1u << i)) && profiles[i].guid == id) return profiles + i;
     return nullptr;
 }
 
@@ -77,7 +76,7 @@ bool processRanges(const D3D12DDI_VIDEO_SIZE_RANGE_0032 &source, const D3D12DDI_
 bool supportedProcessor(Device &device, UINT node, const D3D12DDI_VIDEO_PROCESS_OUTPUT_STREAM_DESC_0032 &output,
     const D3D12DDI_VIDEO_PROCESSOR_INPUT_STREAM_DESC_0043 *input, UINT count, bool protectedSession)
 {
-    if (node > 1 || !input || count != 1 || protectedSession || !nativeVideoFeatureVersion(device)) return false;
+    if (node > 1 || !input || count != 1 || protectedSession || !decodeProfileMask(device)) return false;
     const video::VideoFormat source{input->Format, input->ColorSpace}, destination{output.Format, output.ColorSpace};
     const bool rgb = processRgb(device.nativeVideoFeatures & VideoCodecRgbProcessing, source, destination) != VideoConversion::None;
     const auto &src = input->SourceSizeRange, &dst = input->DestinationSizeRange;
@@ -103,16 +102,16 @@ constexpr auto avcMain = D3D12DDI_VIDEO_ENCODER_PROFILE_H264_0080_MAIN;
 constexpr auto avcHigh = D3D12DDI_VIDEO_ENCODER_PROFILE_H264_0080_HIGH;
 constexpr auto avcMaxLevel = D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080_52;
 static_assert(avcLevels[D3D12DDI_VIDEO_ENCODER_LEVELS_H264_0080_1b].idc == 9 && avcLevels[avcMaxLevel].idc == 52);
-constexpr D3D12DDI_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC_0080 encodeMin{64, 64}, encodeMax{4096, 2160};
 
-bool supportsEncoder(Device &device, const VideoCodecDescription &description, const VideoEncoderConfiguration &options)
+bool supportsEncoder(Device &device, const VideoCodecDescription &description, const VideoEncoderConfiguration &options,
+    VideoEncoderLimits *limits = nullptr)
 {
     std::lock_guard<std::mutex> lock(device.encodeCapsMutex);
-    if (!std::memcmp(&device.supportedEncodeDescription, &description, sizeof(description)) &&
+    if (!limits && !std::memcmp(&device.supportedEncodeDescription, &description, sizeof(description)) &&
         !std::memcmp(&device.supportedEncodeOptions, &options, sizeof(options))) return true;
     bool supported = false;
     if (FAILED(device.transport.queryVideoCodec(description, supported, VideoCodecNativeEncode,
-        nullptr, &options, static_cast<UINT>(options.wireBytes()))) || !supported) return false;
+        nullptr, &options, static_cast<UINT>(options.wireBytes()), nullptr, limits)) || !supported) return false;
     device.supportedEncodeDescription = description;
     device.supportedEncodeOptions = options;
     return true;
@@ -121,12 +120,18 @@ bool supportsEncoder(Device &device, const VideoCodecDescription &description, c
 UINT encodeProfileMask(Device &device)
 {
     std::call_once(device.nativeEncodeCapsOnce, [&] {
-        if (!nativeVideoFeatureVersion(device)) return;
+        if (device.interfaceVersion < D3D12DDI_SUPPORTED_0094) return;
         for (auto profile : {avcMain, avcHigh}) {
             VideoCodecDescription description{};
             VideoEncoderConfiguration options{};
+            auto limits = device.encodeLimits;
             if (!encoderDescription(avcEncoder, {sizeof(profile), {&profile}}, DXGI_FORMAT_NV12, description, options) ||
-                !supportsEncoder(device, description, options)) continue;
+                !supportsEncoder(device, description, options, &limits)) continue;
+            auto &range = device.encodeLimits;
+            range.minWidth = std::max(range.minWidth, limits.minWidth);
+            range.minHeight = std::max(range.minHeight, limits.minHeight);
+            range.maxWidth = std::min(range.maxWidth, limits.maxWidth);
+            range.maxHeight = std::min(range.maxHeight, limits.maxHeight);
             device.nativeEncodeProfiles |= 1u << profile;
             options.options |= VideoEncoderSpeed;
             if (!supportsEncoder(device, description, options)) continue;
@@ -172,10 +177,11 @@ bool suggestEncoderLevel(const VideoCodecDescription &description, const VideoEn
     return false;
 }
 
-bool encoderResolution(const D3D12DDI_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC_0080 &size)
+bool encoderResolution(Device &device, const D3D12DDI_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC_0080 &size)
 {
-    return size.Width >= encodeMin.Width && size.Height >= encodeMin.Height &&
-        size.Width <= encodeMax.Width && size.Height <= encodeMax.Height && !((size.Width | size.Height) & 1u);
+    const auto &range = device.encodeLimits;
+    return encodeProfileMask(device) && size.Width >= range.minWidth && size.Height >= range.minHeight &&
+        size.Width <= range.maxWidth && size.Height <= range.maxHeight && !((size.Width | size.Height) & 1u);
 }
 
 template<class T> HRESULT encoderSupport(Device &device, T *data)
@@ -204,7 +210,7 @@ template<class T> HRESULT encoderSupport(Device &device, T *data)
         errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_INTRA_REFRESH_MODE_NOT_SUPPORTED;
     if (data->SubregionFrameEncoding != D3D12DDI_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_0080_FULL_FRAME)
         errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_SUBREGION_LAYOUT_MODE_NOT_SUPPORTED;
-    if (data->ResolutionsListCount != 1 || !encoderResolution(data->pResolutionList[0]))
+    if (data->ResolutionsListCount != 1 || !encoderResolution(device, data->pResolutionList[0]))
         errors |= D3D12DDI_VIDEO_ENCODER_VALIDATION_FLAG_0082_0_RESOLUTION_NOT_SUPPORTED_IN_LIST;
     const auto &config = data->CodecConfiguration;
     const bool high = config.DataSize == sizeof(*config.pH264Config) && config.pH264Config &&
@@ -272,9 +278,10 @@ HRESULT encoderCaps(Device &device, const D3D12DDIARG_VIDEO_GETCAPS_0020 &args)
     case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_OUTPUT_RESOLUTION: {
         auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_OUTPUT_RESOLUTION_DATA_0080_2>(args);
         if (!data || data->NodeIndex || data->ResolutionRatiosCount) return E_INVALIDARG;
-        data->IsSupported = data->Codec == avcEncoder && encodeProfileMask(device);
-        data->MinResolutionSupported = encodeMin;
-        data->MaxResolutionSupported = encodeMax;
+        data->IsSupported = encodeProfileMask(device) && data->Codec == avcEncoder;
+        const auto &range = device.encodeLimits;
+        data->MinResolutionSupported = {range.minWidth, range.minHeight};
+        data->MaxResolutionSupported = {range.maxWidth, range.maxHeight};
         data->ResolutionWidthMultipleRequirement = data->ResolutionHeightMultipleRequirement = 2;
         return S_OK;
     }
@@ -333,7 +340,7 @@ HRESULT encoderCaps(Device &device, const D3D12DDIARG_VIDEO_GETCAPS_0020 &args)
         if (!data || data->HeapDesc.NodeMask > 1) return E_INVALIDARG;
         const auto &heap = data->HeapDesc;
         data->IsSupported = !heap.Flags && heap.ResolutionsListCount == 1 && heap.pResolutionList &&
-            encoderResolution(heap.pResolutionList[0]) && supportsProfile(device, heap.EncodeCodec, heap.EncodeProfile);
+            encoderResolution(device, heap.pResolutionList[0]) && supportsProfile(device, heap.EncodeCodec, heap.EncodeProfile);
         data->MemoryPoolL0Size = data->MemoryPoolL1Size = 0;
         if (!data->IsSupported) return S_OK;
         VideoCodecDescription description{};
@@ -386,7 +393,7 @@ HRESULT encoderCaps(Device &device, const D3D12DDIARG_VIDEO_GETCAPS_0020 &args)
     case D3D12DDICAPS_TYPE_VIDEO_0080_ENCODER_RESOURCE_REQUIREMENTS: {
         auto *data = capsData<D3D12DDICAPS_VIDEO_ENCODER_RESOURCE_REQUIREMENTS_DATA_0080_2>(args);
         if (!data || data->NodeIndex) return E_INVALIDARG;
-        data->IsSupported = encoderResolution(data->PictureTargetResolution) && data->InputFormat == DXGI_FORMAT_NV12 &&
+        data->IsSupported = encoderResolution(device, data->PictureTargetResolution) && data->InputFormat == DXGI_FORMAT_NV12 &&
             supportsProfile(device, data->Codec, data->Profile);
         data->CompressedBitstreamBufferAccessAlignment = 1;
         data->EncoderMetadataBufferAccessAlignment = 8;
@@ -407,7 +414,7 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
     case D3D12DDICAPS_TYPE_VIDEO_0053_FEATURE_AREA_SUPPORT: {
         auto *data = capsData<D3D12DDI_VIDEO_FEATURE_AREA_SUPPORT_DATA_0053>(*args);
         if (!data || data->NodeIndex) return E_INVALIDARG;
-        data->VideoDecodeSupport = nativeVideoFeatureVersion(*device) != 0;
+        data->VideoDecodeSupport = decodeProfileMask(*device) != 0;
         data->VideoProcessSupport = data->VideoDecodeSupport;
         data->VideoEncodeSupport = encodeProfileMask(*device) != 0;
         return S_OK;
@@ -422,17 +429,17 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
         auto *data = capsData<D3D12DDI_VIDEO_DECODE_PROFILE_COUNT_DATA_0032>(*args);
         if (!data || data->NodeIndex) return E_INVALIDARG;
         data->ProfileCount = 0;
-        if (nativeVideoFeatureVersion(*device))
-            for (auto mask = device->nativeVideoProfiles; mask; mask >>= 1) data->ProfileCount += mask & 1;
+        for (auto mask = decodeProfileMask(*device); mask; mask >>= 1) data->ProfileCount += mask & 1;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_PROFILES: {
         auto *data = capsData<D3D12DDI_VIDEO_DECODE_PROFILES_DATA_0020>(*args);
         if (!data || data->NodeIndex || !data->pProfiles || !data->ProfileCount) return E_INVALIDARG;
-        if (!nativeVideoFeatureVersion(*device)) return DXGI_ERROR_UNSUPPORTED;
+        const auto mask = decodeProfileMask(*device);
+        if (!mask) return DXGI_ERROR_UNSUPPORTED;
         UINT entry = 0;
         for (UINT i = 0; i != std::size(profiles); ++i) {
-            if (!(device->nativeVideoProfiles & (1u << i))) continue;
+            if (!(mask & (1u << i))) continue;
             if (entry == data->ProfileCount) return E_INVALIDARG;
             data->pProfiles[entry++] = profiles[i].guid;
         }
@@ -522,14 +529,14 @@ HRESULT APIENTRY getVideoCaps(D3D12DDI_HDEVICE handle, const D3D12DDIARG_VIDEO_G
     case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_MAX_INPUT_STREAMS: {
         auto *data = capsData<D3D12DDI_VIDEO_PROCESS_MAX_INPUT_STREAMS_DATA_0020>(*args);
         if (!data || data->NodeIndex) return E_INVALIDARG;
-        data->MaxInputStreams = nativeVideoFeatureVersion(*device) ? 1u : 0u;
+        data->MaxInputStreams = decodeProfileMask(*device) ? 1u : 0u;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_SUPPORT: {
         auto *data = capsData<D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032>(*args);
         if (!data || data->NodeIndex) return E_INVALIDARG;
         const auto width = data->InputSample.Width, height = data->InputSample.Height;
-        const bool native = nativeVideoFeatureVersion(*device) != 0;
+        const bool native = decodeProfileMask(*device) != 0;
         const bool rgb = native && processRgb(device->nativeVideoFeatures & VideoCodecRgbProcessing, {data->InputSample.Format.Format, data->InputSample.Format.ColorSpace},
             {data->OutputFormat.Format, data->OutputFormat.ColorSpace}) != VideoConversion::None;
         const bool available = native && processDimensions(width, height) &&
@@ -964,7 +971,7 @@ void APIENTRY decodeFrame(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HVIDEODECODER_0
 
 }
 
-UINT nativeVideoFeatureVersion(Device &device)
+UINT decodeProfileMask(Device &device)
 {
     std::call_once(device.nativeVideoCapsOnce, [&] {
         if (device.interfaceVersion < D3D12DDI_SUPPORTED_0094) return;
@@ -978,11 +985,15 @@ UINT nativeVideoFeatureVersion(Device &device)
                 if (profiles[i].mode == VideoPacketMode::DxvaHevc && (features & VideoCodecNativeHevcExtendedReferences))
                     device.nativeHevcExtendedReferences = true;
             }
-        if (device.nativeVideoProfiles)
-            device.nativeVideoVersion = device.interfaceVersion >= D3D12DDI_SUPPORTED_0095 ?
-                D3D12DDI_FEATURE_VERSION_VIDEO_0099_0 : D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
     });
-    return device.nativeVideoVersion;
+    return device.nativeVideoProfiles;
+}
+
+UINT nativeVideoFeatureVersion(Device &device)
+{
+    if (!decodeProfileMask(device) && !encodeProfileMask(device)) return 0;
+    return device.interfaceVersion >= D3D12DDI_SUPPORTED_0095 ?
+        D3D12DDI_FEATURE_VERSION_VIDEO_0099_0 : D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
 }
 
 bool nativeEncodeFormat(Device &device, DXGI_FORMAT format)
@@ -1099,9 +1110,9 @@ bool encoderRateControl(const D3D12DDI_VIDEO_ENCODER_RATE_CONTROL_0080_2 &rate, 
 
 bool nativeDecodeFormat(Device &device, DXGI_FORMAT format)
 {
-    if (nativeVideoFeatureVersion(device))
-        for (UINT i = 0; i != std::size(profiles); ++i)
-            if ((device.nativeVideoProfiles & (1u << i)) && profileFormat(profiles[i], format)) return true;
+    const auto mask = decodeProfileMask(device);
+    for (UINT i = 0; i != std::size(profiles); ++i)
+        if ((mask & (1u << i)) && profileFormat(profiles[i], format)) return true;
     return false;
 }
 
