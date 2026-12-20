@@ -1549,7 +1549,6 @@ static void idd_shared_release(VmDisplayIdd *d)
     d->shared_queued = -1;
     d->shared_ready = FALSE;
     d->shared_resize = FALSE;
-    d->shared_small_modes = FALSE;
     d->shared_refresh = FALSE;
     d->shared_screenshot = FALSE;
     d->shared_format = DXGI_FORMAT_UNKNOWN;
@@ -1576,6 +1575,13 @@ static void idd_shared_fail(VmDisplayIdd *d)
     d->shared_disabled = TRUE;
     idd_shared_release(d);
     idd_shutdown_frame(d);
+}
+
+static BOOL idd_shared_slots_ready(const VmDisplayIdd *d)
+{
+    for (UINT i = 0; i < DISPLAY_GPU_SLOTS; ++i)
+        if (!d->shared_slots[i].ready) return FALSE;
+    return TRUE;
 }
 
 static BOOL idd_shared_can_acquire(VmDisplayIdd *d)
@@ -1943,15 +1949,7 @@ static BOOL idd_hdv_ready(VmDisplayIdd *d, const DisplayGpuPacket *packet)
     EnterCriticalSection(&d->frame_cs);
     if (!d->stop && d->shared_ready && !d->shared_disabled && !d->shared_slots[packet->slot].ready) {
         d->shared_slots[packet->slot].ready = TRUE;
-        ready = TRUE;
-        for (UINT i = 0; i < DISPLAY_GPU_SLOTS; ++i)
-            ready = ready && d->shared_slots[i].ready;
-        if (ready) {
-            d->shared_resize = (caps->reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
-            d->shared_refresh = (caps->reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
-            d->shared_refresh_rate = d->shared_refresh ? (UINT)caps->handle : 60;
-            d->guest_size_mode = caps->slot == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
-        }
+        ready = idd_shared_slots_ready(d);
     }
     LeaveCriticalSection(&d->frame_cs);
     if (ready) {
@@ -2090,7 +2088,7 @@ static BOOL idd_has_shared_frame(VmDisplayIdd *d)
 static BOOL idd_can_match_window(VmDisplayIdd *d)
 {
     return d->shared_ready && d->shared_resize && !d->shared_disabled &&
-        idd_has_shared_frame(d);
+        idd_shared_slots_ready(d) && idd_has_shared_frame(d);
 }
 
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
@@ -3240,6 +3238,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             break;
         }
         d->frame_socket = s;
+        if (d->shared_disabled || d->shared_rejected || GetTickCount64() >= d->size_reconnect_until)
+            d->shared_small_modes = FALSE;
         d->shared_offered = FALSE;
         d->shared_rejected = FALSE;
         if (vm && vm->gpu_mode == GPU_DEFAULT && !d->shared_disabled) {
@@ -3312,6 +3312,16 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     d->shared_offered = TRUE;
                     d->shared_small_modes = (packet.reserved & DISPLAY_GPU_CAP_SMALL_MODES) != 0;
                     d->shared_color_flags = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
+                    if (_wcsicmp(d->os_type, L"windows") != 0 &&
+                        (packet.reserved & DISPLAY_GPU_CAP_FENCE)) {
+                        LeaveCriticalSection(&d->frame_cs);
+                        if (!idd_shared_start_linux(d, s, &packet, &broker)) break;
+                        continue;
+                    }
+                    d->shared_resize = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
+                    d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
+                    d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
+                    d->guest_size_mode = packet.slot == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
 #ifdef ASB_VULKAN_WORKER
                     if (d->hdv_worker) {
                         LeaveCriticalSection(&d->frame_cs);
@@ -3323,20 +3333,10 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                         continue;
                     }
 #endif
-                    if (_wcsicmp(d->os_type, L"windows") != 0 &&
-                        (packet.reserved & DISPLAY_GPU_CAP_FENCE)) {
-                        LeaveCriticalSection(&d->frame_cs);
-                        if (!idd_shared_start_linux(d, s, &packet, &broker)) break;
-                        continue;
-                    }
-                    d->shared_resize = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0;
-                    d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
                     d->shared_format = (DXGI_FORMAT)packet.format;
-                    d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
                     d->shared_width = packet.width;
                     d->shared_height = packet.height;
-                    d->guest_size_mode = packet.slot;
                     LeaveCriticalSection(&d->frame_cs);
                     for (slot = 0; slot < DISPLAY_GPU_SLOTS; ++slot) {
                         if (!idd_shared_offer(d, s, &packet, slot)) break;
@@ -3349,8 +3349,6 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                 } else if (packet.type == DISPLAY_GPU_OFFER && broker) {
                     if (!idd_shared_import_linux(d, s, &packet, broker)) break;
                 } else if (packet.type == DISPLAY_GPU_READY && !broker) {
-                    BOOL ready = TRUE;
-                    UINT slot;
                     if (packet.slot >= DISPLAY_GPU_SLOTS) break;
                     EnterCriticalSection(&d->frame_cs);
                     if (packet.status != S_OK) {
@@ -3365,10 +3363,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                         break;
                     }
                     d->shared_slots[packet.slot].ready = d->shared_slots[packet.slot].texture != NULL;
-                    for (slot = 0; slot < DISPLAY_GPU_SLOTS; ++slot)
-                        ready = ready && d->shared_slots[slot].ready;
-                    d->shared_ready = ready;
-                    if (ready) SetEvent(d->shared_wake);
+                    d->shared_ready = idd_shared_slots_ready(d);
+                    if (d->shared_ready) SetEvent(d->shared_wake);
                     LeaveCriticalSection(&d->frame_cs);
                 } else if (packet.type == DISPLAY_GPU_SNAPSHOT && !broker) {
                     HRESULT status = S_FALSE;
