@@ -93,7 +93,7 @@ static const struct drm_driver asb_drm_driver = {
 	.name               = "asb_drm",
 	.desc               = "AppSandbox virtual display",
 	.major              = 1,
-	.minor              = 2,
+	.minor              = 3,
 
 	.fops               = &asb_fops,
 	.ioctls             = asb_ioctls,

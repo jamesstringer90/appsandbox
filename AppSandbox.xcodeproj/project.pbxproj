@@ -942,7 +942,7 @@
 			outputPaths = ("$(DERIVED_FILE_DIR)/asb-component-version.plist");
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			shellScript = "set -e\n\"$SRCROOT/tools/sign/asb-version.sh\" plist \"$PRODUCT_BUNDLE_IDENTIFIER\" > \"$SCRIPT_OUTPUT_FILE_0\"\nplutil -insert CFBundleDisplayName -string \"App Sandbox Clipboard\" \"$SCRIPT_OUTPUT_FILE_0\"\nfor folder in Documents Desktop Downloads; do\n    plutil -insert \"NS${folder}FolderUsageDescription\" -string \"App Sandbox needs access to copy files from your $folder folder to the host or another VM.\" \"$SCRIPT_OUTPUT_FILE_0\"\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

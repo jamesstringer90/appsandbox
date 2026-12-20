@@ -171,6 +171,9 @@ BOOL asb_mac_have_gui_session(void);
  * binds the in-process framebuffer directly (no frame channel / display driver),
  * so readiness is simply running && agent_online -- nothing to probe. */
 int  asb_mac_open_display(AsbVmId vm_id);
+@class NSWindow;
+void asb_mac_set_grid_host(NSWindow *host);
+void asb_mac_place_display(AsbVmId vm_id, NSRect frame);
 
 /* Close the VM's display window if open (no-op otherwise). */
 void asb_mac_close_display(AsbVmId vm_id);

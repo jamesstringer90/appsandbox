@@ -188,10 +188,23 @@ static uint64_t gpuPoolEpoch(NSString *path) {
 }
 
 - (BOOL)prepareGpuBacking:(NSString *)path owner:(uid_t)owner group:(gid_t)group error:(NSError **)err {
-    int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-    if (fd < 0) { if (err) *err = [self posixError:@"open GPU backing"]; return NO; }
+    int dir = open(self.vmDir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (dir < 0) { if (err) *err = [self posixError:@"open GPU directory"]; return NO; }
     struct stat info;
     NSError *error = nil;
+    if (fstat(dir, &info) != 0)
+        error = [self posixError:@"inspect GPU directory"];
+    else if (info.st_uid != 0 && info.st_uid != owner)
+        error = [self err:@"Invalid GPU directory owner"];
+    else if (info.st_uid != owner && fchown(dir, owner, group) != 0)
+        error = [self posixError:@"set GPU directory owner"];
+    int fd = -1;
+    if (!error) {
+        fd = openat(dir, path.lastPathComponent.fileSystemRepresentation, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+        if (fd < 0) error = [self posixError:@"open GPU backing"];
+    }
+    close(dir);
+    if (error) { if (err) *err = error; return NO; }
     if (fstat(fd, &info) != 0)
         error = [self posixError:@"inspect GPU backing"];
     else if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || (info.st_uid != 0 && info.st_uid != owner))

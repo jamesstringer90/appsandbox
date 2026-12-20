@@ -50,3 +50,13 @@ static const GUID ASB_IID_DCOMP_DEVICE =
     {0xc37ea93a,0xe7aa,0x450d,{0xb1,0x6f,0x97,0x46,0xcb,0x04,0x07,0xf3}};
 
 HRESULT WINAPI DCompositionCreateDevice(IUnknown *dxgi_device,REFIID iid,void **device);
+
+static inline HRESULT asb_dcomp_create_root(HWND hwnd,AsbDCompDevice **device,AsbDCompTarget **target,IUnknown **visual)
+{
+    HRESULT hr=DCompositionCreateDevice(NULL,&ASB_IID_DCOMP_DEVICE,(void**)device);
+    if (SUCCEEDED(hr)) hr=(*device)->lpVtbl->CreateTargetForHwnd(*device,hwnd,TRUE,target);
+    if (SUCCEEDED(hr)) hr=(*device)->lpVtbl->CreateVisual(*device,visual);
+    if (SUCCEEDED(hr)) hr=(*target)->lpVtbl->SetRoot(*target,*visual);
+    if (SUCCEEDED(hr)) hr=(*device)->lpVtbl->Commit(*device);
+    return hr;
+}

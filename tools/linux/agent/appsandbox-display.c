@@ -785,10 +785,8 @@ static int display_resize(int fd, int client_fd, struct display_config *config,
     if (supported && request->session == session && request->slot <= DISPLAY_SIZE_WINDOW &&
         (!request->handle || (config->current.refresh &&
          request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
-        request->width >= 64 && request->height >= 64 &&
-        request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT &&
-        (request->slot == DISPLAY_SIZE_GUEST ||
-         (request->width >= DISPLAY_MIN_WIDTH && request->height >= DISPLAY_MIN_HEIGHT))) {
+        request->width >= DISPLAY_MIN_DIMENSION && request->height >= DISPLAY_MIN_DIMENSION &&
+        request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT) {
         struct drm_asb_display_config next = {
             .flags = ASB_DRM_DISPLAY_SHARED | (config->current.flags & ASB_DRM_DISPLAY_HDR),
             .width = width, .height = height,

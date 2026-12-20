@@ -13,6 +13,9 @@ int run_headless(int argc, const char *argv[]);
 
 int asb_host_prepare_user(void);
 int asb_api_start(int with_gui);
+@class NSString;
+NSString *asb_api_mcp_endpoint(void);
+NSString *asb_api_discovery_path(void);
 void asb_api_stop(void);
 
 int asb_instance_lock_acquire(void);

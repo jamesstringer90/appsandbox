@@ -26,6 +26,7 @@
 #include "../transport/asb_clipboard_temp.h"
 
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -37,6 +38,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -1659,6 +1661,49 @@ static void on_signal(int sig) {
     if (g_client_sock >= 0) { shutdown(g_client_sock, SHUT_RDWR); g_client_sock = -1; }
 }
 
+static void request_folder_access(void) {
+    char boot[64];
+    size_t length = sizeof(boot);
+    if (sysctlbyname("kern.bootsessionuuid", boot, &length, NULL, 0) == 0) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if ([[defaults stringForKey:@"clipboardAccessBoot"] isEqualToString:@(boot)]) return;
+        [defaults setObject:@(boot) forKey:@"clipboardAccessBoot"];
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSSearchPathDirectory folders[] = {NSDocumentDirectory, NSDesktopDirectory, NSDownloadsDirectory};
+    NSMutableArray<NSString *> *denied = [NSMutableArray array];
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        NSURL *url = [fm URLsForDirectory:folders[i] inDomains:NSUserDomainMask].firstObject;
+        if (!url) continue;
+        DIR *dir = opendir(url.fileSystemRepresentation);
+        if (dir) {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            int error = errno;
+            closedir(dir);
+            if (entry || (error != EACCES && error != EPERM)) continue;
+        } else if (errno != EACCES && errno != EPERM) continue;
+        [denied addObject:[fm displayNameAtPath:url.path]];
+    }
+    if (!denied.count) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_stop) return;
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Allow App Sandbox to copy files from this Mac?";
+        alert.informativeText = [NSString stringWithFormat:
+            @"To copy files from %@ to the host or another VM, enable access for appsandbox-clipboard in Privacy & Security → Files & Folders.",
+            [NSListFormatter localizedStringByJoiningStrings:denied]];
+        [alert addButtonWithTitle:@"Open Settings"];
+        [alert addButtonWithTitle:@"Later"].keyEquivalent = @"\033";
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([alert runModal] == NSAlertFirstButtonReturn)
+            [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"]];
+    });
+}
+
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
     @autoreleasepool {
@@ -1686,6 +1731,9 @@ int main(int argc, char *argv[]) {
         pthread_detach(pollThread);
 
         connect_to_daemon();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            request_folder_access();
+        });
 
         /* Run loop keeps XPC delivery + dispatch-main callbacks alive. */
         while (!g_stop) {
