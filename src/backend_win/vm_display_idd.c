@@ -231,7 +231,7 @@ struct VmDisplayIdd {
     volatile BOOL open;
     volatile BOOL stop;
     volatile LONG fullscreen;
-    BOOL grid_only, grid_requested, in_grid;
+    BOOL grid_only, grid_requested, grid_pending, in_grid;
     SRWLOCK grid_lock;
     VmDisplayGrid grid;
     BOOL grid_dragging, grid_clipped, grid_panel;
@@ -3605,12 +3605,21 @@ static void idd_move_grid_preview(VmDisplayIdd *d)
 
 static void idd_apply_grid(VmDisplayIdd *d)
 {
-    AcquireSRWLockShared(&d->grid_lock);
+    AcquireSRWLockExclusive(&d->grid_lock);
     BOOL requested=d->grid_requested;
     VmDisplayGrid grid=d->grid;
-    ReleaseSRWLockShared(&d->grid_lock);
-    RECT rect=grid.frame;
+    d->grid_pending=FALSE;
+    ReleaseSRWLockExclusive(&d->grid_lock);
+    RECT rect=grid.frame, current;
     if (!requested) return;
+    if (d->in_grid && !d->grid_dragging && !grid.dragging && !d->grid_panel &&
+        IsRectEmpty(&grid.panel) && !IsRectEmpty(&rect) && IsWindowVisible(d->hwnd) &&
+        GetWindowRect(d->hwnd,&current) && current.right-current.left==rect.right-rect.left &&
+        current.bottom-current.top==rect.bottom-rect.top) {
+        if (!EqualRect(&current,&rect))
+            SetWindowPos(d->hwnd,NULL,rect.left,rect.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        return;
+    }
     if (!d->in_grid) {
         if (d->fullscreen && !idd_set_fullscreen(d,FALSE)) return;
         if (!ui_make_borderless(d->hwnd,&d->windowed_placement,&d->windowed_style)) return;
@@ -4451,8 +4460,9 @@ void vm_display_idd_set_grid(VmDisplayIdd *display, const VmDisplayGrid *grid)
         !EqualRect(&display->grid.panel,&grid->panel) || display->grid.dragging!=grid->dragging;
     display->grid_requested = TRUE;
     display->grid = *grid;
+    if (changed && display->hwnd && !display->grid_pending)
+        display->grid_pending = PostMessageW(display->hwnd,WM_IDD_GRID,0,0);
     ReleaseSRWLockExclusive(&display->grid_lock);
-    if (changed && display->hwnd) PostMessageW(display->hwnd,WM_IDD_GRID,0,0);
 }
 
 void vm_display_idd_request_close(VmDisplayIdd *display)
