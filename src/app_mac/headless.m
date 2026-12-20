@@ -786,18 +786,19 @@ static uint32_t input_barrier(void *context,int pad)
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
-static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
+static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,const AsbMacInputStatus *status)
 {
+    uint32_t lease=status->generation;
     NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
     ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
     uint32_t error=wide && tokens?0:ASB_MEMORY;
     if (!error) {
         for (NSUInteger i=0;i<source.length;++i) wide[i]=[source characterAtIndex:i];
         if (!api_json_parse(&json,wide,tokens,ASB_API_JSON_TOKENS)) error=ASB_INVALID;
-        else error=asb_api_parse_input(&json,actions,&count);
+        else error=asb_api_parse_input(&json,actions,&count,
+            status->keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION || !strcasecmp(target->os_type,"Windows"));
     }
     for (int i=0;i<count && !error;++i) {
-        if (actions[i].type==INPUT_UNICODE && strcasecmp(target->os_type,"Windows")) { error=120;break; }
         if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
             InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
                 actions[i].extended?INPUT_KEY_EXTENDED:0};
@@ -813,7 +814,7 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
         uint32_t devices=asb_api_input_devices(actions,count);
         error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
-            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
+            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep,!strcasecmp(target->os_type,"Linux")};
             error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
@@ -906,7 +907,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     else if (!strcmp(operation,"input")) {
         asb_mac_input_status(session,&status);
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ASB_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation);
+            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,&status);
     } else if (!strcmp(operation,"wait_control")) {
         uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:30000);
         do {

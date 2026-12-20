@@ -25,6 +25,7 @@ typedef struct {
     char    os_type[32];
     char    disk_directory[1024];  /* Optional disk parent; metadata stays in Application Support. */
     char    admin_user[64];
+    char    keyboard_source[256];
     char    admin_pass[512];       /* UTF-8 storage for up to 127 Windows UTF-16 units. */
     int     ram_mb;
     int     hdd_gb;

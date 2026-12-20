@@ -1352,6 +1352,7 @@ static void finish_install(int idx, NSError *error) {
     [IsoPatchMac stageAgentIntoDiskAtURL:diskURL
                         agentResourceDir:agentDir
                                adminUser:adminUser
+                          keyboardSource:@(g_vms[idx].keyboard_source)
                             computerName:nsName
                                   diskGb:g_vms[idx].hdd_gb
                              sshEnabled:sshEnabled
@@ -1461,6 +1462,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                                          vmName:nsName
                                       adminUser:adminUser
                                       adminPass:adminPass
+                                 keyboardSource:@(g_vms[i].keyboard_source)
                                            lang:language
                                          diskGb:diskGb
                                        testMode:testMode
@@ -1904,6 +1906,8 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     vm->test_mode = test_mode;   /* honored at start (Windows guest); not forced */
     vm->is_template = is_template;
     vm->template_source = source ? source->unique_id : 0;
+    if (!is_template && !isLinux)
+        strlcpy(vm->keyboard_source, IsoPatchMac.currentKeyboardSourceID.UTF8String, sizeof(vm->keyboard_source));
     strlcpy(vm->admin_user, username.UTF8String, sizeof(vm->admin_user));
     if (!isLinux) strlcpy(vm->admin_pass, admin_pass, sizeof(vm->admin_pass));
     vm->mac_provisioning_pending = !isWindows && !isLinux && !is_template;

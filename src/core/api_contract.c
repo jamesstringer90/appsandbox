@@ -47,7 +47,7 @@ static int input_boolean(const ApiJson *json,int object,const wchar_t *key,int *
     return api_json_bool(json,token,value);
 }
 
-uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],int *count)
+uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],int *count,int allow_unicode)
 {
     int array=api_json_field(json,0,L"actions"),total=0;*count=0;
     if (array<0 || json->tokens[array].type!=API_JSON_ARRAY) return 87;
@@ -63,6 +63,7 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
                 a->height<2 || a->height>4320 || a->x<0 || a->x>=a->width || a->y<0 || a->y>=a->height || a->button<0 || a->button>2) return 87;
         } else if (!wcscmp(type,L"text") || !wcscmp(type,L"unicode")) {
             a->type=!wcscmp(type,L"unicode")?INPUT_UNICODE:ASB_API_TEXT;
+            if (a->type==INPUT_UNICODE && !allow_unicode) return 120;
             a->text=calloc(8193,sizeof(wchar_t));if (!a->text) return 8;
             if (!api_json_string(json,api_json_field(json,token,L"text"),a->text,8193)) return 87;
             int length=0;
@@ -151,6 +152,14 @@ static uint32_t input_send(void *context,const AsbApiInputOps *ops,uint32_t type
 uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *context,const AsbApiInputOps *ops)
 {
     uint32_t error=0;
+    if (ops->session_unicode && count>1 && actions[0].type!=INPUT_UNICODE) {
+        for (int i=1;i<count;++i) {
+            if (actions[i].type!=INPUT_UNICODE) continue;
+            error=input_send(context,ops,INPUT_UNICODE,0,0,0);
+            if (!error) error=ops->barrier(context,0);
+            break;
+        }
+    }
     for (int i=0;i<count && !error;++i) {
         const AsbApiInputAction *a=&actions[i];
         if (a->type==INPUT_MOUSE_MOVE || a->type==ASB_API_CLICK) {
@@ -163,6 +172,9 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
             }
         } else if (a->type==ASB_API_TEXT || a->type==INPUT_UNICODE) {
             unsigned sent=0;
+            if (ops->session_unicode && a->type==INPUT_UNICODE && i &&
+                (actions[i-1].type==INPUT_KEY_PHYSICAL || actions[i-1].type==ASB_API_CLICK ||
+                 actions[i-1].type==INPUT_MOUSE_BUTTON)) ops->sleep(40);
             for (const wchar_t *p=a->text;*p && !error;++p) {
                 uint32_t scalar=(uint32_t)*p;
                 if (a->type==INPUT_UNICODE) {
@@ -368,7 +380,7 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
             wchar_t operation[64];
             if (valid && api_json_string(&catalog,api_json_field(&catalog,i,L"name"),operation,64) && !wcscmp(operation,L"input")) {
                 AsbApiInputAction actions[128]={0};int count=0;
-                valid=asb_api_parse_input(&request,actions,&count)==0;
+                valid=asb_api_parse_input(&request,actions,&count,1)==0;
                 for (int action=0;action<count;++action) free(actions[action].text);
             }
             break;

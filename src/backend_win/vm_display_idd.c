@@ -341,6 +341,7 @@ struct VmDisplayIdd {
     BYTE           held_down[768];
     InputPacket    held_keys[768];
     BYTE           hook_routes[768];
+    WCHAR          pending_surrogate;
     BOOL           input_menu_active;
 
     /* Guest cursor */
@@ -813,7 +814,7 @@ static void idd_forward_key(VmDisplayIdd *d, DWORD vk, DWORD scan, BOOL ext, BOO
     UINT32 type = INPUT_KEY, index = vk;
     InputPacket pkt;
     AcquireSRWLockExclusive(&d->input_lock);
-    if (d->keyboard_version == INPUT_KEYBOARD_VERSION) {
+    if (d->keyboard_version >= INPUT_KEYBOARD_VERSION) {
         type = INPUT_KEY_PHYSICAL;
         if (vk == VK_PAUSE || vk == VK_CANCEL) { scan = 0; ext = FALSE; }
         /* Windows flags right Shift and Num Lock as extended without a physical E0 prefix. */
@@ -887,7 +888,30 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         BOOL up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
         BOOL ext = (k->flags & LLKHF_EXTENDED) != 0;
         BOOL focused = d->input_focused && GetForegroundWindow() == d->hwnd;
-        if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
+        if (k->vkCode == VK_PACKET) {
+            if (!focused || d->input_menu_active || d->keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION)
+                return CallNextHookEx(NULL, code, wp, lp);
+            if (up) return 1;
+            UINT32 unit = k->scanCode;
+            WCHAR high = d->pending_surrogate;
+            d->pending_surrogate = 0;
+            if (!unit || unit > 0xffff) return CallNextHookEx(NULL, code, wp, lp);
+            if (IS_HIGH_SURROGATE(unit)) {
+                d->pending_surrogate = (WCHAR)unit;
+                return 1;
+            }
+            if (IS_LOW_SURROGATE(unit)) {
+                if (!high) return CallNextHookEx(NULL, code, wp, lp);
+                unit = 0x10000 + ((high - 0xd800) << 10) + unit - 0xdc00;
+            }
+            AcquireSRWLockExclusive(&d->input_lock);
+            BOOL sent = send_input_locked(d, INPUT_UNICODE, unit, 0, 0);
+            ReleaseSRWLockExclusive(&d->input_lock);
+            if (!sent) idd_log(d, L"Could not send Unicode input to the guest.");
+            return 1;
+        }
+        if (!up) d->pending_surrogate = 0;
+        if (d->keyboard_version < INPUT_KEYBOARD_VERSION) {
             if (focused && d->transmit_hotkeys) {
                 idd_forward_key(d, k->vkCode, k->scanCode, ext, up);
                 return 1;
@@ -932,7 +956,7 @@ static void idd_install_kbd_hook(VmDisplayIdd *d)
     if (d->kbd_hook) return;
     ZeroMemory(d->hook_routes, sizeof(d->hook_routes));
     AcquireSRWLockShared(&d->input_lock);
-    if (d->keyboard_version == INPUT_KEYBOARD_VERSION) {
+    if (d->keyboard_version >= INPUT_KEYBOARD_VERSION) {
         for (UINT i = 0; i < ARRAYSIZE(d->held_down); i++)
             if (d->held_down[i]) d->hook_routes[i] = KEY_ROUTE_BOTH;
     }
@@ -958,7 +982,7 @@ static void idd_remove_kbd_hook(VmDisplayIdd *d)
 
 static void idd_update_kbd_hook(VmDisplayIdd *d)
 {
-    if (d->transmit_hotkeys || d->keyboard_version == INPUT_KEYBOARD_VERSION)
+    if (d->transmit_hotkeys || d->keyboard_version >= INPUT_KEYBOARD_VERSION)
         idd_install_kbd_hook(d);
     else
         idd_remove_kbd_hook(d);
@@ -1088,6 +1112,8 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     if (InterlockedExchange(&d->agent_x,(LONG)status.x)!=(LONG)status.x) changed=TRUE;
     if (InterlockedExchange(&d->agent_y,(LONG)status.y)!=(LONG)status.y) changed=TRUE;
     while (asb_input_poll(d->input,&packet)) {
+        if (packet.type==INPUT_UNICODE_ERROR)
+            idd_log(d,L"Guest could not accept Unicode input in the current focus.");
         if (packet.type==INPUT_MOUSE_POSITION_REPLY && d->mouse_sync_pending &&
             d->input_socket==d->mouse_sync_socket && packet.param3==d->mouse_sync_id) {
             position_reply=packet;received=TRUE;
@@ -4175,6 +4201,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_IDD_INPUT_READY:
         if (d && !d->stop) {
+            d->pending_surrogate = 0;
             idd_cancel_mouse_sync(d);
             idd_update_kbd_hook(d);
             idd_update_relative_mouse(d);
@@ -4194,8 +4221,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_ENTERMENULOOP:
         if (d) {
+            d->pending_surrogate = 0;
             d->input_menu_active = TRUE;
-            if (d->keyboard_version == INPUT_KEYBOARD_VERSION) idd_flush_held_keys(d);
+            if (d->keyboard_version >= INPUT_KEYBOARD_VERSION) idd_flush_held_keys(d);
             idd_flush_mouse_buttons(d);
             idd_update_relative_mouse(d);
         }
@@ -4228,6 +4256,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (d->clipboard)
                 vm_clipboard_set_sync_enabled(d->clipboard, d->share_clipboard && d->input_focused && !IsIconic(hwnd));
             if (!d->input_focused) {
+                d->pending_surrogate = 0;
                 agent_overlay_cancel_input(d->agent_overlay);
                 idd_flush_held_keys(d);
                 idd_flush_mouse_buttons(d);
@@ -4366,7 +4395,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!d->transmit_hotkeys &&
             idd_is_reserved_hotkey((DWORD)wp, (GetKeyState(VK_MENU) & 0x8000) != 0))
             break;  /* Default mode: let the host handle this hotkey. */
-        if (d->kbd_hook && d->keyboard_version == INPUT_KEYBOARD_VERSION)
+        if (d->kbd_hook && d->keyboard_version >= INPUT_KEYBOARD_VERSION)
             return 0;  /* The hook already forwarded modifiers passed through to the host. */
         if (d->input_focused)
             idd_forward_key(d, (DWORD)wp, scan, ext, up);

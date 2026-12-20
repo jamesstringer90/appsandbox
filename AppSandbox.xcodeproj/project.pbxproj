@@ -124,6 +124,7 @@
 		/* Framework target — Frameworks */
 		4011000000000000000000BB /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3001000000000000000000AA /* Cocoa.framework */; };
 		4016000000000000000000BB /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3016000000000000000000BB /* Carbon.framework */; };
+		4031000000000000000000DD = {isa = PBXBuildFile; fileRef = 3016000000000000000000BB; };
 		4012000000000000000000BB /* Virtualization.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3003000000000000000000AA /* Virtualization.framework */; };
 		4013000000000000000000BB /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3004000000000000000000AA /* Metal.framework */; };
 		4017000000000000000000BB /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB /* IOKit.framework */; };
@@ -423,6 +424,7 @@
 
 				4040000000000000000000EE /* Foundation.framework in Frameworks */,
 				4041000000000000000000EE /* Cocoa.framework in Frameworks */,
+				4031000000000000000000DD,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

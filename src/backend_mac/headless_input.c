@@ -22,7 +22,7 @@ struct AsbMacInput {
     AsbInputRouter router;
     AsbMacInputStatus labels;
     int fd,viewer,claiming,retired,connected;
-    uint32_t keyboard,mouse;
+    uint32_t mouse;
 };
 
 static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -90,7 +90,7 @@ static void *input_worker(void *context)
         fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
         pthread_mutex_lock(&s->lock);
         s->router.gamepads.version=pad;
-        s->fd=fd;s->connected=1;s->keyboard=keyboard;s->mouse=mouse;
+        s->fd=fd;s->connected=1;s->router.keyboard_version=keyboard;s->mouse=mouse;
         pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         InputPacket response;size_t count=0;
         while (!atomic_load(&s->stop)) {
@@ -117,7 +117,7 @@ static void *input_worker(void *context)
             pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
         }
         pthread_mutex_lock(&s->lock);
-        s->fd=-1;s->connected=0;s->keyboard=1;s->mouse=0;
+        s->fd=-1;s->connected=0;s->router.keyboard_version=1;s->mouse=0;
         asb_input_router_disconnect(&s->router);
         if (s->viewer>=0) shutdown(s->viewer,SHUT_RDWR);
         pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
@@ -172,7 +172,7 @@ void asb_mac_input_status(AsbMacInput *s,AsbMacInputStatus *out)
     if (!s) return;
     pthread_mutex_lock(&s->lock);*out=s->labels;
     out->flags=asb_input_router_flags(&s->router);out->generation=s->router.generation;out->work_id=s->router.work_id;
-    out->x=s->router.cursor_x;out->y=s->router.cursor_y;out->keyboard_version=s->keyboard;out->mouse_version=s->mouse;
+    out->x=s->router.cursor_x;out->y=s->router.cursor_y;out->keyboard_version=s->router.keyboard_version;out->mouse_version=s->mouse;
     out->gamepads=s->router.gamepads;
     out->connected=s->connected;pthread_mutex_unlock(&s->lock);
 }
@@ -282,7 +282,7 @@ static void *viewer_worker(void *context)
             pthread_mutex_lock(&s->lock);
             if (packet.type==INPUT_KEYBOARD_QUERY || packet.type==INPUT_MOUSE_QUERY) {
                 InputPacket response={INPUT_MAGIC,packet.type==INPUT_KEYBOARD_QUERY?INPUT_KEYBOARD_REPLY:INPUT_MOUSE_REPLY,
-                    packet.type==INPUT_KEYBOARD_QUERY?s->keyboard:s->mouse,packet.param2,0};
+                    packet.type==INPUT_KEYBOARD_QUERY?s->router.keyboard_version:s->mouse,packet.param2,0};
                 if (send(fd,&response,sizeof(response),0)!=(ssize_t)sizeof(response)) { pthread_mutex_unlock(&s->lock);break; }
             } else asb_input_router_send(&s->router,0,0,&packet);
             pthread_mutex_unlock(&s->lock);

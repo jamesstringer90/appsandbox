@@ -421,6 +421,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)fallbackMousePosition;
 - (void)finishMousePosition:(InputPacket)reply connection:(uint64_t)connection;
 - (void)forwardKeyEvent:(NSEvent *)event;
+- (BOOL)handleUnicode:(NSString *)text;
 - (void)releaseHeldKeys;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
@@ -951,8 +952,57 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
 }
 
+- (BOOL)handlePostedUnicode:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown ||
+        (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                NSEventModifierFlagOption | NSEventModifierFlagFunction))) return NO;
+    CGEventRef cg = event.CGEvent;
+    if (!cg || CGEventGetIntegerValueField(cg, kCGEventSourceUnixProcessID) <= 0) return NO;
+    UniChar units[IDD_INQ_CAP];
+    UniCharCount length = 0;
+    CGEventKeyboardGetUnicodeString(cg, IDD_INQ_CAP, &length, units);
+    if (!length) return NO;
+    if (length > IDD_INQ_CAP) { NSBeep(); return YES; }
+    if (event.keyCode < 128) {
+        CFDataRef data = asb_mac_copy_keyboard_layout();
+        if (!data) return NO;
+        UInt32 flags = (event.modifierFlags & NSEventModifierFlagShift) ? shiftKey : 0;
+        if (event.modifierFlags & NSEventModifierFlagCapsLock) flags |= alphaLock;
+        UInt32 keyboard = (UInt32)CGEventGetIntegerValueField(cg, kCGKeyboardEventKeyboardType);
+        UInt32 dead = 0;
+        UniChar normal[IDD_INQ_CAP];
+        UniCharCount count = 0;
+        OSStatus error = UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data),
+            event.keyCode, kUCKeyActionDown, flags >> 8, keyboard ? keyboard : LMGetKbdType(),
+            kUCKeyTranslateNoDeadKeysMask, &dead, IDD_INQ_CAP, &count, normal);
+        CFRelease(data);
+        if (error || (count == length && !memcmp(normal, units, length * sizeof(*units)))) return NO;
+    }
+    return [self handleUnicode:[NSString stringWithCharacters:units length:length]];
+}
+
+- (BOOL)handleUnicode:(NSString *)text {
+    if (_agentOverlay.blocksInput || _trackingMenus || !self.window.isKeyWindow ||
+        self.window.firstResponder != self.view || self.window.attachedSheet) return YES;
+    NSData *data = [text dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+    const uint32_t *scalars = data.bytes;
+    NSUInteger count = data.length / sizeof(*scalars);
+    [self flushMove];
+    pthread_mutex_lock(&_inqLock);
+    BOOL supported = _inputReady && !_stop && _keyboardVersion >= INPUT_KEYBOARD_UNICODE_VERSION;
+    uint32_t available = (_inqHead + IDD_INQ_CAP - _inqTail - 1) % IDD_INQ_CAP;
+    if (supported && count && count <= available) {
+        for (NSUInteger i = 0; i < count; ++i)
+            [self enqueueInputLocked:(InputPacket){ INPUT_MAGIC, INPUT_UNICODE, scalars[i], 0, 0 }];
+    }
+    pthread_mutex_unlock(&_inqLock);
+    if (supported && (!count || count > available)) NSBeep();
+    return supported;
+}
+
 - (void)forwardKeyEvent:(NSEvent *)event {
     if (_agentOverlay.blocksInput) return;
+    if ([self handlePostedUnicode:event]) return;
     [self flushMove];
     unsigned short kc = event.keyCode;
     if (kc >= 128) return;
@@ -962,7 +1012,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t scan = 0;
     BOOL up = event.type == NSEventTypeKeyUp;
     BOOL extended = is_extended(kc);
-    BOOL physical = _keyboardVersion == INPUT_KEYBOARD_VERSION;
+    BOOL physical = _keyboardVersion >= INPUT_KEYBOARD_VERSION;
     if (physical) {
         unsigned short position = kc;
         if (kc == kVK_ISO_Section || kc == kVK_ANSI_Grave) {
@@ -2154,6 +2204,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
                         memcpy(&reply, received, sizeof(reply));
                         receivedCount = 0;
                         if (reply.magic != INPUT_MAGIC) { dead = YES; break; }
+                        if (reply.type == INPUT_UNICODE_ERROR)
+                            NSLog(@"IDD [%@]: Guest could not accept Unicode input in the current focus.", self.name);
                         if (reply.type == INPUT_MOUSE_POSITION_REPLY) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [weakSelf finishMousePosition:reply connection:connection];
@@ -3163,6 +3215,16 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
 }
 
 /* ---- keyboard ---- */
+- (void)insertText:(id)value
+{
+    NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    if (text.length && ![self.owner handleUnicode:text]) NSBeep();
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range
+{
+    if (range.location == NSNotFound || !range.length) [self insertText:value];
+    else NSBeep();
+}
 - (void)keyDown:(NSEvent *)e
 {
     [self.owner forwardKeyEvent:e];

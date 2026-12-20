@@ -14,7 +14,7 @@ struct AsbInputSession {
     AsbInputStatus labels;
     SOCKET connection,negotiating;
     HANDLE thread,stop;
-    UINT32 keyboard,mouse;
+    UINT32 mouse;
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -59,7 +59,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,(char *)&timeout,sizeof(timeout));
     if (ioctlsocket(fd,FIONBIO,&nonblock)) return FALSE;
     UINT32 request=(UINT32)InterlockedIncrement(&request_id);
-    InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_VERSION,request,0},
+    InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_UNICODE_VERSION,request,0},
         {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,request,0}};
     if (!_wcsicmp(session->target.os_type,L"Windows") || !_wcsicmp(session->target.os_type,L"Linux")) {
         InputPacket query={INPUT_MAGIC,INPUT_PAD_QUERY,INPUT_PAD_VERSION,request,0};
@@ -85,7 +85,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
             if (reply->type==INPUT_PAD_REPLY && reply->param1==INPUT_PAD_VERSION) *pad=reply->param1;
             else if (reply->type==INPUT_KEYBOARD_REPLY) {
                 keyboard_reply=TRUE;
-                if (reply->param1==INPUT_KEYBOARD_VERSION) *keyboard=INPUT_KEYBOARD_VERSION;
+                if (reply->param1>=INPUT_KEYBOARD_VERSION && reply->param1<=INPUT_KEYBOARD_UNICODE_VERSION) *keyboard=reply->param1;
             } else if (reply->type==INPUT_MOUSE_REPLY) {
                 mouse_reply=TRUE;
                 if (reply->param1>=INPUT_MOUSE_VERSION && reply->param1<=INPUT_MOUSE_NORMALIZED_VERSION) *mouse=reply->param1;
@@ -116,7 +116,7 @@ static DWORD WINAPI worker(void *context)
         if (!connected) goto close;
         AcquireSRWLockExclusive(&s->lock);
         s->router.gamepads.version=pad;
-        s->connection=fd;s->keyboard=keyboard;s->mouse=mouse;
+        s->connection=fd;s->router.keyboard_version=keyboard;s->mouse=mouse;
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
         while (WaitForSingleObject(s->stop,0)!=WAIT_OBJECT_0) {
@@ -144,7 +144,7 @@ static DWORD WINAPI worker(void *context)
             ReleaseSRWLockExclusive(&s->lock);
         }
         AcquireSRWLockExclusive(&s->lock);
-        s->connection=INVALID_SOCKET;s->keyboard=1;s->mouse=0;
+        s->connection=INVALID_SOCKET;s->router.keyboard_version=1;s->mouse=0;
         asb_input_router_disconnect(&s->router);
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
@@ -211,7 +211,7 @@ ASB_API void asb_input_status(AsbInputSession *s,AsbInputStatus *out)
     out->generation=s->router.generation;out->work_id=s->router.work_id;
     out->x=s->router.cursor_x;out->y=s->router.cursor_y;
     out->gamepads=s->router.gamepads;
-    out->connection=s->connection;out->keyboard_version=s->keyboard;out->mouse_version=s->mouse;
+    out->connection=s->connection;out->keyboard_version=s->router.keyboard_version;out->mouse_version=s->mouse;
     ReleaseSRWLockShared(&s->lock);
 }
 

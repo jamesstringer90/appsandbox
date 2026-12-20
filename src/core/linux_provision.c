@@ -338,6 +338,27 @@ const char *asb_linux_xkb_layout(uint32_t klid, const char **variant)
         { 0x00011009, "ca", "multix" }, { 0x0001041f, "tr", "f" },
         { 0x00010419, "ru", "typewriter" }, { 0x00010405, "cz", "qwerty" },
         { 0x00010415, "pl", "qwertz" }, { 0x00010410, "it", "ibm" },
+        { 0x00060409, "us", "colemak" }, { 0x00020401, "ara", "azerty" },
+        { 0x00020407, "de", "e1" }, { 0x00030407, "de", "e2" },
+        { 0x0001040c, "fr", "afnor" }, { 0x0002040c, "fr", "bepo_afnor" },
+        { 0x00020402, "bg", "bas_phonetic" }, { 0x00040402, "bg", "phonetic" },
+        { 0x00020422, "ua", "winkeysenhanced" }, { 0x0000081a, "rs", "latin" },
+        { 0x00060408, "gr", "polytonic" }, { 0x0001040e, "hu", "qwerty" },
+        { 0x00000418, "ro", "winkeys" }, { 0x00010418, "ro", "std" },
+        { 0x00020419, "ru", "phonetic_winkeys" }, { 0x0001041b, "sk", "qwerty" },
+        { 0x0001041e, "th", "pat" }, { 0x0003041e, "th", "pat" },
+        { 0x00000420, "in", "urd-winkeys" }, { 0x00000427, "lt", "ibm" },
+        { 0x00020427, "lt", "std" }, { 0x00000429, "ir", "winkeys" },
+        { 0x0000042b, "am", "eastern" }, { 0x0001042b, "am", "western" },
+        { 0x0002042b, "am", "phonetic" }, { 0x0000082c, "az", "cyrillic" },
+        { 0x00020437, "ge", "ergonomic" }, { 0x00000445, "in", "ben" },
+        { 0x00010445, "in", "ben_inscript" }, { 0x00020445, "in", "ben_inscript" },
+        { 0x00000446, "in", "guru" }, { 0x00000447, "in", "guj" },
+        { 0x00000448, "in", "ori" }, { 0x00000449, "in", "tam" },
+        { 0x0000044a, "in", "tel" }, { 0x0000044b, "in", "kan" },
+        { 0x0000044c, "in", "mal" }, { 0x0000044e, "in", "marathi" },
+        { 0x00004009, "in", "eng" }, { 0x00010402, "us", "" },
+        { 0x0002040d, "il", "si2" }, { 0x0003040d, "il", "si2" },
     };
     static const struct { uint16_t id; const char *xkb; } map[] = {
         { 0x0409, "us" }, { 0x0809, "gb" }, { 0x0c09, "us" }, /* en-AU->us */
@@ -356,6 +377,11 @@ const char *asb_linux_xkb_layout(uint32_t klid, const char **variant)
         { 0x0422, "ua" }, { 0x0418, "ro" }, { 0x0408, "gr" },
         { 0x0402, "bg" }, { 0x041a, "hr" }, { 0x041b, "sk" }, { 0x0424, "si" },
         { 0x0425, "ee" }, { 0x0426, "lv" }, { 0x0427, "lt" },
+        { 0x040f, "is" }, { 0x041c, "al" }, { 0x0420, "pk" }, { 0x0423, "by" },
+        { 0x0429, "ir" }, { 0x042a, "vn" }, { 0x042b, "am" }, { 0x042c, "az" },
+        { 0x0437, "ge" }, { 0x0439, "in" }, { 0x043a, "mt" }, { 0x043f, "kz" },
+        { 0x0c1a, "rs" }, { 0x042f, "mk" }, { 0x0440, "kg" }, { 0x0453, "kh" },
+        { 0x0454, "la" }, { 0x045b, "lk" }, { 0x0461, "np" }, { 0x1809, "ie" },
     };
     *variant = "";
     for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
@@ -368,7 +394,7 @@ const char *asb_linux_xkb_layout(uint32_t klid, const char **variant)
         if (map[i].id == language) return map[i].xkb;
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
         if ((map[i].id & 0x3ff) == (language & 0x3ff)) return map[i].xkb;
-    return "us";
+    return "";
 }
 
 #ifdef _WIN32

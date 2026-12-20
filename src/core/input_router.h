@@ -40,6 +40,7 @@ typedef struct {
     uint32_t generation,work_id,cancelled_work,owner,working,paused,cancelled;
     uint32_t cursor_x,cursor_y,buttons,transition,transition_id,sequence;
     AsbGamepadStatus gamepads;
+    uint32_t keyboard_version,unicode_id,unicode_error;
     uint32_t batches,barriers[1+INPUT_PAD_SLOTS];
     uint8_t scan[2][256],vk[2][256],legacy[256];
     AsbInputEmit emit;

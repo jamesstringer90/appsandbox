@@ -893,9 +893,9 @@ static BOOL integer(const ApiJson *json,int object,const wchar_t *key,int *value
     return api_json_int(json,token,value);
 }
 
-static DWORD parse_actions(const ApiJson *json,Action actions[128],int *count)
+static DWORD parse_actions(const ApiJson *json,Action actions[128],int *count,BOOL allow_unicode)
 {
-    DWORD error=asb_api_parse_input(json,actions,count);
+    DWORD error=asb_api_parse_input(json,actions,count,allow_unicode);
     if (error) return error;
     for (int i=0;i<*count;++i) if (actions[i].type==ASB_API_TEXT)
         for (const wchar_t *p=actions[i].text;*p;++p)
@@ -946,13 +946,13 @@ static uint32_t input_execute_barrier(void *context,int pad)
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
-static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
+static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease,BOOL session_unicode)
 {
     UINT32 devices=asb_api_input_devices(actions,count);
     DWORD error=asb_input_begin_batch(session,lease,devices);
     if (error) return error;
     InputExecution context={session,lease,devices};
-    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
+    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep,session_unicode};
     error=asb_api_perform_input(actions,count,&context,&ops);
     asb_input_end_batch(session,devices);return error;
 }
@@ -1057,11 +1057,9 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
         else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
         else {
-            error=parse_actions(&json,actions,&count);
-            for (int i=0;i<count && !error;++i)
-                if (actions[i].type==INPUT_UNICODE && _wcsicmp(target->os_type,L"Windows"))
-                    error=ERROR_CALL_NOT_IMPLEMENTED;
-            if (!error) error=perform(session,actions,count,status.generation);
+            error=parse_actions(&json,actions,&count,
+                status.keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION || !_wcsicmp(target->os_type,L"Windows"));
+            if (!error) error=perform(session,actions,count,status.generation,!_wcsicmp(target->os_type,L"Linux"));
         }
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
