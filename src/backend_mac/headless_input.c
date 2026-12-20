@@ -265,34 +265,23 @@ void asb_mac_input_end_batch(AsbMacInput *s,uint32_t devices)
 
 static void *viewer_worker(void *context)
 {
-    AsbMacInput *s=context;int fd;
-    pthread_mutex_lock(&s->lock);fd=s->viewer;uint64_t deadline=asb_mac_milliseconds()+2000;
-    while (!s->connected && !s->retired && asb_mac_milliseconds()<deadline) wait_changed(s,50);
-    int ready=s->connected;pthread_mutex_unlock(&s->lock);
-    uint32_t magic=INPUT_READY_MAGIC;
-    if (ready && !asb_mac_channel_write(fd,&magic,sizeof(magic))) {
+    AsbMacInput *s=context;
+    int fd=s->viewer;
+    while (!atomic_load(&s->stop)) {
+        struct pollfd pending={fd,POLLIN,0};
+        int ready=poll(&pending,1,1000);
+        if (ready<0 && errno==EINTR) continue;
+        if (ready<0) break;
+        if (!ready) continue;
         InputPacket packet;
-        while (!atomic_load(&s->stop)) {
-            struct pollfd pending={fd,POLLIN,0};
-            int ready=poll(&pending,1,1000);
-            if (ready<0 && errno==EINTR) continue;
-            if (ready<0) break;
-            if (!ready) continue;
-            if (asb_mac_channel_read(fd,&packet,sizeof(packet)) || packet.magic!=INPUT_MAGIC) break;
-            pthread_mutex_lock(&s->lock);
-            if (packet.type==INPUT_KEYBOARD_QUERY || packet.type==INPUT_MOUSE_QUERY) {
-                InputPacket response={INPUT_MAGIC,packet.type==INPUT_KEYBOARD_QUERY?INPUT_KEYBOARD_REPLY:INPUT_MOUSE_REPLY,
-                    packet.type==INPUT_KEYBOARD_QUERY?s->router.keyboard_version:s->mouse,packet.param2,0};
-                if (send(fd,&response,sizeof(response),0)!=(ssize_t)sizeof(response)) { pthread_mutex_unlock(&s->lock);break; }
-            } else asb_input_router_send(&s->router,0,0,&packet);
-            pthread_mutex_unlock(&s->lock);
-        }
+        if (asb_mac_channel_read(fd,&packet,sizeof(packet)) || packet.magic!=INPUT_MAGIC) break;
+        asb_mac_input_send(s,0,0,&packet);
     }
     pthread_mutex_lock(&s->lock);s->viewer=-1;pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&s->lock);
     close(fd);asb_mac_input_release(s);return NULL;
 }
 
-int asb_mac_input_viewer(AsbMacInput *s)
+int asb_mac_input_viewer(AsbMacInput *s,const volatile int *stop,int *keyboard,int *mouse)
 {
     if (!s) return -1;
     int pair[2];if (socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return -1;
@@ -301,7 +290,15 @@ int asb_mac_input_viewer(AsbMacInput *s)
     fcntl(pair[0],F_SETFD,FD_CLOEXEC);fcntl(pair[1],F_SETFD,FD_CLOEXEC);
     fcntl(pair[0],F_SETFL,fcntl(pair[0],F_GETFL)|O_NONBLOCK);
     pthread_mutex_lock(&s->lock);
-    if (s->viewer>=0 || s->retired) { pthread_mutex_unlock(&s->lock);close(pair[0]);close(pair[1]);return -1; }
+    ++s->claiming;
+    pthread_cond_broadcast(&s->changed);
+    while (!s->connected && !s->retired && !*stop) wait_changed(s,50);
+    --s->claiming;
+    if (s->viewer>=0 || s->retired || *stop) {
+        pthread_mutex_unlock(&s->lock);close(pair[0]);close(pair[1]);return -1;
+    }
+    *keyboard=s->router.keyboard_version;
+    *mouse=s->mouse;
     s->viewer=pair[0];atomic_fetch_add(&s->references,1);pthread_t thread;
     if (pthread_create(&thread,NULL,viewer_worker,s)) {
         s->viewer=-1;pthread_mutex_unlock(&s->lock);close(pair[0]);close(pair[1]);asb_mac_input_release(s);return -1;
