@@ -170,13 +170,12 @@ static UINT unicode_utf16(UINT32 scalar, WORD units[2])
     return 2;
 }
 
-static void inject_unicode(const InputPacket *pkt)
+static BOOL inject_unicode(const InputPacket *pkt)
 {
     WORD units[2];
     UINT count = unicode_utf16(pkt->param1, units);
     INPUT events[4] = {0};
-    if (!count || pkt->param2 || pkt->param3)
-        return;
+    if (!count || pkt->param3) return FALSE;
     for (UINT i = 0; i < count; ++i) {
         events[i * 2].type = INPUT_KEYBOARD;
         events[i * 2].ki.wScan = units[i];
@@ -185,8 +184,9 @@ static void inject_unicode(const InputPacket *pkt)
         events[i * 2 + 1].ki.dwFlags |= KEYEVENTF_KEYUP;
     }
     switch_to_input_desktop();
-    if (SendInput(count * 2, events, sizeof(INPUT)) != count * 2)
-        input_log("SendInput(UNICODE) failed: %lu", GetLastError());
+    if (SendInput(count * 2, events, sizeof(INPUT)) == count * 2) return TRUE;
+    input_log("SendInput(UNICODE) failed: %lu", GetLastError());
+    return FALSE;
 }
 
 static void inject_relative_mouse(const InputPacket *pkt)
@@ -451,8 +451,7 @@ static void handle_conn(AsbConn *c)
         } else if (pkt.type == INPUT_KEYBOARD_QUERY) {
             InputPacket reply = {INPUT_MAGIC, INPUT_KEYBOARD_REPLY, 1, pkt.param2, 0};
             if (pkt.param3 != 0) continue;
-            if (pkt.param1 >= INPUT_KEYBOARD_VERSION)
-                reply.param1 = INPUT_KEYBOARD_VERSION;
+            reply.param1 = input_keyboard_version(pkt.param1);
             if (reply.param1 != keyboard_version)
                 release_physical_keys(&keys);
             if (!input_reply(&worker, &reply)) {
@@ -464,7 +463,11 @@ static void handle_conn(AsbConn *c)
             if (keyboard_version >= INPUT_KEYBOARD_VERSION)
                 inject_physical_key(&pkt, &keys);
         } else if (pkt.type == INPUT_UNICODE) {
-            inject_unicode(&pkt);
+            if (pkt.param2 && keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION) continue;
+            if (!inject_unicode(&pkt) && keyboard_version >= INPUT_KEYBOARD_UNICODE_VERSION) {
+                InputPacket error = {INPUT_MAGIC, INPUT_UNICODE_ERROR, 0, pkt.param2, 0};
+                if (!input_reply(&worker, &error)) break;
+            }
         } else {
             inject_input(&pkt, mouse_version);
         }

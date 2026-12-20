@@ -20,6 +20,8 @@
 #define INPUT_MOUSE_POSITION_QUERY 10
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
+#define INPUT_UNICODE_ERROR    13
+#define INPUT_KEYBOARD_UNICODE_VERSION 3
 #define INPUT_PAD_QUERY        26u
 #define INPUT_PAD_REPLY        27u
 #define INPUT_PAD_STATUS       28u
@@ -61,6 +63,12 @@ typedef struct {
     uint32_t param3;
 } InputPacket;
 #pragma pack(pop)
+
+static inline uint32_t input_keyboard_version(uint32_t requested)
+{
+    return requested >= INPUT_KEYBOARD_UNICODE_VERSION ? INPUT_KEYBOARD_UNICODE_VERSION :
+           requested >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1;
+}
 
 static inline InputPacket input_pad_reply(const InputPacket *query)
 {

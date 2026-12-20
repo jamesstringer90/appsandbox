@@ -54,19 +54,27 @@ int asb_mac_key_code(const InputPacket *packet)
     return -1;
 }
 
+CFDataRef asb_mac_copy_keyboard_layout(void)
+{
+    TISInputSourceRef source=TISCopyCurrentKeyboardLayoutInputSource();
+    CFDataRef data=source?TISGetInputSourceProperty(source,kTISPropertyUnicodeKeyLayoutData):NULL;
+    if (!data) {
+        if (source) CFRelease(source);
+        source=TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        data=source?TISGetInputSourceProperty(source,kTISPropertyUnicodeKeyLayoutData):NULL;
+    }
+    if (data) CFRetain(data);
+    if (source) CFRelease(source);
+    return data;
+}
+
 static uint32_t text_packets_main(uint32_t scalar,InputPacket packets[8],unsigned *count)
 {
     *count=0;uint16_t scan=0;unsigned modifiers=0;
     if (scalar=='\n' || scalar=='\r') scan=0x1c;
     else if (scalar=='\t') scan=0x0f;
     else if (scalar<=0xffff && !(scalar>=0xd800 && scalar<=0xdfff)) {
-        TISInputSourceRef source=TISCopyCurrentKeyboardLayoutInputSource();
-        CFDataRef data=source?TISGetInputSourceProperty(source,kTISPropertyUnicodeKeyLayoutData):NULL;
-        if (!data) {
-            if (source) CFRelease(source);
-            source=TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
-            data=source?TISGetInputSourceProperty(source,kTISPropertyUnicodeKeyLayoutData):NULL;
-        }
+        CFDataRef data=asb_mac_copy_keyboard_layout();
         const UCKeyboardLayout *layout=data?(const UCKeyboardLayout *)CFDataGetBytePtr(data):NULL;
         for (unsigned variant=0;layout && !scan && variant<8;++variant) {
             UInt32 flags=((variant&1)?shiftKey:0)|((variant&2)?controlKey:0)|((variant&4)?optionKey:0);
@@ -78,7 +86,7 @@ static uint32_t text_packets_main(uint32_t scalar,InputPacket packets[8],unsigne
                 if (!error && length==1 && value[0]==scalar) { scan=asb_mac_scan_codes[key];modifiers=variant;break; }
             }
         }
-        if (source) CFRelease(source);
+        if (data) CFRelease(data);
     }
     if (!scan) return 50;
     const unsigned keys[]={0x2a,0x1d,0x38};

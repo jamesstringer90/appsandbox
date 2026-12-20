@@ -49,7 +49,7 @@ uint32_t asb_mac_input_claim(AsbMacInput *,const AsbMacInputStatus *);
 uint32_t asb_mac_input_control(AsbMacInput *,uint32_t,uint32_t);
 uint32_t asb_mac_input_send(AsbMacInput *,int,uint32_t,const InputPacket *);
 uint32_t asb_mac_input_barrier(AsbMacInput *,uint32_t,uint32_t,unsigned);
-int asb_mac_input_viewer(AsbMacInput *);
+int asb_mac_input_viewer(AsbMacInput *,const volatile int *,int *,int *);
 uint32_t asb_mac_input_begin_batch(AsbMacInput *,uint32_t,uint32_t);
 void asb_mac_input_end_batch(AsbMacInput *,uint32_t);
 void asb_mac_input_dimensions(uint64_t,unsigned,unsigned);

@@ -1,14 +1,33 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Mtk from 'gi://Mtk';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 export default class AppSandboxPointer extends Extension {
     enable() {
         this._uid = new Gio.Credentials().get_unix_user();
-        const path = GLib.build_filenamev([
-            GLib.get_user_runtime_dir(), 'appsandbox-pointer.sock',
-        ]);
+        this._files = [];
+        this._service = new Gio.SocketService({active: false});
+        try {
+            this._pointerFile = this._listen('appsandbox-pointer.sock');
+            try {
+                this._textFile = this._listen('appsandbox-text.sock');
+                this._cancel = new Gio.Cancellable();
+            } catch (error) {
+                console.warn('AppSandbox text input unavailable', error);
+            }
+            this._incoming = this._service.connect('incoming',
+                (_service, connection, source) => this._accept(connection, source));
+            this._service.start();
+        } catch (error) {
+            this.disable();
+            throw error;
+        }
+    }
+
+    _listen(name) {
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), name]);
         const file = Gio.File.new_for_path(path);
         let info;
         try {
@@ -21,27 +40,21 @@ export default class AppSandboxPointer extends Extension {
         if (info) {
             if (info.get_attribute_uint32('unix::uid') !== this._uid ||
                 (info.get_attribute_uint32('unix::mode') & 0o170000) !== 0o140000)
-                throw new Error('Invalid AppSandbox pointer socket');
+                throw new Error(`Invalid AppSandbox socket: ${path}`);
             file.delete(null);
         }
 
-        this._service = new Gio.SocketService({active: false});
-        try {
-            this._service.add_address(Gio.UnixSocketAddress.new(path),
-                Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, null);
-            this._socketFile = file;
-            file.set_attribute_uint32('unix::mode', 0o600,
-                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
-            this._incoming = this._service.connect('incoming',
-                (_service, connection) => this._accept(connection));
-            this._service.start();
-        } catch (error) {
-            this.disable();
-            throw error;
-        }
+        this._service.add_address(Gio.UnixSocketAddress.new(path),
+            Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, file);
+        this._files.push(file);
+        file.set_attribute_uint32('unix::mode', 0o600,
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        return file;
     }
 
     disable() {
+        this._cancel?.cancel();
+        this._cancel = null;
         if (this._service) {
             if (this._incoming)
                 this._service.disconnect(this._incoming);
@@ -50,13 +63,15 @@ export default class AppSandboxPointer extends Extension {
             this._service = null;
             this._incoming = 0;
         }
-        if (this._socketFile) {
+        for (const file of this._files) {
             try {
-                this._socketFile.delete(null);
+                file.delete(null);
             } catch (_) {
             }
-            this._socketFile = null;
         }
+        this._files = [];
+        this._pointerFile = null;
+        this._textFile = null;
     }
 
     _getPosition() {
@@ -88,7 +103,47 @@ export default class AppSandboxPointer extends Extension {
         }
     }
 
-    _accept(connection) {
+    async _commit(connection) {
+        const cancel = this._cancel;
+        try {
+            const input = connection.get_input_stream();
+            const bytes = new Uint8Array(4);
+            const data = new DataView(bytes.buffer);
+            const reply = new Uint8Array(1);
+            while (!cancel.is_cancelled()) {
+                let offset = 0;
+                while (offset < bytes.length) {
+                    const chunk = await input.read_bytes_async(bytes.length - offset,
+                        GLib.PRIORITY_DEFAULT_IDLE, cancel);
+                    if (!chunk.get_size() || cancel.is_cancelled())
+                        return;
+                    bytes.set(chunk.get_data(), offset);
+                    offset += chunk.get_size();
+                }
+                const scalar = data.getUint32(0, true);
+                const ready = !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter &&
+                    Main.inputMethod && !Main.inputMethod.hasPreedit();
+                reply[0] = ready && (!scalar || (Main.inputMethod.currentFocus &&
+                    scalar <= 0x10ffff && (scalar < 0xd800 || scalar > 0xdfff))) ? 1 : 0;
+                if (reply[0] && scalar) {
+                    Main.inputMethod.commit(String.fromCodePoint(scalar));
+                    await new Promise(resolve => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                        resolve();
+                        return GLib.SOURCE_REMOVE;
+                    }));
+                }
+                connection.get_socket().send(reply, cancel);
+            }
+        } catch (_) {
+        } finally {
+            try {
+                connection.close(null);
+            } catch (_) {
+            }
+        }
+    }
+
+    _accept(connection, source) {
         try {
             if (!this._service)
                 return true;
@@ -96,6 +151,13 @@ export default class AppSandboxPointer extends Extension {
             const uid = socket.get_credentials().get_unix_user();
             if (uid !== 0 && uid !== this._uid)
                 return true;
+            if (source !== this._pointerFile) {
+                if (uid === 0 && source === this._textFile) {
+                    this._commit(connection);
+                    connection = null;
+                }
+                return true;
+            }
             const position = this._getPosition();
             const reply = new Uint8Array(16);
             const data = new DataView(reply.buffer);
@@ -112,7 +174,7 @@ export default class AppSandboxPointer extends Extension {
         } catch (_) {
         } finally {
             try {
-                connection.close(null);
+                connection?.close(null);
             } catch (_) {
             }
         }

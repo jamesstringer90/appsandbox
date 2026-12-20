@@ -22,6 +22,7 @@
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import "clipboard_xpc.h"
 #include "../transport/asb_clipboard_temp.h"
 
@@ -1704,6 +1705,34 @@ static void request_folder_access(void) {
     });
 }
 
+static void select_initial_keyboard(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:@"AppSandboxKeyboardConfigured"]) return;
+    NSString *path = @"/Library/AppSandbox/keyboard-source";
+    NSString *setting = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSString *prefix = [NSUserName() stringByAppendingString:@"\n"];
+    if (![setting hasPrefix:prefix] || setting.length == prefix.length) return;
+    NSString *identifier = [setting substringFromIndex:prefix.length];
+    NSDictionary *filter = @{
+        (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+        (__bridge NSString *)kTISPropertyInputSourceID: identifier
+    };
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true));
+    for (id item in sources) {
+        TISInputSourceRef source = (__bridge TISInputSourceRef)item;
+        if (TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable) != kCFBooleanTrue)
+            continue;
+        if (TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) != kCFBooleanTrue &&
+            TISEnableInputSource(source) != noErr) continue;
+        if (TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelected) == kCFBooleanTrue ||
+            TISSelectInputSource(source) == noErr) {
+            [defaults setBool:YES forKey:@"AppSandboxKeyboardConfigured"];
+            return;
+        }
+    }
+    clip_log(@"Could not select keyboard source %@", identifier);
+}
+
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
     @autoreleasepool {
@@ -1730,6 +1759,7 @@ int main(int argc, char *argv[]) {
         pthread_create(&pollThread, NULL, pb_poll_thread, NULL);
         pthread_detach(pollThread);
 
+        select_initial_keyboard();
         connect_to_daemon();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             request_folder_access();

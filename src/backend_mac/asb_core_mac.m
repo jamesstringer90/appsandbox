@@ -1352,6 +1352,7 @@ static void finish_install(int idx, NSError *error) {
     [IsoPatchMac stageAgentIntoDiskAtURL:diskURL
                         agentResourceDir:agentDir
                                adminUser:adminUser
+                          keyboardSource:@(g_vms[idx].keyboard_source)
                             computerName:nsName
                                   diskGb:g_vms[idx].hdd_gb
                              sshEnabled:sshEnabled
@@ -1461,6 +1462,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                                          vmName:nsName
                                       adminUser:adminUser
                                       adminPass:adminPass
+                                 keyboardSource:@(g_vms[i].keyboard_source)
                                            lang:language
                                          diskGb:diskGb
                                        testMode:testMode
@@ -1520,6 +1522,7 @@ static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) 
     update_install_progress(idx, -1, @"Preparing Ubuntu disk");
     [IsoPatchMac buildUbuntuDiskWithISO:isoURL outDisk:disk
         vmName:name adminUser:user adminPass:password diskGb:diskGb sshEnabled:ssh
+        keyboardSource:@(g_vms[idx].keyboard_source)
         progress:^(double fraction, NSString *step) {
             int j = vm_index_of(vm_id);
             if (j < 0) return;
@@ -1904,6 +1907,8 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     vm->test_mode = test_mode;   /* honored at start (Windows guest); not forced */
     vm->is_template = is_template;
     vm->template_source = source ? source->unique_id : 0;
+    if (!is_template)
+        strlcpy(vm->keyboard_source, IsoPatchMac.currentKeyboardSourceID.UTF8String, sizeof(vm->keyboard_source));
     strlcpy(vm->admin_user, username.UTF8String, sizeof(vm->admin_user));
     if (!isLinux) strlcpy(vm->admin_pass, admin_pass, sizeof(vm->admin_pass));
     vm->mac_provisioning_pending = !isWindows && !isLinux && !is_template;

@@ -94,7 +94,7 @@ uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return asb
 int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *keyboardVersion,int *mouseVersion,int *padVersion) {
     InputPacket queries[] = {
         { INPUT_MAGIC, INPUT_PAD_QUERY, INPUT_PAD_VERSION, arc4random() | 1u, 0 },
-        { INPUT_MAGIC, INPUT_KEYBOARD_QUERY, INPUT_KEYBOARD_VERSION, arc4random() | 1u, 0 },
+        { INPUT_MAGIC, INPUT_KEYBOARD_QUERY, INPUT_KEYBOARD_UNICODE_VERSION, arc4random() | 1u, 0 },
         { INPUT_MAGIC, INPUT_MOUSE_QUERY, INPUT_MOUSE_NORMALIZED_VERSION, arc4random() | 1u, 0 }
     };
     uint8_t received[sizeof(uint32_t) + sizeof(InputPacket)];
@@ -148,7 +148,7 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
                     if (padVersion && reply.type == INPUT_PAD_REPLY && reply.param2 == queries[0].param2) {
                         if (reply.param1 == INPUT_PAD_VERSION) *padVersion = INPUT_PAD_VERSION;
                     } else if (reply.type == INPUT_KEYBOARD_REPLY && reply.param2 == queries[1].param2) {
-                        *keyboardVersion = reply.param1 == INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1;
+                        *keyboardVersion = reply.param1 >= INPUT_KEYBOARD_VERSION && reply.param1 <= INPUT_KEYBOARD_UNICODE_VERSION ? (int)reply.param1 : 1;
                         keyboardReplied = YES;
                     } else if (reply.type == INPUT_MOUSE_REPLY && reply.param2 == queries[2].param2) {
                         *mouseVersion = reply.param1 >= INPUT_MOUSE_VERSION &&

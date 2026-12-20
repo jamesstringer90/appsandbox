@@ -12,12 +12,13 @@ typedef struct {
 
 #define ASB_API_CLICK 100u
 #define ASB_API_TEXT 101u
-uint32_t asb_api_parse_input(const ApiJson *,AsbApiInputAction actions[128],int *count);
+uint32_t asb_api_parse_input(const ApiJson *,AsbApiInputAction actions[128],int *count,int allow_unicode);
 typedef struct {
     uint32_t (*send)(void *,const InputPacket *);
     uint32_t (*text)(void *,uint32_t);
     uint32_t (*barrier)(void *,int);
     void (*sleep)(unsigned);
+    int session_unicode;
 } AsbApiInputOps;
 uint32_t asb_api_input_devices(const AsbApiInputAction *,int);
 int asb_api_gamepads_json(const AsbGamepadStatus *,char *,size_t);

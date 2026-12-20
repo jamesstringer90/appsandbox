@@ -16,6 +16,8 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 
 @interface IsoPatchMac : NSObject
 
++ (NSString *)currentKeyboardSourceID;
+
 + (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
                        outDisk:(NSURL *)diskURL
                         vmName:(NSString *)name
@@ -23,6 +25,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                      adminPass:(NSString *)password
                         diskGb:(int)diskGb
                     sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
                       progress:(IsoPatchProgress)progress
                     completion:(IsoPatchCompletion)completion;
 
@@ -50,6 +53,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 + (void)stageAgentIntoDiskAtURL:(NSURL *)diskURL
                agentResourceDir:(NSString *)agentResDir
                        adminUser:(NSString *)adminUser
+                  keyboardSource:(NSString *)sourceID
                     computerName:(NSString *)computerName
                           diskGb:(int)diskGb
                      sshEnabled:(BOOL)sshEnabled
@@ -65,6 +69,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                          vmName:(NSString *)vmName
                       adminUser:(NSString *)adminUser
                       adminPass:(NSString *)adminPass
+                 keyboardSource:(NSString *)sourceID
                            lang:(nullable NSString *)lang
                          diskGb:(int)diskGb
                        testMode:(BOOL)testMode

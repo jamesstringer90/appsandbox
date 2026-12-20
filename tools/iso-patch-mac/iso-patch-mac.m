@@ -595,6 +595,7 @@ static int cmd_stage(int argc, char **argv) {
     NSString *manifest = nil;
     NSString *computerName = nil;
     NSString *waitForUser = nil;
+    NSString *keyboardSource = nil;
     uint64_t diskBytes = 0;
     BOOL sshOn = NO;
     for (int i = 0; i < argc; i++) {
@@ -608,6 +609,8 @@ static int cmd_stage(int argc, char **argv) {
             computerName = [NSString stringWithUTF8String:argv[++i]];
         else if (strcmp(argv[i], "--wait-for-user") == 0 && i + 1 < argc)
             waitForUser = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--keyboard-source") == 0 && i + 1 < argc)
+            keyboardSource = [NSString stringWithUTF8String:argv[++i]];
         else if (strcmp(argv[i], "--enable-ssh") == 0)
             sshOn = YES;
     }
@@ -651,8 +654,10 @@ static int cmd_stage(int argc, char **argv) {
 
     if (waitForUser.length) {
         NSString *base = [g_mount.mountPt stringByAppendingPathComponent:@"Library/AppSandbox"];
-        NSDictionary *settings = @{@"firstboot-user": waitForUser,
-                                    @"enable-ssh": sshOn ? @"1" : @"0"};
+        NSMutableDictionary *settings = [@{@"firstboot-user": waitForUser,
+                                            @"enable-ssh": sshOn ? @"1" : @"0"} mutableCopy];
+        if (keyboardSource.length)
+            settings[@"keyboard-source"] = [NSString stringWithFormat:@"%@\n%@", waitForUser, keyboardSource];
         for (NSString *name in settings) {
             NSString *path = [base stringByAppendingPathComponent:name];
             if (![settings[name] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {

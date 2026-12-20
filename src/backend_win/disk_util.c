@@ -1105,12 +1105,11 @@ static BOOL generate_unattend_instance(const wchar_t *output_path,
                                         const wchar_t *vm_name,
                                         const wchar_t *admin_user,
                                         const wchar_t *admin_pass,
-                                        const wchar_t *lang)
+                                        const wchar_t *lang,
+                                        const wchar_t *input_locale)
 {
     FILE *f;
     char name_u[64], user_u[256], pass_u[512], lang_u[128], input_u[512];
-    wchar_t input_locale[128];
-    get_host_keyboard_settings(input_locale, ARRAYSIZE(input_locale), NULL, NULL);
     if (!WideCharToMultiByte(CP_UTF8, 0, vm_name, -1, name_u, sizeof(name_u), NULL, NULL) ||
         !WideCharToMultiByte(CP_UTF8, 0, admin_user, -1, user_u, sizeof(user_u), NULL, NULL) ||
         !WideCharToMultiByte(CP_UTF8, 0, admin_pass, -1, pass_u, sizeof(pass_u), NULL, NULL) ||
@@ -1295,7 +1294,8 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
                                        const wchar_t *res_dir,
                                        BOOL ssh_enabled,
                                        BOOL nat_network,
-                                       const wchar_t *lang)
+                                       const wchar_t *lang,
+                                       const wchar_t *input_locale)
 {
     wchar_t dir[MAX_PATH];
     wchar_t staging[MAX_PATH];
@@ -1323,7 +1323,7 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
 
     /* unattend.xml (NOT autounattend.xml — post-sysprep mini-setup uses this name) */
     swprintf_s(file_path, MAX_PATH, L"%s\\unattend.xml", staging);
-    if (!generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang)) {
+    if (!generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang, input_locale)) {
         ui_log(L"Error: failed to write instance unattend.xml");
         SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
         remove_staging_dir(staging);

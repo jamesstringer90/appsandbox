@@ -230,11 +230,6 @@ static BOOL idd_modifier_down(NSEventModifierFlags flags, unsigned short kc) {
     return (flags & (side | pair)) ? (flags & side) != 0 : YES;
 }
 
-static int idd_input_stopped(void *context)
-{
-    return *(volatile int *)context!=0;
-}
-
 /* extended-key keycodes (arrows + nav + fwd-delete) */
 static int is_extended(unsigned short kc)
 {
@@ -421,6 +416,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)fallbackMousePosition;
 - (void)finishMousePosition:(InputPacket)reply connection:(uint64_t)connection;
 - (void)forwardKeyEvent:(NSEvent *)event;
+- (BOOL)handleUnicode:(NSString *)text;
 - (void)releaseHeldKeys;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
@@ -511,6 +507,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     int               _savedHotkeyMode;
     NSUInteger        _trackingMenus;
     BOOL              _heldKeys[128];
+    pid_t             _postedKeys[128];
     InputPacket       _heldPackets[128];
 
     /* Published reader fds shared with teardown. */
@@ -951,10 +948,68 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
 }
 
+- (BOOL)handlePostedUnicode:(NSEvent *)event {
+    if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                               NSEventModifierFlagOption | NSEventModifierFlagFunction)) return NO;
+    CGEventRef cg = event.CGEvent;
+    if (!cg || CGEventGetIntegerValueField(cg, kCGEventSourceUnixProcessID) <= 0) return NO;
+    UniChar units[IDD_INQ_CAP];
+    UniCharCount length = 0;
+    CGEventKeyboardGetUnicodeString(cg, IDD_INQ_CAP, &length, units);
+    if (!length) return NO;
+    if (length > IDD_INQ_CAP) { NSBeep(); return YES; }
+    if (event.keyCode < 128) {
+        CFDataRef data = asb_mac_copy_keyboard_layout();
+        if (!data) return NO;
+        UInt32 flags = (event.modifierFlags & NSEventModifierFlagShift) ? shiftKey : 0;
+        if (event.modifierFlags & NSEventModifierFlagCapsLock) flags |= alphaLock;
+        UInt32 keyboard = (UInt32)CGEventGetIntegerValueField(cg, kCGKeyboardEventKeyboardType);
+        UInt32 dead = 0;
+        UniChar normal[IDD_INQ_CAP];
+        UniCharCount count = 0;
+        OSStatus error = UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data),
+            event.keyCode, kUCKeyActionDown, flags >> 8, keyboard ? keyboard : LMGetKbdType(),
+            kUCKeyTranslateNoDeadKeysMask, &dead, IDD_INQ_CAP, &count, normal);
+        CFRelease(data);
+        if (error || (count == length && !memcmp(normal, units, length * sizeof(*units)))) return NO;
+    }
+    if (![self handleUnicode:[NSString stringWithCharacters:units length:length]]) NSBeep();
+    return YES;
+}
+
+- (BOOL)handleUnicode:(NSString *)text {
+    if (_agentOverlay.blocksInput || _trackingMenus || !self.window.isKeyWindow ||
+        self.window.firstResponder != self.view || self.window.attachedSheet) return YES;
+    NSData *data = [text dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+    const uint32_t *scalars = data.bytes;
+    NSUInteger count = data.length / sizeof(*scalars);
+    [self flushMove];
+    pthread_mutex_lock(&_inqLock);
+    BOOL supported = _inputReady && !_stop && _keyboardVersion >= INPUT_KEYBOARD_UNICODE_VERSION;
+    uint32_t available = (_inqHead + IDD_INQ_CAP - _inqTail - 1) % IDD_INQ_CAP;
+    if (supported && count && count <= available) {
+        for (NSUInteger i = 0; i < count; ++i)
+            [self enqueueInputLocked:(InputPacket){ INPUT_MAGIC, INPUT_UNICODE, scalars[i], 0, 0 }];
+    }
+    pthread_mutex_unlock(&_inqLock);
+    if (supported && (!count || count > available)) NSBeep();
+    return supported;
+}
+
 - (void)forwardKeyEvent:(NSEvent *)event {
     if (_agentOverlay.blocksInput) return;
-    [self flushMove];
     unsigned short kc = event.keyCode;
+    if (event.type == NSEventTypeKeyDown) {
+        BOOL posted = [self handlePostedUnicode:event];
+        if (kc < 128 && !event.isARepeat)
+            _postedKeys[kc] = posted ? (pid_t)CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUnixProcessID) : 0;
+        if (posted) return;
+    } else if (event.type == NSEventTypeKeyUp && kc < 128 && _postedKeys[kc] && event.CGEvent &&
+               _postedKeys[kc] == CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUnixProcessID)) {
+        _postedKeys[kc] = 0;
+        return;
+    }
+    [self flushMove];
     if (kc >= 128) return;
     pthread_mutex_lock(&_inqLock);
     if (!_inputReady || _stop) { pthread_mutex_unlock(&_inqLock); return; }
@@ -962,7 +1017,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t scan = 0;
     BOOL up = event.type == NSEventTypeKeyUp;
     BOOL extended = is_extended(kc);
-    BOOL physical = _keyboardVersion == INPUT_KEYBOARD_VERSION;
+    BOOL physical = _keyboardVersion >= INPUT_KEYBOARD_VERSION;
     if (physical) {
         unsigned short position = kc;
         if (kc == kVK_ISO_Section || kc == kVK_ANSI_Grave) {
@@ -1196,6 +1251,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)releaseHeldKeys {
+    memset(_postedKeys, 0, sizeof(_postedKeys));
     pthread_mutex_lock(&_inqLock);
     for (unsigned int kc = 0; kc < 128; kc++) {
         if (!_heldKeys[kc]) continue;
@@ -2054,7 +2110,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)inputLoop {
     __weak IddDisplayWindow *weakSelf = self;
     while (!_stop) {
-        int fd = asb_mac_input_viewer(_asbInput);
+        int keyboardVersion, mouseVersion;
+        int fd = asb_mac_input_viewer(_asbInput, &_stop, &keyboardVersion, &mouseVersion);
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
         /* EPIPE not SIGPIPE: when the transport pump tears this slot down on guest-acceptor death it
            closes our socketpair peer, so a send here must fail with EPIPE (-> reconnect), never signal. */
@@ -2064,12 +2121,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
            without O_NONBLOCK the worker can still briefly block in __sendto on a full ring. With it, send
            returns EAGAIN instantly (-> drop) and only a real error/EOF triggers reconnect. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        int keyboardVersion = 1, mouseVersion = 0;
-        if (!asb_mac_input_versions(fd,idd_input_stopped,(void *)&_stop,&keyboardVersion,&mouseVersion,NULL) || _stop) {
-            close(fd);
-            if (!_stop) usleep(100000);
-            continue;
-        }
         pthread_mutex_lock(&_inqLock);
         _inqHead = _inqTail = 0;
         memset(_heldKeys, 0, sizeof(_heldKeys));
@@ -2154,6 +2205,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
                         memcpy(&reply, received, sizeof(reply));
                         receivedCount = 0;
                         if (reply.magic != INPUT_MAGIC) { dead = YES; break; }
+                        if (reply.type == INPUT_UNICODE_ERROR)
+                            NSLog(@"IDD [%@]: Guest could not accept Unicode input in the current focus.", self.name);
                         if (reply.type == INPUT_MOUSE_POSITION_REPLY) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [weakSelf finishMousePosition:reply connection:connection];
@@ -3163,6 +3216,16 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
 }
 
 /* ---- keyboard ---- */
+- (void)insertText:(id)value
+{
+    NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    if (text.length && ![self.owner handleUnicode:text]) NSBeep();
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range
+{
+    if (range.location == NSNotFound || !range.length) [self insertText:value];
+    else NSBeep();
+}
 - (void)keyDown:(NSEvent *)e
 {
     [self.owner forwardKeyEvent:e];

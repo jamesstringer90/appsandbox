@@ -51,6 +51,7 @@ void asb_input_router_init(AsbInputRouter *r,AsbInputEmit callback,void *context
 {
     memset(r,0,sizeof(*r));
     r->generation=1;
+    r->keyboard_version=1;
     r->cursor_x=r->cursor_y=UINT32_MAX;
     r->emit=callback;
     r->context=context;
@@ -100,6 +101,10 @@ uint32_t asb_input_router_send(AsbInputRouter *r,int agent,uint32_t lease,const 
     if (p->type==INPUT_MOUSE_POSITION_QUERY) return emit(r,p->type,p->param1,p->param2,p->param3)?0:29;
     if (agent && r->cancelled) return 1223;
     if (r->transition || (agent?(r->owner!=ASB_CONTROL_AGENT || lease!=r->generation || !r->working):r->owner==ASB_CONTROL_AGENT)) return 5;
+    if (agent && p->type==INPUT_UNICODE && r->keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION) {
+        if (r->unicode_error) return r->unicode_error;
+        return emit(r,INPUT_UNICODE,p->param1,r->unicode_id,0)?0:ASB_WRITE;
+    }
     if (!emit(r,p->type,p->param1,p->param2,p->param3)) return 29;
     asb_input_router_observe(r,agent,p);
     return 0;
@@ -146,6 +151,10 @@ uint32_t asb_input_router_begin_batch(AsbInputRouter *r,uint32_t lease,uint32_t 
     uint32_t error=check_batch(r,lease,devices);
     if (error) return error;
     if (r->batches&devices) return ASB_BUSY;
+    if (devices&ASB_BATCH_DESKTOP) {
+        r->unicode_id=(++r->sequence)|0x80000000u;
+        r->unicode_error=0;
+    }
     r->batches|=devices;
     for (unsigned i=0;i<INPUT_PAD_SLOTS;++i)
         if (devices&ASB_BATCH_GAMEPAD(i)) r->gamepads.error[i]=0;
@@ -170,6 +179,7 @@ uint32_t asb_input_router_result(AsbInputRouter *r,uint32_t lease,uint32_t devic
 {
     uint32_t error=check_batch(r,lease,devices);
     if (!error && *pending) error=ASB_TIMEOUT;
+    if (!error && (devices&ASB_BATCH_DESKTOP)) error=r->unicode_error;
     *pending=0;
     for (unsigned i=0;!error && i<INPUT_PAD_SLOTS;++i)
         if ((devices&ASB_BATCH_GAMEPAD(i)) && r->gamepads.error[i]) error=ASB_NOT_READY;
@@ -179,7 +189,9 @@ uint32_t asb_input_router_result(AsbInputRouter *r,uint32_t lease,uint32_t devic
 int asb_input_router_reply(AsbInputRouter *r,const InputPacket *p)
 {
     AsbGamepadStatus *pads=&r->gamepads;
-    if (p->type==INPUT_PAD_REPLY && !pads->version && p->param1==INPUT_PAD_VERSION && !p->param3) {
+    if (p->type==INPUT_UNICODE_ERROR && p->param2) {
+        if (p->param2==r->unicode_id) r->unicode_error=ASB_NOT_READY;
+    } else if (p->type==INPUT_PAD_REPLY && !pads->version && p->param1==INPUT_PAD_VERSION && !p->param3) {
         pads->version=p->param1;
     } else if (p->type==INPUT_PAD_STATUS && pads->version) {
         pads->active=p->param1&((1u<<INPUT_PAD_SLOTS)-1);

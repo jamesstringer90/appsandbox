@@ -42,6 +42,7 @@
  * large enough for any plausible resolution and trust libinput to map
  * it to the active screen. 32767 is the de-facto absolute-tablet range. */
 #define ABS_RANGE   32767
+#define UNICODE_SETTLE_MS 40
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_frame_w = 1920;
@@ -422,45 +423,82 @@ static int recv_exact(AsbConn *client, void *buf, int len)
     return len ? -1 : 0;
 }
 
-static int get_pointer_position(uint32_t *x, uint32_t *y)
+static int shell_connect(uid_t uid, const char *name)
 {
-    uid_t uid;
-    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     snprintf(addr.sun_path, sizeof(addr.sun_path),
-             "/run/user/%u/appsandbox-pointer.sock", (unsigned)uid);
+             "/run/user/%u/appsandbox-%s.sock", (unsigned)uid, name);
     struct stat st;
-    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != uid) return 0;
+    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != uid) return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     struct ucred peer;
     socklen_t peer_len = sizeof(peer);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != uid) {
         close(fd);
-        return 0;
+        return -1;
     }
+    return fd;
+}
 
-    uint32_t position[4];
+static int shell_read(int fd, void *reply, size_t size, int timeout)
+{
     size_t received = 0;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    while (received < sizeof(position)) {
+    while (received < size) {
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long remaining = 100 - (now.tv_sec - start.tv_sec) * 1000 -
+        long remaining = timeout - (now.tv_sec - start.tv_sec) * 1000 -
                          (now.tv_nsec - start.tv_nsec) / 1000000;
         if (remaining <= 0) break;
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         int ready = poll(&pfd, 1, (int)remaining);
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) break;
-        ssize_t n = recv(fd, (char *)position + received, sizeof(position) - received, 0);
+        ssize_t n = recv(fd, (char *)reply + received, size - received, 0);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) break;
         received += (size_t)n;
     }
+    return received == size;
+}
+
+static int commit_text(int *fd, uid_t *owner, uint32_t scalar)
+{
+    uid_t uid;
+    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
+    if (*fd >= 0) {
+        struct pollfd pfd = { .fd = *fd, .events = POLLIN };
+        if (uid != *owner || poll(&pfd, 1, 0) != 0) {
+            close(*fd);
+            *fd = -1;
+        }
+    }
+    if (*fd < 0) {
+        *fd = shell_connect(uid, "text");
+        if (*fd < 0) return 0;
+        *owner = uid;
+    }
+    uint32_t value = htole32(scalar);
+    uint8_t result;
+    if (send(*fd, &value, sizeof(value), MSG_NOSIGNAL) == sizeof(value) &&
+        shell_read(*fd, &result, sizeof(result), 500)) return result == 1;
+    close(*fd);
+    *fd = -1;
+    return 0;
+}
+
+static int get_pointer_position(uint32_t *x, uint32_t *y)
+{
+    uid_t uid;
+    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
+    int fd = shell_connect(uid, "pointer");
+    if (fd < 0) return 0;
+    uint32_t position[4];
+    int ok = shell_read(fd, position, sizeof(position), 100);
     close(fd);
-    if (received != sizeof(position)) return 0;
+    if (!ok) return 0;
     for (unsigned i = 0; i < 4; i++) position[i] = le32toh(position[i]);
     if (!position[2] || !position[3] || position[2] > 16384 || position[3] > 16384 ||
         position[0] >= position[2] || position[1] >= position[3]) return 0;
@@ -670,6 +708,10 @@ static void serve(AsbConn *client, int ui_fd)
     }
 
     GamepadWorker worker = { .client = client };
+    int text_fd = -1;
+    struct timespec unicode_ready = {0};
+    uid_t text_uid = 0;
+    uint32_t failed_batch = 0;
     uint32_t keyboard_version = 1;
     uint32_t mouse_version = 0;
     int relative_fd = -1;
@@ -737,11 +779,25 @@ static void serve(AsbConn *client, int ui_fd)
         case INPUT_KEYBOARD_QUERY: {
             if (pkt.param3) break;
             InputPacket reply = { INPUT_MAGIC, INPUT_KEYBOARD_REPLY,
-                pkt.param1 >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1,
+                input_keyboard_version(pkt.param1),
                 pkt.param2, 0 };
             if (!input_reply(&worker, &reply)) goto disconnected;
             release_physical_keys(ui_fd, held);
             keyboard_version = reply.param1;
+            break;
+        }
+        case INPUT_UNICODE: {
+            if (keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION || pkt.param3) break;
+            if (pkt.param2 && pkt.param2 == failed_batch) break;
+            if (pkt.param1 && unicode_ready.tv_sec) {
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &unicode_ready, NULL) == EINTR && !g_stop) {}
+                unicode_ready.tv_sec = 0;
+            }
+            if (!commit_text(&text_fd, &text_uid, pkt.param1)) {
+                failed_batch = pkt.param2;
+                InputPacket error = {INPUT_MAGIC, INPUT_UNICODE_ERROR, 0, pkt.param2, 0};
+                if (!input_reply(&worker, &error)) goto disconnected;
+            }
             break;
         }
         case INPUT_KEY_PHYSICAL:
@@ -750,8 +806,18 @@ static void serve(AsbConn *client, int ui_fd)
             break;
         default: break;
         }
+        if (keyboard_version >= INPUT_KEYBOARD_UNICODE_VERSION &&
+            (pkt.type == INPUT_KEY_PHYSICAL || pkt.type == INPUT_MOUSE_BUTTON)) {
+            clock_gettime(CLOCK_MONOTONIC, &unicode_ready);
+            unicode_ready.tv_nsec += UNICODE_SETTLE_MS * 1000000L;
+            if (unicode_ready.tv_nsec >= 1000000000L) {
+                ++unicode_ready.tv_sec;
+                unicode_ready.tv_nsec -= 1000000000L;
+            }
+        }
     }
 disconnected:
+    if (text_fd >= 0) close(text_fd);
     release_physical_keys(ui_fd, held);
     stop_gamepads(&worker);
     uinput_close(relative_fd);
