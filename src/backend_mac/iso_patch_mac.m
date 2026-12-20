@@ -141,7 +141,7 @@ static NSString *windows_input_locale_for_source(NSString *sourceID) {
     return nil;
 }
 
-static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity) {
+static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity, NSString *sourceID) {
     NSString *identifier = NSLocale.currentLocale.localeIdentifier;
     const char *owner = getenv("SUDO_USER");
     if (getuid() == 0 && owner && *owner) {
@@ -157,10 +157,8 @@ static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size
         if ([parts[key] length]) [tag addObject:parts[key]];
     asb_linux_locale_from_tag([tag componentsJoinedByString:@"-"].UTF8String, locale, capacity);
     settings->locale = locale;
+    if (!sourceID.length) return;
 
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (!source) return;
-    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
     const MacKeyboardLayout *key = keyboard_layout_for_source(sourceID);
     const char *layout = NULL, *variant = "";
     if (key) {
@@ -174,7 +172,10 @@ static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size
         }
     }
     const char *inputMethod = NULL;
-    CFTypeRef type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType);
+    NSDictionary *filter = @{ (__bridge NSString *)kTISPropertyInputSourceID: sourceID };
+    NSArray *sources = key ? nil : CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true));
+    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
+    CFTypeRef type = source ? TISGetInputSourceProperty(source, kTISPropertyInputSourceType) : NULL;
     if (type && !CFEqual(type, kTISTypeKeyboardLayout)) {
         NSArray<NSString *> *languages = (__bridge NSArray *)TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
         NSDictionary *language = [NSLocale componentsFromLocaleIdentifier:languages.firstObject ?: @""];
@@ -199,12 +200,34 @@ static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size
     settings->keyboard = layout;
     settings->keyboard_variant = *variant ? variant : NULL;
     settings->input_method = inputMethod;
-    CFRelease(source);
 }
 
 @implementation IsoPatchMac
 
 + (NSString *)currentKeyboardSourceID {
+    uid_t uid = VmDir.ownerUID;
+    if (geteuid() == 0 && uid != 0) {
+        NSTask *task = [NSTask new];
+        NSPipe *output = [NSPipe pipe];
+        task.launchPath = @"/bin/launchctl";
+        task.arguments = @[@"asuser", [NSString stringWithFormat:@"%u", uid], @"/usr/bin/sudo", @"-n", @"-H",
+                           @"-u", [NSString stringWithFormat:@"#%u", uid], @"--",
+                           NSBundle.mainBundle.executablePath, @"--keyboard-source"];
+        task.standardOutput = output;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        task.terminationHandler = ^(NSTask *finished) { dispatch_semaphore_signal(done); };
+        if ([task launchAndReturnError:nil]) {
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+                [task terminate];
+            } else if (task.terminationStatus == 0) {
+                NSData *data = output.fileHandleForReading.readDataToEndOfFile;
+                NSString *identifier = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (identifier.length) return identifier;
+            }
+        }
+        NSLog(@"Could not read the desktop user's keyboard source. Using guest defaults.");
+        return @"";
+    }
     TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
     if (!source) return @"";
     NSString *identifier = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
@@ -691,6 +714,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
                      adminPass:(NSString *)password
                         diskGb:(int)diskGb
                     sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
                       progress:(IsoPatchProgress)progress
                     completion:(IsoPatchCompletion)completion {
     char hash[110];
@@ -717,7 +741,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
     char locale[48];
     AsbLinuxProvisioning settings = { .user = user.UTF8String, .password_hash = hash,
         .hostname = hostname.UTF8String, .timezone = timezone.UTF8String, .ssh_enabled = sshEnabled };
-    read_linux_region(&settings, locale, sizeof(locale));
+    read_linux_region(&settings, locale, sizeof(locale), sourceID);
     NSString *manifestPath = [directory stringByAppendingPathComponent:@"manifest.tsv"];
     int staged = asb_linux_write_manifest(directory.fileSystemRepresentation,
                                          manifestPath.fileSystemRepresentation, &settings);

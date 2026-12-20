@@ -25,6 +25,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                      adminPass:(NSString *)password
                         diskGb:(int)diskGb
                     sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
                       progress:(IsoPatchProgress)progress
                     completion:(IsoPatchCompletion)completion;
 
