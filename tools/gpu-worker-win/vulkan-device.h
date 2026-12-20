@@ -30,6 +30,7 @@ public:
     HRESULT display(const DisplayGpuPacket &packet, AsbGpuDisplayReply &reply);
     HRESULT bindDisplayTargets(const std::uint64_t *keys);
     bool hasQueue() const;
+    bool hasDisplaySource(const DisplayGpuPacket &packet) const;
     bool notifyCompletion(std::uint64_t id, std::uint32_t &status, HANDLE interrupt);
     bool supportsCompute() const;
     bool sampleClock(std::uint64_t &frequency, std::uint64_t &ticks, std::uint64_t &qpc) const;

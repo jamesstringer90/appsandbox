@@ -11747,6 +11747,18 @@ HRESULT VulkanDeviceService::bindDisplayTargets(const std::uint64_t *keys)
 
 bool VulkanDeviceService::hasQueue() const { return !state_->queues.empty(); }
 
+bool VulkanDeviceService::hasDisplaySource(const DisplayGpuPacket &packet) const
+{
+    for (auto id : state_->readOnly) {
+        const auto it = state_->textures.find(id);
+        if (it == state_->textures.end()) continue;
+        const auto &texture = *it->second;
+        if (texture.width == packet.width && texture.height == packet.height && texture.format == packet.format &&
+            texture.lease && texture.lease->live()) return true;
+    }
+    return false;
+}
+
 bool VulkanDeviceService::notifyCompletion(std::uint64_t id, std::uint32_t &status, HANDLE interrupt)
 {
     const auto entry = state_->queues.find(id);

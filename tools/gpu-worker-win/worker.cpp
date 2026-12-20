@@ -120,18 +120,28 @@ class HdvWorker {
         }
         if (packet.type != DISPLAY_GPU_CAPS || !packet.process_id) return E_INVALIDARG;
         resetDisplay();
-        VulkanDeviceService *source = nullptr;
-        for (auto &item : clients_) {
-            auto &client = item.second;
+        auto candidate = clients_.end(), match = clients_.end();
+        bool multiple = false;
+        for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+            const auto &client = it->second;
             if (client.pid != packet.process_id || !client.service || client.failed || !client.service->hasQueue()) continue;
-            if (source) return E_INVALIDARG;
-            source = client.service.get();
-            displayProcess_ = client.key;
-            displayClient_ = item.first;
+            if (candidate != clients_.end()) {
+                if (candidate->second.key != client.key) return E_INVALIDARG;
+                multiple = true;
+            }
+            candidate = it;
+            if (!client.service->hasDisplaySource(packet)) continue;
+            if (match != clients_.end()) return E_INVALIDARG;
+            match = it;
         }
-        if (!source) return DXGI_ERROR_UNSUPPORTED;
+        if (candidate == clients_.end()) return DXGI_ERROR_UNSUPPORTED;
+        if (multiple && match == clients_.end()) return E_INVALIDARG;
+        if (multiple) candidate = match;
+        auto *source = candidate->second.service.get();
         const auto hr = source->display(packet, reply);
         if (SUCCEEDED(hr)) {
+            displayProcess_ = candidate->second.key;
+            displayClient_ = candidate->first;
             nativeCaps_ = packet;
             viewer_ = source;
             session_ = packet.session;

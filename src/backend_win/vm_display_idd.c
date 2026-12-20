@@ -2332,10 +2332,9 @@ static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
     return idd_adapter_by_luid(opened.AdapterLuid);
 }
 
-static HRESULT d3d_frame_texture(VmDisplayIdd *d)
+static HRESULT d3d_frame_texture(VmDisplayIdd *d, D3D11_USAGE usage)
 {
     D3D11_TEXTURE2D_DESC desc = {0};
-    D3D11_USAGE usage = d->shared_ready ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC;
     ID3D11Texture2D *texture = NULL;
     ID3D11ShaderResourceView *srv = NULL;
     HRESULT hr;
@@ -2543,7 +2542,7 @@ static BOOL d3d_init(VmDisplayIdd *d)
         }
     }
 
-    hr = d3d_frame_texture(d);
+    hr = d3d_frame_texture(d, D3D11_USAGE_DYNAMIC);
     if (FAILED(hr)) {
         ui_log(L"IDD: CreateShaderResourceView failed (0x%08X)", hr);
         return FALSE;
@@ -2730,7 +2729,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
             PostMessageW(d->hwnd, WM_IDD_CURSOR_CHANGED, 0, 0);
         }
     } else if (d->frame_dirty && d->frame_buf) {
-        hr = d3d_frame_texture(d);
+        hr = d3d_frame_texture(d, D3D11_USAGE_DYNAMIC);
         if (SUCCEEDED(hr)) hr = d->ctx->lpVtbl->Map(d->ctx,
                 (ID3D11Resource *)d->frame_tex, 0,
                 D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -2764,7 +2763,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     if (convert_sdr) {
         format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         if (shared && frame_uploaded) {
-            if (FAILED(d3d_frame_texture(d))) goto shared_error;
+            if (FAILED(d3d_frame_texture(d, D3D11_USAGE_DEFAULT))) goto shared_error;
             d->ctx->lpVtbl->CopyResource(d->ctx, (ID3D11Resource *)d->frame_tex,
                 (ID3D11Resource *)d->shared_slots[d->shared_front].texture);
         }
