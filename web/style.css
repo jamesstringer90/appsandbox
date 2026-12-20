@@ -378,7 +378,6 @@ tr.selected td { background: #1a3a5a; }
 #btn-show-log:hover, #mcp-status:enabled:hover { background: #ffffff0d; color: white; }
 #mcp-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); }
 #mcp-status.online::before { background: var(--success); }
-.mcp-address { font: 11px ui-monospace, Consolas, monospace; }
 #vm-section:not(.workspace) #mcp-status svg { width: 13px; height: 13px; }
 @media (max-width: 690px) {
     .library-bar { gap: 6px; }
