@@ -51,7 +51,7 @@
 #include <sys/stat.h>
 #include <mach/mach_time.h>
 #include "../../tools/transport/asb_transport.h"   /* ASB_CH_DISPLAY/INPUT/AUDIO/CLIPBOARD[_READER], AsbCursor, ASB_CURSOR_MAGIC */
-#include "../core/protocol.h"
+#include "../core/input_router.h"
 #include "../../tools/transport/asb_gpu_display.h"
 
 enum { DirectReceiveToDraw,DirectDrawableWait,DirectViewerGpu,
@@ -424,7 +424,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)releaseHeldKeys;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
-- (BOOL)canMatchWindowSize;
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes;
 - (void)updateDisplaySize:(BOOL)follow;
 - (void)flushDisplaySize;
 - (void)scheduleDisplaySize;
@@ -447,7 +447,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
     pthread_mutex_t   _fbLock;
     BOOL              _matchWindowPreferred, _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
-    BOOL              _resizeSupported, _refreshSupported, _hasDisplayFrame, _displaySizing;
+    BOOL              _windowsGuest, _resizeSupported, _smallModes, _refreshSupported, _hasDisplayFrame, _displaySizing;
     uint32_t          _guestRefresh;
     uint32_t          _guestSizeMode, _displayGeneration;
     uint64_t          _displaySession;
@@ -591,9 +591,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
     _name = [name copy];
     _vmId = vmId;
+    AsbVmMac *vm = asb_mac_vm_find_by_id(vmId);
+    _windowsGuest = vm && !strcasecmp(vm->os_type, "Windows");
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
     window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.gridDidShow = ^{ [weakSelf updateDisplaySize:NO]; };
     window.vmId = self.vmId;
     _transport = transport;
     if (metalGpu)
@@ -683,16 +686,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self saveDisplaySettings];
 }
 
-- (BOOL)canMatchWindowSize {
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes {
     pthread_mutex_lock(&_inputLock);
     BOOL ready = !_stop && _displayFd >= 0 && _resizeSupported && _hasDisplayFrame;
+    if (smallModes) *smallModes = ready && _smallModes;
     pthread_mutex_unlock(&_inputLock);
     return ready;
 }
 
 - (void)toggleMatchWindowSize:(id)sender {
     (void)sender;
-    if (![self canMatchWindowSize]) return;
+    if (![self canMatchWindowSize:NULL]) return;
     _matchWindowPreferred = !_matchWindowPreferred;
     [self updateDisplaySize:YES];
     [self saveDisplaySettings];
@@ -701,12 +705,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)updateDisplaySize:(BOOL)follow {
     if (_stop) return;
     if (follow) _followDisplaySize = YES;
-    BOOL ready = [self canMatchWindowSize];
-    _matchWindow = _matchWindowPreferred && ready;
+    BOOL smallModes;
+    BOOL ready = [self canMatchWindowSize:&smallModes];
+    DisplayWindowSize minimum = display_window_minimum(_windowsGuest, smallModes);
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    _matchWindow = (_matchWindowPreferred || grid) && ready;
     _adjustingDisplaySize = YES;
-    self.window.contentMinSize = _matchWindow
-        ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MIN_WIDTH, DISPLAY_MIN_HEIGHT)] : _normalMinSize;
-    self.window.contentMaxSize = _matchWindow
+    self.window.contentMinSize = _matchWindow && !grid
+        ? [self.view convertSizeFromBacking:NSMakeSize(minimum.width, minimum.height)] : _normalMinSize;
+    self.window.contentMaxSize = _matchWindow && !grid
         ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MAX_WIDTH, DISPLAY_MAX_HEIGHT)] : _normalMaxSize;
     _adjustingDisplaySize = NO;
     if (self.view.inLiveResize || self.window.isMiniaturized || _fullscreenSizing) return;
@@ -721,15 +728,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL resizeWindow = NO;
     if (_matchWindow) {
         NSSize pixels = [self.view convertSizeToBacking:self.view.bounds.size];
-        width = (uint32_t)fmax(DISPLAY_MIN_WIDTH, fmin(DISPLAY_MAX_WIDTH, round(pixels.width)));
-        height = (uint32_t)fmax(DISPLAY_MIN_HEIGHT, fmin(DISPLAY_MAX_HEIGHT, round(pixels.height)));
+        DisplayWindowSize size = display_window_size((uint32_t)round(pixels.width), (uint32_t)round(pixels.height),
+                                                     minimum, grid && _windowsGuest && smallModes);
+        width = size.width;
+        height = size.height;
         resizeWindow = fabs(pixels.width - width) > 0.5 || fabs(pixels.height - height) > 0.5;
         _followDisplaySize = NO;
     } else if (_followDisplaySize && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         resizeWindow = YES;
         _followDisplaySize = NO;
     }
-    if (resizeWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
+    if (resizeWindow && !grid && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         _adjustingDisplaySize = YES;
         [self.window setContentSize:[self.view convertSizeFromBacking:NSMakeSize(width, height)]];
         _adjustingDisplaySize = NO;
@@ -809,8 +818,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
                                       action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
     match.target = self;
-    match.enabled = [self canMatchWindowSize];
-    match.state = match.enabled && _matchWindowPreferred ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    BOOL ready = [self canMatchWindowSize:NULL];
+    match.enabled = !grid && ready;
+    match.state = ready && (grid || _matchWindowPreferred) ? NSControlStateValueOn : NSControlStateValueOff;
     if (_gpuSocketPath.length) {
         BOOL checked;
         NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
@@ -821,19 +832,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
     sas.target = self;
     sas.enabled = asb_mac_vm_sas_supported(self.vmId);
-}
-
-- (void)showTitlebarMenuAtPoint:(NSPoint)point {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    menu.autoenablesItems = NO;
-    [(AsbViewerWindow *)self.window populateViewerMenu:menu];
-    _trackingMenus++;
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
-    [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
-    if (_trackingMenus) _trackingMenus--;
-    [self updateKeyboardCapture];
-    [self updateMouseCapture];
 }
 
 - (void)sendSas:(id)sender {
@@ -874,7 +872,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [NSApp activateIgnoringOtherApps:YES];
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
-            [self showTitlebarMenuAtPoint:screenPoint];
+            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
+                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
             return nil;
         }
     }
@@ -1105,10 +1104,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
         [self fallbackMousePosition];
         return;
     }
-    NSPoint point = NSMakePoint(frame.origin.x + (double)x / (gw - 1) * frame.size.width,
-        CGRectGetMaxY(frame) - (double)y / (gh - 1) * frame.size.height);
-    point.x = fmin(point.x, NSMaxX(bounds) - fmin(1.0, bounds.size.width * 0.5));
-    point.y = fmin(point.y, NSMaxY(bounds) - fmin(1.0, bounds.size.height * 0.5));
+    NSPoint point = NSMakePoint(frame.origin.x + (x + 0.5) * frame.size.width / gw,
+        CGRectGetMaxY(frame) - (y + 0.5) * frame.size.height / gh);
     NSPoint screen = [self.window convertPointToScreen:[self.view convertPoint:point toView:nil]];
     pthread_mutex_lock(&_inqLock);
     matches = _inputReady && _inputConnection == connection &&
@@ -1306,12 +1303,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     self.userClosed = NO;
     [self setClipboardSyncEnabled:NSApp.isActive && self.window.isKeyWindow && !self.window.isMiniaturized];
     asb_events_changed();
-    [self showWindow:nil];
-    /* Bring the window to the front. The headless daemon is an Accessory app, so its window would
-       otherwise open behind the active app; activating brings it forward and gives it key focus.
-       Harmless in the GUI (already the active app). Mirrors VzDisplayWindow.showDisplay. */
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.window makeKeyAndOrderFront:nil];
+    if (!((AsbViewerWindow *)self.window).inGrid) {
+        [self showWindow:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
     [self.window makeFirstResponder:self.view];
 
     /* Start the ch2 (frame) + ch3 (input) reader threads + the 60 Hz render timer. On a REOPEN (the
@@ -1751,12 +1747,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_hasMove) {
         _hasMove = 0;
         pthread_mutex_lock(&_inqLock);
-        BOOL normalized = _mouseVersion >= INPUT_MOUSE_NORMALIZED_VERSION;
-        InputPacket pkt = { INPUT_MAGIC, INPUT_MOUSE_MOVE,
-            (uint32_t)(_moveX * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveWidth - 1)),
-            (uint32_t)(_moveY * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveHeight - 1)),
-            normalized ? INPUT_MOUSE_NORMALIZED : 0 };
-        if (_inputReady && !_stop) [self enqueueInputLocked:pkt];
+        if (_inputReady && !_stop)
+            [self enqueueInputLocked:asb_mouse_move(_moveX, _moveY, _moveWidth, _moveHeight, _mouseVersion)];
         pthread_mutex_unlock(&_inqLock);
     }
 }
@@ -1876,6 +1868,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                     _resizeSupported = packet.status == 0 && (packet.reserved & required) == required &&
                         packet.slot <= DISPLAY_SIZE_WINDOW && packet.width && packet.height &&
                         packet.width <= DISPLAY_MAX_WIDTH && packet.height <= DISPLAY_MAX_HEIGHT;
+                    _smallModes = (packet.reserved & DISPLAY_GPU_CAP_SMALL_MODES) != 0;
                     _guestSizeMode = packet.slot;
                     _refreshSupported = _resizeSupported && (packet.reserved & DISPLAY_GPU_CAP_REFRESH) &&
                         packet.handle >= DISPLAY_MIN_REFRESH && packet.handle <= DISPLAY_MAX_REFRESH;
@@ -3132,8 +3125,8 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (!o) return;
     NSRect b = self.bounds;
     if (b.size.width < 1 || b.size.height < 1) return;
-    uint32_t gw = [o frameWidth]  ? [o frameWidth]  : 1920;
-    uint32_t gh = [o frameHeight] ? [o frameHeight] : 1080;
+    uint32_t gw = [o frameWidth], gh = [o frameHeight];
+    if (!gw || !gh) return;
     /* Invert the SAME letterbox the renderer uses (mirrors window_to_vm_coords): map the click into the
        letterboxed rect, not the whole view, so the cursor lands on the correct VM pixel and a click in a
        bar clamps to the frame edge (Windows behavior). */
@@ -3141,22 +3134,28 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (lb.size.width < 1 || lb.size.height < 1) return;
     double nx = (p.x - lb.origin.x) / lb.size.width;
     double ny = (lb.origin.y + lb.size.height - p.y) / lb.size.height;   /* y-up view -> top-down guest */
-    if (nx < 0) nx = 0; if (nx > 1) nx = 1;
-    if (ny < 0) ny = 0; if (ny > 1) ny = 1;
     [o recordMoveX:nx y:ny width:gw height:gh];
 }
 - (void)mouseMoved:(NSEvent *)e        { [self recordMove:e]; }
 - (void)mouseDragged:(NSEvent *)e      { [self recordMove:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self recordMove:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self recordMove:e]; }
-- (void)mouseDown:(NSEvent *)e  { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:1 p3:0]; }
-- (void)mouseUp:(NSEvent *)e    { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:0 p3:0]; }
-- (void)rightMouseDown:(NSEvent *)e { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:1 p3:0]; }
-- (void)rightMouseUp:(NSEvent *)e   { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:0 p3:0]; }
-- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:1 p3:0]; } }
-- (void)otherMouseUp:(NSEvent *)e   { if (e.buttonNumber == 2) { [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:0 p3:0]; } }
+- (void)sendMouseButton:(NSEvent *)e down:(BOOL)down
+{
+    if (e.buttonNumber < 0 || e.buttonNumber > INPUT_BTN_MIDDLE) return;
+    [self recordMove:e];
+    [self.owner flushMove];
+    [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)e.buttonNumber p2:down p3:0];
+}
+- (void)mouseDown:(NSEvent *)e      { [self sendMouseButton:e down:YES]; }
+- (void)mouseUp:(NSEvent *)e        { [self sendMouseButton:e down:NO]; }
+- (void)rightMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)rightMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
+- (void)otherMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)otherMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
 - (void)scrollWheel:(NSEvent *)e
 {
+    [self recordMove:e];
     [self.owner flushMove];
     double dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 10.0;
     int32_t delta = (int32_t)(dy * 12.0);

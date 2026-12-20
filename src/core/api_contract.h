@@ -68,6 +68,8 @@ static inline const char *asb_api_validate_hdd_gb(int hdd_gb,int linux_guest)
     return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least 64 GB.":NULL;
 }
 
+#define ASB_GRID_FULLSCREEN_CONFLICT "Use grid_fullscreen or leave Swarm Manager before making an individual viewer fullscreen."
+
 static inline const char *asb_api_validate_display_options(int has_monitor,int has_fullscreen,int has_hdr)
 {
     if (!has_monitor && !has_fullscreen && !has_hdr)
@@ -144,6 +146,7 @@ static inline int asb_api_parse_port(const wchar_t *value)
     return (int)port;
 }
 
+int asb_api_validate_grid(const wchar_t *settings,const wchar_t *state);
 int asb_api_validate_request(const char *method,const char *path,const wchar_t *body);
 char *asb_api_error_json(const char *code,const char *message);
 typedef struct { int status;const char *code,*message; } AsbApiOperationError;

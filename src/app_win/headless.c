@@ -69,6 +69,7 @@ static volatile LONG      g_stop_all = 0;      /* signals SSE threads to exit */
 static HWND g_gui_hwnd;
 static DWORD g_gui_thread;
 static HANDLE g_server_thread;
+static volatile LONG g_server_done;
 static unsigned g_api_subscription;
 static BOOL g_api_initialized;
 static LONG g_sse_count;
@@ -1334,6 +1335,100 @@ static BOOL validate_body(const wchar_t *body)
     return asb_api_validate_body(body);
 }
 
+typedef struct {
+    HostMonitorVisitor visit;
+    void *context;
+    DISPLAYCONFIG_PATH_INFO *paths;
+    UINT32 count;
+    const wchar_t *requested;
+    HMONITOR target;
+} HostMonitors;
+
+static BOOL CALLBACK collect_monitor(HMONITOR monitor,HDC dc,LPRECT rect,LPARAM data)
+{
+    HostMonitors *list=(HostMonitors *)data;
+    MONITORINFOEXW info={sizeof(info)};
+    (void)dc;
+    (void)rect;
+    if (!GetMonitorInfoW(monitor,(MONITORINFO *)&info)) return TRUE;
+    if (list->requested) {
+        if (!wcscmp(list->requested,info.szDevice)) list->target=monitor;
+        return TRUE;
+    }
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target={0};
+    for (UINT32 i=0;i<list->count;++i) {
+        const DISPLAYCONFIG_PATH_INFO *path=&list->paths[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source={0};
+        source.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size=sizeof(source);
+        source.header.adapterId=path->sourceInfo.adapterId;
+        source.header.id=path->sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header)!=ERROR_SUCCESS ||
+            wcscmp(source.viewGdiDeviceName,info.szDevice)) continue;
+        target.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size=sizeof(target);
+        target.header.adapterId=path->targetInfo.adapterId;
+        target.header.id=path->targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target.header)==ERROR_SUCCESS && target.monitorFriendlyDeviceName[0]) break;
+        target.monitorFriendlyDeviceName[0]=0;
+    }
+    const wchar_t *label=target.monitorFriendlyDeviceName[0]?target.monitorFriendlyDeviceName:info.szDevice;
+    list->visit(list->context,monitor,&info,label);
+    return TRUE;
+}
+
+BOOL asb_enum_host_monitors(HostMonitorVisitor visit, void *context)
+{
+    HostMonitors list={0};
+    list.visit=visit;
+    list.context=context;
+    UINT32 paths=0,modes=0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&paths,&modes)==ERROR_SUCCESS) {
+        list.paths=calloc(paths,sizeof(*list.paths));
+        DISPLAYCONFIG_MODE_INFO *config=calloc(modes,sizeof(*config));
+        if (list.paths && config && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&paths,list.paths,&modes,config,NULL)==ERROR_SUCCESS)
+            list.count=paths;
+        free(config);
+    }
+    BOOL ok=EnumDisplayMonitors(NULL,NULL,collect_monitor,(LPARAM)&list);
+    free(list.paths);
+    return ok;
+}
+
+static void append_monitor_json(void *context,HMONITOR monitor,const MONITORINFOEXW *info,const wchar_t *label)
+{
+    ApiJsonBuffer *json=context;
+    char *id=api_json_narrow(info->szDevice,wcslen(info->szDevice)),*name=api_json_narrow(label,wcslen(label));
+    if (!id || !name) json->failed=1;
+    else {
+        RECT r=info->rcMonitor;
+        char bounds[192];
+        sprintf_s(bounds,sizeof(bounds),",\"primary\":%s,\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld,\"gridFullscreen\":%s}",
+            (info->dwFlags & MONITORINFOF_PRIMARY)?"true":"false",r.left,r.top,r.right-r.left,r.bottom-r.top,
+            ui_grid_monitor()==monitor?"true":"false");
+        if (json->length) api_json_text(json,",");
+        api_json_text(json,"{\"id\":");api_json_quote(json,id);
+        api_json_text(json,",\"name\":");api_json_quote(json,name);
+        api_json_text(json,bounds);
+    }
+    free(id);free(name);
+}
+
+HMONITOR asb_find_host_monitor(const wchar_t *id)
+{
+    HostMonitors list={0};
+    list.requested=id;
+    EnumDisplayMonitors(NULL,NULL,collect_monitor,(LPARAM)&list);
+    return list.target;
+}
+
+char *asb_host_monitor_entries(void)
+{
+    ApiJsonBuffer json={0};
+    if (!asb_enum_host_monitors(append_monitor_json,&json)) json.failed=1;
+    return api_json_finish(&json);
+}
+
 /* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
 
 static int handle_request(PHTTP_REQUEST req)
@@ -1381,6 +1476,80 @@ static int handle_request(PHTTP_REQUEST req)
             }
         }
         return 0;   /* response owned by the SSE thread */
+    }
+
+    BOOL windowed_grid=verb==HttpVerbPOST && !wcscmp(path,L"/v1/host/grid/window");
+    BOOL grid_route=windowed_grid || !wcscmp(path,L"/v1/host/grid");
+    if ((verb==HttpVerbGET && !wcscmp(path,L"/v1/host/monitors")) ||
+        (grid_route && (verb==HttpVerbPOST || verb==HttpVerbGET || verb==HttpVerbPUT || verb==HttpVerbDELETE))) {
+        if (!g_gui_hwnd) {
+            send_err(req->RequestId,501,"Not Implemented","not_supported","Swarm Manager requires the App Sandbox desktop app.");
+            return 0;
+        }
+        if (grid_route && verb!=HttpVerbPOST) {
+            const wchar_t *state=ui_grid_status();
+            if (verb==HttpVerbGET) {
+                char *json=state?api_json_narrow(state,wcslen(state)):NULL;
+                send_json(req->RequestId,200,"OK",json?json:"{\"active\":false}");
+                free(json);
+                return 0;
+            }
+            if (!state) {
+                send_err(req->RequestId,409,"Conflict","conflict","Open Swarm Manager with grid_open or grid_fullscreen before configuring it.");
+                return 0;
+            }
+            if (verb==HttpVerbPUT) {
+                const wchar_t *settings=request_body();
+                if (!asb_api_validate_grid(settings,state)) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Specify Swarm Manager settings, a percentage in steps of 5 and unique IDs from grid_status.");
+                    return 0;
+                }
+                size_t capacity=wcslen(settings)+64;
+                wchar_t *message=calloc(capacity,sizeof(*message));
+                if (!message) {
+                    send_err(req->RequestId,500,"Internal Server Error","operation_failed","Cannot configure Swarm Manager.");
+                    return 0;
+                }
+                swprintf_s(message,capacity,L"{\"type\":\"gridConfigure\",\"settings\":%ls}",settings);
+                webview2_post(message);
+                free(message);
+            } else webview2_post(L"{\"type\":\"gridClose\"}");
+            send_json(req->RequestId,202,"Accepted","{\"accepted\":true}");
+            return 0;
+        }
+        if (verb==HttpVerbPOST) {
+            wchar_t id[CCHDEVICENAME];
+            if (!windowed_grid && !api_json_get_string(request_body(),L"monitorId",id,ARRAYSIZE(id))) {
+                send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid monitorId.");
+                return 0;
+            }
+            UINT64 expanded=0;
+            if (api_json_has_key(request_body(),L"expandedVmId")) {
+                wchar_t value[ASB_VM_ID_TEXT_SIZE];
+                BOOL valid=api_json_get_string(request_body(),L"expandedVmId",value,ARRAYSIZE(value));
+                if (valid && wcscmp(value,L"all")) {
+                    expanded=asb_vm_id_parse_w(value);
+                    VmInstance *vm=asb_find_vm_by_id(expanded);
+                    valid=vm && !vm->is_template && vm->running;
+                }
+                if (!valid) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Specify a running VM id or all for expandedVmId.");
+                    return 0;
+                }
+            }
+            HMONITOR target=windowed_grid ? NULL : asb_find_host_monitor(id);
+            if (!windowed_grid && !target) send_err(req->RequestId,404,"Not Found","not_found","Monitor not found. Refresh host_monitors.");
+            else if (!ui_show_grid(target,expanded)) send_err(req->RequestId,409,"Conflict","conflict","Cannot place Swarm Manager now. Wait for the window transition and retry.");
+            else send_json(req->RequestId,202,"Accepted","{\"accepted\":true}");
+            return 0;
+        }
+        char *entries=asb_host_monitor_entries();
+        if (entries && strlen(entries)+32<sizeof(buf)) {
+            sprintf_s(buf,sizeof(buf),"{\"monitors\":[%s]}",entries);
+            send_json(req->RequestId,200,"OK",buf);
+        } else send_err(req->RequestId,500,"Internal Server Error","operation_failed","Cannot list monitors.");
+        free(entries);
+        return 0;
     }
 
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/host") == 0) {
@@ -1839,6 +2008,7 @@ static int handle_request(PHTTP_REQUEST req)
         }
 
         if (wcscmp(sub, L"display") == 0) {
+            BOOL grid = g_gui_hwnd && ui_grid_active();
             VmInstance *v = asb_vm_instance(vm);
             if (!v) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
             if (verb == HttpVerbPUT) {
@@ -1859,6 +2029,13 @@ static int handle_request(PHTTP_REQUEST req)
                 if (has_fullscreen && !display_is_open(v->unique_id)) {
                     send_err(req->RequestId,409,"Conflict","no_display","open the viewer before configuring fullscreen");
                     return 0;
+                }
+                if (has_fullscreen && grid) {
+                    if (fullscreen) {
+                        send_err(req->RequestId, 409, "Conflict", "conflict", ASB_GRID_FULLSCREEN_CONFLICT);
+                        return 0;
+                    }
+                    has_fullscreen = FALSE;
                 }
                 HRESULT result = has_hdr ? asb_vm_set_display_hdr_enabled(vm, hdr) :
                                  has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
@@ -1891,7 +2068,7 @@ static int handle_request(PHTTP_REQUEST req)
                    agent's latched idd_status (display driver up). It never probes the
                    frame channel, so the check itself can't steal the single consumer
                    slot or blank the display the way a connect-test would. */
-                if (!asb_vm_idd_ready(vm)) {
+                if (!grid && !asb_vm_idd_ready(vm)) {
                     send_err(req->RequestId, 409, "Conflict", "display_not_ready",
                              "the VM's virtual display driver is not up yet; retry shortly");
                     return 0;
@@ -1899,6 +2076,8 @@ static int handle_request(PHTTP_REQUEST req)
                 if (g_gui_hwnd) {
                     if (!ui_display_open(v->unique_id))
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed", "failed to open display");
+                    else if (grid && !ui_display_is_open(v->unique_id))
+                        send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true,\"displayOpen\":false}");
                     else send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
                     return 0;
                 }
@@ -1917,7 +2096,7 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                     e = &g_displays[slot];
-                    e->disp = vm_display_idd_create(v, g_hinst, NULL);
+                    e->disp = vm_display_idd_create(v, g_hinst, NULL, NULL);
                     if (!e->disp) {
                         e->vm_id = 0;
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed",
@@ -1930,6 +2109,11 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             if (verb == HttpVerbDELETE) {
+                if (grid) {
+                    send_json(req->RequestId,200,"OK",ui_display_is_open(v->unique_id) ?
+                        "{\"ok\":true,\"displayOpen\":true}" : "{\"ok\":true,\"displayOpen\":false}");
+                    return 0;
+                }
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
                 else {
                     DisplayEntry *entry = display_find(v->unique_id);
@@ -2160,8 +2344,8 @@ static BOOL write_discovery(int port)
                         user->User.Sid, NULL, dacl, NULL) != ERROR_SUCCESS) goto done;
     length = sprintf_s(json, sizeof(json),
         "{\"endpoint\":\"http://127.0.0.1:%d\",\"port\":%d,\"token\":\"%s\","
-        "\"pid\":%lu,\"version\":\"%s\",\"apiVersion\":\"%s\",\"mcpEndpoint\":\"http://127.0.0.1:%d/mcp\",\"mcpTransport\":\"streamable-http\"}\n",
-        port, port, g_token, GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION,port);
+        "\"pid\":%lu,\"version\":\"%s\",\"apiVersion\":\"%s\",\"mcpEndpoint\":\"%s\",\"mcpTransport\":\"streamable-http\"}\n",
+        port, port, g_token, GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION,asb_mcp_endpoint(g_mcp));
     if (length < 0 || !SetEndOfFile(file) ||
         !WriteFile(file, json, (DWORD)length, &written, NULL) || written != (DWORD)length ||
         !FlushFileBuffers(file)) goto done;
@@ -2343,8 +2527,21 @@ static DWORD WINAPI api_thread(LPVOID unused)
         }
     }
     free(req);
+    InterlockedExchange(&g_server_done, 1);
     if (stop && g_gui_hwnd) PostMessageW(g_gui_hwnd, WM_ASB_API_SHUTDOWN, 0, 0);
+    else if (!g_stop_all && g_gui_hwnd) ui_refresh_from_core();
     return 0;
+}
+
+void asb_api_append_mcp_info(JsonBuilder *json)
+{
+    wchar_t endpoint[64] = {0}, path[MAX_PATH];
+    if (g_server_thread && !g_server_done && !g_stop_all)
+        swprintf_s(endpoint, ARRAYSIZE(endpoint), L"%S", asb_mcp_endpoint(g_mcp));
+    programdata_path(path, ARRAYSIZE(path), L"host.json");
+    jb_bool(json, L"mcpOnline", endpoint[0] != 0);
+    jb_string(json, L"mcpEndpoint", endpoint);
+    jb_string(json, L"mcpDiscoveryPath", path);
 }
 
 BOOL asb_api_start(HINSTANCE instance, HWND owner)
@@ -2368,6 +2565,7 @@ BOOL asb_api_start(HINSTANCE instance, HWND owner)
     if (!g_mcp) { asb_api_stop();return FALSE; }
     g_api_subscription = asb_events_subscribe(api_event, NULL);
     if (!g_api_subscription) { asb_api_stop(); return FALSE; }
+    InterlockedExchange(&g_server_done, 0);
     g_server_thread = CreateThread(NULL, 0, api_thread, NULL, 0, NULL);
     if (!g_server_thread) { asb_api_stop(); return FALSE; }
     if (!write_discovery(port)) { asb_api_stop(); return FALSE; }

@@ -21,7 +21,7 @@ typedef struct {
     uint64_t cursor;time_t touched;
 } Session;
 struct AsbMcp {
-    unsigned port;char token[64],version[64];Document catalog;AsbMcpEvents events;
+    unsigned port;char endpoint[64],token[64],version[64];Document catalog;AsbMcpEvents events;
     Session sessions[64];
 #ifdef _WIN32
     SRWLOCK lock;
@@ -166,6 +166,7 @@ static const char *instructions=
     "AppSandbox exposes one host MCP backed by the same API used for VM operations. "
     "Discover VMs with vm_list and templates with template_list. Use their explicit vm_id or template_id. "
     "Use windows11 for Windows 11, ubuntu2604lts for Ubuntu 26.04 LTS, and macos27 for macOS 27. No other Linux distribution or version is supported. Use osName and capabilities.guestOsNames for display labels. "
+    "Use grid_open to open Swarm Manager in a window. For fullscreen, match the requested monitor by name or position with host_monitors, then call grid_fullscreen with its id. Use grid_status and grid_configure to arrange running viewers. "
     "Set openDisplay to false for windowless starts. "
     "Before desktop input call input_request_control with your identity, model vendor, exact model identifier, "
     "and a purpose of at most 300 characters. Use unknown when vendor or model information is unavailable. "
@@ -210,6 +211,7 @@ AsbMcp *asb_mcp_create(unsigned port,const char *token,const char *version,const
     AsbMcp *s=calloc(1,sizeof(*s));
     if (!s || strlen(token)>=sizeof(s->token) || strlen(version)>=sizeof(s->version)) { free(s);return NULL; }
     s->port=port;memcpy(s->token,token,strlen(token)+1);memcpy(s->version,version,strlen(version)+1);
+    snprintf(s->endpoint,sizeof(s->endpoint),"http://127.0.0.1:%u/mcp",port);
     if (events) s->events=*events;
 #ifdef _WIN32
     InitializeSRWLock(&s->lock);
@@ -218,6 +220,10 @@ AsbMcp *asb_mcp_create(unsigned port,const char *token,const char *version,const
 #endif
     if (!parse(&s->catalog,asb_api_operations_json())) { asb_mcp_destroy(s);return NULL; }
     return s;
+}
+const char *asb_mcp_endpoint(const AsbMcp *s)
+{
+    return s?s->endpoint:"";
 }
 void asb_mcp_destroy(AsbMcp *s)
 {

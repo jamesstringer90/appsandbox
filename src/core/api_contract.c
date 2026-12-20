@@ -1,5 +1,6 @@
 #include "api_contract.h"
 #include "api_operations.h"
+#include "asb_vm_id.h"
 #include "asb_events.h"
 #include <stdlib.h>
 #include <string.h>
@@ -293,6 +294,40 @@ static int schema_valid(const ApiJson *catalog,int schema,const ApiJson *request
         }
         if (api_json_int(catalog,api_json_field(catalog,schema,L"minItems"),&minimum) && count<minimum) return 0;
         if (api_json_int(catalog,api_json_field(catalog,schema,L"maxItems"),&maximum) && count>maximum) return 0;
+    }
+    return 1;
+}
+
+int asb_api_validate_grid(const wchar_t *settings,const wchar_t *state)
+{
+    ApiJson change,grid;
+    ApiJsonToken args[ASB_GRID_MAX_PANES+16],tokens[ASB_GRID_MAX_PANES*12+32];
+    if (!settings || !state || !api_json_parse(&change,settings,args,ASB_GRID_MAX_PANES+16) || change.count<2 ||
+        !api_json_parse(&grid,state,tokens,ASB_GRID_MAX_PANES*12+32)) return 0;
+    int share=api_json_field(&change,0,L"mainPercent"),percent;
+    if (share>=0 && (!api_json_int(&change,share,&percent) || percent%5)) return 0;
+    int panes=api_json_field(&grid,0,L"panes"),order=api_json_field(&change,0,L"order");
+    int focus=api_json_field(&change,0,L"expandedVmId");
+    if (panes<0 || tokens[panes].type!=API_JSON_ARRAY) return 0;
+    wchar_t ids[ASB_GRID_MAX_PANES][ASB_VM_ID_TEXT_SIZE],id[ASB_VM_ID_TEXT_SIZE];
+    int count=0,used[ASB_GRID_MAX_PANES]={0};
+    for (int i=panes+1;i<tokens[panes].next;i=tokens[i].next) {
+        if (count==ASB_GRID_MAX_PANES ||
+            !api_json_string(&grid,api_json_field(&grid,i,L"vmId"),ids[count],ASB_VM_ID_TEXT_SIZE)) return 0;
+        ++count;
+    }
+    if (order>=0) for (int i=order+1;i<args[order].next;i=args[i].next) {
+        if (!api_json_string(&change,i,id,ASB_VM_ID_TEXT_SIZE)) return 0;
+        int j=0;
+        while (j<count && wcscmp(id,ids[j])) ++j;
+        if (j==count || used[j]) return 0;
+        used[j]=1;
+    }
+    if (focus>=0) {
+        if (!api_json_string(&change,focus,id,ASB_VM_ID_TEXT_SIZE)) return 0;
+        if (!wcscmp(id,L"all")) return 1;
+        for (int i=0;i<count;++i) if (!wcscmp(id,ids[i])) return 1;
+        return 0;
     }
     return 1;
 }

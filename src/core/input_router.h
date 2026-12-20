@@ -7,6 +7,23 @@
 #define ASB_BATCH_DESKTOP 1u
 #define ASB_BATCH_GAMEPAD(slot) (2u<<(slot))
 
+static inline uint32_t asb_mouse_coordinate(double fraction, uint32_t pixels, int normalized)
+{
+    if (!pixels || !(fraction > 0)) return 0;
+    if (fraction >= 1) return normalized ? INPUT_MOUSE_ABSOLUTE_MAX : pixels - 1;
+    if (normalized) return (uint32_t)(fraction * INPUT_MOUSE_ABSOLUTE_MAX + 0.5);
+    return (uint32_t)(fraction * pixels);
+}
+
+static inline InputPacket asb_mouse_move(double x, double y, uint32_t width, uint32_t height, int version)
+{
+    int normalized = version >= INPUT_MOUSE_NORMALIZED_VERSION;
+    InputPacket packet = { INPUT_MAGIC, INPUT_MOUSE_MOVE,
+        asb_mouse_coordinate(x, width, normalized), asb_mouse_coordinate(y, height, normalized),
+        normalized ? INPUT_MOUSE_NORMALIZED : 0 };
+    return packet;
+}
+
 typedef struct {
     uint32_t version,attached,active,error[INPUT_PAD_SLOTS];
     uint32_t motors[INPUT_PAD_SLOTS][2],motor_sequence[INPUT_PAD_SLOTS];

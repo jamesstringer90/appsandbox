@@ -6,11 +6,13 @@
  */
 
 #import "ui.h"
+#import "MainWindowController.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "asb_core_mac.h"
 #import "vz_display.h"
+#import "agent_overlay.h"
 #import "host_info.h"
 #import "vm_dir.h"
 
@@ -50,7 +52,7 @@ static NSString *escapeForJsCall(NSString *json) {
     return literal;
 }
 
-static void postToJs(NSDictionary *message) {
+void ui_post_message(NSDictionary *message) {
     if (!message) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         WKWebView *wv = g_webView;
@@ -68,40 +70,41 @@ static void postToJs(NSDictionary *message) {
     });
 }
 
-@interface AsbVmContextMenuTarget : NSObject
-- (void)selectAction:(NSMenuItem *)item;
-@end
-
-@implementation AsbVmContextMenuTarget
-- (void)selectAction:(NSMenuItem *)item {
-    postToJs(item.representedObject);
-}
-@end
+static AsbVmId vmIdForMessage(NSDictionary *msg);
 
 static void showVmContextMenu(NSDictionary *message) {
-    NSString *vmId=message[@"vmId"];
-    NSArray *items=message[@"items"];
-    NSNumber *x=message[@"x"],*y=message[@"y"];
-    if (![vmId isKindOfClass:NSString.class] || ![items isKindOfClass:NSArray.class] || !items.count || items.count>8 ||
+    NSString *vmId = message[@"vmId"] ?: message[@"templateId"];
+    NSArray *items = message[@"items"];
+    NSNumber *x = message[@"x"], *y = message[@"y"];
+    NSNumber *width = message[@"width"] ?: @1, *height = message[@"height"] ?: @1;
+    if (![vmId isKindOfClass:NSString.class] || ![items isKindOfClass:NSArray.class] || !items.count || items.count > ASB_MAX_VMS ||
         ![x isKindOfClass:NSNumber.class] || ![y isKindOfClass:NSNumber.class] ||
-        !(x.doubleValue>=0 && x.doubleValue<=1 && y.doubleValue>=0 && y.doubleValue<=1)) return;
-    dispatch_async(dispatch_get_main_queue(),^{
-        WKWebView *view=g_webView;
-        if (!g_web_ready || !view.window) return;
-        NSMenu *menu=[NSMenu new];menu.autoenablesItems=NO;
-        AsbVmContextMenuTarget *target __attribute__((objc_precise_lifetime))=[AsbVmContextMenuTarget new];
-        for (id entry in items) {
-            if (![entry isKindOfClass:NSDictionary.class]) return;
-            NSString *label=entry[@"label"],*action=entry[@"action"];
-            if (![label isKindOfClass:NSString.class] || ![action isKindOfClass:NSString.class]) return;
-            NSMenuItem *item=[menu addItemWithTitle:label action:@selector(selectAction:) keyEquivalent:@""];
-            item.target=target;item.representedObject=@{@"type":@"vmContextAction",@"vmId":vmId,@"menuAction":action};
-        }
-        NSRect bounds=view.bounds;
-        NSPoint point=NSMakePoint(NSMinX(bounds)+x.doubleValue*NSWidth(bounds),
-            NSMinY(bounds)+(view.isFlipped?y.doubleValue:1-y.doubleValue)*NSHeight(bounds));
-        [menu popUpMenuPositioningItem:nil atLocation:point inView:view];
-    });
+        ![width isKindOfClass:NSNumber.class] || ![height isKindOfClass:NSNumber.class] ||
+        width.doubleValue <= 0 || height.doubleValue <= 0) return;
+    CGFloat left = x.doubleValue / width.doubleValue, top = y.doubleValue / height.doubleValue;
+    if (!(left >= 0 && left <= 1 && top >= 0 && top <= 1)) return;
+    NSMutableArray *actions = [NSMutableArray array];
+    BOOL windowOptions = NO;
+    for (NSDictionary *entry in items) {
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"label"] isKindOfClass:NSString.class] ||
+            ![entry[@"action"] isKindOfClass:NSString.class]) return;
+        if ([entry[@"action"] isEqualToString:@"window-options"]) windowOptions = YES;
+        else [actions addObject:entry];
+    }
+    AsbVmId identity = vmIdForMessage(message);
+    AsbVmMac *vm = asb_mac_vm_find_by_id(identity);
+    if (!vm || !g_webView.window) return;
+    VzDisplayWindow *display = windowOptions && vm->running ? vm->display : nil;
+    AsbViewerWindow *viewer = display.userClosed ? nil : (AsbViewerWindow *)display.window;
+    if (![viewer isKindOfClass:AsbViewerWindow.class] || viewer.vmId != identity || viewer.attachedSheet) viewer = nil;
+    NSRect bounds = g_webView.bounds;
+    NSPoint point = NSMakePoint(NSMinX(bounds) + left * NSWidth(bounds),
+        NSMinY(bounds) + (g_webView.isFlipped ? top : 1 - top) * NSHeight(bounds));
+    point = [g_webView.window convertPointToScreen:[g_webView convertPoint:point toView:nil]];
+    [AsbVmMenuPanel showInWindow:g_webView.window atPoint:point alignRight:message[@"width"] != nil
+                         viewer:viewer actions:actions select:^(NSString *action) {
+        ui_post_message(@{@"type":@"vmContextAction", @"vmId":vmId, @"menuAction":action});
+    }];
 }
 
 #pragma mark - Event translation
@@ -120,7 +123,11 @@ static NSDictionary *buildHostInfoDict(void) {
         }
         vmHddGb += vm->hdd_gb;
     }
+    NSString *endpoint = asb_api_mcp_endpoint();
     return @{
+        @"mcpOnline": @((BOOL)(endpoint.length > 0)),
+        @"mcpEndpoint": endpoint,
+        @"mcpDiscoveryPath": asb_api_discovery_path(),
         @"hostCores": @([HostInfo hostCores]),
         @"hostRamMb": @([HostInfo hostRamMb]),
         @"vmCores":   @(vmCores),
@@ -145,19 +152,19 @@ static void sendVmListChanged(void) {
     NSMutableArray<NSDictionary *> *jsVms = [NSMutableArray array];
     collectVms(jsVms);
 
-    postToJs(@{
+    ui_post_message(@{
         @"type": @"vmListChanged",
         @"vms": jsVms,
         @"hostInfo": buildHostInfoDict(),
     });
-    postToJs(@{ @"type": @"templates", @"templates": asb_mac_templates() });
+    ui_post_message(@{ @"type": @"templates", @"templates": asb_mac_templates() });
 }
 
 static void sendFullState(void) {
     NSMutableArray<NSDictionary *> *jsVms = [NSMutableArray array];
     collectVms(jsVms);
 
-    postToJs(@{
+    ui_post_message(@{
         @"type": @"fullState",
         @"vms": jsVms,
         @"hostInfo": buildHostInfoDict(),
@@ -169,12 +176,12 @@ static void sendFullState(void) {
 
 static void sendLog(NSString *message) {
     if (!message) return;
-    postToJs(@{ @"type": @"log", @"message": message });
+    ui_post_message(@{ @"type": @"log", @"message": message });
 }
 
 static void sendAlert(NSString *message) {
     if (!message) return;
-    postToJs(@{ @"type": @"alert", @"message": message });
+    ui_post_message(@{ @"type": @"alert", @"message": message });
 }
 
 #pragma mark - Orchestrator event callback
@@ -244,14 +251,6 @@ void ui_set_webview(WKWebView *webView) {
     asb_mac_init();
     g_subscription = asb_events_subscribe(AsbEventCallback, NULL);
     if (!asb_api_start(1)) sendAlert(@"The local API could not start. See headless.log for details.");
-}
-
-void ui_post_json(NSString *json) {
-    if (!json) return;
-    id parsed = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
-                                                 options:0
-                                                   error:nil];
-    if ([parsed isKindOfClass:[NSDictionary class]]) postToJs(parsed);
 }
 
 #pragma mark - Incoming action dispatch
@@ -327,7 +326,7 @@ static void handleStopVm(NSDictionary *msg) {
     if (!vm_id) return;
     BOOL pending=asb_file_pending(vm_id);
     if ([msg[@"checkOnly"] boolValue] || (pending && ![msg[@"fileTransfersConfirmed"] boolValue])) {
-        postToJs(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
+        ui_post_message(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
         return;
     }
     asb_mac_vm_stop(vm_id, 1);
@@ -356,16 +355,26 @@ static void handleDeleteVm(NSDictionary *msg) {
     asb_mac_vm_delete(vm_id);
 }
 
+int ui_open_display(AsbVmId vm_id) {
+    MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
+    if (!controller.viewerGrid) return asb_mac_open_display(vm_id);
+    AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+    if (!vm || vm->is_template) return BACKEND_ERR_NOT_FOUND;
+    if (!vm->running) return BACKEND_ERR_NOT_RUNNING;
+    [controller focusGridViewer:vm_id];
+    return BACKEND_OK;
+}
+
 static void handleConnectDisplay(NSDictionary *msg) {
     AsbVmId vm_id = vmIdForMessage(msg);
     if (!vm_id) return;
-    int rc = asb_mac_open_display(vm_id);
+    int rc = ui_open_display(vm_id);
     if (rc != BACKEND_OK) sendAlert(@"The VM display is not ready yet. Wait for the guest to finish starting.");
 }
 
 static void sendVmEditResult(NSNumber *requestId, NSString *error) {
     sendVmListChanged();
-    postToJs(@{@"type": @"vmEditResult", @"requestId": requestId, @"error": error ?: @""});
+    ui_post_message(@{@"type": @"vmEditResult", @"requestId": requestId, @"error": error ?: @""});
 }
 
 static void handleEditVm(NSDictionary *msg) {
@@ -429,7 +438,7 @@ static void handleBrowseImage(NSDictionary *msg) {
         [panel beginWithCompletionHandler:^(NSModalResponse result) {
             NSString *path = @"";
             if (result == NSModalResponseOK && panel.URL) path = panel.URL.path;
-            postToJs(@{ @"type": @"browseResult", @"path": path });
+            ui_post_message(@{ @"type": @"browseResult", @"path": path });
         }];
     });
 }
@@ -447,7 +456,7 @@ static void handleBrowseDiskDirectory(NSDictionary *msg) {
                                             : [VmDir vmsRootDirectory];
         [panel beginWithCompletionHandler:^(NSModalResponse result) {
             NSString *path = result == NSModalResponseOK && panel.URL ? panel.URL.path : @"";
-            postToJs(@{ @"type": @"diskDirectoryBrowseResult", @"path": path });
+            ui_post_message(@{ @"type": @"diskDirectoryBrowseResult", @"path": path });
         }];
     });
 }
@@ -460,7 +469,7 @@ static void handleGetDiskSpace(NSDictionary *msg) {
      * request so the UI can discard a reply after the user chooses another path. */
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int freeGb = validPath ? [HostInfo freeGbForDirectory:path] : -1;
-        postToJs(@{ @"type": @"diskSpace", @"path": path,
+        ui_post_message(@{ @"type": @"diskSpace", @"path": path,
                     @"requestId": requestId, @"freeGb": @(freeGb) });
     });
 }
@@ -483,11 +492,29 @@ void ui_handle_message(NSString *json) {
             g_web_ready = YES;
             NSArray<NSDictionary *> *pending = g_pending_messages;
             g_pending_messages = nil;
-            for (NSDictionary *message in pending) postToJs(message);
+            for (NSDictionary *message in pending) ui_post_message(message);
         }
         sendFullState();
+    } else if ([action isEqualToString:@"gridMonitors"]) {
+        MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
+        ui_post_message(@{@"type": @"gridMonitors", @"monitors": [controller hostMonitors]});
+    } else if ([action isEqualToString:@"gridLaunch"]) {
+        MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
+        NSScreen *screen = [controller screenForMonitorId:msg[@"monitorId"]];
+        if (msg[@"monitorId"] && !screen) sendAlert(@"Display unavailable. Reopen Swarm Manager to refresh the list.");
+        else if (![controller showGridOnScreen:screen expandedVmId:nil]) sendAlert(@"Cannot open Swarm Manager during a window transition.");
+    } else if ([action isEqualToString:@"gridFullscreen"]) {
+        [(MainWindowController *)g_webView.window.windowController toggleGridFullscreen];
+    } else if ([action isEqualToString:@"viewerGrid"]) {
+        [(MainWindowController *)g_webView.window.windowController setViewerGrid:msg];
     } else if ([action isEqualToString:@"setMinSize"]) {
-        /* The mac window manager handles minimum sizes itself. */
+        MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
+        if ([msg[@"rowsHeight"] isKindOfClass:NSNumber.class]) {
+            CGFloat maximum = [msg[@"maxRowsHeight"] isKindOfClass:NSNumber.class] ? [msg[@"maxRowsHeight"] doubleValue] : 0;
+            [controller setRowsHeight:[msg[@"rowsHeight"] doubleValue] maximum:maximum];
+        }
+        if ([msg[@"dialogHeight"] isKindOfClass:NSNumber.class])
+            [controller setDialogHeight:[msg[@"dialogHeight"] doubleValue]];
     } else if ([action isEqualToString:@"createVm"]) {
         handleCreateVm(msg);
     } else if ([action isEqualToString:@"startVm"]) {
@@ -511,8 +538,6 @@ void ui_handle_message(NSString *json) {
     } else if ([action isEqualToString:@"log"]) {
         NSString *message = msg[@"message"];
         if (message) sendLog(message);
-    } else if ([action isEqualToString:@"selectVm"]) {
-        /* Selection is a UI-local concept; the native side doesn't care. */
     } else if ([action isEqualToString:@"vmContextMenu"]) {
         showVmContextMenu(msg);
     } else if ([action isEqualToString:@"sshConnect"]) {
@@ -575,8 +600,11 @@ void ui_handle_message(NSString *json) {
 
         NSTask *t = [[NSTask alloc] init];
         t.launchPath = @"/bin/launchctl";
+        MainWindowController *controller = (MainWindowController *)g_webView.window.windowController;
+        BOOL windowedGrid = controller.viewerGrid && !(g_webView.window.styleMask & NSWindowStyleMaskFullScreen);
         t.arguments = @[@"asuser", [NSString stringWithFormat:@"%u", uid], @"/usr/bin/sudo", @"-n", @"-H",
-                        @"-u", [NSString stringWithFormat:@"#%u", uid], @"--", @"/usr/bin/open", @"-a", @"Terminal", tmp];
+                        @"-u", [NSString stringWithFormat:@"#%u", uid], @"--", @"/usr/bin/open",
+                        windowedGrid ? @"-na" : @"-a", @"Terminal", tmp];
         NSString *success = [NSString stringWithFormat:@"SSH: opened Terminal (127.0.0.1:%d as %@)", vm->ssh_port, user];
         t.terminationHandler = ^(NSTask *task) {
             if (task.terminationStatus == 0) sendLog(success);
