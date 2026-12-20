@@ -330,7 +330,7 @@ static BOOL g_initialized = FALSE;
 
 ASB_API const GpuInfo *asb_vulkan_gpu(int *max_memory_mb)
 {
-    int ceiling = asb_gpu_hdv_memory_ceiling_mb();
+    int ceiling = asb_gpu_hdv_memory_ceiling_mb(NULL);
     if (max_memory_mb) *max_memory_mb = ceiling;
     GpuDriverShare share;
     return ceiling >= ASB_API_MIN_GPU_MEMORY_MB && vulkan_driver_share(&share) ? find_gpu(ASB_VULKAN_GPU_ID) : NULL;
@@ -349,22 +349,25 @@ ASB_API const wchar_t *asb_validate_gpu_config(int gpu_mode, const wchar_t *gpu_
     if (requested < ASB_API_MIN_GPU_MEMORY_MB)
         return L"Dedicated GPU memory must be at least 2 GB (2048 MiB).";
     MEMORYSTATUSEX memory = { sizeof(memory) };
-    int ceiling = asb_gpu_hdv_memory_ceiling_mb();
+    UINT64 local_mb;
+    int ceiling = asb_gpu_hdv_memory_ceiling_mb(&local_mb);
     if (!ceiling || !GlobalMemoryStatusEx(&memory))
         return L"App Sandbox Vulkan GPU is unavailable on this host.";
     int64_t total = (int64_t)(memory.ullTotalPhys >> 20);
     int64_t reserved = ram_mb ? ram_mb : asb_api_default_ram_mb((uint64_t)total);
+    int64_t gpu_reserved = 0;
     if (g_initialized) {
         EnterCriticalSection(&g_cs);
         for (int i = 0; i < g_vm_count; ++i) {
             VmInstance *vm = &VM_AT(i);
             if (!vm->building_vhdx && !vm->starting && !vm->running) continue;
             reserved += vm->ram_mb;
-            if (vm->gpu_memory_mb > 0) reserved += vm->gpu_memory_mb;
+            if (vm->gpu_memory_mb > 0) gpu_reserved += vm->gpu_memory_mb;
         }
         LeaveCriticalSection(&g_cs);
     }
-    int available = asb_api_available_gpu_memory_mb(total, reserved, ceiling);
+    int available = asb_api_available_gpu_memory_mb((int64_t)local_mb, gpu_reserved, ceiling);
+    available = asb_api_available_gpu_memory_mb(total, reserved + gpu_reserved, available);
     if (requested > available) {
         static __declspec(thread) wchar_t message[160];
         swprintf_s(message, ARRAYSIZE(message), L"Only %d MiB of GPU memory is available. Free host memory or reduce the VM allocation.", available);

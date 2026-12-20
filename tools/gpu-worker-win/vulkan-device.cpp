@@ -272,6 +272,8 @@ struct VulkanContext {
     static constexpr std::size_t sliceAlignment = 4096;
     VkDeviceSize importAlignment = 0;
     bool sparseHostBuffers = false, samplerReduction = false;
+    bool pageableLocal = false;
+    UINT sparseBufferMemoryTypes = UINT32_MAX;
     static constexpr auto hostHandle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkPhysicalDeviceMeshShaderPropertiesEXT meshProperties{};
     bool meshShaders = false, meshDerivatives = false;
@@ -1311,10 +1313,11 @@ struct VulkanDeviceService::State : VulkanContext {
         if (loader) FreeLibrary(loader);
     }
 
-    DeviceReply initialize(const LUID &adapter, AsbGpuBudgetPage &budget, UINT64 &localBytes);
+    DeviceReply initialize(const LUID &adapter, AsbGpuBudgetPage &budget, UINT64 &localBytes, bool queryOnly = false);
     HRESULT allocatePrivateHeap(Allocation &allocation, const VkMemoryRequirements &requirements, VkDeviceSize alignment,
                                 VkMemoryAllocateInfo &memory);
-    DeviceReply newBuffer(VkDeviceSize size, BufferStorage storage, VkDeviceSize heapAlignment = 0, std::byte *host = nullptr,
+    DeviceReply newBuffer(VkDeviceSize size, BufferStorage storage, VkDeviceSize heapAlignment = 0,
+                          UINT memoryTypes = UINT32_MAX, std::byte *host = nullptr,
                           VkDeviceSize length = 0, bool aligned = false, std::shared_ptr<void> pin = {}, bool anchor = false);
     DeviceReply publishBuffer(std::shared_ptr<Buffer> buffer);
     HRESULT stagingBuffer(UINT64 bytes, std::shared_ptr<Buffer> &staging);
@@ -1558,7 +1561,7 @@ struct VulkanDeviceService::State : VulkanContext {
     DeviceReply dispatch(const DeviceRequest &request, std::vector<std::byte> payload, std::vector<std::uint8_t> &output);
 };
 
-DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBudgetPage &budget, UINT64 &localBytes)
+DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBudgetPage &budget, UINT64 &localBytes, bool queryOnly)
 {
     loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!loader)
@@ -1951,6 +1954,15 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
             legacyAttributes.pNext = &vertexInput;
             rendering.pNext = &legacyAttributes;
         }
+        auto pageable = vkInfo<VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
+        auto priorityFeatures = vkInfo<VkPhysicalDeviceMemoryPriorityFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
+        if (has(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) && has(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+            pageable.pNext = rendering.pNext;
+            priorityFeatures.pNext = &pageable;
+            rendering.pNext = &priorityFeatures;
+        }
         supported.pNext = &enabled;
         features(candidate, &supported);
         if (!enabled.timelineSemaphore || !enabled.bufferDeviceAddress || !rendering.dynamicRendering)
@@ -2185,6 +2197,7 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
             nullDescriptor = robustness2.nullDescriptor != VK_FALSE;
             nullIndexBuffer = nullDescriptor && maintenance6.maintenance6;
             unified = properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            pageableLocal = !unified && pageable.pageableDeviceLocalMemory && priorityFeatures.memoryPriority;
             std::memcpy(&luid, identity.deviceLUID, sizeof(luid));
             importAlignment = host.minImportedHostPointerAlignment;
             break;
@@ -2198,6 +2211,7 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     budget.shared_capacity = std::min<UINT64>(budget.shared_capacity, sharedBytes & ~UINT64_C(65535));
     maximumAllocation = std::min<UINT64>(maximumAllocation, localBytes);
     if (!maximumAllocation) return failure(DXGI_ERROR_UNSUPPORTED);
+    if (queryOnly) return {};
     const float priority = 1.0f;
     auto queueInfo = vkInfo<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     queueInfo.queueFamilyIndex = queueFamily;
@@ -2494,6 +2508,19 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
         synchronization.pNext = dynamic.pNext;
         dynamic.pNext = &synchronization;
     }
+    auto pageable = vkInfo<VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
+    auto priorityFeatures = vkInfo<VkPhysicalDeviceMemoryPriorityFeaturesEXT>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
+    if (pageableLocal) {
+        extensionsRequired.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+        extensionsRequired.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+        pageable.pageableDeviceLocalMemory = VK_TRUE;
+        priorityFeatures.memoryPriority = VK_TRUE;
+        pageable.pNext = dynamic.pNext;
+        priorityFeatures.pNext = &pageable;
+        dynamic.pNext = &priorityFeatures;
+    }
     enabled.pNext = &dynamic;
     enabled.timelineSemaphore = VK_TRUE;
     enabled.bufferDeviceAddress = VK_TRUE;
@@ -2648,6 +2675,14 @@ DeviceReply VulkanDeviceService::State::initialize(const LUID &adapter, AsbGpuBu
     ASB_VK_LOAD(getQueue, vkGetDeviceQueue);
 #undef ASB_VK_LOAD
     getQueue(device, queueFamily, 0, &nativeQueue);
+    if (pageableLocal && deviceFeatures.sparseBinding) {
+        Allocation buffer(*this);
+        buffer.sparse = std::make_unique<SparseResource>();
+        VkMemoryRequirements requirements{};
+        const auto hr = makeBuffer(buffer, SparsePageBytes, requirements);
+        if (FAILED(hr)) return failure(hr);
+        sparseBufferMemoryTypes = requirements.memoryTypeBits;
+    }
     videoDevice.device = device;
     videoDevice.deviceProc = deviceProc;
     return {};
@@ -3275,16 +3310,29 @@ HRESULT VulkanDeviceService::State::allocateNative(VkMemoryAllocateInfo &info, U
     VkMemoryPropertyFlags required, const NativeMemoryLease &charge, VkDeviceMemory &out)
 {
     const bool shared = charge && charge->shared() && !unified;
-    if (shared) required &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const auto needed = shared ? required & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : required;
+    UINT selected = UINT32_MAX;
     for (UINT i = 0; i < memoryProperties.memoryTypeCount; ++i) {
         if (!(mask & (1u << i))) continue;
         const auto flags = memoryProperties.memoryTypes[i].propertyFlags;
-        if (shared && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
-        if ((flags & required) != required) continue;
-        info.memoryTypeIndex = i;
-        return result(allocateMemory(device, &info, nullptr, &out)).status;
+        if ((flags & needed) != needed) continue;
+        if (shared && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            if (pageableLocal && selected == UINT32_MAX) selected = i;
+            continue;
+        }
+        selected = i;
+        break;
     }
-    return shared ? E_OUTOFMEMORY : DXGI_ERROR_UNSUPPORTED;
+    if (selected == UINT32_MAX) return shared ? E_OUTOFMEMORY : DXGI_ERROR_UNSUPPORTED;
+    info.memoryTypeIndex = selected;
+    auto allocation = info;
+    auto priority = vkInfo<VkMemoryPriorityAllocateInfoEXT>(VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT);
+    if (shared && (memoryProperties.memoryTypes[selected].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        priority.pNext = info.pNext;
+        priority.priority = 0.0f;
+        allocation.pNext = &priority;
+    }
+    return result(allocateMemory(device, &allocation, nullptr, &out)).status;
 }
 
 HRESULT VulkanDeviceService::State::bindPlacedImage(Texture &texture, const VkMemoryRequirements &requirements)
@@ -3609,7 +3657,8 @@ HRESULT VulkanDeviceService::State::allocatePrivateHeap(Allocation &allocation, 
     return S_OK;
 }
 
-DeviceReply VulkanDeviceService::State::newBuffer(VkDeviceSize size, BufferStorage storage, VkDeviceSize heapAlignment, std::byte *host,
+DeviceReply VulkanDeviceService::State::newBuffer(VkDeviceSize size, BufferStorage storage, VkDeviceSize heapAlignment,
+    UINT memoryTypes, std::byte *host,
     VkDeviceSize length, bool aligned, std::shared_ptr<void> pin, bool anchor)
 {
     auto allocation = std::make_shared<Allocation>(adapterState ? *adapterState : *this);
@@ -3619,6 +3668,7 @@ DeviceReply VulkanDeviceService::State::newBuffer(VkDeviceSize size, BufferStora
     VkMemoryRequirements requirements{};
     auto hr = makeBuffer(*allocation, size, requirements);
     if (FAILED(hr)) return failure(hr);
+    requirements.memoryTypeBits &= memoryTypes;
     VkResult status = VK_SUCCESS;
     auto imported = vkInfo<VkImportMemoryHostPointerInfoEXT>(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
     if (host) {
@@ -3679,7 +3729,7 @@ HRESULT VulkanDeviceService::State::stagingBuffer(UINT64 bytes, std::shared_ptr<
     auto *mapped = static_cast<std::byte *>(VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!mapped) return E_OUTOFMEMORY;
     std::shared_ptr<void> pin(mapped, [](void *p) { VirtualFree(p, 0, MEM_RELEASE); });
-    const auto reply = newBuffer(length, BufferStorage::Shared, 0, mapped, length, false, std::move(pin));
+    const auto reply = newBuffer(length, BufferStorage::Shared, 0, UINT32_MAX, mapped, length, false, std::move(pin));
     if (reply.status) return reply.status;
     staging = std::move(buffers.extract(reply.values[0]).mapped());
     return S_OK;
@@ -3720,7 +3770,7 @@ DeviceReply VulkanDeviceService::State::importSharedBuffer(ObjectId id, void *st
     if (id != deviceId || !pin || !storage || !length || length > mappedLength ||
         mappedLength % importAlignment || reinterpret_cast<std::uintptr_t>(storage) % importAlignment)
         return failure(E_INVALIDARG);
-    return newBuffer(mappedLength, BufferStorage::Shared, 0, static_cast<std::byte *>(storage),
+    return newBuffer(mappedLength, BufferStorage::Shared, 0, UINT32_MAX, static_cast<std::byte *>(storage),
                      length, aligned, std::move(pin), anchor);
 }
 
@@ -10231,7 +10281,7 @@ DeviceReply VulkanDeviceService::State::sparseMappings(Queue &queue, ObjectId id
                 !(layout->memoryTypes & (1u << resource.backing->type)))) {
                 if (!layout->buffer) return failure(DXGI_ERROR_UNSUPPORTED);
                 if (!resource.sparseStorage) {
-                    const auto created = newBuffer(resource.bytes, BufferStorage::Private);
+                    const auto created = newBuffer(resource.bytes, BufferStorage::Private, 0, layout->memoryTypes);
                     if (created.status) return created;
                     auto local = std::move(buffers.extract(created.values[0]).mapped());
                     if (!(layout->memoryTypes & (1u << local->backing->type))) return failure(DXGI_ERROR_UNSUPPORTED);
@@ -11239,7 +11289,7 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
         if (args[0] != deviceId || !payload.empty() || !args[1] || args[2] > 1 ||
             (args[3] && (!args[2] || args[3] != 4096))) return failure(E_INVALIDARG);
         const auto alignment = args[2] ? (args[3] ? args[3] : SparsePageBytes) : 0;
-        auto reply = newBuffer(args[1], BufferStorage::Private, alignment);
+        auto reply = newBuffer(args[1], BufferStorage::Private, alignment, args[3] ? UINT32_MAX : sparseBufferMemoryTypes);
         if (!reply.status) {
             auto &heap = *buffers.at(reply.values[0]);
             heap.heap = true;
@@ -11567,6 +11617,19 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
 
 VulkanDeviceService::VulkanDeviceService(std::unique_ptr<State> state) : state_(std::move(state)) {}
 VulkanDeviceService::~VulkanDeviceService() = default;
+
+extern "C" UINT64 asb_gpu_hdv_local_memory(UINT64 minimum)
+{
+    try {
+        auto state = std::make_unique<VulkanDeviceService::State>();
+        UINT64 localBytes = 0;
+        AsbGpuBudgetPage budget{};
+        budget.capacity = minimum;
+        return state->initialize({}, budget, localBytes, true).status ? 0 : localBytes;
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+}
 
 std::unique_ptr<VulkanDeviceService> VulkanDeviceService::create(const LUID &adapter, std::shared_ptr<void> pool,
     std::size_t poolBytes, PoolNotify notify, AsbGpuBudgetPage &budget, UINT64 &localBytes, DeviceReply &reply)

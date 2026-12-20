@@ -454,7 +454,7 @@ static HRESULT start_worker(AsbGpuHdv *gpu)
     control->budget.magic = ASB_GPU_BUDGET_MAGIC;
     control->budget.epoch = header->epoch;
     control->budget.capacity = gpu->dedicated_bytes;
-    control->budget.shared_capacity = gpu->ram_bytes;
+    control->budget.shared_capacity = asb_gpu_shared_memory_budget(gpu->ram_bytes);
     control->status = (UINT32)E_PENDING;
     hr = asb_gpu_broker_open_hdv(adapter, gpu->aperture, bytes, gpu->doorbell, gpu->interrupt, &local_bytes, &gpu->worker);
     if (SUCCEEDED(hr)) {
@@ -522,8 +522,9 @@ static HRESULT register_device(AsbGpuHdv *gpu)
 }
 #endif
 
-int asb_gpu_hdv_memory_ceiling_mb(void)
+int asb_gpu_hdv_memory_ceiling_mb(UINT64 *local_mb)
 {
+    if (local_mb) *local_mb = 0;
 #ifdef ASB_VULKAN_WORKER
     MEMORYSTATUSEX memory = { sizeof(memory) };
     wchar_t path[MAX_PATH];
@@ -535,7 +536,10 @@ int asb_gpu_hdv_memory_ceiling_mb(void)
             GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return 0;
     }
     int limit = asb_gpu_maximum_memory_mb(memory.ullTotalPhys);
+    UINT64 local = asb_gpu_broker_local_memory() >> 20;
+    if (local_mb) *local_mb = local;
     UINT64 host_mb = memory.ullTotalPhys >> 20;
+    if (local < host_mb) host_mb = local;
     return host_mb < (UINT64)limit ? (int)host_mb : limit;
 #else
     return 0;

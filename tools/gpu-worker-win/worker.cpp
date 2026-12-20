@@ -700,11 +700,12 @@ public:
             page.committed || page.shared_committed || (page.capacity | page.shared_capacity) % blockBytes)
             return E_INVALIDARG;
         budget_ = std::make_shared<AsbGpuBudgetPage>(page);
+        budget_->shared_capacity = std::min(budget_->shared_capacity, header_.bytes);
         charges_.resize(header_.slots);
         adapterService_ = VulkanDeviceService::create(adapter_, pool_, bytes_, notify_, *budget_, localBytes, result);
         if (!adapterService_)
             return static_cast<HRESULT>(result.status);
-        page.shared_capacity = std::min(asb_gpu_shared_memory_budget(page.shared_capacity), budget_->shared_capacity);
+        page.shared_capacity = budget_->shared_capacity;
         adapter_ = adapterService_->adapter();
         std::memcpy(&control_->adapter_luid, &adapter_, sizeof(adapter_));
         control_->epoch = header_.epoch;

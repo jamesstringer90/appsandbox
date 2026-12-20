@@ -30,6 +30,7 @@ ASB_BROKER_API HANDLE asb_gpu_broker_display_event(AsbGpuBroker *broker);
 ASB_BROKER_API HRESULT asb_gpu_broker_display(AsbGpuBroker *broker, const DisplayGpuPacket *packet,
                                              AsbGpuDisplayReply *out);
 DWORD asb_gpu_broker_accepted_memory_mb(AsbGpuBroker *broker);
+UINT64 asb_gpu_broker_local_memory(void);
 HRESULT asb_gpu_broker_open_hdv(LUID adapter, HANDLE aperture, SIZE_T bytes, HANDLE doorbell, HANDLE interrupt,
                                 UINT64 *local_bytes, AsbGpuBroker **result);
 #endif

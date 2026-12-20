@@ -14,6 +14,7 @@
 #include "gpu_broker.h"
 #ifdef ASB_VULKAN_WORKER
 #include "gpu_hdv.h"
+#include "../core/api_contract.h"
 #include "../../tools/transport/asb-gpu-host-readiness.h"
 #include "../../tools/transport/hdv-gpu.h"
 #endif
@@ -42,6 +43,7 @@ typedef struct {
 #ifdef ASB_VULKAN_WORKER
     HANDLE aperture, doorbell, interrupt, stop, ready;
     SIZE_T bytes;
+    BOOL query_memory;
 #endif
 } GpuBrokerInit;
 
@@ -247,6 +249,11 @@ static int broker_worker(void)
     if (!parent || !broker_same_image(parent) || !broker_same_user(parent, FALSE)) goto done;
     if (!broker_transfer(pipe, &init, sizeof(init), FALSE, FALSE)) goto done;
 #ifdef ASB_VULKAN_WORKER
+    if (init.query_memory) {
+        UINT64 memory = asb_gpu_hdv_local_memory((UINT64)ASB_API_MIN_GPU_MEMORY_MB << 20);
+        hr = broker_transfer(pipe, &memory, sizeof(memory), TRUE, FALSE) ? S_OK : E_FAIL;
+        goto done;
+    }
     if (init.aperture) {
         hr = asb_gpu_hdv_worker(init.adapter, init.aperture, init.bytes, init.doorbell, init.interrupt, init.stop,
                                 init.ready, parent, pipe);
@@ -520,6 +527,28 @@ AsbGpuBroker *asb_gpu_broker_open(const GUID *vm, LUID adapter)
 }
 
 #ifdef ASB_VULKAN_WORKER
+UINT64 asb_gpu_broker_local_memory(void)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static UINT64 memory;
+    AcquireSRWLockExclusive(&lock);
+    if (!memory) {
+        AsbGpuBroker *broker = broker_connect();
+        if (broker) {
+            GpuBrokerInit init = {0};
+            init.query_memory = TRUE;
+            UINT64 bytes;
+            if (broker_transfer(broker->pipe, &init, sizeof(init), TRUE, TRUE) &&
+                broker_transfer(broker->pipe, &bytes, sizeof(bytes), FALSE, TRUE))
+                memory = bytes;
+            asb_gpu_broker_close(broker);
+        }
+    }
+    UINT64 result = memory;
+    ReleaseSRWLockExclusive(&lock);
+    return result;
+}
+
 void asb_gpu_broker_retain(AsbGpuBroker *broker)
 {
     InterlockedIncrement(&broker->references);
