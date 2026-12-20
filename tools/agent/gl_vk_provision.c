@@ -115,6 +115,14 @@ BOOL gpu_replace_file(const wchar_t *src, const wchar_t *dst)
     *slash = 0;
     if (!GetTempFileNameW(folder, L"asb", 0, staged)) return FALSE;
     if (!CopyFileW(src, staged, FALSE) || !files_equal(src, staged)) goto done;
+    {
+        /* forces the staged copy's data blocks to disk before the rename that publishes it. */
+        HANDLE h = CreateFileW(staged, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) goto done;
+        if (!FlushFileBuffers(h)) { CloseHandle(h); goto done; }
+        CloseHandle(h);
+    }
     if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
         if (!GetTempFileNameW(folder, L"asb", 0, previous)) goto done;
         DeleteFileW(previous);
@@ -907,9 +915,19 @@ static BOOL update_vulkan_icd_path(const wchar_t *path, const wchar_t *runtime, 
     escaped[n++] = '"';
     escaped[n] = 0;
     text = read_vulkan_manifest(path, &library, &end);
-    if (!text) return FALSE;
-    ours = (size_t)(end - library) == n && !memcmp(library, escaped, n);
     swprintf_s(backup, MAX_PATH, L"%s.asbak", path);
+    if (!text) {
+        /* Manifest blank/corrupt: recover from the backup if it's a valid original. */
+        const char* ol, * oe;
+        char* orig = read_vulkan_manifest(backup, &ol, &oe);
+        BOOL usable = orig && ((size_t)(oe - ol) != n || memcmp(ol, escaped, n));
+        free(orig);
+        if (!usable || !gpu_replace_file(backup, path)) return FALSE;
+        if (restore) return TRUE;
+        text = read_vulkan_manifest(path, &library, &end);
+        if (!text) return FALSE;
+    };
+    ours = (size_t)(end - library) == n && !memcmp(library, escaped, n);
     if (restore || ours) {
         char *original;
         const char *old_library, *old_end;
