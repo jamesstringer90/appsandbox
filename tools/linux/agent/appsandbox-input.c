@@ -42,6 +42,7 @@
  * large enough for any plausible resolution and trust libinput to map
  * it to the active screen. 32767 is the de-facto absolute-tablet range. */
 #define ABS_RANGE   32767
+#define UNICODE_SETTLE_MS 40
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_frame_w = 1920;
@@ -708,6 +709,7 @@ static void serve(AsbConn *client, int ui_fd)
 
     GamepadWorker worker = { .client = client };
     int text_fd = -1;
+    struct timespec unicode_ready = {0};
     uid_t text_uid = 0;
     uint32_t failed_batch = 0;
     uint32_t keyboard_version = 1;
@@ -787,6 +789,10 @@ static void serve(AsbConn *client, int ui_fd)
         case INPUT_UNICODE: {
             if (keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION || pkt.param3) break;
             if (pkt.param2 && pkt.param2 == failed_batch) break;
+            if (pkt.param1 && unicode_ready.tv_sec) {
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &unicode_ready, NULL) == EINTR && !g_stop) {}
+                unicode_ready.tv_sec = 0;
+            }
             if (!commit_text(&text_fd, &text_uid, pkt.param1)) {
                 failed_batch = pkt.param2;
                 InputPacket error = {INPUT_MAGIC, INPUT_UNICODE_ERROR, 0, pkt.param2, 0};
@@ -799,6 +805,15 @@ static void serve(AsbConn *client, int ui_fd)
                 do_physical_key(ui_fd, pkt.param1, pkt.param2, pkt.param3, held);
             break;
         default: break;
+        }
+        if (keyboard_version >= INPUT_KEYBOARD_UNICODE_VERSION &&
+            (pkt.type == INPUT_KEY_PHYSICAL || pkt.type == INPUT_MOUSE_BUTTON)) {
+            clock_gettime(CLOCK_MONOTONIC, &unicode_ready);
+            unicode_ready.tv_nsec += UNICODE_SETTLE_MS * 1000000L;
+            if (unicode_ready.tv_nsec >= 1000000000L) {
+                ++unicode_ready.tv_sec;
+                unicode_ready.tv_nsec -= 1000000000L;
+            }
         }
     }
 disconnected:

@@ -114,7 +114,7 @@ export default class AppSandboxPointer extends Extension {
                 let offset = 0;
                 while (offset < bytes.length) {
                     const chunk = await input.read_bytes_async(bytes.length - offset,
-                        GLib.PRIORITY_DEFAULT, cancel);
+                        GLib.PRIORITY_DEFAULT_IDLE, cancel);
                     if (!chunk.get_size() || cancel.is_cancelled())
                         return;
                     bytes.set(chunk.get_data(), offset);
@@ -125,8 +125,13 @@ export default class AppSandboxPointer extends Extension {
                     Main.inputMethod && !Main.inputMethod.hasPreedit();
                 reply[0] = ready && (!scalar || (Main.inputMethod.currentFocus &&
                     scalar <= 0x10ffff && (scalar < 0xd800 || scalar > 0xdfff))) ? 1 : 0;
-                if (reply[0] && scalar)
+                if (reply[0] && scalar) {
                     Main.inputMethod.commit(String.fromCodePoint(scalar));
+                    await new Promise(resolve => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                        resolve();
+                        return GLib.SOURCE_REMOVE;
+                    }));
+                }
                 connection.get_socket().send(reply, cancel);
             }
         } catch (_) {

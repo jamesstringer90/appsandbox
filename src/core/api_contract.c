@@ -172,9 +172,6 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
             }
         } else if (a->type==ASB_API_TEXT || a->type==INPUT_UNICODE) {
             unsigned sent=0;
-            if (ops->session_unicode && a->type==INPUT_UNICODE && i &&
-                (actions[i-1].type==INPUT_KEY_PHYSICAL || actions[i-1].type==ASB_API_CLICK ||
-                 actions[i-1].type==INPUT_MOUSE_BUTTON)) ops->sleep(40);
             for (const wchar_t *p=a->text;*p && !error;++p) {
                 uint32_t scalar=(uint32_t)*p;
                 if (a->type==INPUT_UNICODE) {
