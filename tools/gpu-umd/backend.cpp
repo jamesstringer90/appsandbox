@@ -571,7 +571,9 @@ struct AsbD3DPoolClient {
         if (!claimed) {
             while (capacity < bytes)
                 capacity *= 2;
-            if (!rpcOnly && large) {
+            if (rpcOnly)
+                capacity = std::min<uint32_t>(capacity, ASB_GPU_RPC_MAX_FRAME);
+            else if (large) {
                 for (auto arena = arenas[type]; arena; arena = arena->next)
                     if (!arena->retiring && !arena->empty())
                         capacity = std::max(capacity, static_cast<uint32_t>(

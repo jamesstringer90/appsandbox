@@ -16,8 +16,8 @@ public:
         std::size_t poolBytes, PoolNotify notify, AsbGpuBudgetPage &budget, UINT64 &localBytes, DeviceReply &result);
     ~VulkanDeviceService();
     std::unique_ptr<VulkanDeviceService> createClient(const std::shared_ptr<NativeMemoryAccount> &account);
-    HRESULT shareHeap(const AsbStandardSurface &surface, bool cancel);
-    HRESULT importHeap(std::uint64_t key, std::uint64_t &heap);
+    HRESULT shareAllocation(const AsbStandardSurface &surface, bool cancel);
+    HRESULT importAllocation(const AsbStandardSurface &surface, bool readOnly, std::uint64_t &object);
     HRESULT publishSurface(const AsbStandardSurface &surface, const std::shared_ptr<NativeMemoryAccount> &account);
     DeviceReply openSurface(const DeviceRequest &request, const AsbStandardSurface &surface, bool readOnly,
                             const TextureDescription *description);

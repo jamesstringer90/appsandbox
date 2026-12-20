@@ -724,7 +724,7 @@ static NTSTATUS dispatch(Device *device, AsbGpuSurfaceAdmission *packet, ULONG s
         }
         if (msg->value || !a->control)
             return STATUS_INVALID_PARAMETER;
-        msg->value = a->control->capabilities & ASB_HDV_GPU_NATIVE_HEAP;
+        msg->value = a->control->capabilities & (ASB_HDV_GPU_NATIVE_HEAP | ASB_HDV_GPU_NATIVE_TEXTURE);
         NTSTATUS status = exchange(a, process, device->id, packet);
         if (NT_SUCCESS(status) && !msg->status) {
             if (!device->client)
@@ -786,7 +786,8 @@ static NTSTATUS dispatch(Device *device, AsbGpuSurfaceAdmission *packet, ULONG s
         packet->surface.bytes > MAXULONG)
         return STATUS_NOT_SUPPORTED;
     if (msg->type == ASB_GPU_CONTROL_RESERVE_SURFACE || msg->type == ASB_GPU_CONTROL_CANCEL_SURFACE ||
-        (msg->type == ASB_GPU_CONTROL_NATIVE_SHARE_OPEN && !msg->object && packet->surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP))
+        (msg->type == ASB_GPU_CONTROL_NATIVE_SHARE_OPEN && !msg->object &&
+         (packet->surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP || packet->surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE)))
         return exchange(a, process, device->id, packet);
     if (msg->object && msg->type != ASB_HDV_GPU_PUBLISH_EXISTING && msg->type != ASB_HDV_GPU_BIND_EXISTING)
         return STATUS_INVALID_PARAMETER;
@@ -915,6 +916,16 @@ static NTSTATUS create_allocation(HANDLE handle, DXGKARG_CREATEALLOCATION *args)
         AsbNativeHeapDescription native;
         RtlCopyMemory(&native, &surface, sizeof(native));
         if (!asb_valid_native_heap(&native) || native.epoch != a->epoch || native.bytes > MAXSIZE_T - PAGE_SIZE)
+            return STATUS_INVALID_PARAMETER;
+    } else if (surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE) {
+        AsbNativeTextureDescription native;
+        RtlCopyMemory(&native, &surface, sizeof(native));
+        if (!a->control || !(a->control->capabilities & ASB_HDV_GPU_NATIVE_TEXTURE))
+            return STATUS_NOT_SUPPORTED;
+        if (native.magic != ASB_STANDARD_SURFACE_MAGIC || native.version != ASB_STANDARD_SURFACE_VERSION ||
+            native.flags != ASB_SURFACE_NATIVE_ALLOCATION || native.epoch != a->epoch || !native.resource_key ||
+            !native.bytes || native.bytes > MAXSIZE_T - PAGE_SIZE ||
+            !asb_native_texture_shape(native.width, native.height, native.format, native.subresources, native.resource_flags))
             return STATUS_INVALID_PARAMETER;
     } else {
         AsbStandardSurface published = surface;
@@ -1085,7 +1096,10 @@ static NTSTATUS describe_allocation(HANDLE handle, DXGKARG_DESCRIBEALLOCATION *a
     case 88: args->Format = D3DDDIFMT_X8R8G8B8; break;
     case 103: args->Format = (D3DDDIFORMAT)MAKEFOURCC('N', 'V', '1', '2'); break;
     case 104: args->Format = (D3DDDIFORMAT)MAKEFOURCC('P', '0', '1', '0'); break;
-    default: return STATUS_NOT_SUPPORTED;
+    default:
+        if (surface->kind != ASB_SURFACE_KIND_NATIVE_TEXTURE) return STATUS_NOT_SUPPORTED;
+        args->Format = D3DDDIFMT_UNKNOWN;
+        break;
     }
     args->Width = native ? 0 : surface->kind == ASB_SURFACE_KIND_BUFFER ? (UINT)surface->bytes : surface->width;
     args->Height = native ? 0 : surface->kind == ASB_SURFACE_KIND_BUFFER ? 1 : surface->height;

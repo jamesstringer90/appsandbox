@@ -4752,7 +4752,7 @@ class Compiler {
             Word splitIndex = UINT32_MAX, selections = 0;
             Text guard;
             bool invertGuard = false;
-            Word guardEnd = 0, returnLabel = 0;
+            Word guardEnd = 0, returnLabel = 0, shortCircuit = 0;
             bool returnOnTrue = false;
             Words splitHeaders;
             Text condition;
@@ -5249,11 +5249,18 @@ class Compiler {
                 };
                 if (stage == ShaderStage::Geometry && joinTarget == blocks.size() - 1 &&
                     blocks[joinTarget].instructions.empty() && !blocks[joinTarget].yes &&
-                    !hasPhi(body) && entersBody() && begins(previous.back(), "br i1 ")) {
+                    !hasPhi(body)) {
                     block.returnLabel = id();
                     block.returnOnTrue = block.yes == joinTarget;
                     block.yes = i + 1;
                     block.no = 0;
+                } else if (stage == ShaderStage::Geometry && joinTarget == i + 2 && body.no &&
+                           std::min(body.yes, body.no) == joinTarget && std::max(body.yes, body.no) == body.merge &&
+                           body.merge > joinTarget && !body.innerLabel && !body.latch && !body.switchBreak &&
+                           blocks[joinTarget].returnLabel && !hasPhi(blocks[joinTarget])) {
+                    block.merge = i + 1;
+                    block.shortCircuit = body.innerLabel = id();
+                    continue;
                 } else if (body.yes == joinTarget && !body.returnLabel && !body.no && !body.latch &&
                            body.cases.empty() && !hasPhi(body) && !hasPhi(blocks[joinTarget]) && entersBody()) {
                     body.guard = block.condition;
@@ -5529,9 +5536,10 @@ class Compiler {
                         const auto &parent = blocks[predecessor];
                         const auto source = parent.loopExit ? parent.loopExit : parent.innerLabel ? parent.innerLabel :
                             parent.joins.empty() ? parent.label : parent.joins.back();
-                        const auto selected = parent.bypass ? bypassValues.find({predecessor, name}) : bypassValues.end();
-                        require(!parent.bypass || selected != bypassValues.end());
-                        const auto incoming = parent.bypass ? selected->second : operand(value, type);
+                        const bool bypass = parent.bypass || (predecessor && blocks[predecessor - 1].shortCircuit);
+                        const auto selected = bypass ? bypassValues.find({predecessor, name}) : bypassValues.end();
+                        require(!bypass || selected != bypassValues.end());
+                        const auto incoming = bypass ? selected->second : operand(value, type);
                         require(!parent.splitMerge || (parent.merge == i && parent.splitIndex < splitInputs.size()));
                         auto &inputs = parent.splitMerge ? splitInputs[parent.splitIndex] : pairs;
                         if (!redirects.empty() && !inputs.empty() && inputs.back() == source)
@@ -5605,9 +5613,26 @@ class Compiler {
                     latch.innerLabel : latch.label;
                 emit(code, LoopMerge, {block.loopExit ? block.loopExit : blocks[block.merge].label, target, 0});
             }
+            Word joinedCondition = 0;
             if (block.innerLabel) {
                 emit(code, Branch, {block.innerLabel});
                 emit(code, Label, {block.innerLabel});
+                if (i && blocks[i - 1].shortCircuit) {
+                    const auto &previous = blocks[i - 1];
+                    require(block.firstIncoming == i - 1 && block.lastIncoming == i - 1 &&
+                            block.joins.empty() && previous.joins.empty() && !previous.innerLabel);
+                    joinedCondition = id();
+                    emitPhi(code, Boolean, joinedCondition, {constant(block.yes == i + 1, Boolean), previous.label,
+                                                            operand(block.condition, Boolean), block.label});
+                    for (auto line : blocks[block.merge].instructions) {
+                        if (line.find(" = phi ") == Text::npos) break;
+                        const auto direct = incomingValue(line, i), name = token(line);
+                        require(!direct.empty() && token(line) == "=" && token(line) == "phi");
+                        const auto type = scalar(token(line)), merged = id();
+                        emitPhi(code, type, merged, {operand("undef", type), previous.label, operand(direct, type), block.label});
+                        bypassValues.emplace(std::pair{i, name}, merged);
+                    }
+                }
                 if (block.innerMerge) emit(code, SelectionMerge, {block.outerMerge ? block.outerMerge : blocks[block.innerMerge].label, 0});
             }
             if (!block.yes) {
@@ -5681,8 +5706,13 @@ class Compiler {
                     }
                 }
                 emit(code, Branch, {block.splitMerge ? block.splitMerge : target.label});
+            } else if (block.shortCircuit) {
+                const auto condition = operand(block.condition, Boolean), body = blocks[i + 1].label;
+                emit(code, SelectionMerge, {block.shortCircuit, 0});
+                emit(code, BranchConditional, {condition, block.yes == i + 1 ? body : block.shortCircuit,
+                                               block.no == i + 1 ? body : block.shortCircuit});
             } else {
-                const auto condition = operand(block.condition, Boolean);
+                const auto condition = joinedCondition ? joinedCondition : operand(block.condition, Boolean);
                 const auto destination = [&](Word index) {
                     if (block.outerMerge && index == (block.innerMerge ? block.innerMerge : block.merge)) return block.outerMerge;
                     if (block.loopExit && index == block.merge) return block.loopExit;

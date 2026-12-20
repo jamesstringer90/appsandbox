@@ -648,6 +648,7 @@ struct VulkanDeviceService::State : VulkanContext {
         VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
         std::shared_ptr<Buffer> heap;
         std::shared_ptr<PoolPin> lease;
+        std::unique_ptr<AsbNativeTextureDescription> pendingShare;
         VkDeviceSize offset = 0;
         bool initialized = false, imported = false;
         bool needsZero() const { return !initialized && memory && !imported && !heap && !sparse && !stagingSource; }
@@ -1219,7 +1220,7 @@ struct VulkanDeviceService::State : VulkanContext {
     std::shared_ptr<Buffer> descriptorScratch;
     std::unordered_map<ObjectId, ImageView> imageViews;
     std::unordered_set<ObjectId> readOnly;
-    std::unordered_map<ObjectId, std::shared_ptr<Texture>> textures;
+    std::unordered_map<ObjectId, std::shared_ptr<Texture>> textures, sharedTextures;
     std::unordered_map<ObjectId, std::shared_ptr<Buffer>> buffers;
     UINT64 residencyVersion = 0;
     mutable UINT64 addressResidency = 0;
@@ -1305,6 +1306,7 @@ struct VulkanDeviceService::State : VulkanContext {
         descriptorScratch.reset();
         buffers.clear();
         textures.clear();
+        sharedTextures.clear();
         displaySlots = {};
         if (compilerPool) CloseThreadpool(compilerPool);
         if (adapterState) return;
@@ -1324,7 +1326,7 @@ struct VulkanDeviceService::State : VulkanContext {
     DeviceReply importSharedBuffer(ObjectId id, void *storage, std::uint64_t mappedLength,
         std::uint64_t length, bool aligned, std::shared_ptr<void> pin, bool anchor);
     DeviceReply importSharedBufferSlice(ObjectId id, ObjectId parent, void *storage, std::uint64_t length);
-    HRESULT makeImage(Texture &texture, HANDLE handle, VkMemoryRequirements *queryOnly = nullptr);
+    HRESULT makeImage(Texture &texture, HANDLE handle, VkMemoryRequirements *measured = nullptr, bool queryOnly = false);
     HRESULT bindPlacedImage(Texture &texture, const VkMemoryRequirements &requirements);
     HRESULT allocateNative(VkMemoryAllocateInfo &info, UINT mask, VkMemoryPropertyFlags required,
                            const NativeMemoryLease &charge, VkDeviceMemory &out);
@@ -3344,7 +3346,7 @@ HRESULT VulkanDeviceService::State::bindPlacedImage(Texture &texture, const VkMe
     return result(bindImage(device, texture.image, heap.backing->memory, texture.offset)).status;
 }
 
-HRESULT VulkanDeviceService::State::makeImage(Texture &texture, HANDLE handle, VkMemoryRequirements *queryOnly)
+HRESULT VulkanDeviceService::State::makeImage(Texture &texture, HANDLE handle, VkMemoryRequirements *measured, bool queryOnly)
 {
     const bool depthAttachment = (texture.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
     const auto family = formatFamily(texture.format);
@@ -3525,10 +3527,8 @@ HRESULT VulkanDeviceService::State::makeImage(Texture &texture, HANDLE handle, V
     }
     if (texture.heap && needs.requiresDedicatedAllocation) return DXGI_ERROR_UNSUPPORTED;
     if (requirements.size > maximumAllocation) return E_OUTOFMEMORY;
-    if (queryOnly) {
-        *queryOnly = requirements;
-        return S_OK;
-    }
+    if (measured) *measured = requirements;
+    if (queryOnly) return S_OK;
     if (texture.heap) return bindPlacedImage(texture, requirements);
     auto dedicated = vkInfo<VkMemoryDedicatedAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
     dedicated.image = texture.image;
@@ -11335,6 +11335,13 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
             return failure(E_INVALIDARG);
         if (query && !linear && args[2]) return failure(E_NOTIMPL);
         if (desc.castableCount && desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return failure(E_INVALIDARG);
+        const bool share = operation == DeviceOperation::CreateTexture && args[7];
+        if (share && (!adapterState || args[7] != 1 || desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.width > UINT32_MAX || desc.sampleCount != 1 || desc.sampleQuality ||
+            desc.layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc.castableCount || samplerFeedbackFormat(desc.format) ||
+            !asb_native_texture_shape(static_cast<UINT>(desc.width), desc.height, desc.format,
+                                      UINT(desc.depthOrArraySize) << 16 | desc.mipLevels, desc.flags)))
+            return failure(E_INVALIDARG);
         DeviceReply reply{};
         VkMemoryRequirements requirements{};
         const bool buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -11374,6 +11381,7 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                     return failure(DXGI_ERROR_UNSUPPORTED);
                 desc = feedback.storageDescription();
             }
+            const auto resourceFormat = desc.format;
             desc.format = textureStorageFormat(desc);
             StandardSwizzleLayout standard{};
             const bool swizzled = desc.layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
@@ -11403,7 +11411,8 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                     desc.sampleCount != 1 || desc.sampleQuality || desc.castableCount || (desc.flags & ~allowed))
                     return failure(E_INVALIDARG);
             }
-            auto texture = std::make_shared<Texture>(*this, static_cast<UINT>(desc.width) / pixels, desc.height, desc.format);
+            auto texture = std::make_shared<Texture>(share ? *adapterState : *this, static_cast<UINT>(desc.width) / pixels,
+                                                     desc.height, desc.format);
             texture->feedback = feedback;
             if (sparse) texture->sparse = std::make_unique<SparseResource>();
             texture->flags = desc.flags;
@@ -11493,14 +11502,15 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
                 texture->heap = it->second;
                 texture->offset = args[1];
             }
-            const bool measure = query || (texture->chroma && placed);
-            const auto hr = makeImage(*texture, nullptr, measure ? &requirements : nullptr);
+            const bool queryOnly = query || (texture->chroma && placed);
+            const bool measure = queryOnly || share;
+            const auto hr = makeImage(*texture, nullptr, measure ? &requirements : nullptr, queryOnly);
             if (FAILED(hr)) return failure(hr);
             if (texture->chroma) {
                 auto &uv = *texture->chroma;
                 uv.heap = texture->heap;
                 VkMemoryRequirements second{};
-                auto status = makeImage(uv, nullptr, measure ? &second : nullptr);
+                auto status = makeImage(uv, nullptr, measure ? &second : nullptr, queryOnly);
                 if (FAILED(status)) return failure(status);
                 if (measure) {
                     const auto placement = NativePlanarPlacement::calculate(requirements.size, requirements.alignment,
@@ -11530,6 +11540,17 @@ DeviceReply VulkanDeviceService::State::dispatch(const DeviceRequest &request, s
             }
             if (!query) {
                 reply.values[0] = allocateObjectId();
+                if (share) {
+                    constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                    if (requirements.alignment > alignment || requirements.size > UINT64_MAX - (alignment - 1))
+                        return failure(E_INVALIDARG);
+                    reply.values[1] = (requirements.size + alignment - 1) & ~(alignment - 1);
+                    texture->pendingShare = std::make_unique<AsbNativeTextureDescription>();
+                    *texture->pendingShare = {ASB_STANDARD_SURFACE_MAGIC, ASB_STANDARD_SURFACE_VERSION,
+                        ASB_SURFACE_KIND_NATIVE_TEXTURE, static_cast<UINT>(desc.width), desc.height, resourceFormat,
+                        UINT(desc.depthOrArraySize) << 16 | desc.mipLevels, reply.values[1], reply.values[0],
+                        ASB_SURFACE_NATIVE_ALLOCATION, desc.flags, epoch};
+                }
                 if (sparse) {
                     const auto &layout = *texture->sparse;
                     reply.values[2] = layout.totalTiles;
@@ -11661,12 +11682,22 @@ std::unique_ptr<VulkanDeviceService> VulkanDeviceService::createClient(const std
     return std::unique_ptr<VulkanDeviceService>(new VulkanDeviceService(std::move(state)));
 }
 
-HRESULT VulkanDeviceService::shareHeap(const AsbStandardSurface &surface, bool cancel)
+HRESULT VulkanDeviceService::shareAllocation(const AsbStandardSurface &surface, bool cancel)
 {
+    if (!state_->adapterState || surface.epoch != state_->epoch) return E_INVALIDARG;
+    if (surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE) {
+        const auto found = state_->textures.find(surface.resource_key);
+        if (found == state_->textures.end()) return E_ACCESSDENIED;
+        auto &ticket = found->second->pendingShare;
+        if (!ticket || std::memcmp(ticket.get(), &surface, sizeof(surface))) return E_INVALIDARG;
+        if (!cancel && !state_->adapterState->sharedTextures.emplace(surface.resource_key, found->second).second)
+            return E_INVALIDARG;
+        ticket.reset();
+        return S_OK;
+    }
     AsbNativeHeapDescription desc{};
     std::memcpy(&desc, &surface, sizeof(desc));
-    if (!state_->adapterState || !asb_valid_native_heap(&desc) || desc.epoch != state_->epoch)
-        return E_INVALIDARG;
+    if (!asb_valid_native_heap(&desc)) return E_INVALIDARG;
     const auto found = state_->buffers.find(desc.resource_key);
     if (found == state_->buffers.end()) return E_ACCESSDENIED;
     auto &heap = *found->second;
@@ -11678,15 +11709,26 @@ HRESULT VulkanDeviceService::shareHeap(const AsbStandardSurface &surface, bool c
     return S_OK;
 }
 
-HRESULT VulkanDeviceService::importHeap(std::uint64_t key, std::uint64_t &heap)
+HRESULT VulkanDeviceService::importAllocation(const AsbStandardSurface &surface, bool readOnly, std::uint64_t &object)
 {
     if (!state_->adapterState || !state_->deviceId) return E_INVALIDARG;
+    if (surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE) {
+        const auto &textures = state_->adapterState->sharedTextures;
+        const auto it = textures.find(surface.resource_key);
+        if (it == textures.end()) return E_ACCESSDENIED;
+        const auto id = allocateObjectId();
+        if (readOnly) state_->readOnly.insert(id);
+        state_->textures.emplace(id, it->second);
+        object = id;
+        return S_OK;
+    }
+    if (readOnly || surface.kind != ASB_SURFACE_KIND_NATIVE_HEAP) return E_ACCESSDENIED;
     const auto &buffers = state_->adapterState->buffers;
-    const auto it = buffers.find(key);
+    const auto it = buffers.find(surface.resource_key);
     if (it == buffers.end() || !it->second->heap) return E_ACCESSDENIED;
     const auto id = allocateObjectId();
     state_->buffers.emplace(id, it->second);
-    heap = id;
+    object = id;
     return S_OK;
 }
 
@@ -11760,7 +11802,9 @@ void VulkanDeviceService::closeSurface(const AsbStandardSurface &surface)
     if (surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP) {
         state_->invalidateAddresses();
         state_->buffers.erase(surface.resource_key);
-    } else state_->textures.erase(surface.resource_key);
+    } else if (surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE)
+        state_->sharedTextures.erase(surface.resource_key);
+    else state_->textures.erase(surface.resource_key);
 }
 
 LUID VulkanDeviceService::adapter() const { return state_->luid; }

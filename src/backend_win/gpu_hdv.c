@@ -443,6 +443,7 @@ static HRESULT start_worker(AsbGpuHdv *gpu)
     header->process_magic = ASB_PROCESS_POOL_MAGIC;
     header->process_slots = ASB_PROCESS_POOL_SLOTS;
     header->features = ASB_SURFACE_POOL_REQUIRED_FEATURES | ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION |
+                       ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE |
                        ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED | ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO;
     if (!asb_surface_pool_layout(header->slots, &header->process_offset, &read_only_bytes)) {
         UnmapViewOfFile(header);
@@ -454,7 +455,7 @@ static HRESULT start_worker(AsbGpuHdv *gpu)
     control->budget.magic = ASB_GPU_BUDGET_MAGIC;
     control->budget.epoch = header->epoch;
     control->budget.capacity = gpu->dedicated_bytes;
-    control->budget.shared_capacity = asb_gpu_shared_memory_budget(gpu->ram_bytes);
+    control->budget.shared_capacity = gpu->ram_bytes;
     control->status = (UINT32)E_PENDING;
     hr = asb_gpu_broker_open_hdv(adapter, gpu->aperture, bytes, gpu->doorbell, gpu->interrupt, &local_bytes, &gpu->worker);
     if (SUCCEEDED(hr)) {

@@ -17,7 +17,7 @@ class HdvWorker {
         std::uint32_t pid, key;
         std::uint64_t device;
         std::unique_ptr<VulkanDeviceService> service;
-        bool failed = false, nativeHeaps = false;
+        bool failed = false, nativeHeaps = false, nativeTextures = false;
         std::uint64_t displaySession = 0;
         UINT displayIssued = 0;
         std::shared_ptr<NativeMemoryAccount> account;
@@ -41,7 +41,7 @@ class HdvWorker {
         AsbStandardSurface surface{};
         std::unordered_map<std::uint32_t, std::array<UINT, 2>> refs;
     };
-    std::unordered_map<std::uint64_t, AllocationAccess> access_, heapAccess_;
+    std::unordered_map<std::uint64_t, AllocationAccess> access_, nativeAccess_;
     PoolNotify notify_;
     std::unique_ptr<VulkanDeviceService> adapterService_;
     static constexpr DWORD clockInterval = 25;
@@ -232,7 +232,9 @@ class HdvWorker {
     HRESULT bind(const AsbHdvGpuRequest &request, AsbGpuControlMessage &reply)
     {
         const auto &message = request.message.control;
-        if (message.epoch || message.sequence || message.object || (message.value & ~std::uint64_t(ASB_HDV_GPU_NATIVE_HEAP)))
+        if (message.epoch || message.sequence || message.object ||
+            (message.value & ~std::uint64_t(ASB_HDV_GPU_NATIVE_HEAP | ASB_HDV_GPU_NATIVE_TEXTURE)) ||
+            ((message.value & ASB_HDV_GPU_NATIVE_TEXTURE) && !(message.value & ASB_HDV_GPU_NATIVE_HEAP)))
             return E_INVALIDARG;
         const auto found = clients_.find(message.client);
         if (found == clients_.end()) {
@@ -252,7 +254,8 @@ class HdvWorker {
             }
             if (!available)
                 return E_OUTOFMEMORY;
-            Client client{request.process_id, request.process_key, request.device, {}, false, message.value != 0};
+            Client client{request.process_id, request.process_key, request.device, {}, false,
+                          (message.value & ASB_HDV_GPU_NATIVE_HEAP) != 0, (message.value & ASB_HDV_GPU_NATIVE_TEXTURE) != 0};
             client.account = accounts_.acquire(client.key, budget_,
                 (header_.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET) != 0);
             clients_.emplace(message.client, std::move(client));
@@ -387,6 +390,7 @@ class HdvWorker {
             sampleClock();
         if (!reply.status && request.opcode == static_cast<std::uint32_t>(DeviceOperation::CreateDevice)) {
             applyPoolFeatures(reply, header_, client.nativeHeaps);
+            if (!client.nativeTextures) reply.values[5] &= ~ExtendedTransportFeatureNativeTexture;
             reply.values[5] = hdvWireFeatures(reply.values[5]);
         }
         return reply;
@@ -480,15 +484,16 @@ class HdvWorker {
     HRESULT allocation(const AsbHdvGpuRequest &request, AsbStandardSurface &surface)
     {
         const auto &message = request.message.control;
-        const bool heap = surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP;
+        const bool texture = surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE;
+        const bool native = texture || surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP;
         if (message.epoch != header_.epoch || message.sequence || message.object || message.value > 1 ||
-            (!heap && (surface.kind != 1 || surface.slot >= owners_.size() ||
+            (!native && (surface.kind != 1 || surface.slot >= owners_.size() ||
              std::memcmp(&surface, &entries_[surface.slot].surface, sizeof(surface)))))
             return E_INVALIDARG;
-        auto &allocations = heap ? heapAccess_ : access_;
+        auto &allocations = native ? nativeAccess_ : access_;
         const auto key = surface.resource_key;
         if (message.type == ASB_HDV_GPU_PUBLISH_SURFACE) {
-            if (!heap) {
+            if (!native) {
                 const auto owner = clients_.find(owners_[surface.slot]);
                 if (!(surface.flags & ASB_SURFACE_RESERVED) || owner == clients_.end() ||
                     owner->second.key != request.process_key || owner->second.pid != request.process_id)
@@ -499,11 +504,12 @@ class HdvWorker {
             const auto reservation = surface;
             HRESULT hr = E_ACCESSDENIED;
             try {
-                if (heap) {
+                if (native) {
                     for (const auto &[id, client] : clients_) {
-                        if (!client.nativeHeaps || !client.service || client.key != request.process_key ||
+                        if (!client.nativeHeaps || (texture && !client.nativeTextures) ||
+                            !client.service || client.key != request.process_key ||
                             client.pid != request.process_id) continue;
-                        hr = client.service->shareHeap(surface, false);
+                        hr = client.service->shareAllocation(surface, false);
                         if (hr != E_ACCESSDENIED) break;
                     }
                 } else {
@@ -514,7 +520,7 @@ class HdvWorker {
                 hr = E_OUTOFMEMORY;
             }
             if (FAILED(hr)) {
-                if (!heap) entries_[surface.slot].surface = surface = reservation;
+                if (!native) entries_[surface.slot].surface = surface = reservation;
                 allocations.erase(inserted.first);
             } else inserted.first->second.surface = surface;
             return hr;
@@ -526,7 +532,7 @@ class HdvWorker {
         if (message.type == ASB_GPU_CONTROL_SURFACE_CLOSED) {
             allocations.erase(access);
             adapterService_->closeSurface(surface);
-            if (!heap) closeSurface(surface.slot);
+            if (!native) closeSurface(surface.slot);
             return S_OK;
         }
         if (!request.process_key || !request.process_id) return E_INVALIDARG;
@@ -632,18 +638,19 @@ class HdvWorker {
         auto &surface = reply.surface;
         if (message.type == ASB_GPU_CONTROL_RESERVE_SURFACE)
             return reserve(message.client, surface);
-        if (surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP) {
+        if (surface.kind == ASB_SURFACE_KIND_NATIVE_HEAP || surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE) {
             const auto &client = found->second;
-            if (!client.service || !client.nativeHeaps) return E_ACCESSDENIED;
-            if (message.type == ASB_GPU_CONTROL_CANCEL_SURFACE) return client.service->shareHeap(surface, true);
+            if (!client.service || !client.nativeHeaps ||
+                (surface.kind == ASB_SURFACE_KIND_NATIVE_TEXTURE && !client.nativeTextures)) return E_ACCESSDENIED;
+            if (message.type == ASB_GPU_CONTROL_CANCEL_SURFACE) return client.service->shareAllocation(surface, true);
             if (message.type != ASB_GPU_CONTROL_NATIVE_SHARE_OPEN) return E_INVALIDARG;
-            const auto allocation = heapAccess_.find(surface.resource_key);
-            if (allocation == heapAccess_.end() || std::memcmp(&surface, &allocation->second.surface, sizeof(surface)))
+            const auto allocation = nativeAccess_.find(surface.resource_key);
+            if (allocation == nativeAccess_.end() || std::memcmp(&surface, &allocation->second.surface, sizeof(surface)))
                 return E_ACCESSDENIED;
             const auto &refs = allocation->second.refs;
             const auto access = refs.find(client.key);
-            if (access == refs.end() || !access->second[0]) return E_ACCESSDENIED;
-            return client.service->importHeap(surface.resource_key, reply.control.object);
+            if (access == refs.end()) return E_ACCESSDENIED;
+            return client.service->importAllocation(surface, !access->second[0], reply.control.object);
         }
         if (!owned(message.client, surface.slot, surface.resource_key))
             return E_ACCESSDENIED;
@@ -705,11 +712,13 @@ public:
         adapterService_ = VulkanDeviceService::create(adapter_, pool_, bytes_, notify_, *budget_, localBytes, result);
         if (!adapterService_)
             return static_cast<HRESULT>(result.status);
-        page.shared_capacity = budget_->shared_capacity;
+        page.shared_capacity = std::min(asb_gpu_shared_memory_budget(page.shared_capacity), budget_->shared_capacity);
         adapter_ = adapterService_->adapter();
         std::memcpy(&control_->adapter_luid, &adapter_, sizeof(adapter_));
         control_->epoch = header_.epoch;
         control_->capabilities |= ASB_HDV_GPU_NATIVE_HEAP | ASB_HDV_GPU_DISPLAY_NOTIFY | ASB_HDV_GPU_QUEUE_NOTIFY;
+        if (header_.features & ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE)
+            control_->capabilities |= ASB_HDV_GPU_NATIVE_TEXTURE;
         if (adapterService_->supportsCompute())
             control_->capabilities |= ASB_HDV_GPU_COMPUTE;
         LARGE_INTEGER frequency{};
