@@ -3311,6 +3311,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     EnterCriticalSection(&d->frame_cs);
                     d->shared_offered = TRUE;
                     d->shared_small_modes = (packet.reserved & DISPLAY_GPU_CAP_SMALL_MODES) != 0;
+                    d->shared_color_flags = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
 #ifdef ASB_VULKAN_WORKER
                     if (d->hdv_worker) {
                         LeaveCriticalSection(&d->frame_cs);
@@ -3332,7 +3333,6 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     d->shared_refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                     d->shared_screenshot = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
                     d->shared_format = (DXGI_FORMAT)packet.format;
-                    d->shared_color_flags = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
                     d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
                     d->shared_width = packet.width;
                     d->shared_height = packet.height;

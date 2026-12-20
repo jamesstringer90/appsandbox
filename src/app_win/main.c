@@ -5,6 +5,39 @@
 #include "headless.h"
 #include "../backend_win/gpu_broker.h"
 
+#ifdef ASB_VULKAN_WORKER
+static HRESULT initialize_hdv_com_security(void)
+{
+    SECURITY_DESCRIPTOR security;
+    union { TOKEN_USER user; BYTE data[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } token;
+    union { ACL acl; BYTE data[sizeof(ACL) + 3 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)]; } access;
+    BYTE system[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(system), returned;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    PSID vm;
+    DWORD rights = COM_RIGHTS_EXECUTE | COM_RIGHTS_EXECUTE_LOCAL;
+    HRESULT hr;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, &token, sizeof(token), &returned) ||
+        !CreateWellKnownSid(WinLocalSystemSid, NULL, system, &size) ||
+        !AllocateAndInitializeSid(&nt, 2, SECURITY_VIRTUALSERVER_ID_BASE_RID, 0, 0, 0, 0, 0, 0, 0, &vm))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (!InitializeAcl(&access.acl, sizeof(access), ACL_REVISION) ||
+        !AddAccessAllowedAce(&access.acl, ACL_REVISION, rights, token.user.User.Sid) ||
+        !AddAccessAllowedAce(&access.acl, ACL_REVISION, rights, system) ||
+        !AddAccessAllowedAce(&access.acl, ACL_REVISION, rights, vm) ||
+        !InitializeSecurityDescriptor(&security, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&security, token.user.User.Sid, FALSE) ||
+        !SetSecurityDescriptorGroup(&security, token.user.User.Sid, FALSE) ||
+        !SetSecurityDescriptorDacl(&security, TRUE, &access.acl, FALSE))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    else
+        hr = CoInitializeSecurity(&security, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_PKT_INTEGRITY,
+            RPC_C_IMP_LEVEL_IDENTIFY, NULL, EOAC_SECURE_REFS | EOAC_DISABLE_AAA, NULL);
+    FreeSid(vm);
+    return hr;
+}
+#endif
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow)
 {
     HWND hwnd;
@@ -48,6 +81,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
             return 0;
         }
     }
+
+#ifdef ASB_VULKAN_WORKER
+    if (FAILED(initialize_hdv_com_security()))
+        OutputDebugStringW(L"App Sandbox: could not initialize COM security for HDV.\n");
+#endif
 
     /* Create main window */
     hwnd = ui_create_main_window(hInstance, nCmdShow);
