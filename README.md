@@ -78,12 +78,7 @@ Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) 
 
 <p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
 
-```text
-Use App Sandbox MCP to create Windows 11
-and Ubuntu VMs with GPU acceleration.
-Check my hardware, ask me for the ISOs
-and confirm the settings before starting.
-```
+> Use App Sandbox MCP to create Windows 11 and Ubuntu VMs with GPU acceleration. Check my hardware, ask me for the ISOs and confirm the settings before starting.
 
 ## App Sandbox Swarm Manager
 
@@ -91,13 +86,7 @@ Watch your AI agents work in parallel, each in its own VM.
 
 [![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
 
-```text
-Use App Sandbox MCP to open
-Swarm Manager. Assign one subagent
-per VM to build a different Blender
-model for a space scene. Export
-each model as a GLB file.
-```
+> Use App Sandbox MCP to open Swarm Manager. Assign one subagent per VM to build a different Blender model for a space scene. Export each model as a GLB file.
 
 ## Quick tips
 
