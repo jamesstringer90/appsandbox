@@ -17,7 +17,7 @@
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## Use your PC to easily spawn multiple VMs that share your GPU
+## Use your PC or Mac to easily spawn multiple VMs that share your GPU
 
 Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
 
