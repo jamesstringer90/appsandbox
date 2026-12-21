@@ -24,7 +24,7 @@ Play games, render 3D scenes or edit video in a Windows VM. **GPU-PV** lets mult
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
 - **Games** — HDR, fullscreen and up to **four gamepads with rumble**.
-- **Upscaling** — NVIDIA DLSS, [AMD FSR](https://www.amd.com/en/products/graphics/technologies/fidelityfx/super-resolution.html) and [Intel XeSS](https://www.intel.com/content/www/us/en/support/articles/000095999/graphics.html) in supported games.
+- **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12), Vulkan and OpenGL.
 - **Rendering and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
