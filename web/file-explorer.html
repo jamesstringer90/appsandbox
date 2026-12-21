@@ -85,6 +85,7 @@ input { -webkit-user-select:text; user-select:text; }
             <div class="vm-table-wrap"><table><thead><tr><th>File or directory</th></tr></thead><tbody id="transfers"></tbody></table></div>
         </section>
     </div>
+    <select id="language-select" class="language-select" data-language-select aria-label="Language" title="Language"></select>
     <button id="close">Close</button>
 </div>
 <dialog class="modal" id="symbolic-link-dialog" aria-labelledby="symbolic-link-title" aria-describedby="symbolic-link-message">
@@ -98,6 +99,7 @@ input { -webkit-user-select:text; user-select:text; }
     <div class="modal-buttons"><button id="file-filter-clear">Clear</button><button class="primary" id="file-filter-apply">Apply</button></div>
 </div>
 <script src="host-bridge.js"></script>
+<script src="i18n.js"></script>
 <script src="file-explorer.js"></script>
 </body>
 </html>

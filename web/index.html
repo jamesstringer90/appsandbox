@@ -69,6 +69,7 @@
             <svg aria-hidden="true"><use href="#i-chevron"/></svg>
         </button>
         <button id="btn-show-log" title="Show Log" aria-label="Show Log" aria-haspopup="dialog" aria-controls="log-overlay" onclick="openLog()"><svg aria-hidden="true"><use href="#i-log"/></svg>Show Log</button>
+        <select id="language-select" class="language-select" data-language-select aria-label="Language" title="Language"></select>
         <button id="grid-start" aria-haspopup="dialog" aria-controls="grid-picker">Start VMs<svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
         <button id="btn-new-sandbox" title="New Sandbox" class="primary" onclick="openCreateModal()"><svg aria-hidden="true"><use href="#i-add"/></svg>New Sandbox</button>
     </div>
@@ -401,6 +402,7 @@
 </div>
 
 <script src="host-bridge.js"></script>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

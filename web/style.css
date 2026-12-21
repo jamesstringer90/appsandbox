@@ -527,7 +527,7 @@ tr.selected td { background: #1a3a5a; }
     overflow-wrap: anywhere;
     user-select: text;
 }
-#log-output:empty::before { content: 'No activity this session.'; color: var(--text-dim); }
+#log-output:empty::before { content: attr(data-empty-label); color: var(--text-dim); }
 .workspace ~ #log-overlay { background: transparent; }
 .workspace ~ #log-overlay .modal {
     width: min(520px, 100vw - 16px);
@@ -1103,4 +1103,35 @@ tr.selected td { background: #1a3a5a; }
     font-size: 11px;
     color: #888;
     text-align: center;
+}
+
+
+/* UI language selector — options are populated by i18n.js using native names. */
+.language-select {
+    min-width: 0;
+    max-width: 150px;
+    height: 27px;
+    padding: 0 5px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+}
+.language-select:hover, .language-select:focus-visible {
+    color: var(--text);
+    background: #ffffff0d;
+    border-color: var(--ctrl-border);
+}
+.language-select option { color: var(--text); background: var(--ctrl-bg); }
+@media (max-width: 690px) { .library-bar .language-select { max-width: 108px; } }
+
+/* Let compact columns grow to fit localized labels (e.g. German CPU-Kerne,
+   Japanese ネットワーク) and give Snapshot its content width instead of truncating. */
+@container rows (width >= 980px) {
+    .vm-columns, .vm-entry {
+        grid-template-columns: 20px minmax(78px, 1fr) minmax(82px, .8fr) minmax(110px, 1.35fr)
+            minmax(48px, max-content) 58px minmax(48px, max-content) minmax(120px, 1.5fr)
+            minmax(48px, max-content) minmax(96px, max-content) 201px;
+        column-gap: 6px;
+    }
 }
