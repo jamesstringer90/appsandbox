@@ -1,13 +1,13 @@
 <h1 align="center">App Sandbox</h1>
 
 <p align="center">
-  <strong>Run GPU-accelerated virtual machines on Windows 11 or macOS.</strong><br>
+  <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
   Play games, run 3D apps or give each AI agent its own desktop.<br>
   Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download App Sandbox for Windows 11 on Intel or AMD"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download App Sandbox for Windows 11 Home or Pro on Intel or AMD"></a>
   <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download App Sandbox for macOS on Apple silicon"></a>
 </p>
 
@@ -30,9 +30,9 @@ Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
 
 Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). No separate Linux, Proxmox or QEMU installation required.
 
-### Gaming and 3D on Windows 11
+### Gaming and 3D on Windows 11 Home or Pro
 
-**Windows 11 Home is enough.** Pro and Enterprise work too. GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its installed driver with your VMs.
+GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its installed driver with your VMs.
 
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
@@ -56,7 +56,7 @@ Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, 
 <details>
 <summary><strong>Compare graphics support by host and guest</strong></summary>
 
-| Guest | Windows 11 PC | Apple silicon Mac |
+| Guest | Windows 11 Home or Pro | Apple silicon Mac |
 | --- | --- | --- |
 | Windows 11 | DirectX 9–12, OpenGL, Vulkan, OpenCL | D3D12, D3D11, OpenGL, Vulkan via Dozen |
 | Ubuntu 26.04 LTS | OpenGL, Vulkan | OpenGL, Vulkan |
@@ -66,7 +66,7 @@ Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, 
 
 ## Get started
 
-- **Windows 11 Home or higher** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
+- **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
 - **macOS 27+ on Apple silicon** — Extract the ZIP and open **AppSandbox.app**.
 
 <p align="center"><img src="docs/app-sandbox-list.png" width="720" alt="App Sandbox on Mac with Windows, Ubuntu and macOS running"></p>
