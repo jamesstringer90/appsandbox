@@ -1,25 +1,25 @@
 <h1 align="center">App Sandbox</h1>
 
 <p align="center">
-  <strong>Run multiple GPU-accelerated virtual machines on Windows 11 Home or macOS.</strong><br>
+  <strong>Run GPU-accelerated virtual machines on Windows 11 or macOS.</strong><br>
   Play games, run 3D apps or give each AI agent its own desktop.<br>
   Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="272" alt="Download App Sandbox for Windows 11 on Intel or AMD"></a>
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="272" alt="Download App Sandbox for macOS on Apple silicon"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download App Sandbox for Windows 11 on Intel or AMD"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download App Sandbox for macOS on Apple silicon"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.19">Release notes</a> · <a href="#get-started">Get started</a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> · <a href="#get-started">Get started</a>
 </p>
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## One PC or Mac, three desktops
+## Share the GPU you already own
 
-Keep using your PC or Mac while both VMs share its GPU.
+Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
 
 <p align="center">
   <picture>
@@ -28,44 +28,46 @@ Keep using your PC or Mac while both VMs share its GPU.
   </picture>
 </p>
 
-Windows uses **GPU paravirtualization (GPU-PV)**. Apple silicon Macs use **App Sandbox Metal GPU** for Windows and Ubuntu VMs.
+Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). No separate Linux, Proxmox or QEMU installation required.
 
-### Gaming on Windows 11 Home
+### Gaming and 3D on Windows 11
 
-Play games, render 3D scenes or edit video in a Windows VM. **No Pro upgrade required.**
+**Windows 11 Home is enough.** Pro and Enterprise work too. GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its installed driver with your VMs.
 
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
-- **Games** — HDR, fullscreen and up to **four gamepads with rumble**.
+- **Gaming** — Fullscreen, HDR, up to **240 Hz** and up to four gamepads with rumble.
 - **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12), Vulkan and OpenGL.
-- **Rendering and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
+- **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
-With **Match window size**, the VM follows your display’s refresh rate up to **240 Hz**. Support varies by GPU, driver, display and game.
+### Gaming and 3D on Apple silicon
 
-### On Apple silicon
-
-Run Windows 11, Ubuntu or macOS on your Mac. Supported Windows and Ubuntu VMs use Metal by default and can match your display up to **120 Hz**.
+Our custom **App Sandbox Metal GPU** driver lets Windows 11 and Ubuntu VMs share your Mac’s GPU.
 
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
+
+- **Gaming** — Fullscreen, HDR, up to **120 Hz** and up to four gamepads with rumble.
+- **3D graphics** — OpenGL and Vulkan in Windows and Ubuntu, plus D3D12 and D3D11 in Windows.
+- **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
+
+Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, display and application.
 
 <details>
 <summary><strong>Compare graphics support by host and guest</strong></summary>
 
-| Guest | Windows 11 Home or Pro | Apple silicon Mac |
+| Guest | Windows 11 PC | Apple silicon Mac |
 | --- | --- | --- |
-| Windows 11 | DirectX 9–12, OpenGL, Vulkan, OpenCL | Direct3D 12, OpenGL, experimental Vulkan via Dozen |
+| Windows 11 | DirectX 9–12, OpenGL, Vulkan, OpenCL | D3D12, D3D11, OpenGL, Vulkan via Dozen |
 | Ubuntu 26.04 LTS | OpenGL, Vulkan | OpenGL, Vulkan |
 | macOS 27 | — | Metal |
-
-The refresh rate limits apply to GPU-accelerated Windows and Ubuntu guests using **Match window size**.
 
 </details>
 
 ## Get started
 
-- **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
-- **macOS 27+** — Extract the ZIP and open **AppSandbox.app**.
+- **Windows 11 Home or higher** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
+- **macOS 27+ on Apple silicon** — Extract the ZIP and open **AppSandbox.app**.
 
 <p align="center"><img src="docs/app-sandbox-list.png" width="720" alt="App Sandbox on Mac with Windows, Ubuntu and macOS running"></p>
 
@@ -94,15 +96,15 @@ and confirm the settings before starting.
 
 ## App Sandbox Swarm Manager
 
-Give each agent its own VM. Watch them work side by side and take control of any desktop.
+Watch your AI agents test different features of the same build in parallel, each in its own VM.
 
-[![Eight AI agents testing materials and camera controls in Orbit Studio across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+[![Eight agents test materials, orbit, move, scale, roughness, zoom, subdivision and export in separate Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
 
 ```text
 Open Swarm Manager with App Sandbox MCP.
-Have one subagent test the same build of
-my app in each VM. Compare screenshots
-and leave any failures open for me.
+Test the same build of my app in each VM.
+Give each subagent a different feature
+to test. Leave failures open for me.
 ```
 
 ## Guides
@@ -115,7 +117,7 @@ and leave any failures open for me.
 The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste. You can turn off **Share clipboard** per VM.
 
 - **Copy files and folders** with **File transfer** in the viewer menu. It works without networking or clipboard sharing and never overwrites existing files.
-- **Resize the desktop** with **Match window size**. On Windows, right-click the viewer title bar for **Borderless fullscreen**. Hover at the top center to exit.
+- For **borderless fullscreen** on Windows, right-click the viewer title bar. Hover at the top center to exit.
 - **Use up to four gamepads** with rumble in Windows and Ubuntu VMs. Connect them to the host, click inside the viewer and press a face button on each controller to join.
 - **Connect over SSH** through a local port, even without guest networking. Enable **SSH Server** during setup.
 
@@ -136,7 +138,7 @@ The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste.
 <summary><strong>Under the hood and graphics test results</strong></summary>
 
 - On **Windows**, App Sandbox creates the VM and attaches its GPU through [HCS](src/backend_win/hcs_vm.c). [HCN](src/backend_win/hcn_network.c) manages networking. Ubuntu guests use [dxgkrnl, Mesa and the App Sandbox DRM driver](tools/linux) for graphics and display.
-- **Mac hosts** run macOS guests with [Virtualization.framework](src/backend_mac/vz_vm.m). Windows and Ubuntu guests run on [QEMU with HVF](src/backend_mac/qemu_vm.m). The [Windows D3D12 driver](tools/gpu-umd) sends commands over [shared memory](tools/transport) to a [Metal worker](tools/gpu-worker-mac) on the Mac.
+- **Mac hosts** run macOS guests with [Virtualization.framework](src/backend_mac/vz_vm.m). Windows and Ubuntu guests run on [QEMU with HVF](src/backend_mac/qemu_vm.m). The [Windows D3D11 and D3D12 driver](tools/gpu-umd) sends commands over [shared memory](tools/transport) to a [Metal worker](tools/gpu-worker-mac) on the Mac.
 - The HTTP API and [MCP server](src/core/mcp_server.c) share one [operation catalog](src/core/api_operations.c).
 
 **D3D12 test results** · Windows 11 ARM64 on an M5 Max · [Windows HLK](reports/HLK-PASS-LIST.md) · [vkd3d-proton](reports/VKD3D-PROTON-PASS-LIST.md)
