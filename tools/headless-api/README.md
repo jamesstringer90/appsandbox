@@ -5,7 +5,7 @@ deploy a build, run it over SSH and test the graphical app with a mouse,
 keyboard or virtual controller. You can watch each desktop in Swarm Manager
 or run the same tests with the viewers closed.
 
-[Connect an MCP client](#mcp) · [Swarm Manager](#swarm-manager) ·
+[Connect an MCP client](#mcp) · [MCP tools](#mcp-tools) · [Swarm Manager](#swarm-manager) ·
 [File transfers](#file-transfers) · [Desktop input](#desktop-input-and-user-control) ·
 [SSH](#streaming-ssh-sessions) · [HTTP routes](#http-routes)
 
@@ -107,6 +107,11 @@ name, HTTP method, path, and input schema. Python exposes it through
 `c.operations()` and can invoke an operation with
 `c.operation(operation_name, **arguments)`.
 
+For direct HTTP calls, find the entry in `operations` by `name`. Use its
+`method` and prefix its `path` with `/v1`. Substitute path parameters such as
+`{vm_id}` in the URL. Send only the remaining `inputSchema` arguments in the
+JSON body.
+
 ### MCP
 
 1. Open App Sandbox and select **MCP online** in the toolbar.
@@ -146,9 +151,42 @@ use another.
 ### MCP tools
 
 Use `tools/list` to discover the tools and argument schemas on the connected
-version. If you implement a client, send `initialize`, retain the returned
-`Mcp-Session-Id` and send `notifications/initialized` before listing or calling
-tools. Use the same session for event subscriptions and reads.
+version. Each API operation has a matching MCP tool. The three event tools
+manage subscriptions within an MCP session.
+
+For example, to read a VM's status, replace the sample ID with an `id` from
+`vm_list`. HTTP uses `GET /v1/vm-ids/vm-0123456789abcdef`. MCP takes the ID
+in `arguments` alongside any other tool options.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "vm_status",
+    "arguments": {"vm_id": "vm-0123456789abcdef"}
+  }
+}
+```
+
+<details>
+<summary>Implementing a Streamable HTTP client</summary>
+
+1. POST a JSON-RPC 2.0 `initialize` request to `/mcp` with a request ID and
+   no session header. Supported protocol versions are `2025-03-26`,
+   `2025-06-18` and `2025-11-25`.
+2. On subsequent requests, send the returned `Mcp-Session-Id` header and
+   the negotiated `MCP-Protocol-Version`. Keep sending the bearer token.
+   If you send `Origin`, use `http://127.0.0.1:<port>` or `http://localhost:<port>`
+   with the server's port.
+3. POST `notifications/initialized` without an ID. Expect HTTP `202`.
+   Send `tools/list` and `tools/call` as POST requests with IDs.
+4. Use `DELETE /mcp` to end the session. If the session returns HTTP `404`,
+   initialize again and renew any event subscription. `GET /mcp` returns
+   `405`. For HTTP event streaming, use [`GET /v1/events`](#status-events).
+
+</details>
 
 | Tool group | Tools |
 |---|---|
@@ -165,11 +203,14 @@ tools. Use the same session for event subscriptions and reads.
 | Events | `events_subscribe`, `events_read`, `events_unsubscribe` |
 | Host | `host_shutdown` |
 
-MCP tools use the API's operations and validation. Results include structured
-JSON and text. Screenshots include an MCP image content block with structured
-metadata. SSH reads include readable stdout/stderr text as well as the
-base64-encoded bytes in `structuredContent`. Operation failures set `isError`
-and include an error object; malformed MCP requests use JSON-RPC errors.
+**Check the tool result even on HTTP `200`.** A JSON-RPC failure has a
+top-level `error`. A failed tool call sets `result.isError` to `true` and
+puts the API error in `result.structuredContent.error`. Read its `code` and
+`message` before deciding whether to retry.
+
+On success, read `result.structuredContent`. Screenshots put metadata there
+and the PNG in an image block in `result.content`. SSH reads include readable
+output in text blocks and the original base64 bytes in `structuredContent`.
 
 ### Port configuration
 
@@ -192,7 +233,9 @@ and MCP URLs are printed in the application log and written to `host.json`.
 `version()["capabilities"]` advertises `snapshots`, `templates`, `screenshots`,
 `input`, `sshSessions`, `gpuSelection`, `diskResize`, `fileTransfers`, `guestOs`,
 `templateGuestOs`, and `networkModes`. `guestOsNames` maps the guest identifiers to display labels.
-Choose operations and guest types using these capabilities.
+On Mac, `metalGpuMemory` also indicates whether the host offers App Sandbox
+Metal GPU memory configuration. Check capabilities before choosing an
+operation or guest type. A tool can be listed on an unsupported host.
 
 | Feature | Windows host | macOS host |
 |---|---|---|
@@ -237,7 +280,12 @@ print(c.status(vm_id=vm_id))
 Names are case-insensitive, and ambiguous name lookups are rejected. Use IDs
 when retaining a resource identity across calls.
 
-A VM status object contains:
+`vm_list` returns a `vms` array. Pass a VM's `id` as `vm_id` to `vm_status`.
+`template_list` returns a `templates` array of completed templates. To track
+a build in progress, pass the `id` from `template_create` as `template_id`
+to `template_status`.
+
+Both hosts include these fields in each VM status object:
 
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
@@ -246,15 +294,20 @@ hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName,
 diskResizeSupported, fileTransferSupported, agentVersion
 ```
 
-Both hosts derive `state` using the same order:
+Windows also returns `netAdapter`. macOS adds `gpuMemoryMb`,
+`gpuAcceptedMemoryMb` and `gpuWorkerReady`. If the guest has not reported
+an agent version, `agentVersion` is `"unknown"`.
+
+Both hosts use the first matching condition to derive `state`:
 
 | State | Meaning |
 |---|---|
 | `building` | Preparing the guest disk or installation |
-| `booting` | VM start is in progress, or an installed running guest is waiting for its agent |
+| `booting` | VM start is in progress |
 | `stopped` | Powered off |
 | `stopping` | Running VM has a shutdown request in progress |
 | `installing` | Powered on, with installation incomplete |
+| `booting` | Installed guest is running and waiting for its agent |
 | `online` | Installation complete and guest agent online |
 
 The guest agent is the service installed inside the VM. Its version is
@@ -300,7 +353,19 @@ Select a ready macOS template with `templateId` or `templateName` to clone it in
 
 ### Creation settings
 
-Paths refer to files and directories on the host running AppSandbox.
+Use these JSON fields with `vm_create` (`POST /v1/vms`) or `template_create`
+(`POST /v1/templates`). Paths refer to the host running App Sandbox.
+Supply `adminUser` and `adminPass` even though the discovery schema only
+marks `name` and `osType` as required.
+
+For a new Windows or Ubuntu VM, choose graphics by host:
+
+- **Windows** — Set `gpuMode` to `1` for the default GPU or pass a `gpuId`
+  from `host_status.gpus`. Omitting both selects `0` (no GPU sharing).
+- **Mac** — Omit both fields to use Metal for guest types listed in the
+  GPU's `defaultFor` array. To select Metal explicitly, pass
+  `gpuId: "appsandbox-metal"`. Setting only `gpuMode: 1` skips automatic
+  Metal selection.
 
 | Key | Meaning |
 |---|---|
@@ -395,6 +460,13 @@ Create a branch by starting from a snapshot with a branch name:
 c.start("dev", snap_index=2, branch_name="experiment", open_display=False)
 ```
 
+For `vm_start` or HTTP `POST /v1/vm-ids/{vm_id}/start`, use `snapIndex`
+with either `branchName` to create a branch or `branchIndex` to select one.
+Omit all three to boot the current disk. Use `snapIndex: -2` for the base
+disk. The snapshot tools use `snapshot_index` for the path index.
+`snapshot_rename` takes `name` and an optional `branchIndex`.
+`snapshot_delete_branch` takes `branch_index`.
+
 Use `snap_index=-2` for branches of the base disk. The base disk itself is not
 a deletable snapshot; its branches can be renamed or deleted. Snapshot and
 branch indices must be integers within the operation's supported range.
@@ -461,12 +533,23 @@ agent. File contents travel directly between the host and guest.
 | `file_transfer_status` | Pass the returned `transferId` as `transfer_id`. Batch results have a separate ID for each entry in `transfers`. |
 | `file_transfer_cancel` | Pass `transfer_id`, then check status until the job ends. |
 
-A queued copy can still fail. Check `state` for `completed`, `failed` or
-`cancelled`. Progress includes `bytesTransferred`, `bytesTotal` (null until
-known), `filesCompleted` and `bytesPerSecond`. Existing destinations are
-never overwritten. For `symbolic_links_present`, ask whether to omit links
-or cancel. Retry with `skipSymbolicLinks: true` only if the user chooses
-to omit them.
+`file_list` returns `path`, `entries`, `totalEntries` and `nextOffset`.
+Stop paging when `nextOffset` is null.
+
+1. A successful start or batch request returns HTTP `202`. A single copy
+   returns a job with a `transferId`. A batch returns a `transfers` array
+   with one job per item. Each VM runs one copy at a time.
+2. Poll `file_transfer_status` with the same `vm_id` and each `transfer_id`.
+   States `queued`, `running` and `cancelling` are still pending. Progress
+   includes `bytesTransferred`, `bytesTotal` (null until known),
+   `filesCompleted` and `bytesPerSecond`.
+3. Only `completed` means the copy succeeded. On `failed` or `cancelled`,
+   inspect the job's `errorName`, `errorCode` and `error` even if the status
+   request returned HTTP `200`.
+
+Existing destinations are never overwritten. For `symbolic_links_present`,
+ask whether to omit links or cancel. Retry with `skipSymbolicLinks: true`
+only if the user chooses to omit them.
 
 The Python methods have the same names. Use `host_path`, `guest_path` and
 `skip_symbolic_links` for their keyword arguments.
@@ -496,6 +579,8 @@ VM into view and `display_close` leaves the pane open. Use `grid_close` to
 leave the workspace.
 
 Read `display_status` before sending changes and again to confirm them.
+`display_open` can return `202` with `displayOpen: false` while the pane
+opens. Check `display_status.open` before configuring fullscreen.
 
 - `open` and `ready` describe viewer presence and display readiness.
   To change `fullscreen` on an open standalone viewer, call `display_configure`.
@@ -508,7 +593,8 @@ Read `display_status` before sending changes and again to confirm them.
   security screen with a screenshot after the request is accepted.
 
 Screenshots work with the viewer open or closed and do not claim desktop
-input. A screenshot returns:
+input. HTTP and MCP accept `timeoutMs` from 1 through 10000 (default 5000).
+The HTTP response is a JSON object with two fields:
 
 ```text
 metadata: vmId, vm, osType, osName, width, height, stride, frameSeq,
@@ -559,9 +645,9 @@ and cursor. The viewer's mouse controls let the user:
 - **Stop agent:** cancel the task.
 
 On `409 user_has_control`, stop sending input and wait with
-`input_wait_for_control`; the user must choose Return control. A wait accepts
-`1` through `60000` milliseconds and may return without control when the wait
-expires, so inspect the returned flags. On `410 agent_cancelled`, acknowledge
+`input_wait_for_control`; the user must choose Return control. The HTTP and
+MCP field is `timeoutMs` (1–60000, default 30000). A wait can expire without
+returning control, so inspect the flags. On `410 agent_cancelled`, acknowledge
 with `input_finish` and end the task. Start another task only on a new user
 instruction. Call `input_finish` when work finishes or is abandoned.
 
@@ -675,6 +761,12 @@ stdout, and stderr. Sessions do not claim desktop input or activate its overlay.
 The host needs its system OpenSSH client and the AppSandbox key deployed in
 the guest. Close each session when finished.
 
+Pass the `sshSessionId` from `ssh_open` as `ssh_session_id` for subsequent
+calls with the same `vm_id`. For HTTP, put both IDs in the URL. To set a read
+timeout, POST to the session's `/read` route with `timeoutMs` (default 1000).
+If `ssh_open` returns `ssh_session_limit_reached`, drain finished sessions or
+close unused ones before opening another.
+
 | Python method | Result |
 |---|---|
 | `ssh_open(name, command="", pty=False)` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |
@@ -752,11 +844,16 @@ be refreshed; `alert` carries a message. For example:
 {"event": "vmStateChanged", "id": "vm-0123456789abcdef", "name": "dev", "running": true}
 ```
 
-MCP uses `events_subscribe`, `events_read`, and `events_unsubscribe` within
-the client session. `events_read` accepts `timeoutMs` from `0` through `30000`
-and `maxEvents` from `1` through `64`. Its response includes `events`,
-`subscribed`, `connected`, `streamEnded`, `streamError`, `droppedEvents`, and
-`pendingEvents`. Only one event read can be pending per session.
+For MCP, keep the same session throughout:
+
+1. Call `events_subscribe` before starting work. The subscription starts at
+   the current event cursor. Read current status for an initial snapshot.
+2. Call `events_read` with `timeoutMs` (0–30000, default 1000) and
+   `maxEvents` (1–64, default 64). Use `timeoutMs: 0` to poll without waiting.
+   Only one read can be pending per session.
+3. Process `events` and check `pendingEvents` and `droppedEvents`. The
+   response also reports `subscribed`, `connected`, `streamEnded` and
+   `streamError`. Call `events_unsubscribe` when finished.
 
 Events have no replay guarantee. Refresh current VM or template status after
 reconnecting, dropped events, or stream end. Use `status()`/`wait()` for
@@ -789,7 +886,7 @@ place of `/template-ids/{template_id}`.
 | GET, POST | `/vm-ids/{vm_id}/files/transfers` | List transfers or queue a file or directory copy |
 | POST | `/vm-ids/{vm_id}/files/transfers/batch` | Queue multiple files and directories |
 | GET, DELETE | `/vm-ids/{vm_id}/files/transfers/{transfer_id}` | Check progress or request cancellation |
-| POST | `/vm-ids/{vm_id}/screenshot` | PNG screenshot; optional `timeoutMs` |
+| POST | `/vm-ids/{vm_id}/screenshot` | JSON with metadata and a base64 PNG, optional `timeoutMs` |
 | GET, POST | `/vm-ids/{vm_id}/input` | Input status or an `actions` batch |
 | POST, DELETE | `/vm-ids/{vm_id}/input/control` | Request control or finish work |
 | POST | `/vm-ids/{vm_id}/input/wait` | Wait for control; optional `timeoutMs` |
@@ -805,11 +902,22 @@ place of `/template-ids/{template_id}`.
 
 ## HTTP status and errors
 
-Swarm Manager changes return `202` with `accepted: true`.
-Successful VM and template lifecycle actions return `202` with `ok`,
-`accepted`, `action`, `id`, and `name`. Status queries, edits, screenshots,
-input, and SSH use `200` on success. Wait for lifecycle status to confirm
-an asynchronous operation's outcome.
+HTTP `202` means the host accepted a request. Check the resulting state
+before depending on it. MCP returns the operation's data in
+`result.structuredContent`.
+
+| Accepted operation | Response | How to confirm |
+|---|---|---|
+| VM creation, start, shutdown, stop or deletion | `ok`, `accepted`, `action`, `id`, `name` | `vm_status` or `vm_list` |
+| Template creation or deletion | Same fields with a template ID | `template_status` or `template_list` |
+| Snapshot or branch changes on Windows | Same fields with the VM ID | `snapshot_list` |
+| Swarm Manager changes | `accepted: true` | `grid_status` and `host_monitors` |
+| File transfer start or batch | One job or a `transfers` array | `file_transfer_status` for each job |
+| Display configuration or pending viewer open | `ok`, `accepted` | `display_status` |
+| Ctrl+Alt+Del | `ok`, `accepted` | `screenshot` |
+
+Successful status queries, VM edits, screenshots, input and SSH calls use
+HTTP `200`. A successful `host_shutdown` returns `200` with `stopping: true`.
 
 Errors use this shape:
 
@@ -820,13 +928,13 @@ Errors use this shape:
 | Status | Meaning |
 |---|---|
 | `200` | Successful query or synchronous operation |
-| `202` | Lifecycle operation accepted asynchronously |
+| `202` | Request accepted for processing |
 | `400` | Invalid arguments, JSON, field types, indices, or request size |
 | `401` | Missing or invalid bearer token |
-| `403` | Requested guest feature has not granted access (`permission_denied`) |
+| `403` | Guest permission denied (`permission_denied`), file access denied (`file_transfer_failed`) or invalid MCP origin (`invalid_origin`) |
 | `404` | Resource, route, or session not found |
 | `405` | Unsupported HTTP method for the route |
-| `409` | Resource conflict or not ready; examples include `vm_running`, `vm_starting`, `vm_building`, `vms_active`, `no_display`, `display_not_ready`, `not_ready`, and `user_has_control` |
+| `409` | Conflict or unavailable operation. Examples include `vm_running`, `vm_starting`, `vm_building`, `vms_active`, `no_display`, `display_not_ready`, `not_ready`, `user_has_control` and `file_transfer_agent_unsupported`. Unsupported display settings and Ctrl+Alt+Del can return `409 not_supported`. |
 | `410` | Agent work cancelled by the user (`agent_cancelled`) |
 | `500` | Operation failed (`operation_failed`, `automation_failed`, or an operation-specific code) |
 | `501` | Unsupported host/guest feature, key, or layout text (`not_supported`) |
