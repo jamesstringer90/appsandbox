@@ -1,9 +1,9 @@
-<h1 align="center">App Sandbox</h1>
+<h1 align="center"><img src="src/app_mac/Assets.xcassets/AppIcon.appiconset/icon_256x256.png" width="56" height="56" align="absmiddle" alt=""> App Sandbox</h1>
 
 <p align="center">
   <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
   Play games, run 3D apps or give each AI agent its own desktop.<br>
-  Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
+  Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a>
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> · <a href="#get-started">Get started</a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>
 </p>
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
@@ -28,7 +28,7 @@ Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
   </picture>
 </p>
 
-Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). No separate Linux, Proxmox or QEMU installation required.
+Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). You don’t need to enable the Hyper-V role or install Linux, Proxmox or QEMU separately.
 
 ### Gaming and 3D on Windows 11 Home or Pro
 
@@ -38,7 +38,7 @@ GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its ins
 
 - **Gaming** — Fullscreen, HDR, up to **240 Hz** and up to four gamepads with rumble.
 - **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
-- **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12), Vulkan and OpenGL.
+- **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12) in Windows, plus Vulkan and OpenGL in Windows and Ubuntu.
 - **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
 ### GPU acceleration on Apple silicon
@@ -48,21 +48,10 @@ Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windo
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
 - **Display and input** — Fullscreen, HDR and up to four gamepads with rumble.
-- **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
+- **3D graphics** — D3D12 and D3D11 in Windows, OpenGL and Vulkan in Windows and Ubuntu, and Metal in macOS.
 - **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
 
 Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, display and application.
-
-<details>
-<summary><strong>Compare graphics support by host and guest</strong></summary>
-
-| Guest | Windows 11 Home or Pro | Apple silicon Mac |
-| --- | --- | --- |
-| Windows 11 | DirectX 9–12, OpenGL, Vulkan, OpenCL | D3D12, D3D11, OpenGL, Vulkan via Dozen |
-| Ubuntu 26.04 LTS | OpenGL, Vulkan | OpenGL, Vulkan |
-| macOS 27 | — | Metal |
-
-</details>
 
 ## Get started
 
@@ -80,6 +69,9 @@ Click **New Sandbox**, choose an OS and select its installer. Click **Create San
 - **Windows 11** — [Intel or AMD ISO](https://www.microsoft.com/software-download/windows11) or [ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64) for Macs and Windows on Arm.
 - **Ubuntu** — [26.04 LTS Desktop ISO](https://ubuntu.com/download/desktop) for your processor.
 - **macOS** — App Sandbox downloads the installer from Apple on your Mac.
+
+> **Default VM login** — Username `user` · Password `test123`<br>
+> You can change both under **Guest access** during setup.
 
 ### Ask your AI agent to do it
 
@@ -108,32 +100,62 @@ model for a space scene. Export
 each model as a GLB file.
 ```
 
-## Guides
+## Quick tips
 
-[API & Python SDK](tools/headless-api/README.md) · [MCP tools](tools/headless-api/README.md#mcp-tools) · [File transfers](tools/headless-api/README.md#file-transfers) · [SSH](tools/headless-api/README.md#streaming-ssh-sessions) · [Snapshots](tools/headless-api/README.md#templates-snapshots-and-branches) · [All releases](https://github.com/jamesstringer90/appsandbox/releases)
+**Right-click the VM window’s title bar** to open the viewer menu. In Windows and Ubuntu VMs, you can mute audio, toggle clipboard sharing and use these controls.
+
+- **Transmit Keyboard Hotkeys** sends shortcuts to the VM.
+- **Match window size** adjusts the VM’s resolution as you resize the window.
+- **File transfer** copies files and folders without networking or clipboard sharing. It never overwrites existing files.
+- **Borderless fullscreen** is available on Windows. To exit, move the pointer to the very top center of the screen and click **Exit fullscreen** when it appears.
+
+**Using a gamepad?** Connect it to your computer, click inside a Windows or Ubuntu VM and press a face button (A, B, X, Y or equivalent). Repeat for up to four controllers.
 
 <details>
-<summary><strong>Viewer controls and gamepads</strong></summary>
+<summary><strong>Upgrade an App Sandbox VM</strong></summary>
 
-The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste. You can turn off **Share clipboard** per VM.
+**Windows and macOS VMs** — Save your work first. The upgrade restarts the VM automatically.
 
-- **Copy files and folders** with **File transfer** in the viewer menu. It works without networking or clipboard sharing and never overwrites existing files.
-- For **borderless fullscreen** on Windows, right-click the viewer title bar. Hover at the top center to exit.
-- **Use up to four gamepads** with rumble in Windows and Ubuntu VMs. Connect them to the host, click inside the viewer and press a face button on each controller to join.
-- **Connect over SSH** through a local port, even without guest networking. Enable **SSH Server** during setup.
+1. [Download App Sandbox](https://github.com/jamesstringer90/appsandbox/releases) for your computer. Extract it, open the new version and start your VM.
+2. Copy the downloaded ZIP into the VM. **For a Windows VM on a Mac**, use the **Windows Arm64 ZIP** from the same release instead.
+3. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside.
+4. Run the upgrader inside the VM.
+   - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y** to install.
+   - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
+
+**Ubuntu VMs** — Create a new VM for the latest guest components, or ask your AI assistant to help update your existing VM manually.
 
 </details>
 
 <details>
-<summary><strong>Templates, disk space and Windows tips</strong></summary>
+<summary><strong>Test GPU acceleration on Windows</strong></summary>
+
+On a Windows PC, download [gpu-test.zip](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.2/gpu-test.zip), extract it inside your Windows VM and run `gpu-test.exe`.
+
+Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL and Vulkan. A missing or incorrectly rendered cube points to a problem with that graphics API. Individual games can still have compatibility issues even if all six pass.
+
+</details>
+
+<details>
+<summary><strong>Connect over SSH or remote desktop</strong></summary>
+
+- **SSH** — Enable **SSH server** when creating the VM. [Connect through a local port](tools/headless-api/README.md#ssh-and-key-deployment) even with guest networking disabled.
+- **Remote desktop** — For remote access to a Windows VM, try [Phaze](https://phaze.app).
+
+</details>
+
+<details>
+<summary><strong>Templates, disk space and Windows tools</strong></summary>
 
 - [Build a template](tools/headless-api/README.md#templates-snapshots-and-branches) for Windows guests on either host or macOS guests on Mac.
 - Grow the disk in **Edit** with the VM stopped and no snapshots or branches. Growth is permanent. The system volume expands on the next boot.
 - On Windows hosts with nested virtualization, run Docker or Claude Cowork inside a Windows VM. For driver development, **Test Mode** enables test-signing inside the guest.
-- Download [gpu-test.zip](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.2/gpu-test.zip) and run `gpu-test.exe` in a Windows guest on a Windows PC. Each rotating cube tests one graphics API. Game compatibility varies.
-- For remote access to a Windows VM, try [Phaze](https://phaze.app).
 
 </details>
+
+## Guides
+
+[API & Python SDK](tools/headless-api/README.md) · [MCP tools](tools/headless-api/README.md#mcp-tools) · [File transfers](tools/headless-api/README.md#file-transfers) · [SSH](tools/headless-api/README.md#streaming-ssh-sessions) · [Snapshots](tools/headless-api/README.md#templates-snapshots-and-branches) · [All releases](https://github.com/jamesstringer90/appsandbox/releases)
 
 <details>
 <summary><strong>Technical deep dive · Why App Sandbox?</strong></summary>
@@ -165,5 +187,3 @@ Thanks to [NanaBox](https://github.com/M2Team/NanaBox) for the HCS reference.
 Share what you’re running on [Discord](https://discord.gg/gzKH2C3yzD). I welcome [pull requests](CONTRIBUTING.md), including AI-assisted work, as suggestions. I rarely review or merge them directly, but I credit contributions that shape a change.
 
 [MIT](LICENSE) © 2026 James Stringer. The [Linux DRM module](tools/linux/asb_drm) is dual-licensed MIT or GPL-2.0. Bundled components retain their own licenses. See [third-party notices](THIRD-PARTY-NOTICES.md) and [QEMU source and build notes](vendor/qemu-ivshmem/README.md).
-
-[![All-time downloads](https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&color=4ea6f5)](https://github.com/jamesstringer90/appsandbox/releases)
