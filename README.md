@@ -43,11 +43,11 @@ Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to tw
 
 ### GPU acceleration on Apple silicon
 
-Our custom **App Sandbox Metal GPU** driver lets Windows 11 and Ubuntu VMs share your Mac’s GPU.
+Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windows 11 and Ubuntu VMs. Our custom **App Sandbox Metal GPU** driver lets them share your Mac’s GPU.
 
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
-- **Display and input** — Fullscreen, HDR, up to **120 Hz** and up to four gamepads with rumble.
+- **Display and input** — Fullscreen, HDR and up to four gamepads with rumble.
 - **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
 - **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
 
