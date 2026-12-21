@@ -17,9 +17,15 @@
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## Gaming on Windows 11 Home
+## One GPU, multiple VMs
 
-Play games, render 3D scenes or edit video in a Windows VM. **GPU-PV** lets multiple VMs share your laptop or desktop graphics card. **No Pro upgrade required.**
+![One GPU powers a Windows 11 VM running a game, your desktop editing video and an Ubuntu VM rendering a 3D model.](docs/gpu-sharing.svg)
+
+Share your GPU with Windows and Ubuntu VMs using **GPU paravirtualization (GPU-PV)** on Windows or **App Sandbox Metal GPU** on Mac.
+
+### Gaming on Windows 11 Home
+
+Play games, render 3D scenes or edit video in a Windows VM. **No Pro upgrade required.**
 
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
@@ -32,7 +38,7 @@ With **Match window size**, the VM follows your display’s refresh rate up to *
 
 ### On Apple silicon
 
-Run Windows 11, Ubuntu or macOS on your Mac. App Sandbox selects **Metal GPU** by default for supported Windows and Ubuntu VMs, with refresh rates up to **120 Hz**.
+Run Windows 11, Ubuntu or macOS on your Mac. Supported Windows and Ubuntu VMs use Metal by default and can match your display up to **120 Hz**.
 
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
