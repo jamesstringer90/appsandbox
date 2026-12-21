@@ -1,104 +1,100 @@
-# App Sandbox
+<h1 align="center">App Sandbox</h1>
 
-Create multiple **GPU-accelerated virtual machines** on Windows 11 Home, Windows 11 Pro or macOS. Set them up in a few clicks or ask your AI agent to do it through MCP.
+<p align="center">
+  <strong>Run multiple GPU-accelerated virtual machines on Windows 11 Home or macOS.</strong><br>
+  Play games, run 3D apps or give each AI agent its own desktop.<br>
+  Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a>
+</p>
 
-**Free and open source** · [MIT license](LICENSE) · [Discord](https://discord.gg/gzKH2C3yzD)
+<p align="center">
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="272" alt="Download App Sandbox for Windows 11 on Intel or AMD"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="272" alt="Download App Sandbox for macOS on Apple silicon"></a>
+</p>
 
-**Download App Sandbox** · [v0.1.19](https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.19)
-
-| [**Windows**](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip) | [**Mac**](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip) | [**Windows ARM**](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip) |
-| :---: | :---: | :---: |
-| Intel, AMD | Apple silicon | ARM64 |
+<p align="center">
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.19">Release notes</a> · <a href="#get-started">Get started</a>
+</p>
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## Get started
+## Gaming on Windows 11 Home
 
-- **Windows 11** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
-- **macOS 27+** — Extract the ZIP and open **AppSandbox.app** on your Apple silicon Mac.
+Play games, render 3D scenes or edit video in a Windows VM. **GPU-PV** lets multiple VMs share your laptop or desktop graphics card. **No Pro upgrade required.**
 
-![The App Sandbox toolbar with Swarm Manager, MCP online and New Sandbox](docs/app-sandbox-list.jpg)
+<p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
-### Create a VM yourself
+- **Games** — HDR, fullscreen and up to **four gamepads with rumble**.
+- **Upscaling** — NVIDIA DLSS, [AMD FSR](https://www.amd.com/en/products/graphics/technologies/fidelityfx/super-resolution.html) and [Intel XeSS](https://www.intel.com/content/www/us/en/support/articles/000095999/graphics.html) in supported games.
+- **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12), Vulkan and OpenGL.
+- **Rendering and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
-![New Sandbox with Windows 11, Ubuntu and macOS on a Mac](docs/new-sandbox.png)
+With **Match window size**, the VM follows your display’s refresh rate up to **240 Hz**. Support varies by GPU, driver, display and game.
 
-Choose **New Sandbox**, select an installer and click **Create Sandbox**. App Sandbox installs the OS and boots the VM for you.
+### On Apple silicon
 
-- **Windows 11** — [Intel / AMD ISO](https://www.microsoft.com/software-download/windows11) or [ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64) for Macs and Windows on Arm.
-- **Ubuntu** — [26.04 LTS Desktop ISO](https://ubuntu.com/download/desktop) for your processor.
-- **macOS** — On a Mac, App Sandbox downloads the installer from Apple.
+Run Windows 11, Ubuntu or macOS on your Mac. App Sandbox selects **Metal GPU** by default for supported Windows and Ubuntu VMs, with refresh rates up to **120 Hz**.
 
-### Set up VMs with AI
-
-[![Connect an AI client from MCP online](docs/connect-mcp.png)](tools/headless-api/README.md#mcp)
-
-Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the steps. Then paste this prompt.
-
-```text
-Use App Sandbox MCP to check my PC or Mac.
-Help me create Windows 11 and Ubuntu VMs
-with GPU acceleration. Ask for any missing
-ISOs and confirm the settings with me first.
-```
-
-### Swarm Manager
-
-[![Two agents working in Windows 11 and Ubuntu VMs on one Windows PC](docs/swarm-windows.jpg)](tools/headless-api/README.md#swarm-manager)
-
-```text
-Open Swarm Manager with App Sandbox MCP.
-Have one subagent test my app in each VM.
-Compare screenshots. Leave failures open.
-```
-
-Watch every desktop live on one monitor. Drag to rearrange them or take control of any VM.
-
-## GPU acceleration
-
-On Windows 11 Home or Pro, share your graphics card across VMs with **GPU-PV**. Run DirectX 9–12, OpenGL and Vulkan apps in a Windows VM.
-
-On supported Macs, new Windows and Ubuntu VMs use **App Sandbox Metal GPU** by default.
-
-![Graphics selection and dedicated memory for a new VM on Mac](docs/metal-gpu.png)
-
-| Host | Guests | Match window size |
-| --- | --- | --- |
-| Windows 11 Home or Pro | Windows 11, Ubuntu 26.04 LTS | Up to **240 Hz** |
-| Apple silicon Mac | Windows 11, Ubuntu 26.04 LTS, macOS 27 | Up to **120 Hz** |
-
-Refresh rates apply to supported GPU-accelerated Windows and Ubuntu guests.
+<p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
 <details>
-<summary><strong>Graphics APIs, HDR and video acceleration</strong></summary>
+<summary><strong>Compare graphics support by host and guest</strong></summary>
 
-| Guest | Windows host | Mac host |
+| Guest | Windows 11 Home or Pro | Apple silicon Mac |
 | --- | --- | --- |
 | Windows 11 | DirectX 9–12, OpenGL, Vulkan, OpenCL | Direct3D 12, OpenGL, experimental Vulkan via Dozen |
 | Ubuntu 26.04 LTS | OpenGL, Vulkan | OpenGL, Vulkan |
 | macOS 27 | — | Metal |
 
-Compatible NVIDIA GPUs also support CUDA and DLSS in Windows guests on Windows. HDR and hardware video encoding and decoding depend on the hardware, driver and app.
+The refresh rate limits apply to GPU-accelerated Windows and Ubuntu guests using **Match window size**.
 
 </details>
+
+## Get started
+
+- **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
+- **macOS 27+** — Extract the ZIP and open **AppSandbox.app**.
+
+<p align="center"><img src="docs/app-sandbox-list.png" width="720" alt="App Sandbox on Mac with Windows, Ubuntu and macOS running"></p>
+
+### Create a virtual machine
+
+Click **New Sandbox**, choose an OS and select its installer. Click **Create Sandbox** to install and boot it automatically.
+
+<p align="center"><img src="docs/new-sandbox.png" width="640" alt="New Sandbox with Windows 11, Ubuntu and macOS on a Mac"></p>
+
+- **Windows 11** — [Intel or AMD ISO](https://www.microsoft.com/software-download/windows11) or [ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64) for Macs and Windows on Arm.
+- **Ubuntu** — [26.04 LTS Desktop ISO](https://ubuntu.com/download/desktop) for your processor.
+- **macOS** — App Sandbox downloads the installer from Apple on your Mac.
+
+### Ask your AI agent to do it
+
+Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the connection steps. Then paste this into your AI chat.
+
+<p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
+
+```text
+Use App Sandbox MCP to create Windows 11
+and Ubuntu VMs with GPU acceleration.
+Check my hardware, ask me for the ISOs
+and confirm the settings before starting.
+```
+
+## App Sandbox Swarm Manager
+
+Give each agent its own VM. Watch them work side by side and take control of any desktop.
+
+[![Eight AI agents testing materials and camera controls in Orbit Studio across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+
+```text
+Open Swarm Manager with App Sandbox MCP.
+Have one subagent test the same build of
+my app in each VM. Compare screenshots
+and leave any failures open for me.
+```
 
 ## Guides
 
 [API & Python SDK](tools/headless-api/README.md) · [MCP tools](tools/headless-api/README.md#mcp-tools) · [File transfers](tools/headless-api/README.md#file-transfers) · [SSH](tools/headless-api/README.md#streaming-ssh-sessions) · [Snapshots](tools/headless-api/README.md#templates-snapshots-and-branches) · [All releases](https://github.com/jamesstringer90/appsandbox/releases)
-
-<details>
-<summary><strong>Already have a VM? Upgrade the guest components</strong></summary>
-
-Save your work first. The Windows and macOS upgrade utilities restart the VM automatically.
-
-1. Open the latest App Sandbox on your host and start the VM.
-2. Copy the release ZIP into the guest. Choose the package matching the **guest** OS and architecture. For Windows on a Mac, use the **Windows ARM64** ZIP.
-3. In the guest, extract the ZIP, open `vm-upgrade` and extract the ZIP inside it.
-4. On Windows, run `appsandbox-upgrade.exe`, approve the prompt and press **Y**. On macOS, open **AppSandbox VM Upgrade.app**, select **Install and restart** and approve the prompt.
-
-For **Ubuntu**, create a new VM to get the latest guest components.
-
-</details>
 
 <details>
 <summary><strong>Viewer controls and gamepads</strong></summary>
