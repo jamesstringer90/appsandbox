@@ -136,11 +136,23 @@ The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste.
 </details>
 
 <details>
-<summary><strong>Under the hood and graphics test results</strong></summary>
+<summary><strong>Technical deep dive · Why App Sandbox?</strong></summary>
 
-- On **Windows**, App Sandbox creates the VM and attaches its GPU through [HCS](src/backend_win/hcs_vm.c). [HCN](src/backend_win/hcn_network.c) manages networking. Ubuntu guests use [dxgkrnl, Mesa and the App Sandbox DRM driver](tools/linux) for graphics and display.
-- **Mac hosts** run macOS guests with [Virtualization.framework](src/backend_mac/vz_vm.m). Windows and Ubuntu guests run on [QEMU with HVF](src/backend_mac/qemu_vm.m). The [Windows D3D11 and D3D12 driver](tools/gpu-umd) sends commands over [shared memory](tools/transport) to a [Metal worker](tools/gpu-worker-mac) on the Mac.
-- The HTTP API and [MCP server](src/core/mcp_server.c) share one [operation catalog](src/core/api_operations.c).
+**Free and [MIT-licensed](LICENSE).** [James Stringer](https://www.linkedin.com/in/jamesstringerphotography/), creator of [Easy-GPU-PV](https://github.com/jamesstringer90/Easy-GPU-PV) (5,000+ GitHub stars), has shipped [20+ App Sandbox releases](https://github.com/jamesstringer90/appsandbox/releases).
+
+**Signed downloads.** App Sandbox LLC ships [EV-signed Windows binaries](tools/sign/SIGNING.md) for x64 and Arm64 with Microsoft-signed driver catalogs. The [Mac app](tools/sign/SIGNING_MAC.md) is signed with Developer ID and notarized by Apple.
+
+**Windows 11 Home or Pro.** Run multiple VMs through [Host Compute System](src/backend_win/hcs_vm.c) and Virtual Machine Platform. Home users don’t need the [Hyper-V role](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/get-started/install-hyper-v) or a Pro upgrade.
+
+**Games and 3D apps on Windows.** [GPU-PV](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization) shares your GPU with VMs while you keep using your PC. Windows 11 guests support D3D12, D3D11, Vulkan, OpenGL, HDR, up to 240 Hz and up to [four controllers with rumble](src/core/gamepad.h). [VirtualBox 7.2](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/guestadditions.html) lists Direct3D 11.0 or 11.1 for those guests. Game compatibility varies.
+
+**Cross-platform testing on Mac.** Run [macOS](src/backend_mac/vz_vm.m), [Windows and Ubuntu](src/backend_mac/qemu_vm.m) side by side on Apple silicon. Our [Windows driver](tools/gpu-umd) sends D3D12 and D3D11 commands to [Metal](tools/gpu-worker-mac). [Parallels Desktop 27](https://www.parallels.com/blogs/parallels-desktop-power-user-tips/) lists up to DirectX 11.1 for Windows 11 on Arm.
+
+**Persistent desktops.** [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/) discards changes on close. App Sandbox keeps each VM’s disk. On Windows hosts, [branch a snapshot](src/backend_win/snapshot.c) to test changes without copying the entire disk.
+
+**Full MCP support and headless automation.** The built-in [MCP server](src/core/mcp_server.c) exposes the [HTTP API’s VM operations](src/core/api_operations.c). Create VMs, transfer files and run commands over SSH from your AI client or the [Python SDK](tools/headless-api/asb.py). Both work in [headless mode](tools/headless-api/README.md#start-appsandbox).
+
+**Computer use in parallel.** Give each agent its own desktop. Agents can take screenshots and send mouse and keyboard input with viewers closed. Watch them in [Swarm Manager](tools/headless-api/README.md#swarm-manager) or [take over one VM](tools/headless-api/README.md#desktop-input-and-user-control) while the others keep working.
 
 **D3D12 test results** · Windows 11 ARM64 on an M5 Max · [Windows HLK](reports/HLK-PASS-LIST.md) · [vkd3d-proton](reports/VKD3D-PROTON-PASS-LIST.md)
 
@@ -148,7 +160,7 @@ The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste.
 
 ## Community
 
-Built by [James Stringer](https://www.linkedin.com/in/jamesstringerphotography/), author of [Easy-GPU-PV](https://github.com/jamesstringerparsec/Easy-GPU-PV). Thanks to [NanaBox](https://github.com/M2Team/NanaBox) for the HCS reference.
+Thanks to [NanaBox](https://github.com/M2Team/NanaBox) for the HCS reference.
 
 Share what you’re running on [Discord](https://discord.gg/gzKH2C3yzD). I welcome [pull requests](CONTRIBUTING.md), including AI-assisted work, as suggestions. I rarely review or merge them directly, but I credit contributions that shape a change.
 
