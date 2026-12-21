@@ -52,8 +52,6 @@ Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windo
 - **macOS VMs** — Metal graphics with Apple’s built-in virtual GPU.
 - **Video** — Hardware encoding and decoding in macOS, Windows and Ubuntu VMs.
 
-Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, display and application.
-
 ## Get started
 
 - **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
@@ -140,7 +138,7 @@ Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL 
 <details>
 <summary><strong>Connect over SSH or remote desktop</strong></summary>
 
-- **SSH** — Enable **SSH server** when creating the VM. [Connect through a local port](tools/headless-api/README.md#ssh-and-key-deployment) even with guest networking disabled.
+- **SSH** — When creating the VM, select **SSH server**, then **Deploy SSH key**. This lets your AI agent [run commands over SSH](tools/headless-api/README.md#ssh-and-key-deployment) without a password prompt, even with guest networking disabled.
 - **Remote desktop** — For remote access to a Windows VM, try [Phaze](https://phaze.app).
 
 </details>
