@@ -2,6 +2,7 @@
 #define ASB_PROTOCOL_H
 
 #include <stdint.h>
+#include <string.h>
 
 #define INPUT_MAGIC           0x4E495341u /* ASIN, little-endian */
 #define INPUT_READY_MAGIC     0x59445249u /* IRDY */
@@ -19,6 +20,16 @@
 #define INPUT_MOUSE_POSITION_QUERY 10
 #define INPUT_MOUSE_POSITION_REPLY 11
 #define INPUT_UNICODE          12
+#define INPUT_UNICODE_ERROR    13
+#define INPUT_KEYBOARD_UNICODE_VERSION 3
+#define INPUT_PAD_QUERY        26u
+#define INPUT_PAD_REPLY        27u
+#define INPUT_PAD_STATUS       28u
+#define INPUT_PAD_MOTORS       29u
+#define INPUT_PAD_REMOVE       30u
+#define INPUT_PAD_STATE        0x80u
+#define INPUT_PAD_VERSION      1u
+#define INPUT_PAD_SLOTS        4u
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
 #define INPUT_MOUSE_NORMALIZED 1u
@@ -53,6 +64,81 @@ typedef struct {
 } InputPacket;
 #pragma pack(pop)
 
+static inline uint32_t input_keyboard_version(uint32_t requested)
+{
+    return requested >= INPUT_KEYBOARD_UNICODE_VERSION ? INPUT_KEYBOARD_UNICODE_VERSION :
+           requested >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1;
+}
+
+static inline InputPacket input_pad_reply(const InputPacket *query)
+{
+    InputPacket reply={INPUT_MAGIC,INPUT_PAD_REPLY,
+        query->param1==INPUT_PAD_VERSION && !query->param3?INPUT_PAD_VERSION:0,query->param2,0};
+    return reply;
+}
+
+static inline InputPacket input_pad_status(uint32_t active,uint32_t error,uint32_t slot)
+{
+    InputPacket reply={INPUT_MAGIC,INPUT_PAD_STATUS,active,error,slot};
+    return reply;
+}
+
+static inline InputPacket input_pad_state(uint32_t slot,uint32_t buttons,uint32_t lt,uint32_t rt,
+                                          int lx,int ly,int rx,int ry)
+{
+    InputPacket p={INPUT_MAGIC,INPUT_PAD_STATE|(slot<<8)|(lt<<10)|(rt<<20),buttons,
+                   (uint16_t)lx|((uint32_t)(uint16_t)ly<<16),(uint16_t)rx|((uint32_t)(uint16_t)ry<<16)};
+    return p;
+}
+
+typedef struct {
+    uint16_t buttons,left_trigger,right_trigger;
+    int16_t lx,ly,rx,ry;
+} InputPadState;
+
+static inline int input_pad_decode(const InputPacket *p,uint32_t *slot,InputPadState *state)
+{
+    if (p->type==INPUT_PAD_REMOVE) {
+        *slot=p->param1;
+        return *slot<INPUT_PAD_SLOTS && !p->param2 && !p->param3;
+    }
+    if ((p->type&255)!=INPUT_PAD_STATE || (p->type>>30) || p->param1>65535) return 0;
+    *slot=(p->type>>8)&3;
+    state->buttons=(uint16_t)p->param1;
+    state->left_trigger=(p->type>>10)&1023;
+    state->right_trigger=(p->type>>20)&1023;
+    state->lx=(int16_t)p->param2;
+    state->ly=(int16_t)(p->param2>>16);
+    state->rx=(int16_t)p->param3;
+    state->ry=(int16_t)(p->param3>>16);
+    return 1;
+}
+
+#define DISPLAY_HDR_DISABLE "display_hdr:0"
+#define DISPLAY_HDR_ENABLE  "display_hdr:1"
+
+static inline int display_hdr_request(const char *command, int *enabled)
+{
+    if (!strcmp(command, DISPLAY_HDR_ENABLE)) *enabled = 1;
+    else if (!strcmp(command, DISPLAY_HDR_DISABLE)) *enabled = 0;
+    else return 0;
+    return 1;
+}
+
+static inline const char *display_hdr_report(int state)
+{
+    return state < 0 ? "display_hdr:unsupported" :
+           state ? "display_hdr:enabled" : "display_hdr:disabled";
+}
+
+static inline int display_hdr_parse(const char *line, int *state)
+{
+    if (strncmp(line, "display_hdr:", sizeof("display_hdr:") - 1)) return 0;
+    *state = !strcmp(line, display_hdr_report(1)) ? 1 :
+             !strcmp(line, display_hdr_report(0)) ? 0 : -1;
+    return 1;
+}
+
 #define DISPLAY_GPU_MAGIC     0x50475341u
 #define DISPLAY_GPU_VERSION   3
 #define DISPLAY_GPU_QUERY     1
@@ -62,6 +148,7 @@ typedef struct {
 #define DISPLAY_GPU_RESIZE    5
 #define DISPLAY_GPU_RESIZED   6
 #define DISPLAY_GPU_SNAPSHOT  7
+#define DISPLAY_GPU_PRESENTED 8
 #define DISPLAY_GPU_SLOTS     3
 #define DISPLAY_GPU_CAP_RESIZE 1u
 #define DISPLAY_GPU_CAP_IVSHMEM 2u
@@ -70,15 +157,65 @@ typedef struct {
 #define DISPLAY_GPU_CAP_SNAPSHOT 16u
 #define DISPLAY_GPU_COLOR_PQ 32u
 #define DISPLAY_GPU_CAP_SCRGB 64u
+#define DISPLAY_GPU_CAP_PRESENTED 128u
+#define DISPLAY_GPU_OUTPUT_SDR 256u
+#define DISPLAY_GPU_OUTPUT_HDR 512u
+#define DISPLAY_GPU_CAP_TEXTURE 1024u
+#define DISPLAY_GPU_CAP_INITIAL_SIZE 2048u
+#define DISPLAY_GPU_CAP_SMALL_MODES 4096u
 #define DISPLAY_GPU_FENCE_SLOTS (DISPLAY_GPU_SLOTS * 2)
 #define DISPLAY_SIZE_GUEST    0u
 #define DISPLAY_SIZE_WINDOW   1u
-#define DISPLAY_MIN_WIDTH     1024u
-#define DISPLAY_MIN_HEIGHT    768u
+#define DISPLAY_MIN_DIMENSION 64u
+#define DISPLAY_MIN_WINDOWS_WIDTH 480u
+#define DISPLAY_MIN_WINDOWS_HEIGHT 360u
+#define DISPLAY_LEGACY_MIN_WIDTH 1024u
+#define DISPLAY_LEGACY_MIN_HEIGHT 768u
 #define DISPLAY_MAX_WIDTH     7680u
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
+#define DISPLAY_MAX_WINDOWS_REFRESH 240u
+
+typedef struct {
+    uint32_t width, height;
+} DisplayWindowSize;
+
+static inline DisplayWindowSize display_window_minimum(int windows_guest, int small_modes)
+{
+    DisplayWindowSize size;
+    size.width = !small_modes ? DISPLAY_LEGACY_MIN_WIDTH : windows_guest ? DISPLAY_MIN_WINDOWS_WIDTH : DISPLAY_MIN_DIMENSION;
+    size.height = !small_modes ? DISPLAY_LEGACY_MIN_HEIGHT : windows_guest ? DISPLAY_MIN_WINDOWS_HEIGHT : DISPLAY_MIN_DIMENSION;
+    return size;
+}
+
+static inline DisplayWindowSize display_window_size(uint32_t width, uint32_t height, DisplayWindowSize minimum, int fit)
+{
+    if (width > DISPLAY_MAX_WIDTH) width = DISPLAY_MAX_WIDTH;
+    if (height > DISPLAY_MAX_HEIGHT) height = DISPLAY_MAX_HEIGHT;
+    if (fit && width && height && (width < minimum.width || height < minimum.height)) {
+        if (width * minimum.height < height * minimum.width)
+            height = (height * minimum.width + width / 2) / width;
+        else
+            width = (width * minimum.height + height / 2) / height;
+    }
+    DisplayWindowSize size;
+    size.width = width < minimum.width ? minimum.width : width > DISPLAY_MAX_WIDTH ? DISPLAY_MAX_WIDTH : width;
+    size.height = height < minimum.height ? minimum.height : height > DISPLAY_MAX_HEIGHT ? DISPLAY_MAX_HEIGHT : height;
+    return size;
+}
+
+static inline int display_frame_is_hdr(int state, int fp16, int pq, uint64_t flags)
+{
+    uint64_t range = flags & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
+    return pq || (fp16 && (range == DISPLAY_GPU_OUTPUT_HDR || (!range && state > 0)));
+}
+
+static inline int display_hdr_frame_state(int state, int fp16, int pq, uint64_t flags)
+{
+    int hdr = display_frame_is_hdr(state, fp16, pq, flags);
+    return state == hdr ? state : -1;
+}
 
 #pragma pack(push, 1)
 typedef struct {

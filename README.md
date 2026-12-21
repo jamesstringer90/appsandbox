@@ -47,10 +47,14 @@ Graphics features and [video codecs](https://github.com/jamesstringer90/appsandb
 <details>
 <summary><strong>Already have a VM? Upgrade the guest components</strong></summary>
 
-Hover over the **Agent** dot to check the installed version. For Windows or macOS guests, use the release ZIP matching the **guest** OS and architecture and the **host app’s** version. Copy the package from `vm-upgrade/` into the guest, extract it and run the upgrade utility there.
+Save your work first. The Windows and macOS upgrade utilities restart the VM automatically.
 
-- **Windows on Mac** needs the Windows ARM64 package to enable Metal acceleration.
-- **Ubuntu on Windows** keeps working as before. Create a new VM for the latest guest components.
+1. Open the latest App Sandbox on your host and start the VM.
+2. Copy the release ZIP into the guest. Choose the package matching the **guest** OS and architecture. For Windows on a Mac, use the **Windows ARM64** ZIP.
+3. In the guest, extract the ZIP, open `vm-upgrade` and extract the ZIP inside it.
+4. On Windows, run `appsandbox-upgrade.exe`, approve the prompt and press **Y**. On macOS, open **AppSandbox VM Upgrade.app**, select **Install and restart** and approve the prompt.
+
+For **Ubuntu**, create a new VM to get the latest guest components.
 
 </details>
 
@@ -89,7 +93,8 @@ The viewer supports stereo audio, keyboard shortcuts and two-way copy and paste.
 
 - **Copy files and folders** with **File transfer** in the viewer menu. It works without networking or clipboard sharing and never overwrites existing files.
 - **Compare builds** on a Windows host. Shut down the VM, take a snapshot and boot a fresh branch from it for each build.
-- **Resize the desktop** with **Match window size**. On Windows, right-click the viewer title bar for **Borderless fullscreen**. Hover at the top center to exit.
+- **Resize the desktop** with **Match window size**. On supported GPU-accelerated Windows and Ubuntu VMs, the viewer follows your monitor up to 240 Hz on Windows hosts and 120 Hz on Macs. On Windows, right-click the viewer title bar for **Borderless fullscreen**. Hover at the top center to exit.
+- **Use up to four gamepads** with rumble in Windows and Ubuntu VMs. Connect them to the host, click inside the viewer and press a face button on each controller to join.
 - **Connect over SSH** through a local port, even without guest networking. Enable **SSH Server** during setup.
 
 <details>

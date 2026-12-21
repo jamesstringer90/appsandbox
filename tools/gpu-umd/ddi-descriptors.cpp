@@ -3,12 +3,39 @@
 #include "gpu-rpc.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <limits>
 
 namespace asb::ddi {
 namespace {
+
+UINT borderRange(UINT format)
+{
+    switch(format){
+    case DXGI_FORMAT_R16G16B16A16_SNORM:case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R16G16_SNORM:case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R16_SNORM:case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_BC4_SNORM:case DXGI_FORMAT_BC5_SNORM:
+        return DescriptorViewSNorm;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R16G16_UNORM:case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:case DXGI_FORMAT_R16_UNORM:case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_A8_UNORM:case DXGI_FORMAT_R1_UNORM:
+    case DXGI_FORMAT_R8G8_B8G8_UNORM:case DXGI_FORMAT_G8R8_G8B8_UNORM:
+    case DXGI_FORMAT_BC1_UNORM:case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM:case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_UNORM:case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_B5G6R5_UNORM:case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_BC7_UNORM:case DXGI_FORMAT_BC7_UNORM_SRGB:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return DescriptorViewUNorm;
+    default:return 0;
+    }
+}
 
 bool arbitraryBorder(UINT flags,bool split)
 {
@@ -53,6 +80,66 @@ SIZE_T APIENTRY descriptorHeapSize(D3D12DDI_HDEVICE device, const D3D12DDIARG_CR
     return device.pDrvPrivate && desc ? sizeof(DescriptorHeap) : 0;
 }
 
+HRESULT initializeDescriptorHeapStorage(GpuPvTransport &transport, D3D12DDI_DESCRIPTOR_HEAP_TYPE type,
+    UINT count, bool shaderVisible, DescriptorHeap &heap)
+{
+    const UINT stride = descriptorSize({}, type);
+    const bool border=transport.customBorderSupported();
+    const bool feedback=transport.samplerFeedbackSupported();
+    UINT metadataStride=0;
+    if(type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        metadataStride=transport.viewMetadataStride();
+    if(type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&(feedback||transport.samplerMetadataSupported()))
+        metadataStride=feedback?sizeof(DescriptorFeedbackSamplerMetadata):
+            border?sizeof(DescriptorBorderMetadata):sizeof(DescriptorSamplerMetadata);
+    const bool companion=type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&samplerBorderMetadataStride(metadataStride);
+    const bool packedBorder=companion&&transport.packedBorderSupported();
+    const bool pointReduction=packedBorder&&feedback&&transport.pointMipReductionSupported();
+    const bool sparseCompanion=type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&metadataStride==sizeof(DescriptorSparseViewMetadata);
+    const bool unclampedViews=type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&extendedViewMetadataStride(metadataStride)&&
+        transport.unclampedViewsSupported();
+    const bool compactSparse=shaderVisible&&sparseCompanion&&count<=sparseCompanionRange&&
+        transport.compactSparseDescriptorsSupported();
+    const bool deferredMetadata=shaderVisible&&metadataStride&&type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    const bool metadataRecords=shaderVisible&&!deferredMetadata;
+    const SIZE_T baseStride=stride+metadataStride+(metadataStride&&metadataRecords?24:0);
+    const SIZE_T allocationStride=baseStride+(companion?24:0)+(packedBorder?24:0)+(unclampedViews?24:0)+
+        (sparseCompanion&&!compactSparse?24:0);
+    const SIZE_T extra=companion?samplerMetadataHeaderSize(pointReduction):(unclampedViews||sparseCompanion)?
+        static_cast<SIZE_T>(unclampedViewOffset(count,metadataStride,metadataRecords)-
+            std::uint64_t(count)*baseStride):0;
+    if (!stride || count > (std::numeric_limits<SIZE_T>::max()-extra) / allocationStride)
+        return E_INVALIDARG;
+    try {
+        const SIZE_T bytes = SIZE_T(count) * allocationStride+extra;
+        std::unique_ptr<std::byte[]> storage;
+        MappedBuffer mapped{};
+        if (shaderVisible) {
+            const auto status = transport.createMappedBuffer(bytes, mapped);
+            if (FAILED(status))
+                return status;
+            std::memset(mapped.allocation.cpu, 0, bytes);
+            const auto registered = transport.registerDescriptorHeap(mapped.object,
+                static_cast<UINT>(type), count, stride,metadataStride,packedBorder,pointReduction,
+                unclampedViews,compactSparse,deferredMetadata);
+            if (FAILED(registered)) {
+                transport.releaseMappedBuffer(mapped);
+                return registered;
+            }
+        } else {
+            storage = std::make_unique<std::byte[]>(bytes);
+        }
+        heap.type=type;heap.count=count;heap.stride=stride;
+        heap.storage=std::move(storage);heap.mapped=mapped;heap.metadataStride=metadataStride;
+        heap.packedBorder=packedBorder;heap.packedBorderGate=packedBorder&&transport.packedBorderGateSupported();
+        heap.pointReduction=pointReduction;heap.unclampedViews=unclampedViews;
+        heap.compactSparse=compactSparse;heap.deferredMetadata=deferredMetadata;
+        return S_OK;
+    } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+    }
+}
+
 HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
     const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 *desc, D3D12DDI_HDESCRIPTORHEAP heapHandle)
 {
@@ -63,52 +150,11 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
     if (shaderVisible && desc->Type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         desc->Type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER)
         return E_INVALIDARG;
-    const UINT stride = descriptorSize(handle, desc->Type);
-    const bool feedback=device->transport.samplerFeedbackSupported();
-    UINT metadataStride=0;
-    if(desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        metadataStride=device->transport.viewMetadataStride();
-    if(desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&(feedback||device->transport.samplerMetadataSupported()))
-        metadataStride=feedback?sizeof(DescriptorFeedbackSamplerMetadata):sizeof(DescriptorBorderMetadata);
-    const bool companion=desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER&&samplerBorderMetadataStride(metadataStride);
-    const bool packedBorder=companion&&device->transport.packedBorderSupported();
-    const bool pointReduction=packedBorder&&feedback&&device->transport.pointMipReductionSupported();
-    const bool sparseCompanion=desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&metadataStride==sizeof(DescriptorSparseViewMetadata);
-    const bool unclampedViews=desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&extendedViewMetadataStride(metadataStride)&&
-        device->transport.unclampedViewsSupported();
-    const bool compactSparse=shaderVisible&&sparseCompanion&&desc->NumDescriptors<=sparseCompanionRange&&
-        device->transport.compactSparseDescriptorsSupported();
-    const bool deferredMetadata=shaderVisible&&metadataStride&&desc->Type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    const bool metadataRecords=shaderVisible&&!deferredMetadata;
-    const SIZE_T baseStride=stride+metadataStride+(metadataStride&&metadataRecords?24:0);
-    const SIZE_T allocationStride=baseStride+(companion?24:0)+(packedBorder?24:0)+(unclampedViews?24:0)+
-        (sparseCompanion&&!compactSparse?24:0);
-    const SIZE_T extra=companion?samplerMetadataHeaderSize(pointReduction):(unclampedViews||sparseCompanion)?
-        static_cast<SIZE_T>(unclampedViewOffset(desc->NumDescriptors,metadataStride,metadataRecords)-
-            std::uint64_t(desc->NumDescriptors)*baseStride):0;
-    if (!stride || desc->NumDescriptors > (std::numeric_limits<SIZE_T>::max()-extra) / allocationStride)
-        return E_INVALIDARG;
     try {
-        const SIZE_T bytes = SIZE_T(desc->NumDescriptors) * allocationStride+extra;
-        std::unique_ptr<std::byte[]> storage;
-        MappedBuffer mapped{};
-        if (shaderVisible) {
-            const auto status = device->transport.createMappedBuffer(bytes, mapped);
-            if (FAILED(status))
-                return status;
-            std::memset(mapped.allocation.cpu, 0, bytes);
-            const auto registered = device->transport.registerDescriptorHeap(mapped.object,
-                static_cast<UINT>(desc->Type), desc->NumDescriptors, stride,metadataStride,packedBorder,pointReduction,
-                unclampedViews,compactSparse,deferredMetadata);
-            if (FAILED(registered)) {
-                device->transport.releaseMappedBuffer(mapped);
-                return registered;
-            }
-        } else {
-            storage = std::make_unique<std::byte[]>(bytes);
-        }
-        auto *heap = ::new (heapHandle.pDrvPrivate) DescriptorHeap{
-            device, desc->Type, desc->NumDescriptors, stride, std::move(storage), mapped,metadataStride,packedBorder,packedBorder&&device->transport.packedBorderGateSupported(),pointReduction,unclampedViews,compactSparse,deferredMetadata};
+        auto *heap = ::new (heapHandle.pDrvPrivate) DescriptorHeap{};
+        heap->device=device;
+        const auto status=initializeDescriptorHeapStorage(device->transport,desc->Type,desc->NumDescriptors,shaderVisible,*heap);
+        if(FAILED(status)){heap->~DescriptorHeap();return status;}
         const auto address = reinterpret_cast<std::uintptr_t>(heap->cpu());
         try {
             std::lock_guard guard(device->descriptorMutex);
@@ -125,12 +171,11 @@ HRESULT APIENTRY createDescriptorHeap(D3D12DDI_HDEVICE handle,
     }
 }
 
-static HRESULT ensureSparseDescriptorBacking(DescriptorHeap &heap)
+static HRESULT ensureSparseDescriptorBacking(GpuPvTransport &transport,DescriptorHeap &heap)
 {
     if(!heap.compactSparse||heap.sparseBacking.object)return S_OK;
     MappedBuffer backing{};
     const auto bytes=std::uint64_t(heap.count)*24;
-    auto &transport=heap.device->transport;
     auto status=transport.createMappedBuffer(bytes,backing);
     if(FAILED(status))return status;
     std::memset(backing.allocation.cpu,0,static_cast<SIZE_T>(bytes));
@@ -184,6 +229,15 @@ D3D12DDI_GPU_DESCRIPTOR_HANDLE APIENTRY gpuDescriptorStart(D3D12DDI_HDEVICE hand
     return {heap && heap->device == handle.pDrvPrivate ? heap->mapped.gpuAddress : 0};
 }
 
+void clearResourceDescriptorRange(DescriptorHeap &heap, UINT first, UINT count)
+{
+    if(!count)return;
+    std::memset(heap.cpu()+SIZE_T(first)*heap.stride,0,SIZE_T(count)*heap.stride);
+    if(auto *metadata=heap.metadata(first))std::memset(metadata,0,SIZE_T(count)*heap.metadataStride);
+    if(auto *alias=heap.unclampedView(first))std::memset(alias,0,SIZE_T(count)*24);
+    if(auto *companion=heap.sparseCompanion(first))std::memset(companion,0,SIZE_T(count)*24);
+}
+
 void APIENTRY createCBV(D3D12DDI_HDEVICE handle, const D3D12DDI_CONSTANT_BUFFER_VIEW_DESC *desc,
                        D3D12DDI_CPU_DESCRIPTOR_HANDLE destination)
 {
@@ -206,13 +260,59 @@ void APIENTRY createCBV(D3D12DDI_HDEVICE handle, const D3D12DDI_CONSTANT_BUFFER_
     }
     if(heap->typedViews)heap->typedViews[slot]={};
     heap->pendingTypedSlots.erase(slot);
-    if(auto *metadata=heap->metadata(slot))std::memset(metadata,0,heap->metadataStride);
-    if(auto *alias=heap->unclampedView(slot))std::memset(alias,0,24);
-    if(auto *companion=heap->sparseCompanion(slot))std::memset(companion,0,24);
+    clearResourceDescriptorRange(*heap,slot,1);
     const UINT64 zero = 0;
     std::memcpy(record, &address, sizeof(address));
     std::memcpy(record + 8, &zero, sizeof(zero));
     std::memcpy(record + 16, &size, sizeof(size));
+}
+
+HRESULT createNativeSamplerRecord(GpuPvTransport &transport, const D3D12_SAMPLER_DESC &description, UINT flags,
+    bool companion, bool packed, NativeSamplerRecord &value)
+{
+    value={};
+    value.description=description;value.flags=flags;
+    const auto status=transport.createSampler(description,flags,value.words,companion?value.companion:nullptr,
+        companion?&value.borderFlags:nullptr,packed?value.packedCompanion:nullptr);
+    value.valid=SUCCEEDED(status);
+    return status;
+}
+
+void writeNativeSamplerRecord(DescriptorHeap &heap, UINT slot, const NativeSamplerRecord &value)
+{
+    auto *record=heap.cpu()+SIZE_T(slot)*heap.stride;
+    const auto &projected=value.description;
+    const auto flags=value.flags,borderFlags=value.borderFlags;
+    std::memcpy(record, value.words, sizeof(value.words));
+    if(auto *metadata=heap.metadata(slot)){
+        const auto filter=static_cast<UINT>(projected.Filter);
+        const bool point=value.valid&&!(flags&SamplerNonNormalized)&&!(filter&~0x1d4u)&&!pointMipReductionFilter(filter)&&(filter&0x180u)!=0x80u&&
+            projected.MinLOD<=0&&projected.MaxLOD>=D3D12_REQ_MIP_LEVELS&&projected.MipLODBias==0;
+        DescriptorSamplerMetadata sampler{(point?SamplerMetadataPointMip:0u)|borderFlags,0};
+        if(value.valid&&(filter&0x180u)==D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT)
+            sampler.flags|=static_cast<UINT>(projected.ComparisonFunc)<<SamplerMetadataComparisonShift;
+        if(heap.borderMetadata()){
+            auto *old=reinterpret_cast<DescriptorBorderMetadata *>(metadata);
+            const LONG delta=LONG(arbitraryBorder(sampler.flags,heap.packedBorderGate))-LONG(arbitraryBorder(old->sampler.flags,heap.packedBorderGate));
+            const LONG opaqueDelta=LONG(opaqueBlackBorder(sampler.flags))-LONG(opaqueBlackBorder(old->sampler.flags));
+            const LONG reductionDelta=LONG((sampler.flags&SamplerMetadataPointMipReduction)!=0)-
+                LONG((old->sampler.flags&SamplerMetadataPointMipReduction)!=0);
+            DescriptorBorderMetadata border{sampler,{}};
+            std::memcpy(border.color,projected.BorderColor,sizeof(border.color));
+            if(heap.metadataStride==sizeof(DescriptorFeedbackSamplerMetadata)){
+                const DescriptorFeedbackSamplerMetadata feedback=value.valid?DescriptorFeedbackSamplerMetadata{border,
+                    samplerFeedbackFilterAddress(filter,projected.AddressU,projected.AddressV,projected.MaxAnisotropy,
+                        (flags&SamplerNonNormalized)!=0),
+                    projected.MipLODBias,projected.MinLOD,projected.MaxLOD}:DescriptorFeedbackSamplerMetadata{};
+                std::memcpy(metadata,&feedback,sizeof(feedback));
+            }else std::memcpy(metadata,&border,sizeof(border));
+            std::memcpy(heap.samplerCompanions()+SIZE_T(slot)*24,value.companion,sizeof(value.companion));
+            if(heap.packedBorder)std::memcpy(heap.samplerCompanions(true)+SIZE_T(slot)*24,value.packedCompanion,sizeof(value.packedCompanion));
+            if(delta)InterlockedAdd(heap.customBorderCount(),delta);
+            if(opaqueDelta&&heap.packedBorderGate)InterlockedAdd(heap.opaqueBlackCount(),opaqueDelta);
+            if(reductionDelta&&heap.pointReduction)InterlockedAdd(heap.pointReductionCount(),reductionDelta);
+        }else std::memcpy(metadata,&sampler,sizeof(sampler));
+    }
 }
 
 static void createSamplerImpl(D3D12DDI_HDEVICE handle,const D3D12DDI_SAMPLER_DESC *desc,UINT flags,
@@ -240,41 +340,10 @@ static void createSamplerImpl(D3D12DDI_HDEVICE handle,const D3D12DDI_SAMPLER_DES
     std::memcpy(projected.BorderColor, source.BorderColor, sizeof(projected.BorderColor));
     projected.MinLOD = source.MinLOD;
     projected.MaxLOD = source.MaxLOD;
-    std::uint64_t words[3]{},companion[3]{},packedCompanion[3]{};
-    UINT borderFlags=0;
-    const HRESULT status = device->transport.createSampler(projected,flags,words,
-        heap->borderMetadata()?companion:nullptr,heap->borderMetadata()?&borderFlags:nullptr,heap->packedBorder?packedCompanion:nullptr);
-    if (SUCCEEDED(status)){
-        std::memcpy(record, words, sizeof(words));
-        if(auto *metadata=heap->metadata(slot)){
-            const auto filter=static_cast<UINT>(projected.Filter);
-            const bool point=!(flags&SamplerNonNormalized)&&!(filter&~0x1d4u)&&!pointMipReductionFilter(filter)&&(filter&0x180u)!=0x80u&&
-                projected.MinLOD<=0&&projected.MaxLOD>=D3D12_REQ_MIP_LEVELS&&projected.MipLODBias==0;
-            DescriptorSamplerMetadata sampler{(point?SamplerMetadataPointMip:0u)|borderFlags,0};
-            if(heap->borderMetadata()){
-                auto *old=reinterpret_cast<DescriptorBorderMetadata *>(metadata);
-                const LONG delta=LONG(arbitraryBorder(sampler.flags,heap->packedBorderGate))-LONG(arbitraryBorder(old->sampler.flags,heap->packedBorderGate));
-                const LONG opaqueDelta=LONG(opaqueBlackBorder(sampler.flags))-LONG(opaqueBlackBorder(old->sampler.flags));
-                const LONG reductionDelta=LONG((sampler.flags&SamplerMetadataPointMipReduction)!=0)-
-                    LONG((old->sampler.flags&SamplerMetadataPointMipReduction)!=0);
-                DescriptorBorderMetadata border{sampler,{}};
-                std::memcpy(border.color,projected.BorderColor,sizeof(border.color));
-                if(heap->metadataStride==sizeof(DescriptorFeedbackSamplerMetadata)){
-                    const DescriptorFeedbackSamplerMetadata feedback{border,
-                        samplerFeedbackFilterAddress(filter,projected.AddressU,projected.AddressV,projected.MaxAnisotropy,
-                            (flags&SamplerNonNormalized)!=0),
-                        projected.MipLODBias,projected.MinLOD,projected.MaxLOD};
-                    std::memcpy(metadata,&feedback,sizeof(feedback));
-                }else std::memcpy(metadata,&border,sizeof(border));
-                std::memcpy(heap->samplerCompanions()+SIZE_T(slot)*24,companion,sizeof(companion));
-                if(heap->packedBorder)std::memcpy(heap->samplerCompanions(true)+SIZE_T(slot)*24,packedCompanion,sizeof(packedCompanion));
-                if(delta)InterlockedAdd(heap->customBorderCount(),delta);
-                if(opaqueDelta&&heap->packedBorderGate)InterlockedAdd(heap->opaqueBlackCount(),opaqueDelta);
-                if(reductionDelta&&heap->pointReduction)InterlockedAdd(heap->pointReductionCount(),reductionDelta);
-            }else std::memcpy(metadata,&sampler,sizeof(sampler));
-        }
-    }else
-        device->error(status);
+    NativeSamplerRecord value{};
+    const auto status=createNativeSamplerRecord(device->transport,projected,flags,heap->borderMetadata(),heap->packedBorder,value);
+    if(SUCCEEDED(status))writeNativeSamplerRecord(*heap,slot,value);
+    else device->error(status);
 }
 
 void APIENTRY createSampler(D3D12DDI_HDEVICE handle,const D3D12DDIARG_CREATE_SAMPLER *desc,
@@ -298,6 +367,99 @@ void APIENTRY createSampler96(D3D12DDI_HDEVICE handle,const D3D12DDIARG_CREATE_S
     createSamplerImpl(handle,&projected,static_cast<UINT>(desc->pSamplerDesc->Flags),destination);
 }
 
+HRESULT writeNativeViewRecord(GpuPvTransport &transport, DescriptorHeap &heap, UINT slot,
+    const ViewDescription &view, const NativeViewRecord &native, const TextureDescription *source)
+{
+    if(native.residency[0]){
+        const auto status=ensureSparseDescriptorBacking(transport,heap);
+        if(FAILED(status))return status;
+    }
+    auto *record=heap.cpu()+SIZE_T(slot)*heap.stride;
+    const auto &words=native.view;
+    const bool attachment=view.kind==ViewKind::RenderTarget||view.kind==ViewKind::DepthStencil;
+    if (attachment) {
+        std::memcpy(record, words, attachmentDescriptorBytes);
+    } else {
+        std::memcpy(record, words, sizeof(words));
+    }
+    if(auto *alias=heap.unclampedView(slot)){
+        std::uint64_t neutral[3]{};
+        if(view.kind==ViewKind::ShaderResource&&view.resource&&view.dimension>=2&&view.dimension<=5){
+            neutral[0]=words[0];neutral[1]=words[1];
+        }
+        std::memcpy(alias,neutral,sizeof(neutral));
+    }
+    if(auto *metadata=heap.metadata(slot)){
+        if(heap.metadataStride==sizeof(DescriptorSparseViewMetadata)){
+            const DescriptorSparseViewMetadata sparse{{},native.firstByte,static_cast<UINT>(native.elementStride),
+                view.firstMip,view.firstSlice,native.residency[0]?SparseViewResidentMap:0u};
+            std::memcpy(metadata,&sparse,sizeof(sparse));
+            if(auto *companion=heap.sparseCompanion(slot))std::memcpy(companion,native.residency,sizeof(native.residency));
+        }
+        DescriptorMipMetadata mip{};
+        if(view.kind==ViewKind::ShaderResource&&view.resource&&source&&view.dimension>=2&&view.dimension<=5){
+            const auto levels=source->mipLevels;
+            if(view.firstMip<levels){
+                mip.minLOD=viewMinimumLOD(view);
+                mip.mipCount=std::min<std::uint32_t>(view.mipCount,levels-view.firstMip);
+            }
+        }
+        if(view.kind==ViewKind::UnorderedAccess&&view.resource&&transport.writableMultisampleSupported()){
+            MultisampleViewLayout layout{};
+            if(source&&extendedViewMetadataStride(heap.metadataStride)&&
+                multisampleViewLayout(*source,layout)&&view.firstSlice<source->depthOrArraySize){
+                const DescriptorMultisampleMetadata multisample{static_cast<std::uint32_t>(source->width),layout.packed(),
+                    source->height,std::min<std::uint32_t>(view.sliceCount,source->depthOrArraySize-view.firstSlice)};
+                std::memcpy(metadata,&multisample,sizeof(multisample));
+                return S_OK;
+            }
+        }
+        if(extendedViewMetadataStride(heap.metadataStride)){
+            DescriptorViewMetadata extended{mip,view.components,view.format};
+            if(mip.mipCount){
+                extended.components=(view.components&0xffffu)|borderRange(view.format)|(source->sampleCount<<DescriptorViewSampleShift);
+                if(view.format==DXGI_FORMAT_R8G8_B8G8_UNORM||view.format==DXGI_FORMAT_G8R8_G8B8_UNORM){
+                    for(UINT i=0;i<4;++i){
+                        if(D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i,view.components)!=D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3)continue;
+                        const auto shift=i*D3D12_SHADER_COMPONENT_MAPPING_SHIFT;
+                        extended.components=(extended.components&~(D3D12_SHADER_COMPONENT_MAPPING_MASK<<shift))|
+                            (D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1<<shift);
+                    }
+                }
+            }
+            bufferTripleMetadata(view,words,extended);
+            if(samplerFeedbackFormat(view.format)&&view.kind==ViewKind::UnorderedAccess){
+                extended={};
+                FeedbackMapLayout layout{};
+                if(source&&view.counter&&feedbackMapLayout(*source,layout)){
+                    extended.mip.mipCount=layout.mipLevels;
+                    extended.components=layout.regionWidth|(layout.regionHeight<<16);
+                    extended.format=layout.format;
+                }
+            }
+            std::memcpy(metadata,&extended,sizeof(extended));
+        }else std::memcpy(metadata,&mip,sizeof(mip));
+    }
+    return S_OK;
+}
+
+HRESULT createViewCached(GpuPvTransport &transport,ViewRecords &records,const ViewDescription &view,NativeViewRecord &record)
+{
+    ViewKey key{};
+    std::memcpy(key.data(), &view, sizeof(view));
+    const auto found = records.find(key);
+    if(found!=records.end()){
+        record=found->second;
+        return S_OK;
+    }
+    const auto status=transport.createView(view,record);
+    if(SUCCEEDED(status)){
+        try{records.emplace(key,record);}
+        catch(const std::bad_alloc &){}
+    }
+    return status;
+}
+
 namespace {
 
 bool resourceIdentity(Device &device, D3D12DDI_HRESOURCE handle, std::uint64_t &id)
@@ -305,23 +467,6 @@ bool resourceIdentity(Device &device, D3D12DDI_HRESOURCE handle, std::uint64_t &
     const auto *resource = static_cast<const Resource *>(handle.pDrvPrivate);
     id = resource ? resource->identity : 0;
     return !resource || (resource->device == &device && id);
-}
-
-HRESULT createViewCached(Device &device,const ViewDescription &view,NativeViewRecord &record)
-{
-    Device::ViewKey key{};
-    std::memcpy(key.data(), &view, sizeof(view));
-    const auto found = device.viewRecords.find(key);
-    if(found!=device.viewRecords.end()){
-        record=found->second;
-        return S_OK;
-    }
-    const auto status=device.transport.createView(view,record);
-    if(SUCCEEDED(status)){
-        try{device.viewRecords.emplace(key,record);}
-        catch(const std::bad_alloc &){}
-    }
-    return status;
 }
 
 void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE counter,
@@ -356,7 +501,7 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
         const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
         const bool sparse=source&&source->sparseTotalTiles&&heap->metadataStride==sizeof(DescriptorSparseViewMetadata);
         if(sparse){
-            const auto status=ensureSparseDescriptorBacking(*heap);
+            const auto status=ensureSparseDescriptorBacking(device.transport,*heap);
             if(FAILED(status)){device.error(status);return;}
         }
         try{
@@ -380,70 +525,15 @@ void writeView(Device &device, D3D12DDI_HRESOURCE resource, D3D12DDI_HRESOURCE c
     auto &words=native.view;
     if(acceleration)words[0]=view.firstElement;
     else if (view.resource) {
-        const auto status = createViewCached(device, view, native);
+        const auto status = createViewCached(device.transport, device.viewRecords, view, native);
         if (FAILED(status)) {
             device.error(status);
             return;
         }
     }
-    if(native.residency[0]){
-        const auto status=ensureSparseDescriptorBacking(*heap);
-        if(FAILED(status)){device.error(status);return;}
-    }
-    if (attachment) {
-        std::memcpy(record, words, attachmentDescriptorBytes);
-    } else {
-        std::memcpy(record, words, sizeof(words));
-    }
-    if(auto *alias=heap->unclampedView(slot)){
-        std::uint64_t neutral[3]{};
-        if(view.kind==ViewKind::ShaderResource&&view.resource&&view.dimension>=2&&view.dimension<=5){
-            neutral[0]=words[0];neutral[1]=words[1];
-        }
-        std::memcpy(alias,neutral,sizeof(neutral));
-    }
-    if(auto *metadata=heap->metadata(slot)){
-        if(heap->metadataStride==sizeof(DescriptorSparseViewMetadata)){
-            const DescriptorSparseViewMetadata sparse{{},native.firstByte,static_cast<UINT>(native.elementStride),
-                view.firstMip,view.firstSlice,native.residency[0]?SparseViewResidentMap:0u};
-            std::memcpy(metadata,&sparse,sizeof(sparse));
-            if(auto *companion=heap->sparseCompanion(slot))std::memcpy(companion,native.residency,sizeof(native.residency));
-        }
-        DescriptorMipMetadata mip{};
-        if(view.kind==ViewKind::ShaderResource&&view.resource&&view.dimension>=2&&view.dimension<=5){
-            const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
-            const auto levels=source->description.mipLevels;
-            if(view.firstMip<levels){
-                mip.minLOD=static_cast<float>(std::round(std::max(0.0,double(view.minLOD)-view.firstMip)*256.0)/256.0);
-                mip.mipCount=std::min<std::uint32_t>(view.mipCount,levels-view.firstMip);
-            }
-        }
-        if(view.kind==ViewKind::UnorderedAccess&&view.resource&&device.transport.writableMultisampleSupported()){
-            const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
-            MultisampleViewLayout layout{};
-            if(source&&extendedViewMetadataStride(heap->metadataStride)&&
-                multisampleViewLayout(source->description,layout)&&view.firstSlice<source->description.depthOrArraySize){
-                const DescriptorMultisampleMetadata multisample{static_cast<std::uint32_t>(source->description.width),layout.packed(),
-                    source->description.height,std::min<std::uint32_t>(view.sliceCount,source->description.depthOrArraySize-view.firstSlice)};
-                std::memcpy(metadata,&multisample,sizeof(multisample));
-                return;
-            }
-        }
-        if(extendedViewMetadataStride(heap->metadataStride)){
-            DescriptorViewMetadata extended{mip,view.components,view.format};
-            if(samplerFeedbackFormat(view.format)&&view.kind==ViewKind::UnorderedAccess){
-                extended={};
-                FeedbackMapLayout layout{};
-                const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
-                if(source&&view.counter&&feedbackMapLayout(source->description,layout)){
-                    extended.mip.mipCount=layout.mipLevels;
-                    extended.components=layout.regionWidth|(layout.regionHeight<<16);
-                    extended.format=layout.format;
-                }
-            }
-            std::memcpy(metadata,&extended,sizeof(extended));
-        }else std::memcpy(metadata,&mip,sizeof(mip));
-    }
+    const auto *source=static_cast<const Resource *>(resource.pDrvPrivate);
+    const auto status=writeNativeViewRecord(device.transport,*heap,slot,view,native,source?&source->description:nullptr);
+    if(FAILED(status))device.error(status);
 }
 
 ViewDescription baseView(ViewKind kind, D3D12DDI_RESOURCE_DIMENSION dimension, DXGI_FORMAT format)
@@ -487,7 +577,7 @@ bool readResourceDescriptor(Device &device, D3D12DDI_CPU_DESCRIPTOR_HANDLE handl
     // a lightweight slot owned by another descriptor heap.
     if(heap->typedViews&&heap->typedViews[slot].resource){
         NativeViewRecord native{};
-        if(FAILED(createViewCached(device,heap->typedViews[slot],native)))return false;
+        if(FAILED(createViewCached(device.transport,device.viewRecords,heap->typedViews[slot],native)))return false;
         std::memcpy(out,native.view,sizeof(out));return true;
     }
     std::memcpy(out, record, sizeof(out));
@@ -731,7 +821,7 @@ HRESULT copyDescriptorRange(Device &device,D3D12DDI_CPU_DESCRIPTOR_HANDLE destin
     if(dstHeap->compactSparse&&!dstHeap->sparseBacking.object&&srcHeap->metadataStride==sizeof(DescriptorSparseViewMetadata)){
         for(UINT i=0;i<count;++i){
             if(!(sparseDescriptorFlags(*srcHeap,srcSlot+i)&(SparseViewResidentMap|SparseViewPendingMap)))continue;
-            const auto status=ensureSparseDescriptorBacking(*dstHeap);
+            const auto status=ensureSparseDescriptorBacking(device.transport,*dstHeap);
             if(FAILED(status))return status;
             break;
         }

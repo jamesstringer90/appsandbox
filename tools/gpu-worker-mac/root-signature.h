@@ -25,6 +25,15 @@ struct NativeRootSignature {
     std::vector<RootArgument> arguments;
     std::vector<RootRangeWire> ranges;
     std::vector<RootMetadataArgument> metadataArguments;
+    struct VertexFetch {
+        std::shared_ptr<NativeRootSignature> original;
+        struct Binding {
+            std::uint32_t slot,classification,stepRate;
+            std::uint32_t bufferOffset,constantsOffset;
+        };
+        std::array<Binding,vertexFetchSpaces.size()> bindings{};
+        std::uint32_t count=0;
+    } vertexFetch;
     std::uint32_t descriptorMetadata=0;
     std::uint32_t borderFlagOffset=UINT32_MAX,viewRoutingOffset=UINT32_MAX,atomic64LockOffset=UINT32_MAX,streamOutputInstanceOffset=UINT32_MAX;
     std::uint32_t publicArgumentCount=0;
@@ -44,6 +53,9 @@ struct NativeRootSignature {
 
 std::shared_ptr<NativeRootSignature> createRootCompanion(const MetalDevice &,const NativeRootSignature &,
     const RootParameterWire &,std::uint32_t clearFlags);
+
+std::shared_ptr<NativeRootSignature> createVertexFetchRoot(const MetalDevice &,
+    const std::shared_ptr<NativeRootSignature> &,const GraphicsPipelineDescription &);
 
 std::shared_ptr<NativeRootSignature> createRootSignature(const MetalDevice &device,
     const void *data, std::size_t bytes, std::uint32_t &converterError,std::uint32_t descriptorMetadata=0,

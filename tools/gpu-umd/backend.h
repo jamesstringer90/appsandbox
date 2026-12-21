@@ -35,6 +35,10 @@ class AsbD3DBackend
     HRESULT call(uint32_t op, const uint64_t (&args)[8], const void *input, uint32_t inputBytes,
                  AsbD3DReply *reply, void *output = nullptr, uint32_t outputCapacity = 0);
     HRESULT publish_clock_anchor();
+#if defined(_WIN32)
+    HRESULT sample_clock(std::uint64_t &frequency, std::uint64_t &ticks);
+#endif
+
     HRESULT connection_status() const;
     bool queue_binding(uint64_t queue, AsbGpuQueueBinding &binding) const
     {

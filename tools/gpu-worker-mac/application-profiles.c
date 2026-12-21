@@ -2,7 +2,7 @@
 #include <strings.h>
 
 const ASBApplicationProfile asb_default_application_profile =
-    {"", 0, {0x0, 0x100000001000000, 0x10000000000, 0x100000000, 0x101, 0x1002}};
+    {"", 0, {0x0, 0x100000001000100, 0x10000000000, 0x100000000, 0x101, 0x1002}};
 
 static const ASBApplicationProfile overrides[] = {
     {"SOTTR.exe", 9, {0x900000001, 0x100000001000001, 0x10000000000, 0x100000000, 0x101, 0x1002}},

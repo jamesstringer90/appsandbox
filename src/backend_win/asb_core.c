@@ -1,4 +1,5 @@
 #include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -1589,7 +1590,7 @@ static DWORD WINAPI vhdx_create_thread(LPVOID param)
             args->result = iso_create_instance_resources(args->config.resources_iso_path,
                 args->config.name, args->config.admin_user, args->config.admin_pass,
                 res_dir, args->config.ssh_enabled, args->config.network_mode == NET_NAT,
-                args->language);
+                args->language, args->input_locale);
         }
         if (FAILED(args->result)) {
             swprintf_s(args->error_msg, 512, L"Template instance preparation failed (0x%08X)", args->result);
@@ -1964,6 +1965,7 @@ static void host_keyboard_to_linux(DWORD klid, WORD language,
     switch (PRIMARYLANGID(language)) {
     case LANG_CHINESE:
         strcpy_s(layout, layout_sz, "us");
+        variant[0] = '\0';
         strcpy_s(input_method, input_method_sz,
                  language == 0x0804 || language == 0x1004 ? "libpinyin" : "chewing");
         break;
@@ -1973,6 +1975,7 @@ static void host_keyboard_to_linux(DWORD klid, WORD language,
         /* Japanese IME supports both JIS and US physical keyboards. */
         strcpy_s(layout, layout_sz,
                  MapVirtualKeyExW(0x1a, MAPVK_VSC_TO_VK_EX, keyboard) == VK_OEM_3 ? "jp" : "us");
+        variant[0] = '\0';
         strcpy_s(input_method, input_method_sz, "mozc-jp");
         break;
     }
@@ -2333,7 +2336,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     char user_utf8[128], hostname[256];
     AsbLinuxProvisioning settings = { .user = user_utf8, .password_hash = admin_pw_hash,
         .hostname = hostname, .timezone = args->host_tz, .locale = args->host_locale,
-        .keyboard = args->host_xkb, .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
+        .keyboard = args->host_xkb[0] ? args->host_xkb : NULL,
+        .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
         .input_method = args->host_input_method[0] ? args->host_input_method : NULL,
         .ssh_enabled = args->config.ssh_enabled };
     stage_linux_agent_and_extras(staging, res_dir, args->config.ssh_enabled);
@@ -3777,6 +3781,20 @@ ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled)
 {
     if (asb_vm_display_monitor_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     return vm_agent_send(vm_inst(vm), enabled ? "display_monitor:1" : "display_monitor:0",
+                         NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
+ASB_API int asb_vm_display_hdr_state(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !inst->agent_online || !inst->idd_ready || inst->gpu_mode != GPU_DEFAULT) return -1;
+    return InterlockedCompareExchange(&inst->display_hdr_state, 0, 0) - 1;
+}
+
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled)
+{
+    if (asb_vm_display_hdr_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), enabled ? DISPLAY_HDR_ENABLE : DISPLAY_HDR_DISABLE,
                          NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
 }
 

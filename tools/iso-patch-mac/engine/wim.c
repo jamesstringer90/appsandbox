@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sys/stat.h>
 
 /* WIM header flag bits (dwFlags @ 0x10). */
 #define WIM_FLAG_COMPRESSION   0x00000002
@@ -16,7 +18,26 @@
 
 #define LOOKUP_ENTRY_SIZE 50
 
+#define WIM_READ_SIZE (1u << 20)
+#define WIM_READ_SETS 4
+#define WIM_READ_SLOTS 8
+
+typedef struct {
+    uint8_t *data;
+    uint64_t offset, used;
+} wim_block_t;
+
+typedef struct {
+    pthread_mutex_t lock;
+    uint64_t clock;
+    wim_block_t blocks[WIM_READ_SLOTS];
+} wim_cache_set_t;
+
 struct wim {
+    uint64_t        size;
+    wim_cache_set_t *cache;
+    size_t         *index;
+    size_t          index_size;
     int             fd;
     wim_comp_t      comp;
     uint32_t        chunk_size;
@@ -34,16 +55,59 @@ static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); 
 static uint32_t le32(const uint8_t *p) { return (uint32_t)(p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24)); }
 static uint64_t le64(const uint8_t *p) { uint64_t v=0; for(int i=0;i<8;i++) v|=(uint64_t)p[i]<<(8*i); return v; }
 
-int wim_pread(const wim_t *w, void *buf, size_t len, uint64_t off) {
-    uint8_t *p = buf; size_t done = 0;
+static int read_block(const wim_t *w, wim_block_t *block, uint64_t off) {
+    if (!block->data) {
+        block->data = malloc(WIM_READ_SIZE);
+        if (!block->data) return -1;
+    }
+    block->used = 0;
+    size_t len = w->size - off < WIM_READ_SIZE ? (size_t)(w->size - off) : WIM_READ_SIZE;
+    size_t done = 0;
     while (done < len) {
-        ssize_t r = pread(w->fd, p + done, len - done, (off_t)(off + done));
-        if (r > 0) { done += (size_t)r; continue; }
-        if (r == 0) return -1;                 /* short read */
-        if (errno == EINTR) continue;
-        return -1;
+        ssize_t r = pread(w->fd, block->data + done, len - done, (off_t)(off + done));
+        if (r > 0) done += (size_t)r;
+        else if (r == 0 || errno != EINTR) return -1;
+    }
+    block->offset = off;
+    return 0;
+}
+
+int wim_pread(const wim_t *w, void *buf, size_t len, uint64_t off) {
+    if (off > w->size || len > w->size - off) return -1;
+    uint8_t *dst = buf;
+    while (len) {
+        wim_cache_set_t *cache = &w->cache[(off / WIM_READ_SIZE) % WIM_READ_SETS];
+        size_t within = off % WIM_READ_SIZE;
+        uint64_t base = off - within;
+        size_t n = WIM_READ_SIZE - within;
+        if (n > len) n = len;
+        pthread_mutex_lock(&cache->lock);
+        wim_block_t *block = cache->blocks;
+        for (unsigned i = 0; i < WIM_READ_SLOTS; i++) {
+            wim_block_t *b = &cache->blocks[i];
+            if (b->used && b->offset == base) { block = b; break; }
+            if (b->used < block->used) block = b;
+        }
+        if ((!block->used || block->offset != base) && read_block(w, block, base) != 0) {
+            pthread_mutex_unlock(&cache->lock);
+            return -1;
+        }
+        block->used = ++cache->clock;
+        memcpy(dst, block->data + within, n);
+        pthread_mutex_unlock(&cache->lock);
+        dst += n;
+        off += n;
+        len -= n;
     }
     return 0;
+}
+
+static size_t hash_slot(const wim_t *w, const uint8_t hash[20]) {
+    size_t slot = le32(hash) % w->index_size;
+    while (w->index[slot] && memcmp(w->res[w->index[slot] - 1].hash, hash, 20) != 0) {
+        if (++slot == w->index_size) slot = 0;
+    }
+    return slot;
 }
 
 /* reshdr: 7-byte size + 1 flags byte, then u64 offset, then u64 original size. */
@@ -87,6 +151,19 @@ wim_t *wim_open(const char *path) {
     wim_t *w = calloc(1, sizeof *w);
     if (!w) { close(fd); return NULL; }
     w->fd = fd;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 208) goto fail;
+    w->size = (uint64_t)st.st_size;
+    w->cache = calloc(WIM_READ_SETS, sizeof *w->cache);
+    if (!w->cache) goto fail;
+    for (unsigned i = 0; i < WIM_READ_SETS; i++) {
+        if (pthread_mutex_init(&w->cache[i].lock, NULL) != 0) {
+            while (i) pthread_mutex_destroy(&w->cache[--i].lock);
+            free(w->cache);
+            w->cache = NULL;
+            goto fail;
+        }
+    }
 
     uint8_t hdr[208];
     if (wim_pread(w, hdr, sizeof hdr, 0) != 0) goto fail;
@@ -114,14 +191,17 @@ wim_t *wim_open(const char *path) {
        resource reader (resource.c) will be wired in; for now require raw. */
     if (w->offset_table_res.flags & WIM_RESHDR_COMPRESSED) goto fail;  /* TODO via resource.c */
     uint64_t tbl_size = w->offset_table_res.size_in_wim;
-    if (tbl_size == 0 || tbl_size % LOOKUP_ENTRY_SIZE != 0) goto fail;
+    if (tbl_size == 0 || tbl_size % LOOKUP_ENTRY_SIZE != 0 ||
+        w->offset_table_res.offset > w->size || tbl_size > w->size - w->offset_table_res.offset) goto fail;
     size_t n = (size_t)(tbl_size / LOOKUP_ENTRY_SIZE);
     uint8_t *tbl = malloc((size_t)tbl_size);
     if (!tbl) goto fail;
     if (wim_pread(w, tbl, (size_t)tbl_size, w->offset_table_res.offset) != 0) { free(tbl); goto fail; }
 
     w->res = calloc(n, sizeof(wim_resource_t));
-    if (!w->res) { free(tbl); goto fail; }
+    w->index_size = 2 * n + 1;
+    w->index = calloc(w->index_size, sizeof *w->index);
+    if (!w->res || !w->index) { free(tbl); goto fail; }
     for (size_t i = 0; i < n; i++) {
         const uint8_t *e = tbl + i * LOOKUP_ENTRY_SIZE;
         wim_resource_t *r = &w->res[i];
@@ -129,21 +209,29 @@ wim_t *wim_open(const char *path) {
         r->part_number = le16(e + 24);
         r->refcount    = le32(e + 26);
         memcpy(r->hash, e + 30, 20);
+        size_t slot = hash_slot(w, r->hash);
+        if (!w->index[slot]) w->index[slot] = i + 1;
     }
     w->nres = n;
     free(tbl);
     load_xml(w);          /* best-effort; xml_ascii stays NULL on failure */
     return w;
 fail:
-    close(fd);
-    free(w->res);
-    free(w);
+    wim_close(w);
     return NULL;
 }
 
 void wim_close(wim_t *w) {
     if (!w) return;
     if (w->fd >= 0) close(w->fd);
+    if (w->cache) {
+        for (unsigned i = 0; i < WIM_READ_SETS; i++) {
+            for (unsigned j = 0; j < WIM_READ_SLOTS; j++) free(w->cache[i].blocks[j].data);
+            pthread_mutex_destroy(&w->cache[i].lock);
+        }
+        free(w->cache);
+    }
+    free(w->index);
     free(w->res);
     free(w->xml_ascii);
     free(w);
@@ -177,9 +265,8 @@ int wim_read_uncompressed(const wim_t *w, const wim_resource_t *r, uint8_t *out)
 const wim_resource_t *wim_lookup_by_hash(const wim_t *w, const uint8_t hash[20]) {
     static const uint8_t zero[20] = { 0 };
     if (memcmp(hash, zero, 20) == 0) return NULL;
-    for (size_t i = 0; i < w->nres; i++)
-        if (memcmp(w->res[i].hash, hash, 20) == 0) return &w->res[i];
-    return NULL;
+    size_t entry = w->index[hash_slot(w, hash)];
+    return entry ? &w->res[entry - 1] : NULL;
 }
 
 /* ---- WIM XML metadata accessors (targeted scan; no full XML parser) ---- */

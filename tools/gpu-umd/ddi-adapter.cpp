@@ -263,13 +263,6 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     auto *adapter = static_cast<Adapter *>(handle.pDrvPrivate);
     if (!adapter || !caps || !caps->pData)
         return E_INVALIDARG;
-    const auto projectionAvailable=[&]{
-        const auto &transport=adapter->queryTransport;
-        return transport.forcedRasterCoverageSupported()&&transport.rasterSamplePatternSupported()&&
-            transport.projectedWireframeSupported()&&transport.composedGeometryRasterSupported()&&
-            transport.aliasedGeometryRasterSupported()&&transport.sampleBroadcastSupported()&&
-            (transport.noOutputSampleCounts()&0xdu)==0xdu;
-    };
     const auto typedUavFormatsAvailable=[&]{
         if(adapter->typedUavFormatsKnown)return adapter->typedUavFormatsAvailable;
         constexpr DXGI_FORMAT required[]={
@@ -296,7 +289,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     const auto pipelineLevel=[&]{
         std::lock_guard<std::mutex> guard(adapter->queryMutex);
         auto &transport=adapter->queryTransport;
-        if(FAILED(transport.open())||!projectionAvailable())return D3D12DDI_3DPIPELINELEVEL_11_0;
+        if(FAILED(transport.open())||!transport.projectedRasterizationSupported())return D3D12DDI_3DPIPELINELEVEL_11_0;
         if(!transport.sparseResidencySupported()||!transport.pointMipReductionSupported())return D3D12DDI_3DPIPELINELEVEL_11_1;
         bool unified=false,tiled=false;std::uint64_t maximum=0,features=0;
         constexpr auto required=NativeFeatureDxilShaders|NativeFeatureSparseResources|NativeFeatureSamplerReduction;
@@ -478,7 +471,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         if(!adapter->queryTransport.interface102Supported())return DXGI_ERROR_UNSUPPORTED;
         D3D12DDI_OPTIONS_DATA_0102 value{};
         value.SupportedSampleCountsWithNoOutputs=adapter->queryTransport.noOutputSampleCounts();
-        if(projectionAvailable())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
+        if(adapter->queryTransport.projectedRasterizationSupported())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
         value.MaxSamplerDescriptorHeapSize=adapter->queryTransport.samplerHeapCapacity();
         value.MaxSamplerDescriptorHeapSizeWithStaticSamplers=adapter->queryTransport.samplerHeapCapacity(true);
         value.MaxViewDescriptorHeapSize=D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
@@ -629,7 +622,7 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (!device)
         return;
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (FAILED(status)) {
         device->error(status);
         return;
@@ -695,7 +688,7 @@ void APIENTRY checkMultisample(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT
         return;
     }
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (SUCCEEDED(status)){
         // UNKNOWN queries native attachment-less raster capability, not
         // a format record. Tiled resources require actual native layout

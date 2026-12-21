@@ -28,6 +28,9 @@ extern "C" {
 #define BACKEND_ERR_AGENT_UNSUPPORTED -9
 #define ASB_DISK_GROW_AGENT_ERROR "Disk growth requires a compatible guest agent."
 
+#define ASB_MAX_SSH_SESSIONS 16
+#define ASB_SSH_SESSION_LIMIT 1220
+
 #define CORE_VM_NAME_MAX       128
 #define CORE_VM_OS_TYPE_MAX     32
 #define CORE_VM_STATUS_MAX     128

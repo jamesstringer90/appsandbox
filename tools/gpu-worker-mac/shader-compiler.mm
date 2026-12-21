@@ -596,6 +596,8 @@ std::vector<std::byte> shaderStageKey(const ShaderBytecodeIdentity &identity,con
         scalar(std::uint8_t(settings.graphics&&(settings.graphics->pipelineFlags&NativeRasterSampleFrequency)));
     }
     scalar(std::uint8_t(settings.forcePassthrough&&settings.stage==IRShaderStageVertex));
+    if(settings.stage==IRShaderStageFragment&&settings.graphics&&(settings.graphics->pipelineFlags&NativeFramebufferLogic))
+        scalar(framebufferFetchSpace);
     return key;
 }
 
@@ -1364,26 +1366,36 @@ static std::uint64_t shaderFeatureFlags(const std::uint8_t *dxil,std::size_t byt
     return std::uint64_t(signatureWord(part))|(std::uint64_t(signatureWord(part+4))<<32);
 }
 
-bool shaderUsesUav(const std::vector<std::uint8_t> &dxil)
+ShaderBindings shaderBindings(const std::vector<std::uint8_t> &dxil)
 {
+    ShaderBindings result;
     constexpr std::uint64_t uavsAtEveryStage=0x4u;
-    if(shaderFeatureFlags(dxil.data(),dxil.size())&uavsAtEveryStage)return true;
+    result.usesUav=(shaderFeatureFlags(dxil.data(),dxil.size())&uavsAtEveryStage)!=0;
     std::uint32_t length=0;
     const auto *part=shaderContainerPart(dxil.data(),dxil.size(),0x30565350u,length);
-    if(!part||length<8)return false;
+    if(!part||length<8)return result;
     const auto runtimeBytes=signatureWord(part);
-    if(runtimeBytes<24||(runtimeBytes&3)||runtimeBytes>length-8)return false;
+    if(runtimeBytes<24||(runtimeBytes&3)||runtimeBytes>length-8)return result;
     const auto *bindings=part+4ull+runtimeBytes;
     const auto count=signatureWord(bindings);
-    if(!count||length-runtimeBytes<12)return false;
+    if(!count){result.complete=true;return result;}
+    if(length-runtimeBytes<12)return result;
     const auto stride=signatureWord(bindings+4);
-    if(stride<16||(stride&3)||count>(length-runtimeBytes-12)/stride)return false;
-    constexpr std::uint32_t firstUavType=6,lastUavType=9;
+    if(stride<16||(stride&3)||count>(length-runtimeBytes-12)/stride)return result;
+    constexpr std::uint32_t sampler=1,cbv=2,firstUavType=6,lastUavType=9;
+    result.complete=true;
     for(std::uint32_t i=0;i<count;++i){
-        const auto type=signatureWord(bindings+8+std::uint64_t(i)*stride);
-        if(type>=firstUavType&&type<=lastUavType)return true;
+        const auto *record=bindings+8+std::uint64_t(i)*stride;
+        const auto type=signatureWord(record);
+        if(type==sampler)continue;
+        if(type<cbv||type>lastUavType){result.complete=false;continue;}
+        const auto first=signatureWord(record+8),last=signatureWord(record+12);
+        if(type>=firstUavType)result.usesUav=true;
+        if(first>last||last==UINT32_MAX){result.complete=false;continue;}
+        const auto kind=type==cbv?IRDescriptorRangeTypeCBV:type<firstUavType?IRDescriptorRangeTypeSRV:IRDescriptorRangeTypeUAV;
+        result.ranges.push_back({kind,signatureWord(record+4),first,last});
     }
-    return false;
+    return result;
 }
 
 bool shaderUsesInlineRaytracing(const std::vector<std::uint8_t> &dxil)
@@ -1607,6 +1619,8 @@ std::shared_ptr<const NativeShader> compileShader(const MetalDevice &device,
             IRCompilerSetInputTopology(compiler.get(),IRInputTopologyPoint);
         if (settings.stage == IRShaderStageFragment) {
             applyFragmentPolicy(compiler.get(),fragment);
+            if(settings.graphics->pipelineFlags&NativeFramebufferLogic)
+                IRCompilerSetFramebufferFetchResourceSpace(compiler.get(),framebufferFetchSpace);
         }
     }
 

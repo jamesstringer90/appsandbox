@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <wchar.h>
 
+#define ASB_API_JSON_TOKENS 8192
+
 enum { API_JSON_OBJECT=1,API_JSON_ARRAY,API_JSON_STRING,API_JSON_NUMBER,API_JSON_TRUE,API_JSON_FALSE,API_JSON_NULL };
 typedef struct { int type,start,end,next; } ApiJsonToken;
 typedef struct { const wchar_t *text;ApiJsonToken *tokens;int count,capacity,pos; } ApiJson;

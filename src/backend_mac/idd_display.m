@@ -23,6 +23,7 @@
 #import "asb_gpu_display.h"
 #import "vm_dir.h"
 #import "agent_overlay.h"
+#import "vm_gamepad.h"
 #include "headless_vm.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
 #import <AudioToolbox/AudioToolbox.h>
@@ -50,7 +51,7 @@
 #include <sys/stat.h>
 #include <mach/mach_time.h>
 #include "../../tools/transport/asb_transport.h"   /* ASB_CH_DISPLAY/INPUT/AUDIO/CLIPBOARD[_READER], AsbCursor, ASB_CURSOR_MAGIC */
-#include "../core/protocol.h"
+#include "../core/input_router.h"
 #include "../../tools/transport/asb_gpu_display.h"
 
 enum { DirectReceiveToDraw,DirectDrawableWait,DirectViewerGpu,
@@ -227,11 +228,6 @@ static BOOL idd_modifier_down(NSEventModifierFlags flags, unsigned short kc) {
     }
     if (!(flags & common)) return NO;
     return (flags & (side | pair)) ? (flags & side) != 0 : YES;
-}
-
-static int idd_input_stopped(void *context)
-{
-    return *(volatile int *)context!=0;
 }
 
 /* extended-key keycodes (arrows + nav + fwd-delete) */
@@ -420,10 +416,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)fallbackMousePosition;
 - (void)finishMousePosition:(InputPacket)reply connection:(uint64_t)connection;
 - (void)forwardKeyEvent:(NSEvent *)event;
+- (BOOL)handleUnicode:(NSString *)text;
 - (void)releaseHeldKeys;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
-- (BOOL)canMatchWindowSize;
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes;
 - (void)updateDisplaySize:(BOOL)follow;
 - (void)flushDisplaySize;
 - (void)scheduleDisplaySize;
@@ -433,6 +430,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 @end
 
 @implementation IddDisplayWindow {
+    AsbGamepads *_gamepads;
     AsbMacInput *_asbInput;
     AsbAgentOverlay *_agentOverlay;
     /* ch2 framebuffer, reconstructed from the VDD wire stream by the reader thread. The reader writes
@@ -440,14 +438,16 @@ static __weak IddDisplayWindow *g_mouseOwner;
        advances, so the GPU never races the reader. */
     uint8_t          *_fb;          /* working buffer (reader thread) */
     uint32_t          _fbW, _fbH, _fbStride;
+    BOOL              _fbValid;
     volatile uint32_t _fbSeq;       /* bumped on each applied frame */
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
     pthread_mutex_t   _fbLock;
-    BOOL              _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
-    BOOL              _resizeSupported, _refreshSupported, _hasDisplayFrame, _displaySizing;
+    BOOL              _matchWindowPreferred, _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
+    BOOL              _windowsGuest, _resizeSupported, _smallModes, _refreshSupported, _hasDisplayFrame, _displaySizing;
     uint32_t          _guestRefresh;
     uint32_t          _guestSizeMode, _displayGeneration;
     uint64_t          _displaySession;
+    BOOL              _gpuPresentationPending;
     DisplayGpuPacket  _sizeRequest, _lastSizeRequest;
     NSSize            _normalMinSize, _normalMaxSize;
 
@@ -472,6 +472,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbGpuDisplayFrame         *_gpuFrame;
     NSString                  *_gpuSocketPath;
     uint64_t                   _gpuDisplaySession;
+    BOOL                       _confirmGpuPresentation, _clearGpuFrame, _gpuOutputFP16;
+    uint64_t                   _gpuOutputRange;
     #define IDD_SURF_COUNT 3
     IOSurfaceRef               _surf[IDD_SURF_COUNT];
     id<MTLTexture>             _surfTex[IDD_SURF_COUNT];
@@ -492,9 +494,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL              _cursorKnown;
     BOOL              _guestCursorVisible;
 
-    /* Coalesced mouse-move state (main thread only). A retina trackpad fires far more move
-       events than the guest can inject, so we keep only the latest position and emit at most
-       one move per render tick; discrete events flush the pending move first to keep ordering. */
     int               _hasMove;
     double            _moveX, _moveY;
     uint32_t          _moveWidth, _moveHeight;
@@ -508,6 +507,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     int               _savedHotkeyMode;
     NSUInteger        _trackingMenus;
     BOOL              _heldKeys[128];
+    pid_t             _postedKeys[128];
     InputPacket       _heldPackets[128];
 
     /* Published reader fds shared with teardown. */
@@ -588,9 +588,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
     _name = [name copy];
     _vmId = vmId;
+    AsbVmMac *vm = asb_mac_vm_find_by_id(vmId);
+    _windowsGuest = vm && !strcasecmp(vm->os_type, "Windows");
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
     window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.gridDidShow = ^{ [weakSelf updateDisplaySize:NO]; };
     window.vmId = self.vmId;
     _transport = transport;
     if (metalGpu)
@@ -635,12 +638,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
 - (void)saveDisplaySettings {
     NSError *error = nil;
-    if (![VmDir saveDisplaySettings:@{@"transmitKeyboardHotkeys": @(_transmitHotkeys ? 1 : 0)} forVm:self.name error:&error])
+    if (![VmDir saveDisplaySettings:@{@"transmitKeyboardHotkeys": @(_transmitHotkeys ? 1 : 0),
+                                      @"matchWindowSize": @(_matchWindowPreferred ? 1 : 0)} forVm:self.name error:&error])
         NSLog(@"IDD [%@]: Could not save display settings: %@", self.name, error);
 }
 
 - (void)loadDisplaySettings {
     NSDictionary *settings = [VmDir displaySettingsForVm:self.name];
+    NSNumber *match = settings[@"matchWindowSize"];
+    _matchWindowPreferred = ![match isKindOfClass:NSNumber.class] || match.boolValue;
     if (!settings.count) { [self saveDisplaySettings]; return; }
     id value = settings[@"transmitKeyboardHotkeys"];
     if ([value isKindOfClass:NSNumber.class]) _transmitHotkeys = [value boolValue];
@@ -677,32 +683,37 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self saveDisplaySettings];
 }
 
-- (BOOL)canMatchWindowSize {
+- (BOOL)canMatchWindowSize:(BOOL *)smallModes {
     pthread_mutex_lock(&_inputLock);
     BOOL ready = !_stop && _displayFd >= 0 && _resizeSupported && _hasDisplayFrame;
+    if (smallModes) *smallModes = ready && _smallModes;
     pthread_mutex_unlock(&_inputLock);
     return ready;
 }
 
 - (void)toggleMatchWindowSize:(id)sender {
     (void)sender;
-    if (![self canMatchWindowSize]) return;
-    _matchWindow = !_matchWindow;
+    if (![self canMatchWindowSize:NULL]) return;
+    _matchWindowPreferred = !_matchWindowPreferred;
     [self updateDisplaySize:YES];
+    [self saveDisplaySettings];
 }
 
 - (void)updateDisplaySize:(BOOL)follow {
     if (_stop) return;
     if (follow) _followDisplaySize = YES;
-    BOOL ready = [self canMatchWindowSize];
+    BOOL smallModes;
+    BOOL ready = [self canMatchWindowSize:&smallModes];
+    DisplayWindowSize minimum = display_window_minimum(_windowsGuest, smallModes);
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    _matchWindow = (_matchWindowPreferred || grid) && ready;
     _adjustingDisplaySize = YES;
-    self.window.contentMinSize = _matchWindow && ready
-        ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MIN_WIDTH, DISPLAY_MIN_HEIGHT)] : _normalMinSize;
-    self.window.contentMaxSize = _matchWindow && ready
+    self.window.contentMinSize = _matchWindow && !grid
+        ? [self.view convertSizeFromBacking:NSMakeSize(minimum.width, minimum.height)] : _normalMinSize;
+    self.window.contentMaxSize = _matchWindow && !grid
         ? [self.view convertSizeFromBacking:NSMakeSize(DISPLAY_MAX_WIDTH, DISPLAY_MAX_HEIGHT)] : _normalMaxSize;
     _adjustingDisplaySize = NO;
     if (self.view.inLiveResize || self.window.isMiniaturized || _fullscreenSizing) return;
-    if (_matchWindow && !ready) return;
     uint32_t width = [self frameWidth], height = [self frameHeight];
     if (!width || !height) {
         pthread_mutex_lock(&_fbLock);
@@ -714,15 +725,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL resizeWindow = NO;
     if (_matchWindow) {
         NSSize pixels = [self.view convertSizeToBacking:self.view.bounds.size];
-        width = (uint32_t)fmax(DISPLAY_MIN_WIDTH, fmin(DISPLAY_MAX_WIDTH, round(pixels.width)));
-        height = (uint32_t)fmax(DISPLAY_MIN_HEIGHT, fmin(DISPLAY_MAX_HEIGHT, round(pixels.height)));
+        DisplayWindowSize size = display_window_size((uint32_t)round(pixels.width), (uint32_t)round(pixels.height),
+                                                     minimum, grid && _windowsGuest && smallModes);
+        width = size.width;
+        height = size.height;
         resizeWindow = fabs(pixels.width - width) > 0.5 || fabs(pixels.height - height) > 0.5;
         _followDisplaySize = NO;
     } else if (_followDisplaySize && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         resizeWindow = YES;
         _followDisplaySize = NO;
     }
-    if (resizeWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
+    if (resizeWindow && !grid && !(self.window.styleMask & NSWindowStyleMaskFullScreen)) {
         _adjustingDisplaySize = YES;
         [self.window setContentSize:[self.view convertSizeFromBacking:NSMakeSize(width, height)]];
         _adjustingDisplaySize = NO;
@@ -767,6 +780,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self performSelector:@selector(flushDisplaySize) withObject:nil afterDelay:0.15];
 }
 
+- (BOOL)canToggleDisplayHdrWithState:(BOOL *)checked {
+    *checked = NO;
+    if (!_gpuFrame) return NO;
+    pthread_mutex_lock(&_inputLock);
+    BOOL current = !_stop && _displayFd >= 0 && _displaySession == _gpuDisplaySession && _hasDisplayFrame;
+    pthread_mutex_unlock(&_inputLock);
+    if (!current) return NO;
+    int state = asb_mac_vm_display_hdr_state(self.vmId);
+    MTLPixelFormat format = _gpuFrame.texture.pixelFormat;
+    state = display_hdr_frame_state(state, format == MTLPixelFormatRGBA16Float,
+                                    format == MTLPixelFormatRGB10A2Unorm && _gpuColorPQ, _gpuOutputRange);
+    *checked = state > 0;
+    return (_gpuColorPQ ? _mtlPqPS : _mtlHdrPS) && state >= 0;
+}
+
 - (void)populateViewerOptions:(NSMenu *)menu {
     NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
     mute.target = self;
@@ -787,30 +815,33 @@ static __weak IddDisplayWindow *g_mouseOwner;
     NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
                                       action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
     match.target = self;
-    match.state = _matchWindow ? NSControlStateValueOn : NSControlStateValueOff;
-    match.enabled = [self canMatchWindowSize];
+    BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
+    BOOL ready = [self canMatchWindowSize:NULL];
+    match.enabled = !grid && ready;
+    match.state = ready && (grid || _matchWindowPreferred) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_gpuSocketPath.length) {
+        BOOL checked;
+        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
+        hdr.target = self;
+        hdr.enabled = [self canToggleDisplayHdrWithState:&checked];
+        hdr.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
     sas.target = self;
     sas.enabled = asb_mac_vm_sas_supported(self.vmId);
-}
-
-- (void)showTitlebarMenuAtPoint:(NSPoint)point {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    menu.autoenablesItems = NO;
-    [(AsbViewerWindow *)self.window populateViewerMenu:menu];
-    _trackingMenus++;
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
-    [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
-    if (_trackingMenus) _trackingMenus--;
-    [self updateKeyboardCapture];
-    [self updateMouseCapture];
 }
 
 - (void)sendSas:(id)sender {
     (void)sender;
     if (asb_mac_vm_send_sas(self.vmId) != ASB_OK)
         NSLog(@"IDD [%@]: Could not queue Ctrl+Alt+Del.", self.name);
+}
+
+- (void)toggleDisplayHdr:(NSMenuItem *)sender {
+    BOOL checked;
+    if (![self canToggleDisplayHdrWithState:&checked] || checked != (sender.state == NSControlStateValueOn)) return;
+    if (asb_mac_vm_set_display_hdr_enabled(self.vmId, !checked) != ASB_OK)
+        NSLog(@"IDD [%@]: Could not queue the HDR setting.", self.name);
 }
 
 - (void)toggleDisplayMonitor:(id)sender {
@@ -838,7 +869,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [NSApp activateIgnoringOtherApps:YES];
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
-            [self showTitlebarMenuAtPoint:screenPoint];
+            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
+                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
             return nil;
         }
     }
@@ -916,10 +948,68 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
 }
 
+- (BOOL)handlePostedUnicode:(NSEvent *)event {
+    if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                               NSEventModifierFlagOption | NSEventModifierFlagFunction)) return NO;
+    CGEventRef cg = event.CGEvent;
+    if (!cg || CGEventGetIntegerValueField(cg, kCGEventSourceUnixProcessID) <= 0) return NO;
+    UniChar units[IDD_INQ_CAP];
+    UniCharCount length = 0;
+    CGEventKeyboardGetUnicodeString(cg, IDD_INQ_CAP, &length, units);
+    if (!length) return NO;
+    if (length > IDD_INQ_CAP) { NSBeep(); return YES; }
+    if (event.keyCode < 128) {
+        CFDataRef data = asb_mac_copy_keyboard_layout();
+        if (!data) return NO;
+        UInt32 flags = (event.modifierFlags & NSEventModifierFlagShift) ? shiftKey : 0;
+        if (event.modifierFlags & NSEventModifierFlagCapsLock) flags |= alphaLock;
+        UInt32 keyboard = (UInt32)CGEventGetIntegerValueField(cg, kCGKeyboardEventKeyboardType);
+        UInt32 dead = 0;
+        UniChar normal[IDD_INQ_CAP];
+        UniCharCount count = 0;
+        OSStatus error = UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data),
+            event.keyCode, kUCKeyActionDown, flags >> 8, keyboard ? keyboard : LMGetKbdType(),
+            kUCKeyTranslateNoDeadKeysMask, &dead, IDD_INQ_CAP, &count, normal);
+        CFRelease(data);
+        if (error || (count == length && !memcmp(normal, units, length * sizeof(*units)))) return NO;
+    }
+    if (![self handleUnicode:[NSString stringWithCharacters:units length:length]]) NSBeep();
+    return YES;
+}
+
+- (BOOL)handleUnicode:(NSString *)text {
+    if (_agentOverlay.blocksInput || _trackingMenus || !self.window.isKeyWindow ||
+        self.window.firstResponder != self.view || self.window.attachedSheet) return YES;
+    NSData *data = [text dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+    const uint32_t *scalars = data.bytes;
+    NSUInteger count = data.length / sizeof(*scalars);
+    [self flushMove];
+    pthread_mutex_lock(&_inqLock);
+    BOOL supported = _inputReady && !_stop && _keyboardVersion >= INPUT_KEYBOARD_UNICODE_VERSION;
+    uint32_t available = (_inqHead + IDD_INQ_CAP - _inqTail - 1) % IDD_INQ_CAP;
+    if (supported && count && count <= available) {
+        for (NSUInteger i = 0; i < count; ++i)
+            [self enqueueInputLocked:(InputPacket){ INPUT_MAGIC, INPUT_UNICODE, scalars[i], 0, 0 }];
+    }
+    pthread_mutex_unlock(&_inqLock);
+    if (supported && (!count || count > available)) NSBeep();
+    return supported;
+}
+
 - (void)forwardKeyEvent:(NSEvent *)event {
     if (_agentOverlay.blocksInput) return;
-    [self flushMove];
     unsigned short kc = event.keyCode;
+    if (event.type == NSEventTypeKeyDown) {
+        BOOL posted = [self handlePostedUnicode:event];
+        if (kc < 128 && !event.isARepeat)
+            _postedKeys[kc] = posted ? (pid_t)CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUnixProcessID) : 0;
+        if (posted) return;
+    } else if (event.type == NSEventTypeKeyUp && kc < 128 && _postedKeys[kc] && event.CGEvent &&
+               _postedKeys[kc] == CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUnixProcessID)) {
+        _postedKeys[kc] = 0;
+        return;
+    }
+    [self flushMove];
     if (kc >= 128) return;
     pthread_mutex_lock(&_inqLock);
     if (!_inputReady || _stop) { pthread_mutex_unlock(&_inqLock); return; }
@@ -927,7 +1017,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t scan = 0;
     BOOL up = event.type == NSEventTypeKeyUp;
     BOOL extended = is_extended(kc);
-    BOOL physical = _keyboardVersion == INPUT_KEYBOARD_VERSION;
+    BOOL physical = _keyboardVersion >= INPUT_KEYBOARD_VERSION;
     if (physical) {
         unsigned short position = kc;
         if (kc == kVK_ISO_Section || kc == kVK_ANSI_Grave) {
@@ -1069,10 +1159,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
         [self fallbackMousePosition];
         return;
     }
-    NSPoint point = NSMakePoint(frame.origin.x + (double)x / (gw - 1) * frame.size.width,
-        CGRectGetMaxY(frame) - (double)y / (gh - 1) * frame.size.height);
-    point.x = fmin(point.x, NSMaxX(bounds) - fmin(1.0, bounds.size.width * 0.5));
-    point.y = fmin(point.y, NSMaxY(bounds) - fmin(1.0, bounds.size.height * 0.5));
+    NSPoint point = NSMakePoint(frame.origin.x + (x + 0.5) * frame.size.width / gw,
+        CGRectGetMaxY(frame) - (y + 0.5) * frame.size.height / gh);
     NSPoint screen = [self.window convertPointToScreen:[self.view convertPoint:point toView:nil]];
     pthread_mutex_lock(&_inqLock);
     matches = _inputReady && _inputConnection == connection &&
@@ -1157,11 +1245,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (captured && movement) {
         _relativeX += event.deltaX;
         _relativeY += event.deltaY;
+        if (_gpuDisplay) [self flushMove];
     }
     return YES;
 }
 
 - (void)releaseHeldKeys {
+    memset(_postedKeys, 0, sizeof(_postedKeys));
     pthread_mutex_lock(&_inqLock);
     for (unsigned int kc = 0; kc < 128; kc++) {
         if (!_heldKeys[kc]) continue;
@@ -1269,12 +1359,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     self.userClosed = NO;
     [self setClipboardSyncEnabled:NSApp.isActive && self.window.isKeyWindow && !self.window.isMiniaturized];
     asb_events_changed();
-    [self showWindow:nil];
-    /* Bring the window to the front. The headless daemon is an Accessory app, so its window would
-       otherwise open behind the active app; activating brings it forward and gives it key focus.
-       Harmless in the GUI (already the active app). Mirrors VzDisplayWindow.showDisplay. */
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.window makeKeyAndOrderFront:nil];
+    if (!((AsbViewerWindow *)self.window).inGrid) {
+        [self showWindow:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
     [self.window makeFirstResponder:self.view];
 
     /* Start the ch2 (frame) + ch3 (input) reader threads + the 60 Hz render timer. On a REOPEN (the
@@ -1305,6 +1394,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self updateKeyboardCapture];
 }
 
+- (BOOL)gpuFrameIsHDR {
+    int state = _gpuOutputFP16 && !_gpuColorPQ && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
+    return display_frame_is_hdr(state, _gpuOutputFP16, _gpuColorPQ, _gpuOutputRange);
+}
+
 /* Render-timer body (main thread): flush a coalesced move, mirror the guest HW cursor onto the
    macOS cursor, and copy a freshly reconstructed frame into the render buffer + redraw. */
 - (void)renderTick {
@@ -1314,6 +1408,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self flushMove];
     [self.view updateGuestCursor];
     if (!_gpuDisplay) [self renderMetal];
+    else if (_gpuFrame && _metalLayer.wantsExtendedDynamicRangeContent != [self gpuFrameIsHDR]) {
+        _needsRedraw = YES;
+        [self renderMetal];
+    }
 }
 
 #pragma mark - GPU render (Metal, main thread)
@@ -1336,11 +1434,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)stopGpuDisplay {
+    if (_gpuFrame) {
+        _metalLayer.displaySyncEnabled = NO;
+        _clearGpuFrame = YES;
+        if (!_stop) [self scheduleRender];
+    }
     [_gpuDisplay invalidate];
     _gpuDisplay = nil;
     _gpuFrame = nil;
     _gpuDisplaySession = 0;
     _gpuColorPQ = NO;
+    _confirmGpuPresentation = NO;
     _needsRedraw = YES;
 }
 
@@ -1354,20 +1458,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     __weak IddDisplayWindow *weakSelf = self;
     uint64_t session = packet.session;
     _gpuDisplaySession = session;
-    _gpuColorPQ = (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
+    _gpuColorPQ = packet.format == 24 && (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
+    _gpuOutputFP16 = _gpuColorPQ || packet.format == 10;
+    _gpuOutputRange = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
+    _confirmGpuPresentation = (packet.reserved & DISPLAY_GPU_CAP_PRESENTED) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
-        processId:packet.process_id ownerUID:[VmDir ownerUID]
+        source:packet ownerUID:[VmDir ownerUID]
         frameAvailable:^{ [weakSelf scheduleRender]; }
         disconnected:^{
             dispatch_async(dispatch_get_main_queue(), ^{
                 IddDisplayWindow *owner = weakSelf;
                 if (!owner || owner->_gpuDisplaySession != session || owner->_stop) return;
-                [owner stopGpuDisplay];
                 pthread_mutex_lock(&owner->_inputLock);
                 if (owner->_displayFd == fd && owner->_displaySession == session)
                     shutdown(fd, SHUT_RDWR);
                 pthread_mutex_unlock(&owner->_inputLock);
-                [owner scheduleRender];
             });
         }];
     [_gpuDisplay start];
@@ -1389,6 +1494,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbGpuDisplayFrame *incoming = [_gpuDisplay takeFrame];
     BOOL newGpuFrame = incoming != nil;
     if (incoming) {
+        if (!_gpuFrame) {
+            _frontValid = NO;
+            _metalLayer.displaySyncEnabled = YES;
+        }
         BOOL geometryChanged = !_gpuFrame || incoming.texture.width != _gpuFrame.texture.width ||
             incoming.texture.height != _gpuFrame.texture.height;
         _gpuFrame = incoming;
@@ -1412,13 +1521,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     pthread_mutex_lock(&_fbLock);
     uint32_t width = _fbW, height = _fbH;
-    BOOL newStreamFrame = !gpuFrame && _fbSeq != _renderSeq && _fb && width && height;
+    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && _gpuOutputFP16) &&
+        _fbValid && _fbSeq != _renderSeq && _fb && width && height;
     pthread_mutex_unlock(&_fbLock);
     if (!newGpuFrame && !newStreamFrame && !resized && !_needsRedraw) return;
 
     int surface = -1;
     id<MTLTexture> texture = gpuFrame.texture;
-    if (!gpuFrame) {
+    BOOL clear = _clearGpuFrame && !gpuFrame && !newStreamFrame;
+    if (!gpuFrame && !clear) {
         if (newStreamFrame) {
             if (_surfW != width || _surfH != height) {
                 for (unsigned i = 0; i < IDD_SURF_COUNT; ++i) if (_surfaceReads[i]) return;
@@ -1434,7 +1545,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             uint8_t *destination = IOSurfaceGetBaseAddress(_surf[surface]);
             size_t stride = IOSurfaceGetBytesPerRow(_surf[surface]);
             pthread_mutex_lock(&_fbLock);
-            if (_fbW != _surfW || _fbH != _surfH) {
+            if (!_fbValid || _fbW != _surfW || _fbH != _surfH) {
                 pthread_mutex_unlock(&_fbLock);
                 IOSurfaceUnlock(_surf[surface], 0, NULL);
                 return;
@@ -1454,21 +1565,26 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
         texture = _surfTex[surface];
     }
-    if (!texture) return;
-    BOOL pq = _gpuColorPQ && texture.pixelFormat == MTLPixelFormatRGB10A2Unorm;
-    BOOL hdr = pq || texture.pixelFormat == MTLPixelFormatRGBA16Float;
-    MTLPixelFormat outputFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    id<MTLRenderPipelineState> pipeline = pq ? _mtlPqPS : hdr ? _mtlHdrPS : _mtlPS;
+    if (!texture && !clear) return;
+    BOOL fp16 = clear ? _metalLayer.pixelFormat == MTLPixelFormatRGBA16Float : _gpuDisplay && _gpuOutputFP16;
+    BOOL hdr = gpuFrame && [self gpuFrameIsHDR];
+    MTLPixelFormat outputFormat = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pipeline = _gpuColorPQ ? _mtlPqPS : fp16 ? _mtlHdrPS : _mtlPS;
     if (!pipeline) return;
-    if (_metalLayer.pixelFormat != outputFormat) {
+    CGColorSpaceRef current = _metalLayer.colorspace;
+    CFStringRef name = current ? CGColorSpaceGetName(current) : NULL;
+    BOOL colorMismatch = fp16 ? !name || !CFEqual(name, kCGColorSpaceExtendedLinearSRGB) : current != NULL;
+    BOOL configure = !clear && (_metalLayer.pixelFormat != outputFormat || colorMismatch ||
+        _metalLayer.wantsExtendedDynamicRangeContent != hdr);
+    if (configure) {
         _needsRedraw = YES;
         if (_framesInFlight) return;
-        CGColorSpaceRef colorSpace = hdr ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+        CGColorSpaceRef colorSpace = fp16 ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+        if (fp16 && !colorSpace) return;
         _metalLayer.pixelFormat = outputFormat;
         _metalLayer.colorspace = colorSpace;
         _metalLayer.wantsExtendedDynamicRangeContent = hdr;
         if (colorSpace) CGColorSpaceRelease(colorSpace);
-        NSLog(@"IDD [%@]: %@ presentation", self.name, hdr ? @"FP16 scRGB HDR" : @"BGRA8 SDR");
     }
     uint64_t drawableTicks = _viewerMetrics.enabled ? mach_absolute_time() : 0;
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
@@ -1481,18 +1597,21 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pass.colorAttachments[0].texture = drawable.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.07, 1.0);
+    pass.colorAttachments[0].clearColor = clear ? MTLClearColorMake(0, 0, 0, 1) : MTLClearColorMake(0.05, 0.05, 0.07, 1.0);
     id<MTLCommandBuffer> command = [_mtlQ commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return;
-    CGRect fit = idd_letterbox(drawable.texture.width, drawable.texture.height,
-        texture.width, texture.height, NULL);
-    [encoder setViewport:(MTLViewport){fit.origin.x, fit.origin.y, fit.size.width, fit.size.height, 0, 1}];
-    [encoder setRenderPipelineState:pipeline];
-    [encoder setFragmentTexture:texture atIndex:0];
-    [encoder setFragmentSamplerState:_mtlSamp atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!clear) {
+        CGRect fit = idd_letterbox(drawable.texture.width, drawable.texture.height,
+            texture.width, texture.height, NULL);
+        [encoder setViewport:(MTLViewport){fit.origin.x, fit.origin.y, fit.size.width, fit.size.height, 0, 1}];
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentSamplerState:_mtlSamp atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
     [encoder endEncoding];
+    _clearGpuFrame = NO;
     ++_framesInFlight;
     if (surface >= 0) ++_surfaceReads[surface];
     _needsRedraw = NO;
@@ -1519,6 +1638,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         });
     }];
     if (newGpuFrame) {
+        uint64_t session = _gpuDisplaySession;
         uint32_t sourcePid = gpuFrame.packet.sourcePid;
         uint32_t frameWidth = (uint32_t)texture.width, frameHeight = (uint32_t)texture.height;
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
@@ -1528,6 +1648,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
             dispatch_async(dispatch_get_main_queue(), ^{
                 IddDisplayWindow *owner = weakSelf;
                 if (!owner || owner->_stop) return;
+                if (owner->_confirmGpuPresentation && owner->_gpuDisplaySession == session) {
+                    owner->_confirmGpuPresentation = NO;
+                    pthread_mutex_lock(&owner->_inputLock);
+                    if (owner->_displaySession == session && owner->_displayFd >= 0)
+                        owner->_gpuPresentationPending = YES;
+                    pthread_mutex_unlock(&owner->_inputLock);
+                }
                 AsbViewerMetrics *state = &owner->_viewerMetrics;
                 if (state->enabled) {
                     direct_timing(state, DirectReceiveToPresentedCallback, direct_milliseconds(receivedTicks, callbackTicks));
@@ -1584,8 +1711,14 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (uint32_t)frameWidth { return _gpuFrame ? (uint32_t)_gpuFrame.texture.width : (_frontValid ? _surfW : 0); }
 - (uint32_t)frameHeight { return _gpuFrame ? (uint32_t)_gpuFrame.texture.height : (_frontValid ? _surfH : 0); }
 
-- (AsbGpuDisplayFrame *)screenshotFrame {
+- (AsbGpuDisplayFrame *)screenshotFrameWaitingForSource:(BOOL *)waiting {
     dispatch_assert_queue(dispatch_get_main_queue());
+    *waiting = NO;
+    if (!_stop && _gpuSocketPath.length && !_gpuDisplay) {
+        pthread_mutex_lock(&_inputLock);
+        *waiting = _displayGeneration && !_hasDisplayFrame;
+        pthread_mutex_unlock(&_inputLock);
+    }
     return _stop ? nil : ([_gpuDisplay pendingFrame] ?: _gpuFrame);
 }
 
@@ -1637,6 +1770,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)enqueueInputLocked:(InputPacket)pkt {
+    if (pkt.type == INPUT_MOUSE_MOVE && _gpuDisplay && _inqHead != _inqTail) {
+        uint32_t last = (_inqTail + IDD_INQ_CAP - 1) % IDD_INQ_CAP;
+        if (_inq[last].type == INPUT_MOUSE_MOVE) {
+            _inq[last] = pkt;
+            return;
+        }
+    }
     uint32_t next = (_inqTail + 1) % IDD_INQ_CAP;
     if (next == _inqHead) _inqHead = (_inqHead + 1) % IDD_INQ_CAP;   /* full -> drop oldest */
     _inq[_inqTail] = pkt;
@@ -1648,6 +1788,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_mousePositionRequest) return;
     _moveX = x; _moveY = y; _hasMove = 1;
     _moveWidth = width; _moveHeight = height;
+    if (_gpuDisplay && !_relativeMouse) [self flushMove];
 }
 - (void)flushMove {
     if (_mousePositionRequest) return;
@@ -1662,12 +1803,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_hasMove) {
         _hasMove = 0;
         pthread_mutex_lock(&_inqLock);
-        BOOL normalized = _mouseVersion >= INPUT_MOUSE_NORMALIZED_VERSION;
-        InputPacket pkt = { INPUT_MAGIC, INPUT_MOUSE_MOVE,
-            (uint32_t)(_moveX * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveWidth - 1)),
-            (uint32_t)(_moveY * (normalized ? INPUT_MOUSE_ABSOLUTE_MAX : _moveHeight - 1)),
-            normalized ? INPUT_MOUSE_NORMALIZED : 0 };
-        if (_inputReady && !_stop) [self enqueueInputLocked:pkt];
+        if (_inputReady && !_stop)
+            [self enqueueInputLocked:asb_mouse_move(_moveX, _moveY, _moveWidth, _moveHeight, _mouseVersion)];
         pthread_mutex_unlock(&_inqLock);
     }
 }
@@ -1686,10 +1823,17 @@ static __weak IddDisplayWindow *g_mouseOwner;
         if (betweenPackets) {
             DisplayGpuPacket request = {0};
             pthread_mutex_lock(&_inputLock);
-            if (_displayFd == fd && _displaySession == session && _resizeSupported &&
-                _hasDisplayFrame && !_displaySizing && _sizeRequest.session == session) {
-                request = _sizeRequest;
-                memset(&_sizeRequest, 0, sizeof(_sizeRequest));
+            if (_displayFd == fd && _displaySession == session) {
+                if (_gpuPresentationPending) {
+                    request.magic = DISPLAY_GPU_MAGIC;
+                    request.type = DISPLAY_GPU_PRESENTED;
+                    request.version = DISPLAY_GPU_VERSION;
+                    request.session = session;
+                    _gpuPresentationPending = NO;
+                } else if (_resizeSupported && _hasDisplayFrame && !_displaySizing && _sizeRequest.session == session) {
+                    request = _sizeRequest;
+                    memset(&_sizeRequest, 0, sizeof(_sizeRequest));
+                }
             }
             pthread_mutex_unlock(&_inputLock);
             if (request.type && !idd_wr_full(fd, &request, sizeof(request))) return NO;
@@ -1731,6 +1875,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         _displayFd = fd;
         _displaySession = ((uint64_t)(uint32_t)getpid() << 32) | ++_displayGeneration;
         uint64_t session = _displaySession;
+        _gpuPresentationPending = NO;
         _resizeSupported = NO;
         _refreshSupported = NO;
         _hasDisplayFrame = NO;
@@ -1754,7 +1899,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES) &&
                 asb_gpu_primary_ready_epoch(poolPath.fileSystemRepresentation, header.bytes, 0) == header.epoch &&
                 asb_gpu_control_socket_ready(_gpuSocketPath.fileSystemRepresentation, [VmDir ownerUID])) {
-                query.reserved |= DISPLAY_GPU_CAP_REFRESH;
+                query.reserved |= DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_TEXTURE;
                 if (_mtlHdrPS && (header.features & ASB_SURFACE_POOL_FEATURE_FP16))
                     query.reserved |= DISPLAY_GPU_CAP_SCRGB;
                 if (_mtlPqPS && (header.features & ASB_SURFACE_POOL_FEATURE_RGB10A2))
@@ -1779,6 +1924,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                     _resizeSupported = packet.status == 0 && (packet.reserved & required) == required &&
                         packet.slot <= DISPLAY_SIZE_WINDOW && packet.width && packet.height &&
                         packet.width <= DISPLAY_MAX_WIDTH && packet.height <= DISPLAY_MAX_HEIGHT;
+                    _smallModes = (packet.reserved & DISPLAY_GPU_CAP_SMALL_MODES) != 0;
                     _guestSizeMode = packet.slot;
                     _refreshSupported = _resizeSupported && (packet.reserved & DISPLAY_GPU_CAP_REFRESH) &&
                         packet.handle >= DISPLAY_MIN_REFRESH && packet.handle <= DISPLAY_MAX_REFRESH;
@@ -1863,6 +2009,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 if (!nb) break;
                 pthread_mutex_lock(&_fbLock);
                 free(_fb); _fb = nb;
+                _fbValid = NO;
                 _fbW = fh.width; _fbH = fh.height; _fbStride = fh.stride;
                 memset(_fb, 0, (size_t)_fbStride * _fbH);
                 pthread_mutex_unlock(&_fbLock);
@@ -1881,11 +2028,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 if (![self readDisplay:fd bytes:scratch length:(int)data_size session:session idle:NO]) break;
                 pthread_mutex_lock(&_fbLock);
                 memcpy(_fb, scratch, data_size);
+                _fbValid = YES;
                 _fbSeq++;
                 pthread_mutex_unlock(&_fbLock);
             } else {
                 /* Dirty rects: rects[], data_size, then per-rect packed rows. */
-                if (fh.dirty_rect_count > VDD_MAX_DIRTY) break;
+                if (!_fbValid || fh.dirty_rect_count > VDD_MAX_DIRTY) break;
                 WireRect rects[VDD_MAX_DIRTY];
                 if (![self readDisplay:fd bytes:rects length:(int)(fh.dirty_rect_count * sizeof(WireRect)) session:session idle:NO]) break;
                 uint32_t data_size = 0;
@@ -1929,6 +2077,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
             });
         }
 
+        pthread_mutex_lock(&_fbLock);
+        _fbValid = NO;
+        pthread_mutex_unlock(&_fbLock);
         pthread_mutex_lock(&_curLock);
         _displayReady = NO;
         _cursorKnown = NO;
@@ -1944,6 +2095,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         dispatch_async(dispatch_get_main_queue(), ^{
             IddDisplayWindow *owner = weakSelf;
             if (!owner) return;
+            owner->_frontValid = NO;
             if (owner->_gpuDisplaySession == session) [owner stopGpuDisplay];
             [owner updateDisplaySize:NO];
         });
@@ -1958,7 +2110,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)inputLoop {
     __weak IddDisplayWindow *weakSelf = self;
     while (!_stop) {
-        int fd = asb_mac_input_viewer(_asbInput);
+        int keyboardVersion, mouseVersion;
+        int fd = asb_mac_input_viewer(_asbInput, &_stop, &keyboardVersion, &mouseVersion);
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
         /* EPIPE not SIGPIPE: when the transport pump tears this slot down on guest-acceptor death it
            closes our socketpair peer, so a send here must fail with EPIPE (-> reconnect), never signal. */
@@ -1968,12 +2121,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
            without O_NONBLOCK the worker can still briefly block in __sendto on a full ring. With it, send
            returns EAGAIN instantly (-> drop) and only a real error/EOF triggers reconnect. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        int keyboardVersion = 1, mouseVersion = 0;
-        if (!asb_mac_input_versions(fd,idd_input_stopped,(void *)&_stop,&keyboardVersion,&mouseVersion) || _stop) {
-            close(fd);
-            if (!_stop) usleep(100000);
-            continue;
-        }
         pthread_mutex_lock(&_inqLock);
         _inqHead = _inqTail = 0;
         memset(_heldKeys, 0, sizeof(_heldKeys));
@@ -2058,6 +2205,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
                         memcpy(&reply, received, sizeof(reply));
                         receivedCount = 0;
                         if (reply.magic != INPUT_MAGIC) { dead = YES; break; }
+                        if (reply.type == INPUT_UNICODE_ERROR)
+                            NSLog(@"IDD [%@]: Guest could not accept Unicode input in the current focus.", self.name);
                         if (reply.type == INPUT_MOUSE_POSITION_REPLY) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [weakSelf finishMousePosition:reply connection:connection];
@@ -2134,9 +2283,14 @@ static __weak IddDisplayWindow *g_mouseOwner;
     while (!_stop) {
         int fd = [_transport connectChannel:ASB_CH_AUDIO timeoutMs:2000];
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
+        if (_stop) {
+            pthread_mutex_unlock(&_pcmLock);
+            close(fd);
+            break;
+        }
         _audioFd = fd;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
 
         AudioHeader h;
         if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
@@ -2159,9 +2313,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
     closed:
         if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
-        pthread_mutex_lock(&_inputLock);
+        pthread_mutex_lock(&_pcmLock);
         if (_audioFd == fd) _audioFd = -1;
-        pthread_mutex_unlock(&_inputLock);
+        pthread_mutex_unlock(&_pcmLock);
         close(fd);
         if (!_stop) usleep(100000);
     }
@@ -2659,6 +2813,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (_asbInput && !_gamepads) _gamepads = [[AsbGamepads alloc] initWithInput:_asbInput];
     (void)notification;
     [self setClipboardSyncEnabled:NSApp.isActive && !self.window.isMiniaturized];
     [self updateKeyboardCapture];
@@ -2666,6 +2821,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
+    _gamepads = nil;
     (void)notification;
     [self setClipboardSyncEnabled:NO];
     [self releaseKeyboardCapture];
@@ -2716,6 +2872,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 #pragma mark - Teardown
 
 - (void)teardown {
+    _gamepads = nil;
     [_agentOverlay invalidate];_agentOverlay=nil;
     if (_stop) return;
     atomic_fetch_add(&_clipGeneration, 1);
@@ -2744,14 +2901,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _hasDisplayFrame = NO;
     _displaySizing = NO;
     memset(&_sizeRequest, 0, sizeof(_sizeRequest));
-    int afd = _audioFd; _audioFd = -1;
     int cwfd = _clipWriterFd; _clipWriterFd = -1;
     int crfd = _clipReaderFd; _clipReaderFd = -1;
     pthread_mutex_unlock(&_inputLock);
     if (dfd >= 0) shutdown(dfd, SHUT_RDWR);
     /* Audio + clipboard threads block in recv on their published fd; shutdown() forces EOF so the
        join below can't hang (same close-hang fix as display). */
-    if (afd >= 0) shutdown(afd, SHUT_RDWR);
+    pthread_mutex_lock(&_pcmLock);
+    if (_audioFd >= 0) shutdown(_audioFd, SHUT_RDWR);
+    pthread_mutex_unlock(&_pcmLock);
     if (cwfd >= 0) shutdown(cwfd, SHUT_RDWR);
     if (crfd >= 0) shutdown(crfd, SHUT_RDWR);
     if (_threadsStarted) {
@@ -3020,8 +3178,8 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (!o) return;
     NSRect b = self.bounds;
     if (b.size.width < 1 || b.size.height < 1) return;
-    uint32_t gw = [o frameWidth]  ? [o frameWidth]  : 1920;
-    uint32_t gh = [o frameHeight] ? [o frameHeight] : 1080;
+    uint32_t gw = [o frameWidth], gh = [o frameHeight];
+    if (!gw || !gh) return;
     /* Invert the SAME letterbox the renderer uses (mirrors window_to_vm_coords): map the click into the
        letterboxed rect, not the whole view, so the cursor lands on the correct VM pixel and a click in a
        bar clamps to the frame edge (Windows behavior). */
@@ -3029,22 +3187,28 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     if (lb.size.width < 1 || lb.size.height < 1) return;
     double nx = (p.x - lb.origin.x) / lb.size.width;
     double ny = (lb.origin.y + lb.size.height - p.y) / lb.size.height;   /* y-up view -> top-down guest */
-    if (nx < 0) nx = 0; if (nx > 1) nx = 1;
-    if (ny < 0) ny = 0; if (ny > 1) ny = 1;
     [o recordMoveX:nx y:ny width:gw height:gh];
 }
 - (void)mouseMoved:(NSEvent *)e        { [self recordMove:e]; }
 - (void)mouseDragged:(NSEvent *)e      { [self recordMove:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self recordMove:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self recordMove:e]; }
-- (void)mouseDown:(NSEvent *)e  { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:1 p3:0]; }
-- (void)mouseUp:(NSEvent *)e    { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_LEFT p2:0 p3:0]; }
-- (void)rightMouseDown:(NSEvent *)e { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:1 p3:0]; }
-- (void)rightMouseUp:(NSEvent *)e   { (void)e; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_RIGHT p2:0 p3:0]; }
-- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) { [self recordMove:e]; [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:1 p3:0]; } }
-- (void)otherMouseUp:(NSEvent *)e   { if (e.buttonNumber == 2) { [self.owner flushMove]; [self.owner sendInput:INPUT_MOUSE_BUTTON p1:INPUT_BTN_MIDDLE p2:0 p3:0]; } }
+- (void)sendMouseButton:(NSEvent *)e down:(BOOL)down
+{
+    if (e.buttonNumber < 0 || e.buttonNumber > INPUT_BTN_MIDDLE) return;
+    [self recordMove:e];
+    [self.owner flushMove];
+    [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)e.buttonNumber p2:down p3:0];
+}
+- (void)mouseDown:(NSEvent *)e      { [self sendMouseButton:e down:YES]; }
+- (void)mouseUp:(NSEvent *)e        { [self sendMouseButton:e down:NO]; }
+- (void)rightMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)rightMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
+- (void)otherMouseDown:(NSEvent *)e { [self sendMouseButton:e down:YES]; }
+- (void)otherMouseUp:(NSEvent *)e   { [self sendMouseButton:e down:NO]; }
 - (void)scrollWheel:(NSEvent *)e
 {
+    [self recordMove:e];
     [self.owner flushMove];
     double dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 10.0;
     int32_t delta = (int32_t)(dy * 12.0);
@@ -3052,6 +3216,16 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
 }
 
 /* ---- keyboard ---- */
+- (void)insertText:(id)value
+{
+    NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    if (text.length && ![self.owner handleUnicode:text]) NSBeep();
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range
+{
+    if (range.location == NSNotFound || !range.length) [self insertText:value];
+    else NSBeep();
+}
 - (void)keyDown:(NSEvent *)e
 {
     [self.owner forwardKeyEvent:e];

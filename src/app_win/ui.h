@@ -25,6 +25,15 @@ ASB_API void ui_log(const wchar_t *fmt, ...);
    Implemented in asb_core.c (DLL). */
 ASB_API HINSTANCE ui_get_instance(void);
 
+#define WM_EXIT_VIEWER_GRID (WM_APP + 33)
+BOOL ui_make_borderless(HWND hwnd,WINDOWPLACEMENT *placement,LONG_PTR *style);
+void ui_restore_window(HWND hwnd,const WINDOWPLACEMENT *placement,LONG_PTR style);
+BOOL ui_fit_fullscreen(HWND hwnd,HMONITOR target);
+
+BOOL ui_grid_active(void);
+const wchar_t *ui_grid_status(void);
+HMONITOR ui_grid_monitor(void);
+BOOL ui_show_grid(HMONITOR target,UINT64 expanded);
 BOOL ui_command_active(void);
 void ui_refresh_from_core(void);
 BOOL ui_display_is_open(UINT64 id);

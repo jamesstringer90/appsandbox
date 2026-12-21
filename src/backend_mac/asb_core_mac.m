@@ -9,6 +9,7 @@
 
 #import "asb_core_mac.h"
 #include "agent_version.h"
+#include "../core/protocol.h"
 #include "../core/file_transfer.h"
 #import <CoreGraphics/CoreGraphics.h>   /* CGSessionCopyCurrentDictionary (A-gate) */
 #import <Security/AuthSession.h>
@@ -62,6 +63,7 @@ static void clear_admin_password(AsbVmMac *vm) {
 /* Headless daemon mode: suppress the per-VM display window, the clipboard
  * channel, and the VM audio devices (see asb_mac_set_headless in the header). */
 static BOOL g_headless = NO;
+static __weak NSWindow *g_grid_host;
 static BOOL g_initialized = NO;
 
 /* Strong references to ObjC objects whose lifetime is tied to g_vms[].
@@ -94,9 +96,14 @@ static int available_metal_memory_mb(int ram_mb, AsbVmId exclude) {
     return (int)MAX((int64_t)0, MIN(remaining, metal_memory_ceiling_mb()));
 }
 
+static BOOL ubuntu_metal_installed(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]];
+}
+
 NSArray<NSDictionary *> *asb_mac_gpu_choices(void) {
     int ceiling = metal_memory_ceiling_mb();
     return ceiling >= minimumMetalMemoryMb ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
+        @"defaultFor": ubuntu_metal_installed() ? @[@"windows11", @"ubuntu2604lts"] : @[@"windows11"],
         @"minMemoryMb": @(minimumMetalMemoryMb), @"maxMemoryMb": @(ceiling),
         @"defaultMemoryMb": @(defaultMetalMemoryMb)}] : @[];
 }
@@ -126,8 +133,7 @@ NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_i
     if (([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame &&
          [os caseInsensitiveCompare:@"Linux"] != NSOrderedSame) || is_template)
         return @"App Sandbox Metal GPU requires a Windows or Ubuntu VM, not a template build.";
-    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame &&
-        ![[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]])
+    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame && !ubuntu_metal_installed())
         return @"The Ubuntu GPU driver payload is not installed.";
     if (!metal_memory_ceiling_mb()) return @"App Sandbox Metal GPU is unavailable on this host.";
     if (!ram_mb) ram_mb = (int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
@@ -891,23 +897,53 @@ static void start_ssh_proxy_for(int idx) {
     [proxy start];
 }
 
-/* Open the Windows guest's IDD display window. Trigger is agent-online (VDD/IDD up), not QEMU-running.
- * Main-queue only (NSWindow). No-op: headless, non-Windows, already open, or no transport yet. */
-static void open_idd_display_for(int idx) {
-    if (idx < 0 || idx >= g_vm_count) return;
-    if (g_headless) return;
-    if (!vm_uses_qemu(idx)) return;
-    if (g_vms[idx].display_suppressed || !g_vms[idx].running ||
-        !g_vms[idx].agent_online || !g_vms[idx].idd_ready) return;
-    if (g_display_refs[idx]) return;
-    AsbIvshmemTransport *t = g_transport_refs[idx];
-    if (!t) return;
-    NSString *nsName = [NSString stringWithUTF8String:g_vms[idx].name];
-    IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t
-        vmId:g_vms[idx].unique_id metalGpu:[(QemuVm *)g_qemu_refs[idx] metalMemoryMb] > 0];
+static int open_display(int idx, NSWindow *host, NSRect frame) {
+    /* Reap a window the user closed with the X button: its controller lingers
+       (g_display_refs holds the only strong ref) until something clears it.
+       Doing it here -- on a later request, off the WM close call stack -- is
+       safe, unlike clearing it inside windowWillClose:. */
+    if (g_display_refs[idx] && ((VzDisplayWindow *)g_display_refs[idx]).userClosed) {
+        g_display_refs[idx] = nil;
+        g_vms[idx].display  = nil;
+    }
+
+    AsbVmMac *vm = &g_vms[idx];
+    if (!vm->running) return BACKEND_ERR_NOT_RUNNING;
+    VzDisplayWindow *display = g_display_refs[idx];
+    if (host && display) {
+        [(AsbViewerWindow *)display.window placeInGrid:host frame:frame];
+        return BACKEND_OK;
+    }
+    if (host && NSIsEmptyRect(frame)) return BACKEND_OK;
+    BOOL qemu = vm_uses_qemu(idx);
+    if (qemu ? !g_transport_refs[idx] : !vm->vz_handle) return BACKEND_ERR_NOT_RUNNING;
+    if (qemu && (!vm->agent_online || !vm->idd_ready))
+        return BACKEND_ERR_NOT_READY;
+    vm->display_suppressed = NO;
+    if (display) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [display.window makeKeyAndOrderFront:nil];
+        return BACKEND_OK;
+    }
+    if (qemu) {
+        display = (VzDisplayWindow *)[[IddDisplayWindow alloc] initWithName:@(vm->name)
+            transport:g_transport_refs[idx] vmId:vm->unique_id metalGpu:[(QemuVm *)g_qemu_refs[idx] metalMemoryMb] > 0];
+    } else {
+        display = [[VzDisplayWindow alloc] initWithVzVm:vm->vz_handle vmId:vm->unique_id];
+    }
     g_display_refs[idx] = display;
-    g_vms[idx].display = (VzDisplayWindow *)display;   /* API-compatible surface (window/userClosed/showDisplay) */
+    vm->display = display;
+    if (host) {
+        AsbViewerWindow *viewer = (AsbViewerWindow *)display.window;
+        [viewer placeInGrid:host frame:frame];
+    }
     [display showDisplay];
+    return BACKEND_OK;
+}
+
+static void auto_open_display(int idx) {
+    if (g_headless || g_grid_host || g_vms[idx].display_suppressed || g_display_refs[idx] || g_vms[idx].is_template) return;
+    open_display(idx, nil, NSZeroRect);
 }
 
 static void start_agent_for(int idx) {
@@ -936,7 +972,7 @@ static void start_agent_for(int idx) {
             g_vms[i].idd_ready = ready;   /* gates display_ready for the Windows guest */
             post_diag("[%s] IDD driver %s", g_vms[i].name, ready ? "ready" : "not ready");
             post_list_changed();
-            if (ready) open_idd_display_for(i);
+            if (ready) auto_open_display(i);
         };
     } else {
         VzVm *vzvm = g_vz_refs[idx];
@@ -988,6 +1024,7 @@ static void start_agent_for(int idx) {
             vm->disk_resize_supported = NO;
             vm->agent_last_heartbeat_ms = 0;
             if (install_finished) {
+                if (vm_is_windows_idx(i)) [g_qemu_refs[i] connectDeferredNetwork];
                 vm->install_complete = YES;
                 vm->mac_provisioning_pending = NO;
                 clear_admin_password(vm);
@@ -1016,7 +1053,7 @@ static void start_agent_for(int idx) {
         if (online && vm_uses_qemu(i)) {
             run_on_main(^{
                 int j = vm_index_of(vm_id);
-                if (j >= 0 && g_vms[j].run_id == runId) open_idd_display_for(j);
+                if (j >= 0 && g_vms[j].run_id == runId) auto_open_display(j);
             });
         }
 
@@ -1032,7 +1069,8 @@ static void start_agent_for(int idx) {
                     int j = vm_index_of(vm_id);
                     if (j < 0 || g_vms[j].run_id != runId || !g_vms[j].running) return;
                     NSWindow *w = [(VzDisplayWindow *)g_display_refs[j] window];
-                    BOOL windowVisible = w.isVisible && !w.isMiniaturized;
+                    BOOL inGrid = [w isKindOfClass:AsbViewerWindow.class] && ((AsbViewerWindow *)w).inGrid;
+                    BOOL windowVisible = (inGrid || w.isVisible) && !w.isMiniaturized;
                     BOOL windowKey     = w.isKeyWindow;
                     asb_mac_vm_set_audio_muted(g_vms[j].unique_id, !windowVisible);
                     asb_mac_vm_set_clipboard_sync(g_vms[j].unique_id, windowKey);
@@ -1134,13 +1172,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
         /* Headless: the NSWindow + VZVirtualMachineView is the core's one
            window-server dependency -- skip it entirely. The Stopped/Delete
            teardown paths nil-check g_display_refs, so they become no-ops. */
-        if (!g_headless && !g_vms[idx].display_suppressed && g_vms[idx].vz_handle && !g_display_refs[idx]) {
-            VzDisplayWindow *display = [[VzDisplayWindow alloc] initWithVzVm:g_vms[idx].vz_handle vmId:g_vms[idx].unique_id];
-            g_display_refs[idx] = display;
-            g_vms[idx].display = display;
-            [display showDisplay];
-        }
-
+        auto_open_display(idx);
         start_agent_for(idx);
 
         post_event(CORE_VM_EVENT_STATE_CHANGED, g_vms[idx].unique_id, 1, NULL);
@@ -1201,7 +1233,7 @@ static void handle_qemu_state_change(int idx, QemuVmState st) {
         g_transport_refs[idx] = q.transport;   /* the ivshmem transport the channel helpers ride */
 
         /* NOTE: the IDD display window is NOT opened here. It opens only once the guest agent reports
-           online (open_idd_display_for, fired from start_agent_for's onOnlineChange) — the VDD's IDD
+           online (auto_open_display, fired from start_agent_for's onOnlineChange) — the VDD's IDD
            driver isn't up at QEMU-Running, so opening now would just show a dark window. */
         start_agent_for(idx);
         post_event(CORE_VM_EVENT_STATE_CHANGED, g_vms[idx].unique_id, 1, NULL);
@@ -1320,6 +1352,7 @@ static void finish_install(int idx, NSError *error) {
     [IsoPatchMac stageAgentIntoDiskAtURL:diskURL
                         agentResourceDir:agentDir
                                adminUser:adminUser
+                          keyboardSource:@(g_vms[idx].keyboard_source)
                             computerName:nsName
                                   diskGb:g_vms[idx].hdd_gb
                              sshEnabled:sshEnabled
@@ -1429,6 +1462,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                                          vmName:nsName
                                       adminUser:adminUser
                                       adminPass:adminPass
+                                 keyboardSource:@(g_vms[i].keyboard_source)
                                            lang:language
                                          diskGb:diskGb
                                        testMode:testMode
@@ -1488,6 +1522,7 @@ static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) 
     update_install_progress(idx, -1, @"Preparing Ubuntu disk");
     [IsoPatchMac buildUbuntuDiskWithISO:isoURL outDisk:disk
         vmName:name adminUser:user adminPass:password diskGb:diskGb sshEnabled:ssh
+        keyboardSource:@(g_vms[idx].keyboard_source)
         progress:^(double fraction, NSString *step) {
             int j = vm_index_of(vm_id);
             if (j < 0) return;
@@ -1872,6 +1907,8 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     vm->test_mode = test_mode;   /* honored at start (Windows guest); not forced */
     vm->is_template = is_template;
     vm->template_source = source ? source->unique_id : 0;
+    if (!is_template)
+        strlcpy(vm->keyboard_source, IsoPatchMac.currentKeyboardSourceID.UTF8String, sizeof(vm->keyboard_source));
     strlcpy(vm->admin_user, username.UTF8String, sizeof(vm->admin_user));
     if (!isLinux) strlcpy(vm->admin_pass, admin_pass, sizeof(vm->admin_pass));
     vm->mac_provisioning_pending = !isWindows && !isLinux && !is_template;
@@ -2033,6 +2070,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
                                      metalMemoryMb:metalMemoryMb
                                          linuxGuest:vm_is_linux_idx(idx)
                                           testMode:g_vms[idx].test_mode];
+        qvm.deferNetworkUntilAgent = vm_is_windows_idx(idx) && !g_vms[idx].install_complete && !g_vms[idx].is_template;
         g_qemu_refs[idx] = qvm;
         g_vms[idx].starting = YES;
         post_list_changed();
@@ -2203,6 +2241,22 @@ int asb_mac_vm_set_display_monitor_enabled(AsbVmId vm_id, BOOL enabled) {
                         timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
 }
 
+int asb_mac_vm_display_hdr_state(AsbVmId vm_id) {
+    int idx = vm_index_of(vm_id);
+    if (!vm_uses_qemu(idx) || !g_vms[idx].agent_online ||
+        !g_vms[idx].idd_ready || g_vms[idx].gpu_mode != 1) return -1;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return agent ? (int)agent.displayHdrState : -1;
+}
+
+int asb_mac_vm_set_display_hdr_enabled(AsbVmId vm_id, BOOL enabled) {
+    int idx = vm_index_of(vm_id);
+    if (idx < 0 || asb_mac_vm_display_hdr_state(vm_id) < 0) return ASB_NOT_SUPPORTED;
+    VmAgentMac *agent = g_agent_refs[idx];
+    return [[agent sendCommand:enabled ? @DISPLAY_HDR_ENABLE : @DISPLAY_HDR_DISABLE
+                        timeout:0] isEqualToString:@"queued"] ? ASB_OK : ASB_BUSY;
+}
+
 BOOL asb_mac_vm_sas_supported(AsbVmId vm_id) {
     int idx = vm_index_of(vm_id);
     if (idx < 0 || !vm_is_windows_idx(idx) || !g_vms[idx].agent_online) return NO;
@@ -2237,58 +2291,27 @@ BOOL asb_mac_have_gui_session(void) {
 
 int asb_mac_open_display(AsbVmId vm_id) {
     if (!vm_id) return BACKEND_ERR_INVALID_ARG;
-    if (!asb_mac_have_gui_session()) return BACKEND_ERR_NO_DISPLAY;   /* A-gate */
+    if (!asb_mac_have_gui_session()) return BACKEND_ERR_NO_DISPLAY;
     int idx = vm_index_of(vm_id);
     if (idx < 0) return BACKEND_ERR_NOT_FOUND;
-    char name[sizeof(g_vms[idx].name)];
-    strlcpy(name, g_vms[idx].name, sizeof(name));
-    /* Reap a window the user closed with the X button: its controller lingers
-       (g_display_refs holds the only strong ref) until something clears it.
-       Doing it here -- on a later request, off the WM close call stack -- is
-       safe, unlike clearing it inside windowWillClose:. */
-    if (g_display_refs[idx] && ((VzDisplayWindow *)g_display_refs[idx]).userClosed) {
-        g_display_refs[idx] = nil;
-        g_vms[idx].display  = nil;
-    }
+    if (!g_vms[idx].running) return BACKEND_ERR_NOT_RUNNING;
+    if (!g_vms[idx].agent_online) return BACKEND_ERR_NOT_READY;
+    return open_display(idx, nil, NSZeroRect);
+}
 
-    /* Windows guest: the display rides ivshmem ch2 (VDD frames) + ch3 (input), opened/focused as a
-       IddDisplayWindow on the VM's transport. Readiness is running && agent_online && idd_ready —
-       the VDD only emits ch2 frames once its IDD driver is up (idd_ready, set by the agent's
-       onIddStatusChange). The IddDisplayWindow exposes the same window/userClosed/showDisplay
-       surface as VzDisplayWindow, so the reap/focus/store sites below it stay uniform. */
-    if (vm_uses_qemu(idx)) {
-        if (!g_vms[idx].running)         return BACKEND_ERR_NOT_RUNNING;
-        if (!g_vms[idx].agent_online || !g_vms[idx].idd_ready) return BACKEND_ERR_NOT_READY;
-        AsbIvshmemTransport *t = g_transport_refs[idx];
-        if (!t)                          return BACKEND_ERR_NOT_RUNNING;
-        g_vms[idx].display_suppressed = NO;
-        if (g_display_refs[idx]) {   /* already open -> focus */
-            [NSApp activateIgnoringOtherApps:YES];
-            [[(IddDisplayWindow *)g_display_refs[idx] window] makeKeyAndOrderFront:nil];
-            return BACKEND_OK;
-        }
-        NSString *nsName = [NSString stringWithUTF8String:name];
-        IddDisplayWindow *display = [[IddDisplayWindow alloc] initWithName:nsName transport:t
-            vmId:g_vms[idx].unique_id metalGpu:[(QemuVm *)g_qemu_refs[idx] metalMemoryMb] > 0];
-        g_display_refs[idx] = display;
-        g_vms[idx].display  = (VzDisplayWindow *)display;
-        [display showDisplay];
-        return BACKEND_OK;
+void asb_mac_set_grid_host(NSWindow *host) {
+    g_grid_host = host;
+    if (host) return;
+    for (int i = 0; i < asb_mac_vm_count(); ++i) {
+        VzDisplayWindow *display = g_display_refs[i];
+        if (!display || display.userClosed) continue;
+        asb_mac_close_display(g_vms[i].unique_id);
     }
+}
 
-    if (!g_vms[idx].running || !g_vms[idx].vz_handle) return BACKEND_ERR_NOT_RUNNING;
-    if (!g_vms[idx].agent_online)                     return BACKEND_ERR_NOT_READY;
-    g_vms[idx].display_suppressed = NO;
-    if (g_display_refs[idx]) {   /* already open -> focus */
-        [NSApp activateIgnoringOtherApps:YES];
-        [[(VzDisplayWindow *)g_display_refs[idx] window] makeKeyAndOrderFront:nil];
-        return BACKEND_OK;
-    }
-    VzDisplayWindow *display = [[VzDisplayWindow alloc] initWithVzVm:g_vms[idx].vz_handle vmId:g_vms[idx].unique_id];
-    g_display_refs[idx] = display;
-    g_vms[idx].display  = display;
-    [display showDisplay];
-    return BACKEND_OK;
+void asb_mac_place_display(AsbVmId vm_id, NSRect frame) {
+    int idx = vm_index_of(vm_id);
+    if (g_grid_host && idx >= 0 && !g_vms[idx].is_template) open_display(idx, g_grid_host, frame);
 }
 
 BOOL asb_mac_display_fullscreen(AsbVmId vm_id) {
@@ -2709,6 +2732,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"state":           @(asb_mac_vm_state(vm)),
         @"building":        @(asb_mac_vm_is_building(vm)),
         @"progress":        @(vm->install_progress < 0 ? 0 : vm->install_progress),
+        @"displayReady":    @(vm->idd_ready),
         @"displayOpen":     @((BOOL)(vm->display != nil && !vm->display.userClosed)),
         @"running":         @(vm->running),
         @"starting":        @(vm->starting),

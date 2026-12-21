@@ -1,3 +1,4 @@
 LIBRARY asb_umd12
 EXPORTS
     OpenAdapter12
+    OpenAdapter10_2

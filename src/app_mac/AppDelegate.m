@@ -7,16 +7,19 @@
 #include "asb_events.h"
 
 typedef NS_ENUM(NSInteger, VmMenuAction) {
-    VmMenuConnect = 1,
+    VmMenuStart = 1,
+    VmMenuConnect,
     VmMenuShutdown,
     VmMenuForceStop,
 };
 
 @interface AppDelegate () <NSMenuDelegate, NSMenuItemValidation>
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, weak) NSMenuItem *statusGridItem;
 @property (nonatomic, strong) NSMenuItem *viewerMenuItem;
 @property (nonatomic, weak) AsbViewerWindow *viewerMenuWindow;
 @property (nonatomic) BOOL statusMenuOpen;
+@property (nonatomic) NSInteger statusVmStart;
 @property (nonatomic, strong) id statusMouseMonitor;
 @property (nonatomic, strong) id statusActivationObserver;
 @property (nonatomic) unsigned statusSubscription;
@@ -108,10 +111,7 @@ static NSImage *menuBarLogo(void) {
                               keyEquivalent:@""];
     show.target = self;
     show.enabled = !self.headlessQuitHandler;
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *empty = [menu addItemWithTitle:@"No VMs running" action:nil keyEquivalent:@""];
-    empty.enabled = NO;
-    empty.tag = -1;
+    self.statusVmStart = [self addVmSectionToMenu:menu];
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [menu addItemWithTitle:@"Quit AppSandbox" action:@selector(terminate:) keyEquivalent:@""];
     quit.target = NSApp;
@@ -165,22 +165,72 @@ static NSImage *menuBarLogo(void) {
         return;
     }
     if (menu != self.statusItem.menu) return;
+    if (self.statusGridItem) self.statusGridItem.submenu = [self gridLaunchMenu];
     [self refreshStatusMenu];
 }
 
+- (void)launchGrid:(NSMenuItem *)sender {
+    NSScreen *screen = [self.mainWindowController screenForMonitorId:sender.representedObject];
+    if (sender.representedObject && !screen) return;
+    [self.mainWindowController showGridOnScreen:screen expandedVmId:nil];
+}
+
+- (NSMenu *)gridLaunchMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Launch Swarm Manager"];
+    NSMenuItem *windowed = [menu addItemWithTitle:@"Windowed" action:@selector(launchGrid:) keyEquivalent:@""];
+    windowed.target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSArray *monitors = [self.mainWindowController hostMonitors];
+    for (NSUInteger i = 0; i < monitors.count; i++) {
+        NSDictionary *monitor = monitors[i];
+        NSString *title = [@"Full Screen on " stringByAppendingString:monitor[@"name"]];
+        if (monitors.count > 1) title = [title stringByAppendingFormat:@" (Display %lu)", (unsigned long)i + 1];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(launchGrid:) keyEquivalent:@""];
+        item.representedObject = monitor[@"id"];
+        if ([monitor[@"gridFullscreen"] boolValue]) item.state = NSControlStateValueOn;
+        item.target = self;
+    }
+    return menu;
+}
+
+- (NSInteger)addVmSectionToMenu:(NSMenu *)menu {
+    if (self.mainWindowController) {
+        NSMenuItem *grid = [menu addItemWithTitle:@"Launch Swarm Manager" action:nil keyEquivalent:@""];
+        if (menu.delegate == self) self.statusGridItem = grid;
+        else grid.submenu = [self gridLaunchMenu];
+    }
+    if (menu.numberOfItems) [menu addItem:[NSMenuItem separatorItem]];
+    NSInteger position = menu.numberOfItems;
+    NSMenuItem *empty = [menu addItemWithTitle:@"No sandboxes" action:nil keyEquivalent:@""];
+    empty.enabled = NO;
+    empty.tag = -1;
+    return position;
+}
+
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    (void)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Sandboxes"];
+    menu.autoenablesItems = NO;
+    [self updateVmItems:menu startingAt:[self addVmSectionToMenu:menu]];
+    return menu;
+}
+
 - (void)refreshStatusMenu {
-    NSMenu *menu = self.statusItem.menu;
-    if (!menu) return;
+    if (self.statusItem.menu) [self updateVmItems:self.statusItem.menu startingAt:self.statusVmStart];
+}
+
+- (void)updateVmItems:(NSMenu *)menu startingAt:(NSInteger)position {
     NSMutableDictionary<NSNumber *, NSMenuItem *> *entries = [NSMutableDictionary dictionary];
     for (NSMenuItem *item in menu.itemArray)
         if (item.representedObject) entries[item.representedObject] = item;
 
-    int runningCount = 0;
+    int count = 0;
     for (int i = 0; i < asb_mac_vm_count(); ++i) {
         AsbVmMac *vm = asb_mac_vm_get(i);
-        if (!vm || (!vm->running && !vm->starting)) continue;
-        runningCount++;
-        NSString *state = vm->starting ? @"Starting" : vm->shutting_down ? @"Shutting down"
+        if (!vm || vm->template_ready) continue;
+        count++;
+        NSString *state = asb_mac_vm_is_building(vm) ? @"Building" : vm->starting ? @"Starting"
+                         : !vm->running ? @"Stopped" : vm->shutting_down ? @"Shutting down"
                          : !vm->install_complete ? @"Installing" : !vm->agent_online ? @"Booting" : @"Running";
         NSNumber *vmId = @(vm->unique_id);
         NSMenuItem *entry = entries[vmId];
@@ -190,8 +240,8 @@ static NSImage *menuBarLogo(void) {
             NSMenu *actions = [[NSMenu alloc] initWithTitle:@(vm->name)];
             actions.autoenablesItems = NO;
             entry.submenu = actions;
-            NSArray<NSString *> *titles = @[@"Connect", @"Shutdown", @"Force Stop"];
-            for (NSInteger action = VmMenuConnect; action <= VmMenuForceStop; ++action) {
+            NSArray<NSString *> *titles = @[@"Start", @"Connect", @"Shutdown", @"Force Stop"];
+            for (NSInteger action = VmMenuStart; action <= VmMenuForceStop; ++action) {
                 NSMenuItem *item = [actions addItemWithTitle:titles[action - 1]
                                                     action:@selector(performVmMenuAction:)
                                              keyEquivalent:@""];
@@ -201,18 +251,20 @@ static NSImage *menuBarLogo(void) {
             }
         }
         [entries removeObjectForKey:vmId];
-        NSInteger position = runningCount + 1;
         if ([menu indexOfItem:entry] != position) {
             if (entry.menu == menu) [menu removeItem:entry];
             [menu insertItem:entry atIndex:position];
         }
+        position++;
         entry.title = [NSString stringWithFormat:@"%s — %@", vm->name, state];
         entry.submenu.title = @(vm->name);
-        for (NSMenuItem *item in entry.submenu.itemArray)
+        for (NSMenuItem *item in entry.submenu.itemArray) {
+            item.hidden = item.tag == VmMenuStart ? (vm->running || vm->starting) : (!vm->running && !vm->starting);
             item.enabled = [self validateMenuItem:item];
+        }
     }
     for (NSMenuItem *removed in entries.allValues) [menu removeItem:removed];
-    [menu itemWithTag:-1].hidden = runningCount != 0;
+    [menu itemWithTag:-1].hidden = count != 0;
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -220,8 +272,9 @@ static NSImage *menuBarLogo(void) {
     AsbVmMac *vm = asb_mac_vm_find_by_id([item.representedObject unsignedLongLongValue]);
     if (!vm) return NO;
     switch (item.tag) {
+        case VmMenuStart: return vm->disk_built && !vm->template_ready && !vm->running && !vm->starting;
         case VmMenuConnect:
-            return vm->running && !vm->shutting_down && vm->agent_online &&
+            return !vm->is_template && vm->running && !vm->shutting_down && vm->agent_online &&
                    (strcasecmp(vm->os_type, "Windows") != 0 || vm->idd_ready);
         case VmMenuShutdown: return vm->running && !vm->shutting_down;
         case VmMenuForceStop: return vm->running || vm->starting;
@@ -234,7 +287,8 @@ static NSImage *menuBarLogo(void) {
     AsbVmId vm_id = [item.representedObject unsignedLongLongValue];
     int rc = BACKEND_OK;
     switch (item.tag) {
-        case VmMenuConnect: rc = asb_mac_open_display(vm_id); break;
+        case VmMenuStart: rc = asb_mac_vm_start(vm_id); break;
+        case VmMenuConnect: rc = ui_open_display(vm_id); break;
         case VmMenuShutdown: rc = asb_mac_vm_stop(vm_id, 0); break;
         case VmMenuForceStop:
             if (!ui_confirm_transfer_shutdown(vm_id)) return;
@@ -245,7 +299,7 @@ static NSImage *menuBarLogo(void) {
         alert.messageText = @"The VM action could not complete.";
         alert.informativeText = self.headlessQuitHandler
             ? @"Check the local API or headless.log for the VM's current state."
-            : @"Open AppSandbox to check the VM's current state and app log.";
+            : @"Open AppSandbox to check the VM's current state.";
         [alert runModal];
     }
 }

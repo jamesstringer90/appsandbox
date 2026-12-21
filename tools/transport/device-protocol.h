@@ -6,6 +6,7 @@
 #include <vector>
 #include <unordered_set>
 #include <algorithm>
+#include <cmath>
 #include <array>
 
 namespace asb {
@@ -55,7 +56,7 @@ enum class DeviceOperation : std::uint32_t {
     QueryRaytracingPrebuild,
     CreateStateObject,
     QueryStateObject,
-    SetGraphicsPatchVariant,
+    SetGraphicsTopologyVariant,
     QueryVideoCodec,
     OpenVideoCodec,
     SubmitVideoCodec,
@@ -63,6 +64,9 @@ enum class DeviceOperation : std::uint32_t {
     DrainVideoCodec,
     ImportVideoBuffer,
 };
+
+enum class GraphicsTopologyVariant : std::uint32_t { HullInputCount, VertexAdjacency };
+constexpr std::uint32_t VertexAdjacencyVariantKey = 0;
 
 constexpr bool isDeviceOperation(std::uint32_t opcode) noexcept
 {
@@ -152,6 +156,23 @@ enum DeviceExtendedTransportFeature : std::uint64_t {
     ExtendedTransportFeatureAtomicCopy32=1ull<<12,
     ExtendedTransportFeatureTiledPlacement=1ull<<13,
     ExtendedTransportFeatureSharedVideo=1ull<<14,
+    ExtendedTransportFeatureFramebufferLogic=1ull<<15,
+    ExtendedTransportFeatureNativeTexture=1ull<<16,
+    ExtendedTransportFeatureMaskedDepthFragment=1ull<<17,
+    ExtendedTransportFeatureVertexRasterDisabled=1ull<<18,
+    ExtendedTransportFeatureRasterizedStreamOutputCapture=1ull<<19,
+    ExtendedTransportFeatureListPrimitiveRestart=1ull<<20,
+    ExtendedTransportFeatureWideStreamOutput=1ull<<21,
+    ExtendedTransportFeatureTriangleAdjacencyProjection=1ull<<22,
+    ExtendedTransportFeatureGeometryPatchProjection=1ull<<23,
+    ExtendedTransportFeatureVertexFetch=1ull<<24,
+    ExtendedTransportFeatureInstancedStreamOutputCapture=1ull<<25,
+    ExtendedTransportFeatureCullDistanceStatistics=1ull<<26,
+    ExtendedTransportFeatureGeometryClipStatistics=1ull<<27,
+    ExtendedTransportFeatureTessellationPointOutput=1ull<<28,
+    ExtendedTransportFeatureDomainStreamCapture=1ull<<29,
+    ExtendedTransportFeatureAsyncRenderPipeline=1ull<<30,
+    ExtendedTransportFeatureColorBlit=1ull<<31,
 };
 constexpr std::uint64_t RequiredTransportFeatures=TransportFeatureInlineRecording|TransportFeatureRecordingRanges|
     TransportFeatureInlineExecuteRecordings|TransportFeatureSharedQueueCompletion|TransportFeatureTypedViewRanges|
@@ -213,6 +234,11 @@ inline bool structuredSrvTriple(const ViewDescription &d) noexcept
 inline bool validViewProjection(const ViewDescription &d) noexcept
 {return !d.reserved||(d.reserved==StructuredSrvTripleProjection&&structuredSrvTriple(d));}
 
+inline float viewMinimumLOD(const ViewDescription &view) noexcept
+{
+    return static_cast<float>(std::round(std::max(0.0,double(view.minLOD)-view.firstMip)*256.0)/256.0);
+}
+
 struct DescriptorMipMetadata {
     float minLOD;
     std::uint32_t mipCount;
@@ -222,6 +248,7 @@ struct DescriptorSamplerMetadata {
     std::uint32_t flags,reserved;
 };
 static_assert(sizeof(DescriptorSamplerMetadata)==sizeof(DescriptorMipMetadata));
+constexpr std::uint32_t DescriptorViewUNorm=1u<<16,DescriptorViewSNorm=1u<<17,DescriptorViewSampleShift=18;
 struct DescriptorViewMetadata {
     DescriptorMipMetadata mip;
     std::uint32_t components,format;
@@ -242,6 +269,16 @@ struct NativeViewRecord {
 };
 static_assert(sizeof(NativeViewRecord)==64);
 constexpr std::uint32_t DescriptorViewStructuredTriple=UINT32_MAX;
+constexpr std::uint32_t DescriptorViewTypedTriple=UINT32_MAX-1;
+inline bool bufferTripleMetadata(const ViewDescription &view,const std::uint64_t *record,DescriptorViewMetadata &metadata)
+{
+    if(view.kind!=ViewKind::ShaderResource||view.dimension!=1||!record[1])return false;
+    if(view.reserved==StructuredSrvTripleProjection)metadata.format=DescriptorViewStructuredTriple;
+    else if(view.format>=6&&view.format<=8&&!view.flags)metadata.format=DescriptorViewTypedTriple;
+    else return false;
+    metadata.mip.mipCount=static_cast<std::uint32_t>(record[2])/12;
+    return true;
+}
 struct DescriptorMultisampleMetadata {
     std::uint32_t width,layout,height,layers;
 };
@@ -266,7 +303,8 @@ inline std::uint32_t samplerFeedbackFilterAddress(std::uint32_t filter,std::uint
     return (filter&0x1ffu)|((u&7u)<<9)|((v&7u)<<12)|((anisotropy&31u)<<15)|(unnormalized?1u<<20:0);
 }
 constexpr std::uint32_t DescriptorMetadataViews=1u,DescriptorMetadataSamplers=2u,DescriptorMetadataBorder=4u,DescriptorMetadataFeedback=8u,DescriptorMetadataViewRouting=32u,DescriptorMetadataAtomic64=64u,DescriptorMetadataStreamOutputInstances=128u,DescriptorMetadataWritableMultisample=256u,DescriptorMetadataPackedBorder=512u,DescriptorMetadataPackedStaticBorder=1024u,DescriptorMetadataPointMipReduction=2048u,DescriptorMetadataUnclampedViews=4096u;
-constexpr std::uint32_t SamplerMetadataPointMip=1u,SamplerMetadataCustomBorder=2u,SamplerMetadataWhiteBorder=4u,SamplerMetadataUintBorder=8u,SamplerMetadataPackedOpaqueBlack=16u,SamplerMetadataPointMipReduction=32u,SamplerMetadataComparisonBorder=64u;
+constexpr std::uint32_t SamplerMetadataPointMip=1u,SamplerMetadataCustomBorder=2u,SamplerMetadataWhiteBorder=4u,SamplerMetadataUintBorder=8u,SamplerMetadataPackedOpaqueBlack=16u,SamplerMetadataPointMipReduction=32u,SamplerMetadataComparisonBorder=64u,SamplerMetadataReductionBorder=128u;
+constexpr std::uint32_t SamplerMetadataEdgeReduction=1u<<12,SamplerMetadataUnclampedMip=1u<<13;
 constexpr std::uint32_t SamplerMetadataComparisonShift=8u;
 constexpr std::uint32_t DescriptorMetadataSparse=16u;
 constexpr std::uint32_t DescriptorMetadataStructuredTriple=8192u,DescriptorMetadataRayLocal=16384u;
@@ -386,29 +424,61 @@ struct ShaderOutputWire {
 constexpr std::uint32_t VertexInputSlots = 32;
 constexpr std::uint32_t VertexInputElements = 32;
 struct StreamOutputWire {
+    static constexpr std::uint32_t nativeEntries=31,maxEntries=4*128;
+    struct CaptureEntry { std::uint8_t stream,slot,reg,mask; };
     std::uint32_t count,strideCount,rasterizedStream,signatureCount;
     std::uint32_t strides[4];
-    StreamOutputEntryWire entries[31];
+    StreamOutputEntryWire entries[nativeEntries];
     ShaderOutputWire signature[128];
+    static_assert(maxEntries*sizeof(CaptureEntry)==sizeof(signature));
+    bool wide() const {return count>nativeEntries;}
+    bool validCounts() const
+    {
+        return count<=maxEntries&&strideCount<=4&&signatureCount<=(wide()?0u:128u);
+    }
+    StreamOutputEntryWire entry(std::uint32_t i) const
+    {
+        if(!wide())return entries[i];
+        CaptureEntry e;
+        std::memcpy(&e,reinterpret_cast<const std::byte *>(signature)+i*sizeof(e),sizeof(e));
+        return {e.stream,e.slot,e.reg==UINT8_MAX?UINT32_MAX:e.reg,e.mask};
+    }
+    void setCaptureEntry(std::uint32_t i,CaptureEntry e)
+    {
+        std::memcpy(reinterpret_cast<std::byte *>(signature)+i*sizeof(e),&e,sizeof(e));
+    }
+    bool requiresCapture() const
+    {
+        return wide()||std::any_of(entries,entries+count,[](const auto &e){return e.reg==UINT32_MAX;});
+    }
 };
+static_assert(sizeof(StreamOutputWire)==2576);
 struct StreamOutputCaptureLayout {
     std::uint32_t payloadBytes[4]{},payloadOffsets[4]{},slotStreams[4]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+    std::uint32_t skippedWords[4][4]{};
     std::uint32_t stride=0;
 };
+constexpr std::array<std::uint8_t,7> geometryPatchInputPrimitives{0,1,2,3,6,0,7};
 inline bool streamOutputCaptureLayout(const StreamOutputWire &wire,StreamOutputCaptureLayout &layout)
 {
     layout={};
-    if(!wire.count||wire.count>31||wire.strideCount>4||wire.rasterizedStream!=UINT32_MAX)return false;
-    std::uint32_t streams=0;
+    if(!wire.count||!wire.validCounts()||
+        (wire.rasterizedStream>=4&&wire.rasterizedStream!=UINT32_MAX))return false;
+    std::uint32_t streamEntries[4]{},components=0;
     for(std::uint32_t i=0;i<wire.count;++i){
-        const auto &entry=wire.entries[i];
+        const auto entry=wire.entry(i);
         if(entry.stream>=4||entry.slot>=wire.strideCount||!entry.mask||entry.mask>15||
+            ++streamEntries[entry.stream]>128||(entry.reg!=UINT32_MAX&&entry.reg>=32)||
+            (entry.reg==UINT32_MAX&&(entry.mask&(entry.mask+1)))||
             (layout.slotStreams[entry.slot]!=UINT32_MAX&&layout.slotStreams[entry.slot]!=entry.stream))return false;
         layout.slotStreams[entry.slot]=entry.stream;
-        streams|=1u<<entry.stream;
-        for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c))layout.payloadBytes[entry.slot]+=4;
+        for(unsigned c=0;c<4;++c)if(entry.mask&(1u<<c)){
+            const auto word=layout.payloadBytes[entry.slot]/4;
+            if(word>=128||(entry.reg!=UINT32_MAX&&++components>128))return false;
+            if(entry.reg==UINT32_MAX)layout.skippedWords[entry.slot][word/32]|=1u<<(word%32);
+            layout.payloadBytes[entry.slot]+=4;
+        }
     }
-    if(!(streams&(streams-1)))return false;
     layout.stride=4;
     for(unsigned slot=0;slot<4;++slot){
         if(layout.payloadBytes[slot]>wire.strides[slot])return false;
@@ -458,7 +528,41 @@ inline bool validViewInstancing(const ViewInstancingWire &v) noexcept
     return true;
 }
 constexpr std::uint32_t DynamicDepthBias=4u,DynamicIndexStripCut=8u,NativeLineExpansion=16u,NativeForcedRasterCoverage=32u,
-    NativeRasterSampleFrequency=64u,NativeRasterSamplePattern=128u,NativeSampleBroadcast=256u,NativeAliasedGeometryRaster=512u,NativeComposedGeometryRaster=1024u,NativeConservativeRaster=2048u,NativeConservativeSyntheticPixel=4096u,NativeConservativeNoRaster=8192u,NativeLogicalVisibility=16384u,NativeConservativeDrawable=32768u,NativeConservativeStreamOutput=65536u,NativeConservativeCapture=131072u,NativeConservativeReplay=262144u,NativeConservativeSidecar=524288u,NativeRasterInputProjection=1048576u;
+    NativeRasterSampleFrequency=64u,NativeRasterSamplePattern=128u,NativeSampleBroadcast=256u,NativeAliasedGeometryRaster=512u,NativeComposedGeometryRaster=1024u,NativeConservativeRaster=2048u,NativeSyntheticPixel=4096u,NativeConservativeNoRaster=8192u,NativeLogicalVisibility=16384u,NativeConservativeDrawable=32768u,NativeConservativeStreamOutput=65536u,NativeConservativeCapture=131072u,NativeConservativeReplay=262144u,NativeConservativeSidecar=524288u,NativeRasterInputProjection=1048576u;
+constexpr std::uint32_t NativeVertexPassthroughGeometry=1u<<21,NativeFramebufferLogic=1u<<22,NativeVertexRasterDisabled=1u<<23;
+constexpr std::uint32_t NativeListPrimitiveRestart=1u<<24;
+constexpr std::uint32_t NativeGeometryPatchProjection=1u<<25;
+constexpr std::uint32_t NativeVertexFetch=1u<<26,NativeVertexFetchPair=1u<<27;
+constexpr std::uint32_t NativeCullDistanceGeometry=1u<<28;
+constexpr std::uint32_t NativeTessellationPointOutput=1u<<29;
+constexpr std::uint32_t NativeAsyncRenderPipeline=1u<<1;
+constexpr std::array<std::uint32_t,2> vertexFetchSpaces{UINT32_MAX-12,UINT32_MAX-3};
+inline std::uint32_t vertexFetchCount(const GraphicsPipelineDescription &d) noexcept
+{
+    return (d.pipelineFlags&NativeVertexFetchPair)?2u:(d.pipelineFlags&NativeVertexFetch)?1u:0u;
+}
+inline bool validVertexFetch(const GraphicsPipelineDescription &d) noexcept
+{
+    const auto count=vertexFetchCount(d);
+    if(!count)return true;
+    if(!(d.pipelineFlags&NativeVertexFetch)||!d.vertex||d.mesh||d.amplification||d.elementCount!=VertexInputElements)return false;
+    for(std::uint32_t i=0;i<count;++i){
+        const auto &element=d.elements[VertexInputElements-1-i];
+        if(element.slot>=VertexInputSlots||element.inputRegister>=VertexInputElements||element.classification>1||
+            (count>1&&element.classification))return false;
+    }
+    return true;
+}
+inline bool requiresPatchStreamCapture(const GraphicsPipelineDescription &d) noexcept
+{
+    return (d.pipelineFlags&NativeGeometryPatchProjection)&&d.streamOutput.count&&d.streamOutput.rasterizedStream==UINT32_MAX;
+}
+inline bool usesDomainStreamCapture(const GraphicsPipelineDescription &d) noexcept
+{
+    return d.hull&&d.domain&&d.geometry&&d.topology==4&&d.streamOutput.wide()&&
+        d.streamOutput.rasterizedStream==UINT32_MAX&&!(d.pipelineFlags&NativeGeometryPatchProjection);
+}
+constexpr std::uint32_t framebufferFetchSpace=UINT32_MAX-15;
 constexpr std::uint32_t NativeViewMapping=1u<<31,NativeViewShaderRouting=1u<<30;
 constexpr std::size_t compactGraphicsPipelineBytes=offsetof(GraphicsPipelineDescription,pipelineFlags);
 static_assert(sizeof(GraphicsPipelineDescription)==compactGraphicsPipelineBytes+8);
@@ -494,10 +598,19 @@ inline std::uint32_t geometryOutputVertices(const std::uint8_t *dxil,std::size_t
     return 0;
 }
 
+inline bool maskedDepthRaster(const GraphicsPipelineDescription &d) noexcept
+{
+    if(!d.sampleCount||!d.depthFormat||(!d.depth.depthEnable&&!d.depth.stencilEnable))return false;
+    const auto active=d.sampleCount>=32?UINT32_MAX:(1u<<d.sampleCount)-1u;
+    return (d.sampleMask&active)!=active;
+}
 inline bool usesSyntheticRasterGeometry(const GraphicsPipelineDescription &d) noexcept
-{return d.geometry&&((d.pipelineFlags&NativeRasterInputProjection)||
+{return d.geometry&&((d.pipelineFlags&(NativeRasterInputProjection|NativeVertexPassthroughGeometry))||
     ((d.pipelineFlags&(NativeLineExpansion|NativeForcedRasterCoverage|NativeConservativeRaster))&&
     !(d.pipelineFlags&(NativeAliasedGeometryRaster|NativeComposedGeometryRaster))));}
+inline bool projectedForcedRaster(const GraphicsPipelineDescription &d,bool dynamicPattern) noexcept
+{return d.sampleCount==1u&&(d.raster.forcedSamples==projectedRasterSamples||
+    (dynamicPattern&&d.colorCount&&(d.raster.forcedSamples==4u||d.raster.forcedSamples==8u)));}
 inline bool projectedConservativeTIR(const GraphicsPipelineDescription &d) noexcept
 {return d.raster.conservative&&d.sampleCount==1u&&
     (d.raster.forcedSamples==4u||d.raster.forcedSamples==8u||d.raster.forcedSamples==projectedRasterSamples)&&
@@ -524,11 +637,23 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
     const bool composedGeometry=(d.pipelineFlags&NativeComposedGeometryRaster)!=0;
     const bool perSample=(d.pipelineFlags&NativeRasterSampleFrequency)!=0;
     const bool outputless=projectedOutputlessRaster(d);
-    const bool forced=(d.raster.forcedSamples==projectedRasterSamples&&d.sampleCount==1u)||(conservative&&projectedConservativeTIR(d));
+    const bool forced=projectedForcedRaster(d,(d.pipelineFlags&NativeRasterSamplePattern)!=0)||(conservative&&projectedConservativeTIR(d));
     const bool expanded=(d.pipelineFlags&NativeLineExpansion)!=0;
     const bool projectedAlpha=expanded&&d.raster.antialiasedLine&&!d.raster.multisample&&!perSample&&d.geometry;
-    return !(d.pipelineFlags&~(DynamicDepthBias|DynamicIndexStripCut|NativeLineExpansion|NativeForcedRasterCoverage|
-        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeConservativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection))&&d.floatDepthBias<=1u&&
+    constexpr std::uint32_t pipelineFlags=DynamicDepthBias|DynamicIndexStripCut|NativeLineExpansion|NativeForcedRasterCoverage|
+        NativeRasterSampleFrequency|NativeRasterSamplePattern|NativeSampleBroadcast|NativeAliasedGeometryRaster|NativeComposedGeometryRaster|NativeConservativeRaster|NativeSyntheticPixel|NativeConservativeNoRaster|NativeLogicalVisibility|NativeConservativeDrawable|NativeConservativeStreamOutput|NativeConservativeCapture|NativeConservativeReplay|NativeConservativeSidecar|NativeViewMapping|NativeViewShaderRouting|NativeRasterInputProjection|NativeVertexPassthroughGeometry|NativeFramebufferLogic|NativeVertexRasterDisabled|NativeListPrimitiveRestart|NativeGeometryPatchProjection|NativeVertexFetch|NativeVertexFetchPair|NativeCullDistanceGeometry|NativeTessellationPointOutput;
+    static_assert(!(pipelineFlags&NativeAsyncRenderPipeline));
+    return !(d.pipelineFlags&~(pipelineFlags|NativeAsyncRenderPipeline))&&d.floatDepthBias<=1u&&
+        validVertexFetch(d)&&
+        (!(d.pipelineFlags&NativeTessellationPointOutput)||(d.vertex&&d.geometry&&d.domain&&d.hull&&d.topology==4&&
+            d.streamOutput.count&&(d.streamOutput.count<=StreamOutputWire::nativeEntries||usesDomainStreamCapture(d))&&!d.mesh&&!d.amplification))&&
+        (!(d.pipelineFlags&NativeCullDistanceGeometry)||(d.vertex&&d.geometry&&!d.mesh&&!d.amplification&&
+            !d.streamOutput.count&&!usesSyntheticRasterGeometry(d)&&!(d.pipelineFlags&NativeGeometryPatchProjection)))&&
+        (!(d.pipelineFlags&NativeGeometryPatchProjection)||(d.vertex&&d.geometry&&d.hull&&d.domain&&!d.mesh&&!d.amplification&&d.topology==4))&&
+        (!(d.pipelineFlags&NativeListPrimitiveRestart)||(!d.mesh&&!d.hull&&!d.domain))&&
+        (!(d.pipelineFlags&NativeFramebufferLogic)||(d.fragment&&d.colorCount&&d.sampleCount==1))&&
+        (!(d.pipelineFlags&NativeVertexPassthroughGeometry)||(d.vertex&&d.geometry&&!d.hull&&!d.domain&&!d.mesh&&
+            !d.amplification&&(d.topology==2||d.topology==3||(d.topology==1&&d.streamOutput.requiresCapture()))))&&
         (!(d.pipelineFlags&NativeRasterInputProjection)||(d.vertex&&d.geometry&&d.fragment&&!d.hull&&!d.domain&&!d.mesh&&
             !d.amplification&&!d.streamOutput.count&&(d.topology==2||d.topology==3)&&
             !(d.pipelineFlags&(NativeLineExpansion|NativeForcedRasterCoverage|NativeConservativeRaster))))&&
@@ -536,7 +661,9 @@ inline bool validGraphicsPipelineFlags(const GraphicsPipelineDescription &d) noe
         (!perSample||(projected&&outputless))&&
         (!aliasedGeometry||(projected&&d.geometry&&!expanded&&!perSample&&!d.raster.multisample&&!d.raster.antialiasedLine))&&
         (!composedGeometry||((projected||conservative)&&d.geometry&&!expanded&&!aliasedGeometry))&&
-        (!(d.pipelineFlags&NativeConservativeSyntheticPixel)||(conservative&&d.fragment))&&
+        (!(d.pipelineFlags&NativeVertexRasterDisabled)||(d.vertex&&!d.fragment&&!d.geometry&&!d.hull&&!d.domain&&
+            !d.mesh&&!d.amplification&&!d.streamOutput.count&&!d.depth.depthEnable&&!d.depth.stencilEnable))&&
+        (!(d.pipelineFlags&NativeSyntheticPixel)||(d.fragment&&(conservative||maskedDepthRaster(d))))&&
         (!(d.pipelineFlags&NativeConservativeNoRaster)||(!conservative&&d.raster.conservative&&
             ((!d.fragment&&!d.depth.depthEnable&&!d.depth.stencilEnable)||
              (d.streamOutput.count&&d.streamOutput.rasterizedStream==UINT32_MAX))))&&
@@ -625,12 +752,17 @@ constexpr std::uint32_t QueryVariantGeometryMaximumShift=9;
 constexpr std::uint32_t QueryVariantGeometryMaximumMask=0x7ffu<<QueryVariantGeometryMaximumShift;
 constexpr std::uint32_t QueryVariantGeometryPositionShift=20;
 constexpr std::uint32_t QueryVariantGeometryPositionMask=0xfu<<QueryVariantGeometryPositionShift;
+constexpr std::uint32_t QueryVariantGeometryClipShift=24;
+constexpr std::uint32_t QueryVariantGeometryClipMask=0xfu<<QueryVariantGeometryClipShift;
+constexpr std::uint32_t QueryGeometryMaxClipDistances=8;
 constexpr std::uint32_t MeshDispatchMaximumGroups=1u<<22;
 constexpr std::uint32_t QueryMeshRecordHeaderBytes=16;
 constexpr std::uint32_t QueryMeshVertexBytes=16;
 constexpr std::uint32_t QueryMeshPrimitiveBytes=12;
 constexpr std::uint32_t QueryMeshCullPrimitiveBytes=16;
 constexpr std::uint32_t QueryGeometryRecordStride=(QueryMeshRecordHeaderBytes+3*QueryMeshVertexBytes+QueryMeshPrimitiveBytes+15)&~15u;
+constexpr std::uint32_t queryGeometryRecordStride(std::uint32_t clips)
+{return QueryGeometryRecordStride+clips*QueryMeshVertexBytes;}
 
 // Value-only projection of the WDK's already parsed root signature. All
 // enum fields use public D3D12 values. Ranges follow the parameter array,
@@ -748,6 +880,7 @@ struct FormatInfo {
     std::uint64_t pixelFormat = 0, depthStencilFormat = 0, textureBufferFormat = 0;
     std::uint32_t properties = 0, sampleCounts = 0, tiled = 0;
     std::uint64_t vertexFormat = 0;
+    std::uint32_t vertexFormatBytes = 0;
 };
 
 enum NativeDeviceFeature : std::uint64_t {
@@ -862,15 +995,29 @@ struct LinearSubresourceLayout {
     std::uint64_t offset=0,rowPitch=0,imagePitch=0,width=0,height=0,depth=0;
     std::uint32_t mip=0,slice=0,plane=0;
 };
+inline std::uint32_t packedDepthStencilBytes(std::uint32_t format)
+{
+    if(format==19||format==20)return 8u;
+    if(format==44||format==45)return 4u;
+    return 0;
+}
+inline bool linearDepthFormat(std::uint32_t format)
+{
+    return format==40||format==55||packedDepthStencilBytes(format)!=0;
+}
 inline std::uint32_t planarVideoPlanes(std::uint32_t format)
 {
-    return format>=103&&format<=105?2u:1u;
+    return (format>=103&&format<=105)||format==110?2u:1u;
 }
 inline std::uint32_t planarVideoPlaneFormat(std::uint32_t format,std::uint32_t plane)
 {
-    if(format==103)return plane?49u:61u;
+    if(format==103||format==110)return plane?49u:61u;
     if(format==104||format==105)return plane?35u:56u;
     return format;
+}
+inline std::uint8_t planarVideoSubsample(std::uint32_t format,std::uint32_t plane)
+{
+    return plane&&planarVideoPlanes(format)>1?(format==110?0x20:0x11):0;
 }
 inline std::uint32_t textureMipLevels(const TextureDescription &source)
 {
@@ -922,6 +1069,9 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
     if((layout.fixedRowPitch||layout.fixedImagePitch)&&
         (mips!=1||layout.planes[1].alignment))return false;
     const auto countPerPlane=std::uint64_t(mips)*layers;
+    const bool nv11=source.format==110;
+    std::uint64_t lumaPitch=0,lumaImage=0;
+    if(nv11&&(source.dimension!=3||mips!=1||(source.width&3)||!layout.planes[1].alignment))return false;
     bool found=false;
     for(std::uint32_t plane=0;plane<2;++plane){
         const auto &p=layout.planes[plane];
@@ -933,7 +1083,7 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
         const auto sx=p.subsample>>4,sy=p.subsample&15;
         const auto align=std::uint64_t(p.alignment);
         if(total>UINT64_MAX-(align-1))return false;
-        const auto base=(total+align-1)&~(align-1);
+        const auto base=nv11?lumaImage:(total+align-1)&~(align-1);
         std::uint64_t chain=0;LinearSubresourceLayout selected{};
         const bool inPlane=index>=plane*countPerPlane&&index<(plane+1)*countPerPlane;
         const auto local=inPlane?index-plane*countPerPlane:0;
@@ -947,19 +1097,28 @@ inline bool describeLinearTexture(const TextureDescription &source,const LinearT
             const auto columns=(w+p.blockWidth-1)/p.blockWidth,rows=(h+p.blockHeight-1)/p.blockHeight;
             if(columns>(UINT64_MAX-(align-1))/p.blockBytes)return false;
             const auto minimumPitch=(columns*p.blockBytes+align-1)&~(align-1);
-            const auto pitch=layout.fixedRowPitch?layout.fixedRowPitch:minimumPitch;
+            const auto pitch=nv11&&plane?lumaPitch/2:layout.fixedRowPitch?layout.fixedRowPitch:minimumPitch;
             if(!pitch||pitch<minimumPitch||(pitch&(align-1))||pitch>UINT64_MAX/rows)return false;
             const auto minimumImage=pitch*rows;
             const auto image=layout.fixedImagePitch?layout.fixedImagePitch:minimumImage;
             if(image<minimumImage||(image&(align-1)))return false;
             if(image>UINT64_MAX/depth||chain>UINT64_MAX-image*depth)return false;
+            if(nv11&&!plane)lumaPitch=pitch;
             if(inPlane&&local%mips==mip)
                 selected={chain,pitch,image,w,h,depth,mip,static_cast<std::uint32_t>(local/mips),plane};
             chain+=image*depth;
         }
-        if(chain>(UINT64_MAX-base)/layers)return false;
-        total=base+chain*layers;
-        if(inPlane){selected.offset+=base+chain*selected.slice;out=selected;found=true;}
+        if(nv11){
+            if(!plane)lumaImage=chain;
+            if(lumaImage>UINT64_MAX/2/layers||chain>lumaImage)return false;
+            const auto span=lumaImage*2;
+            total=span*layers;
+            if(inPlane){selected.offset+=base+span*selected.slice;out=selected;found=true;}
+        }else{
+            if(chain>(UINT64_MAX-base)/layers)return false;
+            total=base+chain*layers;
+            if(inPlane){selected.offset+=base+chain*selected.slice;out=selected;found=true;}
+        }
     }
     return total&&(index==UINT32_MAX||found);
 }

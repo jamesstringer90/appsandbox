@@ -380,6 +380,7 @@ struct Submitted {
 struct CodecEngine {
     ~CodecEngine()
     {
+        if (inputManager) inputManager->CloseDeviceHandle(inputHandle);
         if (stream) transport.release(stream);
         pending.clear();
         if (transport.device()) transport.release(transport.device());
@@ -402,15 +403,32 @@ struct CodecEngine {
             if (FAILED(status)) return status;
             ComPtr<ID3D11On12Device1> on12;
             status = managed.As(&on12);
-            if (SUCCEEDED(status)) status = on12->GetD3D12Device(IID_PPV_ARGS(&device));
-            if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
+            LUID actual{};
+            if (status == E_NOINTERFACE && encoding) {
+                ComPtr<IDXGIDevice> dxgi;
+                ComPtr<IDXGIAdapter> source;
+                DXGI_ADAPTER_DESC desc{};
+                status = managed.As(&dxgi);
+                if (SUCCEEDED(status)) status = dxgi->GetAdapter(&source);
+                if (SUCCEEDED(status)) status = source->GetDesc(&desc);
+                if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
+                actual = desc.AdapterLuid;
+                status = managed.As(&inputIdentity);
+                if (SUCCEEDED(status)) status = manager->OpenDeviceHandle(&inputHandle);
+                if (FAILED(status)) return status;
+                inputManager = manager;
+            } else {
+                if (SUCCEEDED(status)) status = on12->GetD3D12Device(IID_PPV_ARGS(&device));
+                if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
+                actual = device->GetAdapterLuid();
+                interop = on12;
+            }
             DXGI_ADAPTER_DESC1 expected{};
             if (FAILED(adapter->GetDesc1(&expected))) return E_UNEXPECTED;
-            const auto actual = device->GetAdapterLuid();
             if (actual.LowPart != expected.AdapterLuid.LowPart || actual.HighPart != expected.AdapterLuid.HighPart)
                 return MF_E_UNSUPPORTED_D3D_TYPE;
-            interop = on12;
-        } else {
+        }
+        if (!device) {
             status = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
             if (FAILED(status)) return status;
         }
@@ -429,7 +447,7 @@ struct CodecEngine {
         queueDescription.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         status = device->CreateCommandQueue(&queueDescription, IID_PPV_ARGS(&queue));
         if (FAILED(status)) return status;
-        if (!interop) {
+        if (!interop && !inputManager) {
             ComPtr<ID3D11Device> gpu11;
             IUnknown *queues[] = {queue.Get()};
             status = D3D11On12CreateDevice(device.Get(), 0, nullptr, 0, queues, 1, 0, &gpu11, nullptr, nullptr);
@@ -494,6 +512,59 @@ struct CodecEngine {
         return status;
     }
 
+    HRESULT copyNativeInput(const StreamFormat &format, ID3D11Device &device11, ID3D11DeviceContext &context,
+        ID3D11Resource &surface, UINT subresource)
+    {
+        ComPtr<IUnknown> identity;
+        if (FAILED(device11.QueryInterface(IID_PPV_ARGS(&identity))) || identity.Get() != inputIdentity.Get())
+            return MF_E_UNSUPPORTED_D3D_TYPE;
+        ComPtr<ID3D11Texture2D> texture;
+        auto status = surface.QueryInterface(IID_PPV_ARGS(&texture));
+        if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Format != format.surface || desc.Width != format.description.width || desc.Height != format.description.height ||
+            desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || subresource >= desc.ArraySize) return MF_E_INVALIDMEDIATYPE;
+        if (!sharedInput) {
+            desc.ArraySize = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+            status = device11.CreateTexture2D(&desc, nullptr, &inputTexture);
+            ComPtr<IDXGIResource1> resource;
+            if (SUCCEEDED(status)) status = inputTexture.As(&resource);
+            HANDLE handle = nullptr;
+            if (SUCCEEDED(status)) status = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                nullptr, &handle);
+            if (FAILED(status)) return status;
+            ComPtr<ID3D12Resource> shared;
+            status = device->OpenSharedHandle(handle, IID_PPV_ARGS(&shared));
+            CloseHandle(handle);
+            if (FAILED(status)) return status;
+            const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+            status = device11.CreateQuery(&query, &inputReady);
+            if (FAILED(status)) return status;
+            sharedInput = std::move(shared);
+        }
+        ComPtr<ID3D11Device> locked;
+        status = inputManager->LockDevice(inputHandle, IID_PPV_ARGS(&locked), TRUE);
+        if (FAILED(status)) return status;
+        context.CopySubresourceRegion(inputTexture.Get(), 0, 0, 0, 0, &surface, subresource, nullptr);
+        context.End(inputReady.Get());
+        context.Flush();
+        const auto start = GetTickCount64();
+        while ((status = context.GetData(inputReady.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+            if (GetTickCount64() - start >= 15000) {
+                status = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                break;
+            }
+            SwitchToThread();
+        }
+        const auto unlocked = inputManager->UnlockDevice(inputHandle, FALSE);
+        return FAILED(status) ? status : unlocked;
+    }
+
     HRESULT submitEncode(const StreamFormat &format, IMFSample &input, bool forceKeyFrame)
     {
         ComPtr<IMFMediaBuffer> buffer;
@@ -511,7 +582,7 @@ struct CodecEngine {
         if (!cpuInput) {
             if (SUCCEEDED(status)) status = dxgi->GetResource(IID_PPV_ARGS(&surface));
             if (SUCCEEDED(status)) status = dxgi->GetSubresourceIndex(&subresource);
-            if (SUCCEEDED(status)) status = interop.As(&on12);
+            if (SUCCEEDED(status) && !inputManager) status = interop.As(&on12);
             if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
         }
         auto job = std::make_unique<Submitted>(transport);
@@ -538,18 +609,27 @@ struct CodecEngine {
             sourceDevice->GetImmediateContext(&sourceContext);
             if (!sourceContext) return MF_E_UNSUPPORTED_D3D_TYPE;
             ComPtr<ID3D12Resource> source;
-            status = on12->UnwrapUnderlyingResource(surface.Get(), queue.Get(), IID_PPV_ARGS(&source));
-            if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
-            sourceContext->Flush();
+            if (inputManager) {
+                status = copyNativeInput(format, *sourceDevice.Get(), *sourceContext.Get(), *surface.Get(), subresource);
+                if (FAILED(status)) return status;
+                source = sharedInput;
+                subresource = 0;
+            } else {
+                status = on12->UnwrapUnderlyingResource(surface.Get(), queue.Get(), IID_PPV_ARGS(&source));
+                if (FAILED(status)) return MF_E_UNSUPPORTED_D3D_TYPE;
+                sourceContext->Flush();
+            }
             status = allocator->Reset();
             if (SUCCEEDED(status)) status = commands->Reset(allocator.Get(), nullptr);
             if (SUCCEEDED(status)) status = job->image.recordInput(*commands.Get(), *source.Get(), subresource);
             if (SUCCEEDED(status)) status = commands->Close();
             const auto previous = sequence;
             if (SUCCEEDED(status)) status = executeTransfer();
-            ID3D12Fence *fences[] = {fence.Get()};
-            const auto returned = on12->ReturnUnderlyingResource(surface.Get(), sequence != previous ? 1 : 0, &sequence, fences);
-            if (SUCCEEDED(status)) status = returned;
+            if (on12) {
+                ID3D12Fence *fences[] = {fence.Get()};
+                const auto returned = on12->ReturnUnderlyingResource(surface.Get(), sequence != previous ? 1 : 0, &sequence, fences);
+                if (SUCCEEDED(status)) status = returned;
+            }
         }
         if (FAILED(status)) return status;
         LONGLONG time = 0, duration = 0;
@@ -665,6 +745,12 @@ struct CodecEngine {
     ComPtr<ID3D12GraphicsCommandList> commands;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D11On12Device> interop;
+    ComPtr<IMFDXGIDeviceManager> inputManager;
+    HANDLE inputHandle = nullptr;
+    ComPtr<IUnknown> inputIdentity;
+    ComPtr<ID3D11Texture2D> inputTexture;
+    ComPtr<ID3D12Resource> sharedInput;
+    ComPtr<ID3D11Query> inputReady;
     HANDLE event = nullptr;
     UINT64 sequence = 0;
 };

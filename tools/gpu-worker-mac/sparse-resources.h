@@ -53,6 +53,7 @@ id<MTLBuffer> newSparseBuffer(id<MTLDevice>,const TextureDescription &,SparseTil
 id<MTLTexture> newSparseTexture(id<MTLDevice>,const TextureDescription &,SparseTileLayout &);
 bool expandSparseRegion(const SparseTileLayout &,const TileCoordinateWire &,const TileRegionWire &,
     std::vector<SparseTileRun> &);
+bool unmappedSparseTile(const SparseTileLayout &,const SparseTileRun &,std::uint32_t);
 bool buildSparseUpdates(const SparseTileLayout &,const std::vector<TileUpdateRegion> &,
     const std::vector<TileMappingRange> &,std::uint64_t heapTiles,
     std::vector<MTL4UpdateSparseBufferMappingOperation> &,

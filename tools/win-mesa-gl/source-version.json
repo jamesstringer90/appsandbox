@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-mesa.git",
-  "revision": "c71d1f4421d0238c3a58dff63ae71bd916428f50",
+  "revision": "1db4aeb78aec059b988dbfa0d35ed18d6aa12000",
   "upstreamTag": "mesa-26.2.6",
   "buildRevisions": {
-    "arm64": "c71d1f4421d0238c3a58dff63ae71bd916428f50",
-    "arm64-x64": "c71d1f4421d0238c3a58dff63ae71bd916428f50",
-    "x64": "c71d1f4421d0238c3a58dff63ae71bd916428f50"
+    "arm64": "1db4aeb78aec059b988dbfa0d35ed18d6aa12000",
+    "arm64-x64": "1db4aeb78aec059b988dbfa0d35ed18d6aa12000",
+    "x64": "1db4aeb78aec059b988dbfa0d35ed18d6aa12000"
   },
   "branch": "main",
-  "tag": "2026-12-12"
+  "tag": "2026-12-14"
 }

@@ -15,10 +15,15 @@ struct BufferResource;
 class NativeMemoryCharge;
 
 struct TextureViewBacking {
-    ~TextureViewBacking() { [base release]; [ordinary release]; }
+    ~TextureViewBacking() { [base release]; [baseBuffer release]; [ordinary release]; }
     id<MTLTexture> base = nil, ordinary = nil;
+    id<MTLBuffer> baseBuffer = nil;
+    std::uint64_t bufferOffset = 0, bufferBytes = 0;
+    std::shared_ptr<void> bufferSlice;
+    std::shared_ptr<NativeMemoryCharge> bufferMemory;
     std::uint32_t baseFormat = 0, ordinaryFormat = 0;
     std::uint32_t mip = 0, slice = 0, volumeDepth = 0, mipCount = 1, sliceCount = 1;
+    bool packed4444 = false;
     std::uint64_t resource = 0;
     MultisampleViewLayout multisample;
     std::shared_ptr<NativeMemoryCharge> memory;

@@ -6,6 +6,8 @@
 #include "../transport/device-protocol.h"
 #include "../transport/video-protocol.h"
 #include <list>
+#include <array>
+#include <bitset>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,10 @@ struct MappedBuffer {
 class GpuPvTransport {
 public:
     HRESULT open();
+#if defined(_WIN32)
+    HRESULT sampleClock(std::uint64_t &frequency, std::uint64_t &ticks) { return transport_.sample_clock(frequency, ticks); }
+#endif
+
     HRESULT createQueue(std::uint64_t &queue,MappedBuffer &completion);
     HRESULT createBuffer(std::uint64_t length, BufferStorage storage,
                          std::uint64_t &buffer, std::uint64_t &gpuAddress);
@@ -31,13 +37,38 @@ public:
                                bool alignGpuAddress = false, bool externalHeap = false, bool writeCombine = false);
     HRESULT importRuntimeMappedBuffer(const AsbStandardSurface &,std::uint64_t,void *,MappedBuffer &);
     HRESULT releaseMappedBuffer(MappedBuffer &buffer);
-    HRESULT createTexture(const TextureDescription &description, std::uint64_t &texture);
+    HRESULT createTexture(const TextureDescription &description, std::uint64_t &texture, AsbStandardSurface *nativeAllocation=nullptr);
     HRESULT queryLinearTextureLayout(const TextureDescription &,LinearTextureLayout &,UINT64 rowPitch=0,UINT64 imagePitch=0);
     HRESULT createLinearTexture(ObjectId buffer,UINT64 offset,const TextureDescription &,
         ObjectId &texture,LinearTextureLayout &);
     HRESULT createSparseResource(const TextureDescription &,ObjectId &,UINT64 &,UINT &,UINT &,UINT &);
-    HRESULT updateSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *,UINT);
-    HRESULT copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &);
+    template<class RegionAt, class RangeAt>
+    HRESULT updateSparseMappings(ObjectId queue, ObjectId resource, ObjectId heap,
+        UINT regionCount, RegionAt regionAt, UINT rangeCount, RangeAt rangeAt, UINT flags, UINT64 *completion=nullptr)
+    try {
+        const auto bytes=sizeof(TileMappingHeader)+UINT64(regionCount)*sizeof(TileUpdateRegion)+
+            UINT64(rangeCount)*sizeof(TileMappingRange);
+        if (!rangeCount || bytes>ASB_GPU_RPC_DATA_CAP) return E_INVALIDARG;
+        std::vector<std::byte> wire(static_cast<SIZE_T>(bytes));
+        TileMappingHeader header{regionCount,rangeCount,flags,0};
+        std::memcpy(wire.data(),&header,sizeof(header));
+        auto *cursor=wire.data()+sizeof(header);
+        UINT64 total=0;
+        for (UINT i=0;i<regionCount;++i) {
+            const TileUpdateRegion region=regionAt(i);
+            total+=region.size.count;
+            std::memcpy(cursor,&region,sizeof(region));
+            cursor+=sizeof(region);
+        }
+        for (UINT i=0;i<rangeCount;++i) {
+            TileMappingRange range{};
+            if (!rangeAt(i,total,range)) return E_INVALIDARG;
+            std::memcpy(cursor,&range,sizeof(range));
+            cursor+=sizeof(range);
+        }
+        return submitSparseMappings(queue,resource,heap,wire.data(),static_cast<UINT>(bytes),completion);
+    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+    HRESULT copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &,UINT64 *completion=nullptr);
     HRESULT reserveSurface(AsbStandardSurface &surface) { return transport_.reserve_surface(&surface); }
     HRESULT cancelSurface(const AsbStandardSurface &surface) { return transport_.cancel_surface(surface); }
     HRESULT importNativeHeap(const AsbStandardSurface &surface,ObjectId &heap)
@@ -67,7 +98,7 @@ public:
     HRESULT createComputePipeline(ObjectId shader, ObjectId root, ObjectId &pipeline);
     HRESULT createGraphicsPipeline(const GraphicsPipelineDescription &, ObjectId &pipeline,ObjectId guardVertex=0,
         ObjectId compactGeometry=0,const ShaderOutputWire *marker=nullptr,ObjectId compactVertex=0,ObjectId fixedDepthBiasFragment=0,const RasterReplayWire *replay=nullptr,UINT streamCaptureVertices=0,ObjectId statisticsGeometry=0,ObjectId statisticsDomain=0);
-    HRESULT setGraphicsPatchVariant(ObjectId pipeline,ObjectId hull,std::uint32_t inputCount,
+    HRESULT setGraphicsTopologyVariant(ObjectId pipeline,ObjectId variant,GraphicsTopologyVariant,std::uint32_t inputCount=0,
         const ObjectId *viewHulls=nullptr,std::uint32_t viewCount=0);
     bool samplerFeedbackSupported() const noexcept {return (transportFeatures_&TransportFeatureSamplerFeedback)!=0;}
     bool externalHeapSupported() const noexcept {return (transportFeatures_&TransportFeatureExternalHeap)!=0;}
@@ -76,7 +107,7 @@ public:
     HRESULT setResidency(bool resident, UINT count, const ObjectId *objects);
     HRESULT offerObject(ObjectId object,UINT priority);
     HRESULT reclaimObject(ObjectId object,bool &discarded);
-    HRESULT queryObjectResidency(ObjectId object,UINT &status);
+    HRESULT queryObjectResidency(ObjectId object,UINT &status,bool *sparseMapped=nullptr);
     HRESULT setObjectPriority(ObjectId object,UINT priority);
     HRESULT trimOffered(UINT64 bytes);
     HRESULT createQueryHeap(UINT type, UINT count, ObjectId &heap);
@@ -122,6 +153,13 @@ public:
     bool packedBorderGateSupported() const noexcept {return (transportFeatures_&TransportFeaturePackedBorderGate)!=0;}
     bool pointMipReductionSupported() const noexcept {return (transportFeatures_&TransportFeaturePointMipReduction)!=0;}
     bool unclampedViewsSupported() const noexcept {return (transportFeatures_&TransportFeatureUnclampedViews)!=0;}
+    bool projectedRasterizationSupported() const noexcept
+    {
+        return forcedRasterCoverageSupported()&&rasterSamplePatternSupported()&&
+            projectedWireframeSupported()&&composedGeometryRasterSupported()&&
+            aliasedGeometryRasterSupported()&&sampleBroadcastSupported()&&
+            (noOutputSampleCounts()&0xdu)==0xdu;
+    }
     bool interface102Supported() const noexcept
     {
         return (transportFeatures_&TransportFeatureInterface102)&&
@@ -153,15 +191,34 @@ public:
     bool rayLocalMetadataSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureRayLocalMetadata)!=0;}
     bool geometryStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryStatisticsCapture)!=0;}
     bool tessellationStatisticsCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationStatisticsCapture)!=0;}
-    bool streamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureStreamOutputCapture)!=0;}
+    bool instancedStreamOutputCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureInstancedStreamOutputCapture)!=0;}
+    bool streamOutputCaptureSupported(bool rasterized=false) const noexcept {
+        return (extendedTransportFeatures_&(rasterized?ExtendedTransportFeatureRasterizedStreamOutputCapture:
+            ExtendedTransportFeatureStreamOutputCapture))!=0;
+    }
     bool systemMemorySupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSystemMemory)!=0;}
     bool nativeAllocationSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeAllocation)!=0;}
+    bool nativeTextureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureNativeTexture)!=0;}
+    bool colorBlitSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureColorBlit)!=0;}
+    bool framebufferLogicSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureFramebufferLogic)!=0;}
+    bool maskedDepthFragmentSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureMaskedDepthFragment)!=0;}
+    bool domainStreamCaptureSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureDomainStreamCapture)!=0;}
+    bool tessellationPointOutputSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureTessellationPointOutput)!=0;}
+    bool geometryClipStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryClipStatistics)!=0;}
+    bool cullDistanceStatisticsSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureCullDistanceStatistics)!=0;}
+    bool vertexRasterDisabledSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexRasterDisabled)!=0;}
+    bool asyncRenderPipelineSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureAsyncRenderPipeline)!=0;}
+    bool listPrimitiveRestartSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureListPrimitiveRestart)!=0;}
+    bool vertexFetchSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureVertexFetch)!=0;}
+    bool geometryPatchProjectionSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureGeometryPatchProjection)!=0;}
+    bool passthroughUsesAdjacency(std::uint32_t topology) const noexcept {
+        return topology!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||
+            !(extendedTransportFeatures_&ExtendedTransportFeatureTriangleAdjacencyProjection);
+    }
     bool sharedVideoSupported() const noexcept {return (extendedTransportFeatures_&ExtendedTransportFeatureSharedVideo)!=0;}
     HRESULT publishRecording(const CommandStream &stream, std::uint64_t &recording);
-    HRESULT execute(std::uint64_t queue, const std::uint64_t *recordings,
-                    UINT count, std::uint64_t &completion);
-    struct InlineRecording { ObjectId remote; const CommandStream *stream; };
-    HRESULT executeInline(ObjectId queue,const InlineRecording *,UINT count,std::uint64_t &completion);
+    struct Recording { ObjectId &remote; const CommandStream &stream; };
+    HRESULT submitRecordings(ObjectId queue, const Recording *, UINT count, std::uint64_t &completion);
     HRESULT queryCompletion(std::uint64_t queue,std::uint64_t &completion,const MappedBuffer &mapped,std::uint64_t required);
     HRESULT release(std::uint64_t object);
     HRESULT queryVideoCodec(const VideoCodecDescription &, bool &, std::uint64_t requiredFeatures = 0,
@@ -180,6 +237,8 @@ public:
     }
 
 private:
+    HRESULT executeInline(ObjectId queue, const Recording *, UINT count, std::uint64_t &completion);
+    HRESULT submitSparseMappings(ObjectId,ObjectId,ObjectId,const void *,UINT,UINT64 *);
     HRESULT call(DeviceOperation operation, const std::uint64_t (&args)[8],
                  const void *input, UINT bytes, DeviceReply &reply);
     struct ShaderObject {
@@ -202,6 +261,10 @@ private:
     std::size_t raytracingPrebuildBytes_=0;
     HRESULT retireMappedBatch(MappedBuffer *,std::size_t &,bool &,std::uint64_t *releasedArenaBytes=nullptr);
     HRESULT collectMappedRetirements(bool &,std::uint64_t *releasedArenaBytes=nullptr);
+    std::mutex formatMutex_;
+    std::array<FormatInfo,192> formatCache_{};
+    std::array<LinearTextureLayout,DXGI_FORMAT_AYUV> linearLayouts_{};
+    std::bitset<192> cachedFormats_{};
     AsbD3DBackend transport_;
     SRWLOCK mappedRetirementLock_=SRWLOCK_INIT;
     std::list<MappedBuffer> mappedRetirements_;

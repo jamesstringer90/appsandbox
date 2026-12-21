@@ -30,6 +30,9 @@
     <ClCompile Include="src\backend_win\vm_display_idd.c">
       <Filter>Backend Win</Filter>
     </ClCompile>
+    <ClCompile Include="src\backend_win\vm_gamepad.c">
+      <Filter>Backend Win</Filter>
+    </ClCompile>
     <ClCompile Include="src\backend_win\file_explorer.c">
       <Filter>Backend Win</Filter>
     </ClCompile>
@@ -63,6 +66,9 @@
       <Filter>Backend Win</Filter>
     </ClInclude>
     <ClInclude Include="src\backend_win\vm_display_idd.h">
+      <Filter>Backend Win</Filter>
+    </ClInclude>
+    <ClInclude Include="src\backend_win\vm_gamepad.h">
       <Filter>Backend Win</Filter>
     </ClInclude>
     <ClInclude Include="src\backend_win\file_explorer.h">

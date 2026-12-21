@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import "AppDelegate.h"
+#import "iso_patch_mac.h"
 #include "headless.h"
 #include <string.h>
 #include <unistd.h>
@@ -43,6 +44,11 @@ int main(int argc, const char *argv[]) {
     }
 
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--keyboard-source")) {
+            if (geteuid() == 0) return 1;
+            NSString *source = IsoPatchMac.currentKeyboardSourceID;
+            return source.length && fputs(source.UTF8String, stdout) >= 0 ? 0 : 1;
+        }
         BOOL elevatedLaunch = NO;
         for (int i = 1; i < argc; ++i)
             if (strcmp(argv[i], "--elevated-gui") == 0) elevatedLaunch = YES;

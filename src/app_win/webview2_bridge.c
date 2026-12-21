@@ -8,6 +8,7 @@
 #include "webview2_bridge.h"
 #include "api_json.h"
 #include "ui.h"
+#include "dcomp_c.h"
 #include <shlwapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,10 @@ static HMODULE g_wv2_module;
 
 static ICoreWebView2 *g_webview;
 static ICoreWebView2Controller *g_controller;
+static ICoreWebView2CompositionController *g_composition;
+static AsbDCompDevice *g_device;
+static AsbDCompTarget *g_target;
+static IUnknown *g_visual;
 static HWND g_parent_hwnd;
 static HINSTANCE g_hInstance;
 static BOOL g_ready;
@@ -183,8 +188,8 @@ typedef struct {
     ICoreWebView2Environment9 *environment;
 } ContextMenuRequest;
 
-static void menu_environment_retain(void *state) { ICoreWebView2Environment9 *env=state;env->lpVtbl->AddRef(env); }
-static void menu_environment_release(void *state) { ICoreWebView2Environment9 *env=state;env->lpVtbl->Release(env); }
+static void environment_retain(void *state) { IUnknown *env=state;env->lpVtbl->AddRef(env); }
+static void environment_release(void *state) { IUnknown *env=state;env->lpVtbl->Release(env); }
 
 static void menu_request_complete(ContextMenuRequest *request)
 {
@@ -201,7 +206,7 @@ static void menu_request_release(void *state)
     ContextMenuRequest *request=state;
     menu_request_complete(request);
     request->args->lpVtbl->Release(request->args);
-    menu_environment_release(request->environment);
+    environment_release(request->environment);
     free(request);
 }
 
@@ -274,7 +279,7 @@ static HRESULT STDMETHODCALLTYPE ContextMenu_Invoke(ICoreWebView2ContextMenuRequ
     ContextMenuRequest *request=calloc(1,sizeof(*request));if (!request) return S_OK;
     if (FAILED(args->lpVtbl->GetDeferral(args,&request->deferral))) { free(request);return S_OK; }
     request->args=args;args->lpVtbl->AddRef(args);
-    request->environment=((WebView2Callback *)self)->state;menu_environment_retain(request->environment);
+    request->environment=((WebView2Callback *)self)->state;environment_retain(request->environment);
     WebView2Callback *cb=webview2_callback_new(&g_menuResultVtbl,&IID_ICoreWebView2ExecuteScriptCompletedHandler,request,NULL,menu_request_release);
     if (!cb) { menu_request_release(request);return S_OK; }
     sender->lpVtbl->ExecuteScript(sender,L"typeof takeVmContextItems === 'function' ? takeVmContextItems() : null",(ICoreWebView2ExecuteScriptCompletedHandler *)cb);
@@ -291,7 +296,7 @@ static void register_context_menu(ICoreWebView2 *webview)
         SUCCEEDED(webview->lpVtbl->QueryInterface(webview,&IID_ICoreWebView2_2,(void **)&web2)) &&
         SUCCEEDED(web2->lpVtbl->get_Environment(web2,&environment)) &&
         SUCCEEDED(environment->lpVtbl->QueryInterface(environment,&IID_ICoreWebView2Environment9,(void **)&env9))) {
-        WebView2Callback *cb=webview2_callback_new(&g_contextMenuVtbl,&IID_ICoreWebView2ContextMenuRequestedEventHandler,env9,menu_environment_retain,menu_environment_release);
+        WebView2Callback *cb=webview2_callback_new(&g_contextMenuVtbl,&IID_ICoreWebView2ContextMenuRequestedEventHandler,env9,environment_retain,environment_release);
         if (cb) {
             g_context_menu_registered=SUCCEEDED(web11->lpVtbl->add_ContextMenuRequested(web11,(ICoreWebView2ContextMenuRequestedEventHandler *)cb,&g_context_menu_token));
             webview2_callback_release(cb);
@@ -305,23 +310,82 @@ static void register_context_menu(ICoreWebView2 *webview)
 
 /* ---- Callback implementations ---- */
 
+static void release_composition(void)
+{
+    if (g_composition) {
+        g_composition->lpVtbl->put_RootVisualTarget(g_composition,NULL);
+        g_composition->lpVtbl->Release(g_composition);
+        g_composition=NULL;
+    }
+    if (g_visual) { g_visual->lpVtbl->Release(g_visual);g_visual=NULL; }
+    if (g_target) { g_target->lpVtbl->Release(g_target);g_target=NULL; }
+    if (g_device) { g_device->lpVtbl->Release(g_device);g_device=NULL; }
+}
+
+static HRESULT create_window_controller(ICoreWebView2Environment *env)
+{
+    WebView2Callback *ch=webview2_callback_new(&g_ctrlVtbl,&IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,NULL,NULL,NULL);
+    if (!ch) return E_OUTOFMEMORY;
+    HRESULT hr=env->lpVtbl->CreateCoreWebView2Controller(env,g_parent_hwnd,(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
+    webview2_callback_release(ch);
+    return hr;
+}
+
+WEBVIEW2_CALLBACK_METHODS(CompH,ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler)
+
+static HRESULT STDMETHODCALLTYPE CompH_Invoke(
+    ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *self,
+    HRESULT hr,ICoreWebView2CompositionController *composition)
+{
+    ICoreWebView2Controller *controller=NULL;
+    if (!g_parent_hwnd) return S_OK;
+    if (SUCCEEDED(hr) && composition)
+        hr=composition->lpVtbl->QueryInterface(composition,&IID_ICoreWebView2Controller,(void **)&controller);
+    if (controller) {
+        hr=asb_dcomp_create_root(g_parent_hwnd,&g_device,&g_target,&g_visual);
+        if (SUCCEEDED(hr)) hr=composition->lpVtbl->put_RootVisualTarget(composition,g_visual);
+        if (SUCCEEDED(hr)) hr=g_device->lpVtbl->Commit(g_device);
+        if (SUCCEEDED(hr)) {
+            g_composition=composition;
+            composition->lpVtbl->AddRef(composition);
+            CtrlH_Invoke(NULL,S_OK,controller);
+            controller->lpVtbl->Release(controller);
+            return S_OK;
+        }
+        controller->lpVtbl->Close(controller);
+        controller->lpVtbl->Release(controller);
+        release_composition();
+    }
+    ui_log(L"WebView2: Composition unavailable (0x%08X), using window controller",hr);
+    return create_window_controller(((WebView2Callback *)self)->state);
+}
+
+static const ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandlerVtbl g_compVtbl={
+    CompH_qi,CompH_addref,CompH_release,CompH_Invoke
+};
+
 static HRESULT STDMETHODCALLTYPE EnvH_Invoke(
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This,
     HRESULT errorCode, ICoreWebView2Environment *env)
 {
-    WebView2Callback *ch;
+    ICoreWebView2Environment3 *env3=NULL;
     (void)This;
-
+    if (!g_parent_hwnd) return S_OK;
     if (FAILED(errorCode) || !env) {
         ui_log(L"WebView2: Environment creation failed (0x%08X)", errorCode);
         return S_OK;
     }
 
-    ch=webview2_callback_new(&g_ctrlVtbl,&IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,NULL,NULL,NULL);
-    if (!ch) return E_OUTOFMEMORY;
-    env->lpVtbl->CreateCoreWebView2Controller(env,g_parent_hwnd,(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
-    webview2_callback_release(ch);
-    return S_OK;
+    HRESULT hr=env->lpVtbl->QueryInterface(env,&IID_ICoreWebView2Environment3,(void **)&env3);
+    if (SUCCEEDED(hr)) {
+        WebView2Callback *ch=webview2_callback_new(&g_compVtbl,&IID_ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler,
+                                                   env,environment_retain,environment_release);
+        hr=ch?env3->lpVtbl->CreateCoreWebView2CompositionController(env3,g_parent_hwnd,
+             (ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *)ch):E_OUTOFMEMORY;
+        if (ch) webview2_callback_release(ch);
+        env3->lpVtbl->Release(env3);
+    }
+    return FAILED(hr)?create_window_controller(env):S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
@@ -336,6 +400,7 @@ static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     wchar_t *slash;
     (void)This;
 
+    if (!g_parent_hwnd) return S_OK;
     if (FAILED(errorCode) || !controller) {
         ui_log(L"WebView2: Controller creation failed (0x%08X)", errorCode);
         return S_OK;
@@ -381,10 +446,6 @@ static HRESULT STDMETHODCALLTYPE CtrlH_Invoke(
     }
 
     webview->lpVtbl->Navigate(webview, url);
-
-    g_ready = TRUE;
-
-    ui_log(L"WebView2: Ready");
     return S_OK;
 }
 
@@ -499,19 +560,75 @@ void webview2_post(const wchar_t *json)
     }
 }
 
-void webview2_flush_queue(void)
+void webview2_mark_ready(void)
 {
     int i;
-    if (!g_ready || !g_webview) return;
+    if (!g_webview || g_ready) return;
+    g_ready = TRUE;
     for (i = 0; i < g_queue_count; i++) {
         g_webview->lpVtbl->PostWebMessageAsJson(g_webview, g_queue[i]);
         free(g_queue[i]);
     }
     g_queue_count = 0;
+    ui_log(L"WebView2: Ready");
+}
+
+BOOL webview2_handle_input(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
+{
+    if (!g_composition || !g_controller || hwnd!=g_parent_hwnd) return FALSE;
+    POINT point={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+    UINT32 data=0;
+    switch (msg) {
+    case WM_MOVE:
+        g_controller->lpVtbl->NotifyParentWindowPositionChanged(g_controller);
+        return FALSE;
+    case WM_SHOWWINDOW:
+        g_controller->lpVtbl->put_IsVisible(g_controller,wp && !IsIconic(hwnd));
+        return FALSE;
+    case WM_SETFOCUS:
+        g_controller->lpVtbl->MoveFocus(g_controller,COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        return FALSE;
+    case WM_SETCURSOR: {
+        HCURSOR cursor=NULL;
+        if (LOWORD(lp)!=HTCLIENT || FAILED(g_composition->lpVtbl->get_Cursor(g_composition,&cursor))) return FALSE;
+        SetCursor(cursor);
+        return TRUE;
+    }
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,hwnd,0};
+        TrackMouseEvent(&track);
+        break;
+    }
+    case WM_MOUSELEAVE:
+        wp=0;
+        break;
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        ScreenToClient(hwnd,&point);
+        data=(UINT32)(SHORT)HIWORD(wp);
+        break;
+    case WM_LBUTTONDOWN: case WM_MBUTTONDOWN: case WM_RBUTTONDOWN: case WM_XBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: case WM_MBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_XBUTTONDBLCLK:
+        g_controller->lpVtbl->MoveFocus(g_controller,COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        SetCapture(hwnd);
+        data=HIWORD(wp);
+        break;
+    case WM_LBUTTONUP: case WM_MBUTTONUP: case WM_RBUTTONUP: case WM_XBUTTONUP:
+        if (GetCapture()==hwnd && !(wp&(MK_LBUTTON|MK_MBUTTON|MK_RBUTTON|MK_XBUTTON1|MK_XBUTTON2)))
+            ReleaseCapture();
+        data=HIWORD(wp);
+        break;
+    default:
+        return FALSE;
+    }
+    g_composition->lpVtbl->SendMouseInput(g_composition,(COREWEBVIEW2_MOUSE_EVENT_KIND)msg,
+        (COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS)LOWORD(wp),data,point);
+    return TRUE;
 }
 
 void webview2_resize(HWND parent)
 {
+    if (g_composition && g_controller)
+        g_controller->lpVtbl->put_IsVisible(g_controller,IsWindowVisible(parent) && !IsIconic(parent));
     webview2_resize_controller(g_controller,parent);
 }
 
@@ -526,6 +643,8 @@ void webview2_cleanup(void)
         }
     }
     g_context_menu_registered=FALSE;
+    g_parent_hwnd=NULL;
+    release_composition();
     if (g_controller) {
         g_controller->lpVtbl->Close(g_controller);
         g_controller->lpVtbl->Release(g_controller);

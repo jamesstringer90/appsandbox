@@ -122,6 +122,10 @@ static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, B
         dtd[3] = 0x10;
         edid[24] &= ~2;
     }
+    if (count == 1) {
+        VddWrite16(edid + 12, width);
+        VddWrite16(edid + 14, height);
+    }
     if (hdr) {
         static const BYTE chromaticity[] = { 0x78, 0xb1, 181, 74, 43, 204, 33, 11, 80, 84 };
         static const BYTE cta[] = {
@@ -195,7 +199,7 @@ static UINT VddReadModes(const IDDCX_MONITOR_DESCRIPTION* description, Resolutio
             UINT64 clock = 1 + ext[offset] + ((UINT)ext[offset + 1] << 8) + ((UINT)ext[offset + 2] << 16);
             UINT64 pixels = (UINT64)(width + 160) * (height + 30);
             UINT refresh = (UINT)((clock * 10000 + pixels / 2) / pixels);
-            if (refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_REFRESH) return 0;
+            if (refresh < DISPLAY_MIN_REFRESH || refresh > DISPLAY_MAX_WINDOWS_REFRESH) return 0;
             modes[count++] = { width, height, refresh };
         }
     }
@@ -252,8 +256,13 @@ static void VddNotifyGpuMode(VDD_SWAP_PROC* proc, BOOL available)
     if (available && !proc->gpuResizeSupported) return;
     if (available) InterlockedExchange(&ctx->reconfiguring, 0);
     AcquireSRWLockExclusive(&ctx->displayLock);
-    if (available) ctx->gpuModeSession = proc->gpuSession;
-    else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
+    if (available) {
+        ctx->gpuModeSession = proc->gpuSession;
+        if (proc->initialSize.type && proc->initialSize.session == proc->gpuSession &&
+            (!ctx->displayRequest.type || ctx->displayRequest.session != proc->gpuSession))
+            ctx->displayRequest = proc->initialSize;
+        proc->initialSize.type = 0;
+    } else if (ctx->gpuModeSession == proc->gpuSession) ctx->gpuModeSession = 0;
     ReleaseSRWLockExclusive(&ctx->displayLock);
     WdfWorkItemEnqueue(ctx->hDisplayWork);
 }
@@ -488,8 +497,9 @@ static HRESULT VddCreateStagingTexture(VDD_SWAP_PROC* proc, UINT width, UINT hei
     desc.ArraySize          = 1;
     desc.Format             = proc->format;
     desc.SampleDesc.Count   = 1;
-    desc.Usage              = D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+    BOOL readback = proc->format == DXGI_FORMAT_B8G8R8A8_UNORM || asb_transport_is_ivshmem();
+    desc.Usage              = readback ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags     = readback ? D3D11_CPU_ACCESS_READ : 0;
 
     return proc->pDevice->CreateTexture2D(&desc, nullptr, &proc->pStagingTex);
 }
@@ -504,21 +514,24 @@ static BOOL VddGpuTextureCompatible(VDD_SWAP_PROC* proc, ID3D11Texture2D* textur
         desc.SampleDesc.Quality == 0 && desc.ArraySize == 1 && desc.MipLevels == 1;
 }
 
-static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+static BOOL VddValidResize(VDD_SWAP_PROC* proc, const DisplayGpuPacket& request)
 {
     VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
-    HRESULT status = E_INVALIDARG;
-    if (request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
+    return request.session == proc->gpuSession && proc->gpuResizeSupported && ctx->hDisplayWork &&
         !InterlockedCompareExchange(&ctx->stopping, 0, 0) &&
         request.slot <= DISPLAY_SIZE_WINDOW && request.width && request.height &&
         (!request.handle || ((!asb_transport_is_ivshmem() ||
                               InterlockedCompareExchange(&ctx->directRefreshSupported, 0, 0)) &&
-                             request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_REFRESH)) &&
+                             request.handle >= DISPLAY_MIN_REFRESH && request.handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
         request.width <= DISPLAY_MAX_WIDTH && request.height <= DISPLAY_MAX_HEIGHT &&
         (request.slot == DISPLAY_SIZE_GUEST ||
-         (request.width >= DISPLAY_MIN_WIDTH && request.height >= DISPLAY_MIN_HEIGHT))) {
-        status = S_OK;
-    }
+         (request.width >= DISPLAY_MIN_WINDOWS_WIDTH && request.height >= DISPLAY_MIN_WINDOWS_HEIGHT));
+}
+
+static BOOL VddHandleResize(VDD_SWAP_PROC* proc, AsbConn* connection, DisplayGpuPacket request)
+{
+    VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+    HRESULT status = VddValidResize(proc, request) ? S_OK : E_INVALIDARG;
     DisplayGpuPacket reply = request;
     reply.type = DISPLAY_GPU_RESIZED;
     reply.status = status;
@@ -666,8 +679,8 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
     packet.version = DISPLAY_GPU_VERSION;
     packet.slot = slot;
     if (type == DISPLAY_GPU_CAPS) {
-        packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE : 0;
-        packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
+        packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE | DISPLAY_GPU_CAP_SMALL_MODES : 0;
+        packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT | proc->outputRange;
         if (proc->pOwner->hDisplayWork && (!asb_transport_is_ivshmem() ||
             InterlockedCompareExchange(&proc->pOwner->directRefreshSupported, 0, 0))) {
             packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
@@ -676,7 +689,8 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
         packet.slot = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->matchWindow
             ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
         if (asb_transport_is_ivshmem()) {
-            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM;
+            packet.reserved |= DISPLAY_GPU_CAP_IVSHMEM | DISPLAY_GPU_CAP_PRESENTED;
+            if (proc->gpuTextureSupported) packet.reserved |= DISPLAY_GPU_CAP_TEXTURE;
         } else {
             IDXGIDevice* device = NULL;
             IDXGIAdapter* adapter = NULL;
@@ -704,10 +718,13 @@ static BOOL VddReleaseGpuTexture(VDD_SWAP_PROC* proc, BOOL preserve)
 {
     if (proc->gpuModeNotified) VddNotifyGpuMode(proc, FALSE);
     proc->gpuModeNotified = FALSE;
+    proc->initialSize.type = 0;
     BOOL captured = FALSE;
     VDD_GPU_SLOT* last = &proc->gpuSlots[proc->gpuLastSlot];
-    if (preserve && proc->bGpuPendingFrame && proc->pGpuPendingTex && proc->pStagingTex) {
-        proc->pDeviceContext->CopyResource(proc->pStagingTex, proc->pGpuPendingTex);
+    ID3D11Texture2D* cached = proc->bGpuPendingFrame ? proc->pGpuPendingTex :
+        (proc->bGpuHasFrame && !last->pMutex ? last->pTexture : NULL);
+    if (preserve && cached && proc->pStagingTex) {
+        proc->pDeviceContext->CopyResource(proc->pStagingTex, cached);
         proc->pDeviceContext->Flush();
         captured = proc->pDevice->GetDeviceRemovedReason() == S_OK;
     }
@@ -784,8 +801,15 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
             proc->gpuScreenshotSupported = (packet.reserved & DISPLAY_GPU_CAP_SNAPSHOT) != 0;
             proc->gpuResizeSupported = (packet.reserved & DISPLAY_GPU_CAP_RESIZE) != 0 &&
                 (!memory || (packet.reserved & DISPLAY_GPU_CAP_IVSHMEM) != 0);
+            if (!memory && (packet.reserved & DISPLAY_GPU_CAP_INITIAL_SIZE) &&
+                (packet.reserved & DISPLAY_GPU_CAP_REFRESH) && packet.slot == DISPLAY_SIZE_WINDOW &&
+                VddValidResize(proc, packet)) {
+                proc->initialSize = packet;
+                proc->initialSize.type = DISPLAY_GPU_RESIZE;
+            }
             if (memory) {
                 VDD_DEVICE_CONTEXT* ctx = proc->pOwner;
+                proc->gpuTextureSupported = (packet.reserved & DISPLAY_GPU_CAP_TEXTURE) != 0;
                 LONG hdr = (packet.reserved & DISPLAY_GPU_CAP_SCRGB) != 0;
                 LONG refresh = (packet.reserved & DISPLAY_GPU_CAP_REFRESH) != 0;
                 BOOL changed = InterlockedExchange(&ctx->directHdrSupported, hdr) != hdr;
@@ -793,6 +817,10 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
                 if (changed && ctx->hDisplayWork && !InterlockedCompareExchange(&ctx->stopping, 0, 0))
                     WdfWorkItemEnqueue(ctx->hDisplayWork);
             }
+        } else if (memory && packet.type == DISPLAY_GPU_PRESENTED && proc->bGpuCapsSent &&
+                   proc->gpuSession && packet.session == proc->gpuSession &&
+                   proc->bGpuSourceCompatible && (proc->gpuTextureSupported || proc->format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
+            proc->bGpuPresented = TRUE;
         } else if (memory && packet.type == DISPLAY_GPU_RESIZE && proc->bGpuCapsSent) {
             if (!VddHandleResize(proc, proc->hClientConn, packet)) {
                 VddCloseConn(&proc->hClientConn);
@@ -857,7 +885,8 @@ static void VddPollGpuControl(VDD_SWAP_PROC* proc)
 
 static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
 {
-    if (!proc->bGpuPoolReady) return FALSE;
+    BOOL direct = proc->gpuTextureSupported && proc->bGpuPresented && proc->hClientConn;
+    if (!proc->bGpuPoolReady && !direct) return FALSE;
     if (proc->bStopNetwork || WaitForSingleObject(proc->hTerminateEvent, 0) == WAIT_OBJECT_0)
         return TRUE;
     HRESULT hr = E_INVALIDARG;
@@ -866,12 +895,26 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
         do {
             UINT index = proc->gpuNextSlot;
             VDD_GPU_SLOT* slot = &proc->gpuSlots[index];
-            hr = slot->pMutex->AcquireSync(0, 0);
+            if (direct && !slot->pTexture) {
+                D3D11_TEXTURE2D_DESC desc = {};
+                source->GetDesc(&desc);
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+                hr = proc->pDevice->CreateTexture2D(&desc, NULL, &slot->pTexture);
+                if (FAILED(hr)) {
+                    VddLog("GPU: shared texture creation failed 0x%08X", hr);
+                    proc->gpuTextureSupported = FALSE;
+                    return FALSE;
+                }
+            }
+            hr = direct ? S_OK : slot->pMutex->AcquireSync(0, 16);
             failedSlot = index;
             if (hr != S_OK) break;
             proc->pDeviceContext->CopyResource(slot->pTexture, source);
             proc->pDeviceContext->Flush();
-            hr = slot->pMutex->ReleaseSync(1);
+            hr = direct ? proc->pDevice->GetDeviceRemovedReason() : slot->pMutex->ReleaseSync(1);
             if (hr != S_OK) break;
             proc->gpuLastSlot = index;
             slot->sequence = proc->desktopFrameSeq;
@@ -880,7 +923,7 @@ static BOOL VddPublishGpuFrame(VDD_SWAP_PROC* proc, ID3D11Texture2D* source)
             ++proc->frameSeq;
             proc->bGpuHasFrame = TRUE;
             proc->bGpuPendingFrame = FALSE;
-            if (!proc->gpuModeNotified) {
+            if (!direct && !proc->gpuModeNotified) {
                 proc->gpuModeNotified = TRUE;
                 VddNotifyGpuMode(proc, TRUE);
             }
@@ -916,9 +959,9 @@ failed:
     VddLog("GPU: handoff failed slot=%u status=0x%08X; resuming full CPU frame", failedSlot, hr);
     proc->bGpuPoolFailed = TRUE;
     VddStopGpuIo(proc, TRUE);
-    VddReleaseGpuTexture(proc, FALSE);
     VddSendGpuPacket(proc, DISPLAY_GPU_READY,
         hr == (HRESULT)WAIT_ABANDONED || hr == (HRESULT)WAIT_TIMEOUT ? E_FAIL : hr, failedSlot);
+    VddReleaseGpuTexture(proc, FALSE);
     return FALSE;
 }
 
@@ -927,6 +970,13 @@ failed:
 /* ========================================================================= */
 
 static void VddSwapChainRunCore(VDD_SWAP_PROC* proc);
+
+static void VddDeleteSwapChain(IDDCX_SWAPCHAIN swapChain)
+{
+    if (!swapChain) return;
+    VddLog("SwapChain: deleting %p", (void*)swapChain);
+    WdfObjectDelete((WDFOBJECT)swapChain);
+}
 
 static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 {
@@ -955,13 +1005,8 @@ static DWORD WINAPI VddSwapChainThread(LPVOID lpParameter)
 
     VddSwapChainRunCore(proc);
 
-    /* Always delete the swap chain when the processing loop terminates, to
-       kick the system to provide a new swap chain if necessary.  The D3D
-       device is NOT released here — it's cached in VDD_DEVICE_CONTEXT to
-       survive IddCx teardown. */
-    if (proc->hSwapChain) {
-        VddLog("SwapChain thread: deleting swap chain (WdfObjectDelete)");
-        WdfObjectDelete((WDFOBJECT)proc->hSwapChain);
+    if (!InterlockedCompareExchange(&proc->departing, 0, 0)) {
+        VddDeleteSwapChain(proc->hSwapChain);
         proc->hSwapChain = NULL;
     }
 
@@ -1062,6 +1107,75 @@ static void VddSendCursorUpdate(VDD_SWAP_PROC* proc)
 }
 
 
+static BOOL VddSendStagedFrame(VDD_SWAP_PROC* proc, RECT* dirtyRects, UINT32 rectCount)
+{
+    AsbConn* s = proc->hClientConn;
+    if (!s || !proc->pStagingTex || proc->format != DXGI_FORMAT_B8G8R8A8_UNORM) return FALSE;
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    ULONGLONG deadline = GetTickCount64() + 100;
+    HRESULT hr;
+    do {
+        hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING) break;
+    } while (GetTickCount64() < deadline && WaitForSingleObject(proc->hTerminateEvent, 1) == WAIT_TIMEOUT);
+    if (FAILED(hr)) return FALSE;
+
+    RECT full = { 0, 0, (LONG)proc->width, (LONG)proc->height };
+    UINT32 dataSize = 0;
+    UINT32 count = 0;
+    for (UINT32 i = 0; i < rectCount; ++i) {
+        RECT rect = dirtyRects[i];
+        rect.left = max(0L, rect.left);
+        rect.top = max(0L, rect.top);
+        rect.right = min(full.right, rect.right);
+        rect.bottom = min(full.bottom, rect.bottom);
+        if (rect.left >= rect.right || rect.top >= rect.bottom) continue;
+        UINT32 bytes = (rect.right - rect.left) * 4 * (rect.bottom - rect.top);
+        if (bytes >= proc->stride * proc->height - dataSize) {
+            count = 0;
+            break;
+        }
+        dirtyRects[count++] = rect;
+        dataSize += bytes;
+    }
+
+    VDD_WIRE_FRAME_HEADER whdr = {};
+    whdr.magic            = VDD_FRAME_MAGIC;
+    whdr.width            = proc->width;
+    whdr.height           = proc->height;
+    whdr.stride           = proc->stride;
+    whdr.frame_seq        = ++proc->frameSeq;
+    whdr.dirty_rect_count = count;
+    if (!count) {
+        dirtyRects = &full;
+        dataSize = proc->stride * proc->height;
+    }
+    BOOL send_ok = VddSendAll(s, (const char*)&whdr, sizeof(whdr)) == 0 &&
+        (!count || VddSendAll(s, (const char*)dirtyRects, count * sizeof(RECT)) == 0) &&
+        VddSendAll(s, (const char*)&dataSize, sizeof(dataSize)) == 0;
+    for (UINT32 i = 0; send_ok && i < (count ? count : 1); ++i) {
+        const RECT& rect = dirtyRects[i];
+        for (LONG row = rect.top; row < rect.bottom; ++row) {
+            const char* pixels = (const char*)mapped.pData + row * mapped.RowPitch + rect.left * 4;
+            if (VddSendAll(s, pixels, (rect.right - rect.left) * 4) != 0) {
+                send_ok = FALSE;
+                break;
+            }
+        }
+    }
+    proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
+    if (!send_ok) {
+        VddLog("Frame: send failed, disconnecting (seq=%llu)", proc->frameSeq);
+        VddCloseConn(&proc->hClientConn);
+    } else if (proc->frameSeq == 1) {
+        VddLog("Frame: first frame sent (%ux%u, %u bytes)",
+               proc->width, proc->height, proc->stride * proc->height);
+    }
+    return send_ok;
+}
+
 static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 {
     IDXGIDevice* pDxgiDevice = NULL;
@@ -1107,6 +1221,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 
     BOOL bHasFrame = FALSE;
     BOOL bSentFullFrame = FALSE;   /* TRUE after first full frame sent to current client */
+    BOOL waitForSurface = FALSE;
 
 
     /* Main frame acquisition loop */
@@ -1130,6 +1245,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             if (proc->bGpuHasFrame || proc->bGpuPendingFrame) bHasFrame = VddReleaseGpuTexture(proc, TRUE);
             else VddReleaseGpuTexture(proc, FALSE);
             proc->gpuSession = 0;
+            proc->bGpuPresented = FALSE;
             bSentFullFrame = FALSE;
         }
 
@@ -1156,9 +1272,11 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 asb_set_timeout(pending, 1000, 1000);
                 proc->frameSeq = 0;
                 proc->gpuSession = 0;
+                proc->gpuTextureSupported = FALSE;
                 proc->gpuResizeSupported = FALSE;
                 proc->gpuScreenshotSupported = FALSE;
                 proc->bGpuCapsSent = FALSE;
+                proc->bGpuPresented = FALSE;
                 proc->bGpuPoolFailed = FALSE;
                 ZeroMemory(proc->gpuSlots, sizeof(proc->gpuSlots));
                 proc->gpuControlBytes = 0;
@@ -1195,6 +1313,42 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
             }
         }
 
+        if (waitForSurface || proc->bGpuPendingFrame) {
+            VDD_GPU_SLOT* cached = &proc->gpuSlots[proc->gpuLastSlot];
+            asb_vdd_screenshot_poll(&proc->screenshot,
+                proc->bGpuHasFrame && !proc->bGpuPoolReady ? cached->pTexture : proc->pStagingTex,
+                proc->bGpuPendingFrame ? proc->pGpuPendingTex : NULL,
+                proc->bGpuHasFrame ? cached->pMutex : NULL,
+                proc->bGpuHasFrame ? cached->pTexture : NULL,
+                proc->desktopFrameSeq, proc->bGpuPoolReady,
+                proc->gpuScreenshotSupported ? proc->gpuSession : 0, proc->gpuLastSlot);
+            if (proc->hGpuIoWake && proc->screenshot.handoffState == ASB_SCREENSHOT_HANDOFF_QUEUED)
+                SetEvent(proc->hGpuIoWake);
+            DWORD waitResult = WaitForMultipleObjects(waitCount, waitHandles, FALSE,
+                proc->bGpuPendingFrame ? 0 : proc->screenshot.handoffState ? 1 : 100);
+            if (waitResult == WAIT_OBJECT_0 + 1) {
+                break;  /* Terminate */
+            }
+            if (waitResult == WAIT_OBJECT_0 + 2) {
+                /* Cursor event — query and send cursor update over the transport */
+                VddSendCursorUpdate(proc);
+                continue;
+            }
+            if (waitResult != WAIT_OBJECT_0 && waitResult != WAIT_TIMEOUT) {
+                VddLog("SwapChainRunCore: unexpected wait result 0x%lX, exiting for reassignment", waitResult);
+                break;
+            }
+
+            /* On timeout with a connected client and a cached frame, resend
+               the staging texture contents to keep the connection alive. */
+            if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && !proc->bGpuPresented && bHasFrame &&
+                proc->hClientConn != NULL && proc->pStagingTex)
+                bSentFullFrame = VddSendStagedFrame(proc, NULL, 0);
+
+            if (waitResult == WAIT_OBJECT_0) waitForSurface = FALSE;
+            continue;
+        }
+
         /* Use v2 acquire when available */
 #pragma warning(suppress: 4127)
         if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
@@ -1211,82 +1365,17 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
         }
 
         if (hr == E_PENDING) {
-            VDD_GPU_SLOT* cached = &proc->gpuSlots[proc->gpuLastSlot];
-            asb_vdd_screenshot_poll(&proc->screenshot, proc->pStagingTex,
-                proc->bGpuPendingFrame ? proc->pGpuPendingTex : NULL,
-                proc->bGpuHasFrame ? cached->pMutex : NULL,
-                proc->bGpuHasFrame ? cached->pTexture : NULL,
-                proc->desktopFrameSeq, proc->bGpuPoolReady,
-                proc->gpuScreenshotSupported ? proc->gpuSession : 0, proc->gpuLastSlot);
-            if (proc->hGpuIoWake && proc->screenshot.handoffState == ASB_SCREENSHOT_HANDOFF_QUEUED)
-                SetEvent(proc->hGpuIoWake);
-            DWORD waitResult = WaitForMultipleObjects(waitCount, waitHandles, FALSE,
-                proc->bGpuPendingFrame || proc->screenshot.handoffState ? 1 : 100);
-            if (waitResult == WAIT_OBJECT_0 + 1) {
-                break;  /* Terminate */
-            }
-            if (waitResult == WAIT_OBJECT_0 + 2) {
-                /* Cursor event — query and send cursor update over the transport */
-                VddSendCursorUpdate(proc);
-                continue;
-            }
-            if (waitResult != WAIT_OBJECT_0 && waitResult != WAIT_TIMEOUT) {
-                VddLog("SwapChainRunCore: unexpected wait result 0x%lX, exiting for reassignment", waitResult);
-                break;
-            }
-
-            /* On timeout with a connected client and a cached frame, resend
-               the staging texture contents to keep the connection alive. */
-            if (waitResult == WAIT_TIMEOUT && !proc->bGpuPoolReady && bHasFrame &&
-                proc->hClientConn != NULL && proc->pStagingTex)
-            {
-                D3D11_MAPPED_SUBRESOURCE mapped = {};
-                hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
-                if (SUCCEEDED(hr))
-                {
-                    VDD_WIRE_FRAME_HEADER whdr;
-                    UINT32 data_size = proc->stride * proc->height;
-                    BOOL send_ok = TRUE;
-                    AsbConn* s = proc->hClientConn;
-
-                    proc->frameSeq++;
-                    whdr.magic            = VDD_FRAME_MAGIC;
-                    whdr.width            = proc->width;
-                    whdr.height           = proc->height;
-                    whdr.stride           = proc->stride;
-                    whdr.frame_seq        = proc->frameSeq;
-                    whdr.dirty_rect_count = 0;
-
-                    if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                        VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0) {
-                        send_ok = FALSE;
-                    }
-                    if (send_ok) {
-                        for (UINT row = 0; row < proc->height; row++) {
-                            if (VddSendAll(s, (const char*)((const BYTE*)mapped.pData + row * mapped.RowPitch),
-                                           proc->stride) != 0) {
-                                send_ok = FALSE;
-                                break;
-                            }
-                        }
-                    }
-
-                    proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
-
-                    if (!send_ok) {
-                        VddLog("Frame: resend failed, disconnecting (seq=%llu)", proc->frameSeq);
-                        VddCloseConn(&proc->hClientConn);
-                        bSentFullFrame = FALSE;
-                    }
-                }
-            }
-
+            waitForSurface = TRUE;
             continue;
-        } else if (SUCCEEDED(hr)) {
+        }
+        if (SUCCEEDED(hr)) {
             /* Reset retry state on successful acquisition */
             retryDelay = RETRY_DELAY_INIT;
             retryCount = 0;
 
+            RECT dirtyRects[VDD_MAX_DIRTY_RECTS];
+            UINT32 rectCount = 0;
+            BOOL staged = FALSE;
             /* New frame from IddCx — capture and send to host if connected */
             if (pSurface)
             {
@@ -1296,7 +1385,8 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 {
                     D3D11_TEXTURE2D_DESC desc = {};
                     pTexture->GetDesc(&desc);
-                    BOOL scrgb = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->hdr &&
+                    MonitorContextWrapper* monitor = WdfObjectGet_MonitorContextWrapper(proc->hMonitor);
+                    BOOL scrgb = monitor->hdr &&
                         desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                         colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
                     if (!desc.Width || !desc.Height || desc.Width > DISPLAY_MAX_WIDTH ||
@@ -1306,7 +1396,9 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         pSurface->Release();
                         break;
                     }
-                    if (proc->format != desc.Format) {
+                    UINT outputRange = scrgb
+                        ? (UINT)InterlockedCompareExchange(&monitor->outputRange, 0, 0) : 0;
+                    if (proc->format != desc.Format || proc->outputRange != outputRange) {
                         if (proc->bGpuSourceKnown) {
                             VddStopGpuIo(proc, FALSE);
                             VddCloseConn(&proc->hClientConn);
@@ -1320,15 +1412,14 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         proc->height = desc.Height;
                         proc->stride = desc.Width * 4;
                         proc->format = desc.Format;
-                        VddLog("Frame: source %ux%u format=%u colorSpace=%u", desc.Width, desc.Height,
-                            (UINT)desc.Format, (UINT)colorSpace);
-                        if (!scrgb || asb_transport_is_ivshmem()) {
-                            hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
-                            if (FAILED(hr)) {
-                                pTexture->Release();
-                                pSurface->Release();
-                                break;
-                            }
+                        proc->outputRange = outputRange;
+                        VddLog("Frame: source %ux%u format=%u colorSpace=%u outputRange=%u", desc.Width, desc.Height,
+                            (UINT)desc.Format, (UINT)colorSpace, outputRange);
+                        hr = VddCreateStagingTexture(proc, desc.Width, desc.Height);
+                        if (FAILED(hr)) {
+                            pTexture->Release();
+                            pSurface->Release();
+                            break;
                         }
                     }
                     proc->bGpuSourceKnown = TRUE;
@@ -1345,14 +1436,13 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         VddReleaseGpuTexture(proc, FALSE);
                         bSentFullFrame = FALSE;
                     }
-                    if (pTexture && scrgb) {
-                        if (asb_transport_is_ivshmem() && proc->pStagingTex) {
-                            proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
-                            proc->pDeviceContext->Flush();
-                        }
+                    if (pTexture && (scrgb || (proc->bGpuPresented && proc->hClientConn && proc->bGpuSourceCompatible))) {
+                        proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
+                        proc->pDeviceContext->Flush();
                         asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                             proc->desktopFrameSeq, FALSE, 0);
-                        bHasFrame = FALSE;
+                        bHasFrame = TRUE;
+                        bSentFullFrame = FALSE;
                         pTexture->Release();
                         pTexture = nullptr;
                     }
@@ -1365,132 +1455,18 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                         break;
                     }
                     proc->pDeviceContext->CopyResource(proc->pStagingTex, pTexture);
-
-                    D3D11_MAPPED_SUBRESOURCE mapped = {};
-                    hr = proc->pDeviceContext->Map(proc->pStagingTex, 0, D3D11_MAP_READ, 0, &mapped);
-                    if (SUCCEEDED(hr))
-                    {
-                        bHasFrame = TRUE;
-
-                        if (proc->hClientConn != NULL)
-                        {
-                            RECT dirtyRects[VDD_MAX_DIRTY_RECTS];
-                            UINT32 rectCount = 0;
-                            BOOL sendFull = !bSentFullFrame;  /* first frame must be full */
-
-                            /* Query dirty rects from IddCx.  If GetDirtyRects returns
-                               0 rects OR fails, fall back to sending a full frame.
-                               0 rects does NOT reliably mean "identical" — during early
-                               boot the presenter may not supply dirty rect metadata,
-                               and skipping would stall updates until the E_PENDING
-                               timeout resend path fires ~100ms later. */
-                            if (!sendFull) {
-                                IDARG_IN_GETDIRTYRECTS drIn = {};
-                                IDARG_OUT_GETDIRTYRECTS drOut = {};
-                                drIn.DirtyRectInCount = VDD_MAX_DIRTY_RECTS;
-                                drIn.pDirtyRects = dirtyRects;
-                                HRESULT drHr = IddCxSwapChainGetDirtyRects(proc->hSwapChain, &drIn, &drOut);
-                                if (SUCCEEDED(drHr) && drOut.DirtyRectOutCount > 0) {
-                                    rectCount = drOut.DirtyRectOutCount;
-                                } else {
-                                    sendFull = TRUE;
-                                }
-                            }
-
-                            VDD_WIRE_FRAME_HEADER whdr;
-                            BOOL send_ok = TRUE;
-                            AsbConn* s = proc->hClientConn;
-
-                            proc->frameSeq++;
-                            whdr.magic            = VDD_FRAME_MAGIC;
-                            whdr.width            = proc->width;
-                            whdr.height           = proc->height;
-                            whdr.stride           = proc->stride;
-                            whdr.frame_seq        = proc->frameSeq;
-
-                            if (sendFull) {
-                                /* Full frame */
-                                UINT32 data_size = proc->stride * proc->height;
-                                whdr.dirty_rect_count = 0;
-
-                                if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                                    VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0)
-                                    send_ok = FALSE;
-
-                                if (send_ok) {
-                                    for (UINT row = 0; row < proc->height; row++) {
-                                        if (VddSendAll(s, (const char*)((const BYTE*)mapped.pData + row * mapped.RowPitch),
-                                                       proc->stride) != 0) {
-                                            send_ok = FALSE;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (send_ok) bSentFullFrame = TRUE;
-                            } else {
-                                /* Dirty rects only */
-                                UINT32 data_size = 0;
-                                UINT32 i;
-
-                                /* Clamp rects to frame bounds and calculate total data size */
-                                for (i = 0; i < rectCount; i++) {
-                                    if (dirtyRects[i].left < 0) dirtyRects[i].left = 0;
-                                    if (dirtyRects[i].top  < 0) dirtyRects[i].top  = 0;
-                                    if (dirtyRects[i].right  > (LONG)proc->width)  dirtyRects[i].right  = proc->width;
-                                    if (dirtyRects[i].bottom > (LONG)proc->height) dirtyRects[i].bottom = proc->height;
-                                    if (dirtyRects[i].left < dirtyRects[i].right &&
-                                        dirtyRects[i].top < dirtyRects[i].bottom) {
-                                        UINT rw = (UINT)(dirtyRects[i].right - dirtyRects[i].left);
-                                        UINT rh = (UINT)(dirtyRects[i].bottom - dirtyRects[i].top);
-                                        data_size += rw * 4 * rh;
-                                    }
-                                }
-
-                                /* All rects zero area after clamping — skip send */
-                                if (data_size == 0) goto skip_send;
-
-                                whdr.dirty_rect_count = rectCount;
-
-                                if (VddSendAll(s, (const char*)&whdr, sizeof(whdr)) != 0 ||
-                                    VddSendAll(s, (const char*)dirtyRects, rectCount * sizeof(RECT)) != 0 ||
-                                    VddSendAll(s, (const char*)&data_size, sizeof(data_size)) != 0)
-                                    send_ok = FALSE;
-
-                                /* Send per-rect pixel rows */
-                                if (send_ok) {
-                                    for (i = 0; i < rectCount && send_ok; i++) {
-                                        LONG left = dirtyRects[i].left;
-                                        LONG top  = dirtyRects[i].top;
-                                        UINT rw   = (UINT)(dirtyRects[i].right - left);
-                                        UINT rh   = (UINT)(dirtyRects[i].bottom - top);
-                                        if (rw == 0 || rh == 0) continue;
-                                        for (UINT row = 0; row < rh; row++) {
-                                            const BYTE *src = (const BYTE*)mapped.pData
-                                                              + ((UINT)top + row) * mapped.RowPitch
-                                                              + (UINT)left * 4;
-                                            if (VddSendAll(s, (const char*)src, rw * 4) != 0) {
-                                                send_ok = FALSE;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!send_ok) {
-                                VddLog("Frame: send failed, disconnecting (seq=%llu)", proc->frameSeq);
-                                VddCloseConn(&proc->hClientConn);
-                                bSentFullFrame = FALSE;
-                            } else if (proc->frameSeq == 1) {
-                                VddLog("Frame: first frame sent (%ux%u, %u bytes)",
-                                       proc->width, proc->height, proc->stride * proc->height);
-                            }
-                        skip_send:;
-                        }
-
-                        proc->pDeviceContext->Unmap(proc->pStagingTex, 0);
+                    proc->pDeviceContext->Flush();
+                    bHasFrame = TRUE;
+                    staged = TRUE;
+                    if (proc->hClientConn && bSentFullFrame) {
+                        IDARG_IN_GETDIRTYRECTS drIn = {};
+                        IDARG_OUT_GETDIRTYRECTS drOut = {};
+                        drIn.DirtyRectInCount = VDD_MAX_DIRTY_RECTS;
+                        drIn.pDirtyRects = dirtyRects;
+                        if (SUCCEEDED(IddCxSwapChainGetDirtyRects(proc->hSwapChain, &drIn, &drOut)) &&
+                            drOut.DirtyRectOutCount <= VDD_MAX_DIRTY_RECTS)
+                            rectCount = drOut.DirtyRectOutCount;
                     }
-
                     asb_vdd_screenshot_frame(&proc->screenshot, pTexture,
                         proc->desktopFrameSeq, FALSE, 0);
                     pTexture->Release();
@@ -1501,19 +1477,19 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
                 pSurface->Release();
             }
 
-            /* Check for cursor update alongside frame */
-            if (proc->hCursorEvent &&
-                WaitForSingleObject(proc->hCursorEvent, 0) == WAIT_OBJECT_0) {
-                VddSendCursorUpdate(proc);
-            }
-
-
             hr = IddCxSwapChainFinishedProcessingFrame(proc->hSwapChain);
             if (FAILED(hr)) {
                 VddLog("SwapChainRunCore: FinishedProcessingFrame FAILED hr=0x%08X, exiting for reassignment", hr);
                 break;
             }
             if (proc->bGpuPoolReady) proc->pDeviceContext->Flush();
+            if (staged && proc->hClientConn)
+                bSentFullFrame = VddSendStagedFrame(proc, dirtyRects, rectCount);
+
+            if (proc->hCursorEvent &&
+                WaitForSingleObject(proc->hCursorEvent, 0) == WAIT_OBJECT_0) {
+                VddSendCursorUpdate(proc);
+            }
         } else {
             /* ACCESS_LOST can be transient (display mode change) — retry with
                exponential backoff up to MAX_RETRIES.  All other errors: exit
@@ -1540,7 +1516,7 @@ static void VddSwapChainRunCore(VDD_SWAP_PROC* proc)
 /*  Swap chain cleanup helper                                                */
 /* ========================================================================= */
 
-static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+static void VddStopSwapChain(VDD_SWAP_PROC* proc)
 {
     if (!proc) return;
 
@@ -1556,7 +1532,6 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
         VddLog("DestroySwapProc: waiting for swap chain thread...");
         WaitForSingleObject(proc->hThread, INFINITE);
         VddLog("DestroySwapProc: swap chain thread exited");
-        CloseHandle(proc->hThread);
     }
 
     /* Wait for network thread to exit */
@@ -1569,6 +1544,13 @@ static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
     }
 
     asb_vdd_screenshot_destroy(&proc->screenshot);
+}
+
+static void VddDestroySwapProc(VDD_SWAP_PROC* proc)
+{
+    if (!proc) return;
+    if (!proc->departing) VddStopSwapChain(proc);
+    if (proc->hThread) CloseHandle(proc->hThread);
 
     /* Close any remaining client connection */
     VddLog("DestroySwapProc: closing client connection (%p)", (void*)proc->hClientConn);
@@ -1896,14 +1878,19 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
     recreate |= hdr != mon->hdr || directRefresh != mon->directRefresh;
     if (recreate) {
         InterlockedExchange(&ctx->reconfiguring, 1);
+        if (proc) InterlockedExchange(&proc->departing, 1);
         ctx->hMonitor = NULL;
-        ctx->pSwapProc = NULL;
     }
     ReleaseSRWLockExclusive(&ctx->swapLock);
     if (recreate) {
-        VddDestroySwapProc(proc);
+        VddStopSwapChain(proc);
         VddLog("Display: recreating monitor %ux%u@%u matchWindow=%d gpu=%d", width, height, refresh, matchWindow, available);
         NTSTATUS status = IddCxMonitorDeparture(monitor);
+        AcquireSRWLockExclusive(&ctx->swapLock);
+        ctx->pSwapProc = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        if (!NT_SUCCESS(status) && proc) VddDeleteSwapChain(proc->hSwapChain);
+        VddDestroySwapProc(proc);
         if (!NT_SUCCESS(status)) {
             AcquireSRWLockExclusive(&ctx->swapLock);
             ctx->hMonitor = monitor;
@@ -2186,6 +2173,14 @@ NTSTATUS VddMonitorUnassignSwapChain(
         ReleaseSRWLockExclusive(&ctx->swapLock);
         return STATUS_SUCCESS;
     }
+    if (proc->departing) {
+        WaitForSingleObject(proc->hThread, INFINITE);
+        IDDCX_SWAPCHAIN swapChain = proc->hSwapChain;
+        proc->hSwapChain = NULL;
+        ReleaseSRWLockExclusive(&ctx->swapLock);
+        VddDeleteSwapChain(swapChain);
+        return STATUS_SUCCESS;
+    }
     ctx->pSwapProc = NULL;
     ctx->swapChanging = TRUE;
     ReleaseSRWLockExclusive(&ctx->swapLock);
@@ -2330,6 +2325,16 @@ NTSTATUS VddAdapterCommitModes2(
         UINT flags = (UINT)pInArgs->pPaths[i].Flags;
         BOOL active = (flags & IDDCX_PATH_FLAGS_ACTIVE) != 0;
         BOOL changed = (flags & IDDCX_PATH_FLAGS_CHANGED) != 0;
+        if (active) {
+            const IDDCX_PATH2& path = pInArgs->pPaths[i];
+            LONG range = 0;
+            if (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G2084_P2020)
+                range = DISPLAY_GPU_OUTPUT_HDR;
+            else if (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G22_P709_WCG ||
+                     path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G22_P709)
+                range = DISPLAY_GPU_OUTPUT_SDR;
+            InterlockedExchange(&WdfObjectGet_MonitorContextWrapper(path.MonitorObject)->outputRange, range);
+        }
         if (ctx->gpuModes && changed) {
             InterlockedExchange(&ctx->reconfiguring, 1);
             if (ctx->hRecoveryTimer) WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(5));

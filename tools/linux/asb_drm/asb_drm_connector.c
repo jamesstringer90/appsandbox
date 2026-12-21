@@ -274,14 +274,14 @@ int asb_display_config_ioctl(struct drm_device *drm, void *data, struct drm_file
 		if (args->flags & ~(ASB_DRM_DISPLAY_SHARED | ASB_DRM_DISPLAY_MATCH_WINDOW |
 		                    ASB_DRM_DISPLAY_HDR) ||
 		    ((args->flags & ASB_DRM_DISPLAY_HDR) && !(args->flags & ASB_DRM_DISPLAY_SHARED)) ||
-		    args->refresh < 24 || args->refresh > 120 ||
+		    args->refresh < 24 || args->refresh > 240 ||
 		    (!(args->flags & ASB_DRM_DISPLAY_MATCH_WINDOW) && args->refresh != 60) ||
 		    args->width < 64 || args->height < 64 ||
 		    args->width > ASB_MAX_WIDTH || args->height > ASB_MAX_HEIGHT ||
 		    (!(args->flags & ASB_DRM_DISPLAY_SHARED) &&
 		     (args->width > 1920 || args->height > 1080 || args->refresh > 60)) ||
 		    ((args->flags & ASB_DRM_DISPLAY_MATCH_WINDOW) &&
-		     (!(args->flags & ASB_DRM_DISPLAY_SHARED) || args->width < 1024 || args->height < 768)))
+		     !(args->flags & ASB_DRM_DISPLAY_SHARED)))
 			return -EINVAL;
 	}
 	mutex_lock(&asb->display_lock);

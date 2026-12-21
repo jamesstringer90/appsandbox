@@ -9,45 +9,139 @@
 <!-- spellcheck="false" inherits to all descendants; the per-field
      autocorrect/autocapitalize attrs (WebKit/Safari extensions) stop macOS from
      rewriting VM names, usernames, paths, and snapshot names as you type. -->
-<body spellcheck="false" autocorrect="off" autocapitalize="off">
+<body class="library" spellcheck="false" autocorrect="off" autocapitalize="off">
 
-<!-- Virtual Machines -->
-<section id="vm-section">
-    <div class="section-header">
-        <h2>Sandboxes</h2>
-        <button id="btn-new-sandbox" class="primary" onclick="openCreateModal()">+ New Sandbox</button>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-log" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1"/></symbol>
+    <g id="i-agent" stroke-width="1.55">
+        <rect x="1.5" y="3.8" width="9" height="6.9" rx="2"/>
+        <path d="M6 1.4v2M4.35 7.1v.35M7.65 7.1v.35"/>
+    </g>
+    <symbol id="i-swarm" viewBox="0 0 24 24">
+        <use href="#i-agent"/><use href="#i-agent" x="12"/>
+        <use href="#i-agent" y="12"/><use href="#i-agent" x="12" y="12"/>
+    </symbol>
+    <symbol id="i-window-options" viewBox="0 0 24 24"><path d="M21 10v4l-2.4.5-1.2 2 .8 2.3-3.4 2-1.6-1.8h-2.4l-1.6 1.8-3.4-2 .8-2.3-1.2-2L3 14v-4l2.4-.5 1.2-2-.8-2.3 3.4-2L10.8 5h2.4l1.6-1.8 3.4 2-.8 2.3 1.2 2z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+    <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/></symbol>
+    <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+    <symbol id="i-start" viewBox="0 0 24 24"><path d="M6 4.8Q6 3 7.7 4L20 11q1.5 1 0 2L7.7 20Q6 21 6 19.2Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-connect-idd" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></symbol>
+    <symbol id="i-ssh" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></symbol>
+    <symbol id="i-shutdown" viewBox="0 0 24 24"><path d="M12 3.5v8M7 6.25a8 8 0 1 0 10 0"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 2L9 19l-6 2zM14 5l5 5"/></symbol>
+    <symbol id="i-delete" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5.5 6l1 13q0 2 2 2h7q2 0 2-2l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"/></symbol>
+    <symbol id="i-memory" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="11" rx="1.5"/><path d="M6 10v3m4-3v3m4-3v3m4-3v3M6 17v2m4-2v2m4-2v2m4-2v2"/></symbol>
+    <symbol id="i-disk" viewBox="0 0 24 24"><path d="m2 14 3-9h14l3 9M6 16h.1m3.4 0h.1"/><rect x="2" y="13" width="20" height="7" rx="2"/></symbol>
+    <symbol id="i-gpu" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="12" rx="2"/><circle cx="9" cy="11" r="3"/><path d="M16 9h2m-2 4h2M6 17v3h9v-3"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8v8m0-1q12 0 12-6"/></symbol>
+    <symbol id="i-windows11" viewBox="0 0 32 32"><path d="M1 1h14v14H1zM17 1h14v14H17zM1 17h14v14H1zM17 17h14v14H17z"/></symbol>
+    <symbol id="i-ubuntu2604lts" viewBox="0 0 32 32">
+        <g id="ubuntu-segment"><circle cx="3.6" cy="16" r="3.15"/><path fill="none" stroke="currentColor" stroke-width="4.1" d="M7.8 10.7A9.8 9.8 0 0 1 20 7.05"/></g>
+        <use href="#ubuntu-segment" transform="rotate(120 16 16)"/><use href="#ubuntu-segment" transform="rotate(240 16 16)"/>
+    </symbol>
+    <symbol id="i-macos27" viewBox="0 0 32 32"><path fill-rule="evenodd" d="M6 2h20q4 0 4 4v20q0 4-4 4H6q-4 0-4-4V6q0-4 4-4Zm10 1q-4 7-4 14h4q0 6 2 12h1.8q-2-6-2-14h-4q.5-6 4-12ZM8 9v5h2V9zm14 0v5h2V9zM7 20q9 8 18 0v-2q-9 7-18 0Z"/></symbol>
+</svg>
+<main id="vm-section">
+    <div class="library-bar">
+        <button id="grid-view" popovertarget="grid-launch"><svg aria-hidden="true"><use href="#i-swarm"/></svg><span>Swarm Manager</span><svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
+        <div id="grid-launch" popover aria-label="Launch Swarm Manager">
+            <button id="grid-windowed"><svg aria-hidden="true"><use href="#i-connect-idd"/></svg>Windowed</button>
+            <button id="grid-displays" aria-controls="grid-monitors" aria-expanded="false"><svg aria-hidden="true"><use href="#i-expand"/></svg>Fullscreen<svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
+            <div id="grid-monitors" hidden></div>
+        </div>
+        <div id="grid-layout">
+            <div id="pane-layout" role="group" aria-label="Swarm Manager layout"></div>
+            <label id="pane-size" hidden>Main
+                <input id="pane-share" type="range" min="30" max="75" step="5" value="60" aria-label="Main pane size">
+                <output for="pane-share">60%</output>
+            </label>
+        </div>
+        <button id="grid-fullscreen" title="Enter fullscreen" aria-label="Enter fullscreen" onclick="hostBridge.send('gridFullscreen')"><svg aria-hidden="true"><use href="#i-expand"/></svg></button>
+        <span id="swap-hint" role="status">Choose another VM title to swap</span>
+        <button id="mcp-status" aria-haspopup="dialog" aria-controls="mcp-overlay" onclick="openMcpDetails()" hidden>
+            <span class="mcp-label"></span><span class="mcp-address"></span>
+            <svg aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+        <button id="btn-show-log" title="Show Log" aria-label="Show Log" aria-haspopup="dialog" aria-controls="log-overlay" onclick="openLog()"><svg aria-hidden="true"><use href="#i-log"/></svg>Show Log</button>
+        <button id="grid-start" aria-haspopup="dialog" aria-controls="grid-picker">Start VMs<svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
+        <button id="btn-new-sandbox" title="New Sandbox" class="primary" onclick="openCreateModal()"><svg aria-hidden="true"><use href="#i-add"/></svg>New Sandbox</button>
     </div>
-    <div class="vm-table-wrap">
-        <table id="vm-table">
-            <thead><tr>
-                <th>Name</th>
-                <th>OS</th>
-                <th>Status</th>
-                <th>Agent</th>
-                <th>CPU</th>
-                <th>RAM (MB)</th>
-                <th>HDD (GB)</th>
-                <th>GPU</th>
-                <th>Network</th>
-                <th class="win-only">Snapshot</th>
-                <th class="icon-col">&#x25B6;&#xFE0F;</th>
-                <th class="icon-col" title="IDD Display">&#x1F4FA;</th>
-                <th class="icon-col" title="SSH">&gt;_</th>
-                <th class="icon-col">&#x23FB;</th>
-                <th class="icon-col">&#x2715;&#xFE0F;</th>
-                <th class="icon-col">&#x1F5D1;&#xFE0F;</th>
-                <th class="icon-col">&#x270F;&#xFE0F;</th>
-            </tr></thead>
-            <tbody id="vm-tbody"></tbody>
-        </table>
+    <div id="vm-scroll">
+        <div class="vm-columns">
+            <span>Name</span><span class="detail-only">OS</span><span>Status</span>
+            <span class="detail-only">CPU</span><span class="detail-only">RAM</span><span class="detail-only">Disk</span>
+            <span class="detail-only">GPU</span><span class="detail-only">Network</span>
+            <span class="win-only">Snapshot</span>
+        </div>
+        <div id="vm-grid"></div>
+        <div id="grid-picker" hidden>
+            <form class="grid-panel" aria-labelledby="grid-picker-title">
+                <h2 id="grid-picker-title">Start VMs</h2>
+                <div id="grid-choices"></div>
+                <button type="submit" class="primary" disabled>Start</button>
+            </form>
+        </div>
+        <div id="empty-library" hidden>
+            <svg aria-hidden="true"><use href="#i-connect-idd"/></svg>
+            <h2>No sandboxes yet</h2>
+            <button onclick="openCreateModal()">Create your first sandbox</button>
+        </div>
     </div>
-</section>
+</main>
 
-<!-- Log -->
-<section id="log-section">
-    <h2 class="collapsible" onclick="toggleSection('log-section')"><span class="collapse-arrow" id="log-section-arrow">&#x25BC;</span> Log</h2>
-    <div id="log-panel"></div>
-</section>
+<div class="modal-overlay" id="mcp-overlay">
+    <div class="modal wide grid-panel" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+        <h3 id="mcp-title">Connect an AI client</h3>
+        <div class="modal-form-body">
+            <label for="mcp-client">Client on this computer</label>
+            <select id="mcp-client" onchange="renderMcpGuide()">
+                <option value="desktop">ChatGPT desktop</option>
+                <option value="codex">Codex CLI</option>
+                <option value="claude">Claude Code</option>
+                <option value="copilot">GitHub Copilot in VS Code</option>
+                <option value="manual">Other MCP client</option>
+            </select>
+            <label for="mcp-url">Streamable HTTP server URL</label>
+            <div class="mcp-field">
+                <input id="mcp-url" type="text" readonly onclick="this.select()">
+                <button onclick="copyMcpField('mcp-url', this)">Copy URL</button>
+            </div>
+            <ol id="mcp-steps"></ol>
+            <div class="mcp-test">
+                <label for="mcp-prompt">Try a read-only tool call</label>
+                <div class="mcp-field">
+                    <textarea id="mcp-prompt" tabindex="0" readonly rows="2" onclick="this.select()">Use the App Sandbox vm_list tool to list my VMs and their current states. Make no changes.</textarea>
+                    <button onclick="copyMcpField('mcp-prompt', this)">Copy prompt</button>
+                </div>
+            </div>
+            <label for="mcp-file">Connection file</label>
+            <div class="mcp-field">
+                <input id="mcp-file" type="text" readonly onclick="this.select()">
+                <button onclick="copyMcpField('mcp-file', this)">Copy path</button>
+            </div>
+            <p id="mcp-renew"></p>
+            <p>Keep the token private. It grants control of your VMs. The server accepts connections only from this computer.</p>
+        </div>
+        <div class="modal-buttons">
+            <span id="mcp-copy-status" role="status"></span>
+            <button class="primary" onclick="closeMcpDetails()">Done</button>
+        </div>
+    </div>
+</div>
+
+<div class="modal-overlay" id="log-overlay">
+    <div class="modal wide grid-panel" role="dialog" aria-modal="true" aria-labelledby="log-title">
+        <h3 id="log-title">App Sandbox Log</h3>
+        <pre id="log-output" tabindex="0" role="log"></pre>
+        <div class="modal-buttons"><button onclick="closeLog()">Close</button></div>
+    </div>
+</div>
 
 <!-- Prerequisite modal -->
 <div class="modal-overlay" id="prereq-overlay">
@@ -63,39 +157,40 @@
 
 <!-- Create Sandbox modal -->
 <div class="modal-overlay" id="create-vm-overlay">
-    <div class="modal wide">
-        <h3>New Sandbox</h3>
+    <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="create-title">
+        <h3 id="create-title">New Sandbox</h3>
         <div class="modal-form-body">
-        <div class="form-grid">
-            <label for="os-type">OS Type:</label>
-            <div class="form-row">
-                <select id="os-type" onchange="applyOsTypeUI()">
-                    <option value="windows11" selected>Windows 11</option>
-                    <option value="ubuntu2604lts">Ubuntu 26.04 LTS</option>
-                    <option value="macos27">macOS 27</option>
-                </select>
+            <div id="os-type" role="radiogroup" aria-label="Operating system" onchange="applyOsTypeUI()">
+                <label><input type="radio" name="os" value="windows11" checked><svg aria-hidden="true"><use href="#i-windows11"/></svg>Windows 11</label>
+                <label><input type="radio" name="os" value="ubuntu2604lts"><svg aria-hidden="true"><use href="#i-ubuntu2604lts"/></svg>Ubuntu 26.04 LTS</label>
+                <label><input type="radio" name="os" value="macos27"><svg aria-hidden="true"><use href="#i-macos27"/></svg>macOS 27</label>
             </div>
-
-            <label for="vm-name">VM Name:</label>
-            <div class="form-row">
-                <input type="text" id="vm-name" value="MyAppSandbox" class="input-md" autocorrect="off" autocapitalize="off" spellcheck="false">
-                <span class="field-warn" id="vm-name-warn"></span>
-            </div>
-
-            <label>OS Image:</label>
-            <div class="image-row">
-                <span id="macos-image-source" style="display:none">Automatic download</span>
-                <input type="text" id="image-path" class="needs-iso" placeholder="Path to ISO..." autocorrect="off" autocapitalize="off" spellcheck="false">
-                <button id="btn-browse" class="needs-iso" onclick="sendCmd('browseImage')">Browse...</button>
-                <span class="or-separator templates-supported">OR</span>
-                <label class="templates-supported" style="text-align:left">Template:</label>
-                <div class="template-dropdown templates-supported" id="template-dropdown">
-                    <div class="template-dropdown-selected" id="template-dropdown-selected">(None)</div>
-                    <div class="template-dropdown-list" id="template-dropdown-list"></div>
-                    <input type="hidden" id="template-select" value="">
+            <div class="create-line">
+                <div class="create-field">
+                    <label for="vm-name">Sandbox name</label>
+                    <input type="text" id="vm-name" value="MyAppSandbox" aria-describedby="vm-name-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
+                    <span class="field-warn" id="vm-name-warn" aria-live="polite"></span>
                 </div>
             </div>
-
+            <div class="create-line">
+                <div class="create-field install-image">
+                    <label for="image-path">Installation image</label>
+                    <div class="image-row">
+                        <span id="macos-image-source" style="display:none">Automatic download</span>
+                        <input type="text" id="image-path" class="needs-iso" placeholder="Path to ISO" autocorrect="off" autocapitalize="off" spellcheck="false">
+                        <button id="btn-browse" class="needs-iso" onclick="sendCmd('browseImage')">Browse…</button>
+                    </div>
+                </div>
+                <span class="templates-supported source-or">or</span>
+                <div class="create-field templates-supported">
+                    <label for="template-dropdown-selected">Template</label>
+                    <div class="template-dropdown" id="template-dropdown">
+                        <button class="template-dropdown-selected" id="template-dropdown-selected" aria-expanded="false" aria-controls="template-dropdown-list">(None)</button>
+                        <div class="template-dropdown-list" id="template-dropdown-list"></div>
+                        <input type="hidden" id="template-select" value="">
+                    </div>
+                </div>
+            </div>
             <label class="needs-linux-version">Distribution:</label>
             <div class="form-row needs-linux-version">
                 <select id="linux-version">
@@ -104,72 +199,84 @@
                 <span class="host-info">Downloaded on first create (~600 MB), cached on the host</span>
             </div>
 
-            <label for="hdd-size">HDD Size:</label>
-            <div class="form-row">
-                <input type="number" id="hdd-size" value="64" min="64" class="input-sm"> GB
-                <button id="btn-disk-location" class="disk-location-btn" aria-haspopup="dialog" title="HDD Location" onclick="openDiskLocationModal()">HDD location...</button>
-                <span class="host-info" id="host-hdd"></span>
+            <h4>Hardware</h4>
+            <div class="create-line">
+                <div class="create-field">
+                    <label for="cpu-cores">CPU cores</label>
+                    <input type="number" id="cpu-cores" value="8" min="1" aria-describedby="host-cpu">
+                    <span class="host-info" id="host-cpu"></span>
+                </div>
+                <div class="create-field">
+                    <label for="ram-size">Memory (MB)</label>
+                    <input type="number" id="ram-size" value="12288" min="4096" step="2" aria-describedby="host-ram">
+                    <span class="host-info" id="host-ram"></span>
+                </div>
+                <div class="create-field">
+                    <div class="disk-heading">
+                        <label for="hdd-size">Disk (GB)</label>
+                        <button id="btn-disk-location" aria-haspopup="dialog" title="Disk location" onclick="openDiskLocationModal()">Location…</button>
+                    </div>
+                    <input type="number" id="hdd-size" value="64" min="64" aria-describedby="host-hdd">
+                    <span class="host-info" id="host-hdd"></span>
+                </div>
             </div>
-
-            <label for="ram-size">RAM Size:</label>
-            <div class="form-row">
-                <input type="number" id="ram-size" value="12288" min="4096" step="2" class="input-sm"> MB
-                <span class="host-info" id="host-ram"></span>
+            <div class="create-line">
+                <div class="create-field">
+                    <label for="gpu-mode">Graphics</label>
+                    <select id="gpu-mode" aria-describedby="template-gpu-hint">
+                        <option value="0">None</option>
+                        <option value="1" selected>Default GPU</option>
+                    </select>
+                    <span class="host-info" id="template-gpu-hint" hidden>Template builds use Software (WARP).</span>
+                </div>
+                <div class="create-field" id="gpu-memory-row" style="display:none">
+                    <label for="gpu-memory-size" id="gpu-memory-label">Dedicated GPU memory (MiB)</label>
+                    <input type="number" id="gpu-memory-size" min="2048" step="1" aria-describedby="gpu-memory-hint">
+                    <span class="host-info" id="gpu-memory-hint"></span>
+                </div>
+                <div class="create-field windows-host-only">
+                    <label for="net-mode">Network</label>
+                    <select id="net-mode" onchange="onNetModeChange()">
+                        <option value="0">None</option>
+                        <option value="1" selected>NAT</option>
+                        <option value="2">External</option>
+                        <option value="3">Internal</option>
+                    </select>
+                </div>
+                <div class="create-field windows-host-only" id="net-adapter-label">
+                    <label for="net-adapter">Adapter</label>
+                    <select id="net-adapter"></select>
+                </div>
             </div>
-
-            <label for="cpu-cores">CPU Cores:</label>
-            <div class="form-row">
-                <input type="number" id="cpu-cores" value="8" min="1" class="input-sm">
-                <span class="host-info" id="host-cpu"></span>
+            <h4>Guest access</h4>
+            <div class="create-line">
+                <div class="create-field">
+                    <label for="admin-user">Username</label>
+                    <input type="text" id="admin-user" value="user" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required aria-describedby="admin-user-warn">
+                    <span class="field-warn" id="admin-user-warn" aria-live="polite"></span>
+                </div>
+                <div class="create-field">
+                    <label for="admin-pass">Password</label>
+                    <input type="password" id="admin-pass" value="test123" required aria-describedby="admin-pass-warn">
+                    <span class="field-warn" id="admin-pass-warn" aria-live="polite"></span>
+                </div>
+                <div class="create-field">
+                    <label for="admin-confirm">Confirm password</label>
+                    <div class="password-field">
+                        <input type="password" id="admin-confirm" value="test123" required>
+                        <button class="toggle-pass" title="Hold to show passwords" aria-label="Hold to show passwords"
+                                onpointerdown="showPassword()" onpointerup="hidePassword()" onpointerleave="hidePassword()" onpointercancel="hidePassword()"
+                                onkeydown="if (event.key === ' ') showPassword()" onkeyup="hidePassword()" onblur="hidePassword()">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></svg>
+                        </button>
+                    </div>
+                </div>
             </div>
-
-            <label for="gpu-mode">GPU:</label>
-            <div class="form-row">
-                <select id="gpu-mode">
-                    <option value="0">None</option>
-                    <option value="1" selected>Default GPU</option>
-                </select>
-            </div>
-            <label for="gpu-memory-size" id="gpu-memory-label" style="display:none">Dedicated GPU memory:</label>
-            <div class="form-row" id="gpu-memory-row" style="display:none">
-                <input type="number" id="gpu-memory-size" min="2048" step="1" class="input-sm" aria-describedby="gpu-memory-hint"> MiB
-                <span class="host-info" id="gpu-memory-hint"></span>
-            </div>
-
-            <label for="net-mode" class="windows-host-only">Network:</label>
-            <div class="form-row windows-host-only">
-                <select id="net-mode" onchange="onNetModeChange()">
-                    <option value="0">None</option>
-                    <option value="1" selected>NAT</option>
-                    <option value="2">External</option>
-                    <option value="3">Internal</option>
-                </select>
-                <label id="net-adapter-label" for="net-adapter" style="text-align:left">Adapter:</label>
-                <select id="net-adapter"></select>
-            </div>
-
-            <label>Username:</label>
-            <div class="cred-row">
-                <input type="text" id="admin-user" value="user" class="input-md" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required>
-                <span class="field-warn" id="admin-user-warn"></span>
-            </div>
-
-            <label>Password:</label>
-            <div class="cred-row">
-                <input type="password" id="admin-pass" value="test123" required>
-                <label>Confirm:</label>
-                <input type="password" id="admin-confirm" value="test123" required>
-                <span class="toggle-pass" onmousedown="showPassword()" onmouseup="hidePassword()" onmouseleave="hidePassword()">&#x1F441;</span>
-                <span class="field-warn" id="admin-pass-warn"></span>
-            </div>
-
-            <label>Options:</label>
-            <div class="form-row">
-                <label class="needs-windows" title="Disable Secure Boot and enable test-signing (required to load the test-signed guest drivers)"><input type="checkbox" id="test-mode"> Test Mode</label>
-                <label title="Exposes the VM's sshd on a host-loopback port, tunnelled over vsock"><input type="checkbox" id="ssh-enabled" onchange="onSshToggle()"> SSH Server</label>
+            <div class="create-options">
+                <label class="needs-windows" title="Disable Secure Boot and enable test-signing (required to load the test-signed guest drivers)"><input type="checkbox" id="test-mode"> Test mode</label>
+                <label title="Exposes the VM's sshd on a host-loopback port, tunnelled over vsock"><input type="checkbox" id="ssh-enabled" onchange="onSshToggle()"> SSH server</label>
                 <label title="Deploy the AppSandbox SSH public key so you can connect with key auth (requires SSH Server)"><input type="checkbox" id="ssh-deploy-key" disabled> Deploy SSH key</label>
             </div>
-        </div>
         </div>
         <div class="modal-buttons">
             <button onclick="closeCreateModal()">Cancel</button>

@@ -22,10 +22,11 @@ kernel void normalize_binary_visibility(device const ulong* source [[buffer(0)]]
 // mesh/amplification fields of PIPELINE_STATISTICS1. Legacy resolves
 // compact the first eleven fields into their specified 88-byte stride.
 kernel void accumulate_pipeline_statistics(device const ulong* source [[buffer(0)]],
-    device ulong* destination [[buffer(1)]],constant uint& geometryEmissions [[buffer(2)]],uint tid [[thread_position_in_grid]]) {
+    device ulong* destination [[buffer(1)]],constant uint& geometryMode [[buffer(2)]],uint tid [[thread_position_in_grid]]) {
     ulong value=source[tid];
-    if(geometryEmissions==2&&(tid==3||tid==4))return;
-    if(tid==4&&geometryEmissions==1)for(uint stream=0;stream<4;++stream)value+=source[14+stream];
+    if(geometryMode>=2&&(tid==3||tid==4))return;
+    if(geometryMode==3&&tid==5)value=source[3];
+    if(tid==4&&geometryMode==1)for(uint stream=0;stream<4;++stream)value+=source[14+stream];
     destination[tid]+=value;
 }
 kernel void resolve_pipeline_statistics(device const ulong* source [[buffer(0)]],
@@ -36,7 +37,7 @@ kernel void resolve_pipeline_statistics(device const ulong* source [[buffer(0)]]
 // Clip actual homogeneous D3D vertex-shader positions, captured while the
 // application's original vertex output was being produced. The host does
 // not derive a primitive count from viewport dimensions or visibility.
-struct ClipStatisticsArgs {uint vertices,primitives,instances,topology,depthClip,indexed,meshStride;};
+struct ClipStatisticsArgs {uint vertices,primitives,instances,topology,depthClip,indexed,meshStride,clipCount;};
 static float distance_to_clip_plane(float4 p,uint plane) {
     switch(plane){
     case 0:return p.x+p.w;case 1:return p.w-p.x;
@@ -102,6 +103,9 @@ struct SOCompaction {
     uint rawPrimitives,primitiveVertices,markerSlot,markerOffset;
     uint declaredMask,boundMask,groupCount,directCapture;
     uint sourceOffsets[4],markerValue;
+    uint skippedWords[4][4];
+    ulong domainPayload;
+    uint domainStride,domainRecords,packed;
 };
 kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
     device uint* ranks [[buffer(1)]],device uint* counts [[buffer(2)]],
@@ -114,10 +118,14 @@ kernel void scan_stream_output(constant SOCompaction& a [[buffer(0)]],
         const uint rawBytes=min(*(device const uint*)a.source.counters[slot],a.source.lengths[slot]);
         valid=valid&&id<rawBytes/primitiveBytes;
     }
-    if(valid){
+    if(valid&&a.directCapture&&a.primitiveVertices>1){
+        const auto marker=*(device const uint*)(a.source.buffers[slot]+ulong(id)*a.sourceStride[slot]+a.markerOffset);
+        valid=(marker&7u)==a.markerValue&&(marker>>3)>=a.primitiveVertices&&id+1>=a.primitiveVertices;
+    }else if(valid){
         for(uint v=0;v<a.primitiveVertices;++v){
             const ulong offset=(ulong(id)*a.primitiveVertices+v)*a.sourceStride[slot]+a.markerOffset;
-            if(*(device const uint*)(a.source.buffers[slot]+offset)!=(a.markerValue?a.markerValue:1u)){valid=false;break;}
+            const uint marker=*(device const uint*)(a.source.buffers[slot]+offset);
+            if(a.domainStride?(marker==0||marker>a.domainRecords):marker!=(a.markerValue?a.markerValue:1u)){valid=false;break;}
         }
     }
     prefix[lid]=valid?1u:0u;
@@ -139,7 +147,10 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
     threadgroup uint prefix,capacity;
     if(lid==0){
         uint base=0,limit=0xffffffffu;
-        for(uint g=0;g<group;++g)base+=counts[g];
+        if(a.packed){
+            const uint raw=min(*(device const uint*)a.source.counters[0],a.source.lengths[0]);
+            limit=raw/(a.sourceStride[0]*a.primitiveVertices);
+        }else for(uint g=0;g<group;++g)base+=counts[g];
         for(uint s=0;s<4;++s)if(a.declaredMask&(1u<<s)){
             const uint bytes=a.destinationStride[s]*a.primitiveVertices,before=snapshot[s];
             if(!(a.boundMask&(1u<<s))||before>a.destination.lengths[s]||!bytes){limit=0;break;}
@@ -147,23 +158,43 @@ kernel void scatter_stream_output(constant SOCompaction& a [[buffer(0)]],
         }
         prefix=base;capacity=limit;
         if(group+1==a.groupCount){
-            const uint written=min(base+counts[group],limit);
+            const uint written=a.packed?limit:min(base+counts[group],limit);
             for(uint s=0;s<4;++s)if((a.declaredMask&a.boundMask)&(1u<<s))
                 *(device uint*)a.destination.counters[s]=snapshot[s]+written*a.primitiveVertices*a.destinationStride[s];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(id>=a.rawPrimitives)return;
-    const uint rank=ranks[id];
+    const uint rank=a.packed?id:ranks[id];
     if(rank==0xffffffffu||prefix+rank>=capacity)return;
     const uint target=prefix+rank;
+    const bool strip=a.directCapture&&a.primitiveVertices>1;
+    uint firstVertex=id*a.primitiveVertices;
+    bool swapWinding=false;
+    if(strip){
+        firstVertex=id+1-a.primitiveVertices;
+        const uint slot=a.markerSlot;
+        const uint marker=*(device const uint*)(a.source.buffers[slot]+ulong(id)*a.sourceStride[slot]+a.markerOffset);
+        swapWinding=a.primitiveVertices==3&&(((marker>>3)-3)&1u);
+    }
     for(uint s=0;s<4;++s)if((a.declaredMask&a.boundMask)&(1u<<s)){
         for(uint v=0;v<a.primitiveVertices;++v){
-            const ulong from=(ulong(id)*a.primitiveVertices+v)*a.sourceStride[s]+a.sourceOffsets[s];
+            const uint sourceVertex=swapWinding&&v?3-v:v;
+            const ulong sourceIndex=ulong(firstVertex)+sourceVertex;
+            const uint slot=a.packed?0:s;
+            ulong from=a.source.buffers[slot]+sourceIndex*a.sourceStride[slot]+a.sourceOffsets[s];
+            if(a.domainStride){
+                const uint marker=((device const uint*)a.source.buffers[a.markerSlot])[sourceIndex];
+                if(!marker||marker>a.domainRecords)continue;
+                from=a.domainPayload+ulong(marker-1)*a.domainStride+a.sourceOffsets[s];
+            }
             const ulong to=ulong(snapshot[s])+(ulong(target)*a.primitiveVertices+v)*a.destinationStride[s];
-            device const uint* source=(device const uint*)(a.source.buffers[s]+from);
+            device const uint* source=(device const uint*)from;
             device uint* dest=(device uint*)(a.destination.buffers[s]+to);
-            for(uint k=0;k<a.payloadBytes[s]/4;++k)dest[k]=source[k];
+            for(uint k=0;k<a.payloadBytes[s]/4;++k){
+                if((a.directCapture||a.domainStride)&&(a.skippedWords[s][k/32]&(1u<<(k%32))))continue;
+                dest[k]=source[k];
+            }
         }
     }
 }
@@ -190,7 +221,7 @@ kernel void count_stream_output_assembly(device atomic_uint* counters [[buffer(0
     uint width [[threads_per_grid]]) {
     const uint count=draw[0],instances=draw[1];
     const uint v=a.topology==1?1u:a.topology<=3?2u:a.topology<=5?3u:
-        a.topology<=11?4u:6u;
+        a.topology<=11?4u:a.topology<=13?6u:a.topology-32u;
     const bool strip=a.topology==3||a.topology==5||a.topology==11||a.topology==13;
     const uint step=a.topology==13?2u:1u;
     if(!count||!instances)return;
@@ -228,39 +259,63 @@ kernel void count_stream_output_assembly(device atomic_uint* counters [[buffer(0
     }
     add_so_needed(counters,primitives*instances);
 }
-static uint clip_statistics_primitive(thread float4* poly,uint vertices,uint planes) {
-    for(uint v=0;v<vertices;++v)if(!all(isfinite(poly[v])))return 0;
-    if(vertices==1){
-        for(uint p=0;p<planes;++p)if(distance_to_clip_plane(poly[0],p)<0.0f)return 0;
-        return poly[0].w>0.0f?1u:0u;
+constant uint maxClipVertices=3+6+8;
+static uint clip_statistics_primitive(thread float4* poly,uint vertices,uint planes,
+    device const float4* clipDistances,uint clipCount) {
+    float4 original[3];
+    for(uint v=0;v<vertices;++v){
+        if(!all(isfinite(poly[v])))return 0;
+        if(clipCount){
+            original[v]=poly[v];
+            poly[v]=float4(0.0f,0.0f,0.0f,original[v].w);
+            poly[v][v]=1.0f;
+        }
     }
-    if(vertices==2){
-        float4 a=poly[0],b=poly[1];
-        for(uint p=0;p<planes;++p){
-            const float da=distance_to_clip_plane(a,p),db=distance_to_clip_plane(b,p);
-            if(da<0.0f&&db<0.0f)return 0;
-            if((da<0.0f)!=(db<0.0f)){
-                const float4 cross=a+(b-a)*(da/(da-db));
-                if(da<0.0f)a=cross;else b=cross;
+    uint count=vertices;float4 next[maxClipVertices];
+    for(uint p=0;p<planes+clipCount;++p){
+        float3 distances=0.0f;
+        if(clipCount){
+            if(p<planes){
+                for(uint v=0;v<vertices;++v)distances[v]=distance_to_clip_plane(original[v],p);
+            }else{
+                distances=clipDistances[p-planes].xyz;
+                if(any((as_type<uint3>(distances)&0x7fffffffu)>0x7f800000u))return 0;
             }
         }
-        return a.w>0.0f||b.w>0.0f?1u:0u;
-    }
-    uint count=3;float4 next[16];
-    for(uint p=0;p<planes;++p){
-        if(count==0)return 0;
+        if(vertices<=2){
+            const float da=clipCount?dot(poly[0].xyz,distances):distance_to_clip_plane(poly[0],p);
+            if(vertices==1){
+                if(da<0.0f)return 0;
+                continue;
+            }
+            const float db=clipCount?dot(poly[1].xyz,distances):distance_to_clip_plane(poly[1],p);
+            if(da<0.0f&&db<0.0f)return 0;
+            if((da<0.0f)!=(db<0.0f))
+                poly[da<0.0f?0:1]=poly[0]+(poly[1]-poly[0])*(da/(da-db));
+            continue;
+        }
         uint output=0;
         for(uint i=0;i<count;++i){
             const float4 a=poly[(i+count-1)%count],b=poly[i];
-            const float da=distance_to_clip_plane(a,p),db=distance_to_clip_plane(b,p);
+            const float da=clipCount?dot(a.xyz,distances):distance_to_clip_plane(a,p);
+            const float db=clipCount?dot(b.xyz,distances):distance_to_clip_plane(b,p);
             const bool ia=da>=0.0f,ib=db>=0.0f;
-            if(ia!=ib&&da!=0.0f&&db!=0.0f)next[output++]=a+(b-a)*(da/(da-db));
-            if(ib)next[output++]=b;
+            if(ia!=ib&&da!=0.0f&&db!=0.0f){
+                if(output>=maxClipVertices)return 0;
+                next[output++]=a+(b-a)*(da/(da-db));
+            }
+            if(ib){
+                if(output>=maxClipVertices)return 0;
+                next[output++]=b;
+            }
         }
+        if(output<3)return 0;
         count=output;
         for(uint i=0;i<count;++i)poly[i]=next[i];
     }
-    return count>=3?count-2:0;
+    if(vertices==1)return poly[0].w>0.0f?1u:0u;
+    if(vertices==2)return poly[0].w>0.0f||poly[1].w>0.0f?1u:0u;
+    return count-2;
 }
 kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
     device const float4* positions [[buffer(1)]],constant ClipStatisticsArgs& args [[buffer(2)]],
@@ -269,10 +324,12 @@ kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
     const uint primitive=id.x;
     const uint planes=args.depthClip!=0?6u:4u;
     uint vertices=0,first=0;
-    float4 poly[16];
+    float4 poly[maxClipVertices];
+    device const float4* clipDistances=positions;
     if(args.indexed==2||args.indexed==3){
         if(id.y>=indices[0]||!args.meshStride)return;
         device const uchar* record=(device const uchar*)positions+ulong(id.y)*args.meshStride;
+        if(args.clipCount)clipDistances=(device const float4*)(record+args.meshStride)-args.clipCount;
         device const uint* header=(device const uint*)record;
         const uint vertexCount=header[0],primitiveCount=header[1];
         if(vertexCount>args.vertices||primitiveCount>args.primitives||primitive>=primitiveCount)return;
@@ -291,6 +348,7 @@ kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
         }
     }else{
         const uint base=id.y*args.vertices;
+        uint step=1;
         switch(args.topology){
         case 1:vertices=1;first=primitive;break;
         case 2:vertices=2;first=primitive*2;break;
@@ -298,16 +356,20 @@ kernel void clip_pipeline_statistics(device atomic_uint* counters [[buffer(0)]],
         case 4:vertices=3;first=primitive*3;break;
         case 5:vertices=3;first=primitive;break;
         case 6:vertices=3;first=primitive+1;break;
+        case 10:vertices=2;first=primitive*4+1;break;
+        case 11:vertices=2;first=primitive+1;break;
+        case 12:vertices=3;first=primitive*6;step=2;break;
+        case 13:vertices=3;first=primitive*2;step=2;break;
         default:return;
         }
         add_statistic_u64(counters,5,1);
         for(uint v=0;v<vertices;++v){
-            const uint local=args.indexed?indices[ulong(primitive)*3+v]:(args.topology==6&&v==2?0:first+v);
+            const uint local=args.indexed?indices[ulong(primitive)*3+v]:(args.topology==6&&v==2?0:first+v*step);
             if(local>=args.vertices)return;
             poly[v]=positions[base+local];
         }
     }
-    add_statistic_u64(counters,6,clip_statistics_primitive(poly,vertices,planes));
+    add_statistic_u64(counters,6,clip_statistics_primitive(poly,vertices,planes,clipDistances,args.clipCount));
 }
 )metal";
 id<MTLComputePipelineState> newQueryUtility(id<MTLDevice> device,NSString *name)
@@ -481,16 +543,15 @@ bool resetStatistics(id<MTLCommandBuffer> submission,id<MTLBuffer> buffer,NSUInt
 }
 
 bool accumulateStatistics(id<MTLCommandBuffer> submission,const NativeQueryHeap &heap,std::uint32_t index,
-    id<MTLBuffer> sample,id<MTLFence> fence,bool wait,bool geometryEmissions,bool syntheticGeometry)
+    id<MTLBuffer> sample,id<MTLFence> fence,bool wait,GeometryStatisticsMode geometry)
 {
     if(!heap.statistics||!heap.statisticsAccumulator||index>=heap.count||!sample||
-        sample.length<(geometryEmissions?QueryCaptureHeaderOffset:PipelineStatisticsFields*8))return false;
+        sample.length<(geometry!=GeometryStatisticsMode::None?QueryCaptureHeaderOffset:PipelineStatisticsFields*8))return false;
     auto encoder=[submission computeCommandEncoder];if(!encoder)return false;
     if(wait)[encoder waitForFence:fence];
     [encoder setComputePipelineState:heap.statisticsAccumulator];
     [encoder setBuffer:sample offset:0 atIndex:0];
     [encoder setBuffer:heap.statistics offset:std::uint64_t(index)*PipelineStatisticsFields*8 atIndex:1];
-    const std::uint32_t geometry=syntheticGeometry?2u:geometryEmissions?1u:0u;
     [encoder setBytes:&geometry length:sizeof(geometry) atIndex:2];
     [encoder dispatchThreads:MTLSizeMake(PipelineStatisticsFields,1,1)
         threadsPerThreadgroup:MTLSizeMake(PipelineStatisticsFields,1,1)];
@@ -542,19 +603,20 @@ id<MTLComputePipelineState> newStreamOutputCapacityPipeline(id<MTLDevice> device
     return newQueryUtility(device,@"constrain_stream_output_capacity");
 }
 bool initializeStreamOutputCapture(id<MTLCommandBuffer> submission,id<MTLBuffer> scratch,std::uint32_t records,
-    std::uint32_t stride,id<MTLFence> fence,bool wait)
+    std::uint32_t stride,std::uint32_t instances,id<MTLFence> fence,bool wait,id<MTLBuffer> indirect,NSUInteger offset)
 {
     const auto bytes=std::uint64_t(records)*stride;
-    if(!scratch||!records||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
-        QueryCaptureDataOffset+bytes>scratch.length)return false;
-    const std::uint32_t header[4]={0,records,stride,0};
-    auto buffer=[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
+    if(!scratch||stride<4||(stride&3)||bytes>UINT32_MAX-QueryCaptureDataOffset||
+        QueryCaptureDataOffset+bytes>scratch.length||(instances&&records%instances))return false;
+    const std::uint32_t header[4]={instances?records/instances:0,records,stride,instances};
+    if(indirect&&(offset>indirect.length||sizeof(header)>indirect.length-offset))return false;
+    auto buffer=indirect?[indirect retain]:[scratch.device newBufferWithBytes:header length:sizeof(header) options:MTLResourceStorageModeShared];
     if(!buffer)return false;
     auto encoder=[submission blitCommandEncoder];
     if(!encoder){[buffer release];return false;}
     if(wait)[encoder waitForFence:fence];
-    [encoder copyFromBuffer:buffer sourceOffset:0 toBuffer:scratch destinationOffset:QueryCaptureHeaderOffset size:sizeof(header)];
-    [encoder fillBuffer:scratch range:NSMakeRange(QueryCaptureDataOffset,bytes) value:0];
+    [encoder copyFromBuffer:buffer sourceOffset:indirect?offset:0 toBuffer:scratch destinationOffset:QueryCaptureHeaderOffset size:sizeof(header)];
+    if(bytes)[encoder fillBuffer:scratch range:NSMakeRange(QueryCaptureDataOffset,bytes) value:0];
     [encoder updateFence:fence];[encoder endEncoding];[buffer release];
     return true;
 }
@@ -566,19 +628,20 @@ id<MTLComputePipelineState> newStreamOutputCompactionPipeline(id<MTLDevice> devi
 bool compactStreamOutput(id<MTLCommandBuffer> submission,id<MTLComputePipelineState> scan,id<MTLComputePipelineState> scatter,
     StreamOutputCompaction args,id<MTLBuffer> snapshot,const std::vector<id<MTLResource>> &resources,id<MTLFence> fence)
 {
-    static_assert(sizeof(StreamOutputCompaction)==264);
+    static_assert(sizeof(StreamOutputCompaction)==352);
     if(!scan||!scatter||!snapshot||snapshot.length<16||!args.rawPrimitives||!args.primitiveVertices||args.markerSlot>=4)return false;
     auto device=submission.commandQueue.device;
     const auto available=std::min<NSUInteger>({256,scan.maxTotalThreadsPerThreadgroup,scatter.maxTotalThreadsPerThreadgroup});
     NSUInteger width=1;
     while(width*2<=available)width*=2;
     args.groupCount=static_cast<std::uint32_t>((std::uint64_t(args.rawPrimitives)+width-1)/width);
-    if(std::uint64_t(args.rawPrimitives)*4>device.maxBufferLength)return false;
-    auto ranks=[device newBufferWithLength:std::uint64_t(args.rawPrimitives)*4 options:MTLResourceStorageModePrivate];
-    auto counts=[device newBufferWithLength:std::uint64_t(args.groupCount)*4 options:MTLResourceStorageModePrivate];
+    if(!args.packed&&std::uint64_t(args.rawPrimitives)*4>device.maxBufferLength)return false;
+    auto ranks=args.packed?[snapshot retain]:[device newBufferWithLength:std::uint64_t(args.rawPrimitives)*4 options:MTLResourceStorageModePrivate];
+    auto counts=args.packed?[snapshot retain]:[device newBufferWithLength:std::uint64_t(args.groupCount)*4 options:MTLResourceStorageModePrivate];
     if(!ranks||!counts){[ranks release];[counts release];return false;}
     bool ok=true;
     for(bool copy:{false,true}){
+        if(args.packed&&!copy)continue;
         auto encoder=[submission computeCommandEncoder];
         if(!encoder){ok=false;break;}
         [encoder waitForFence:fence];
@@ -619,7 +682,7 @@ bool countStreamOutputAssembly(id<MTLCommandBuffer> submission,const NativeQuery
 {
     static_assert(sizeof(StreamOutputAssembly)==40);
     if(!heap.streamOutputAssembler||!scratch||scratch.length<QueryCaptureHeaderOffset||
-        !((args.topology>=1&&args.topology<=5)||(args.topology>=10&&args.topology<=13))||
+        !((args.topology>=1&&args.topology<=5)||(args.topology>=10&&args.topology<=13)||(args.topology>=33&&args.topology<=64))||
         args.stripCut>2||args.indexed>1||args.indirect>1||
         (args.indexElementBytes&&args.indexElementBytes!=2&&args.indexElementBytes!=4)||
         (args.indexLength&&(!indices||args.indexOffset>indices.length||args.indexLength>indices.length-args.indexOffset))||
@@ -691,7 +754,7 @@ std::uint32_t graphicsInputPrimitiveCount(const GraphicsStatisticsDraw &draw)
 }
 
 bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *data,std::size_t bytes,
-    std::uint32_t elementBytes,std::uint32_t stripCut)
+    std::uint32_t elementBytes,std::uint32_t stripCut,bool capturePositions)
 {
     const bool ordinary=draw.topology>=1&&draw.topology<=6;
     const bool adjacency=draw.topology>=10&&draw.topology<=13;
@@ -707,9 +770,9 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
         if(index<bytes/elementBytes)std::memcpy(&value,source+std::size_t(index)*elementBytes,elementBytes);
         return value;
     };
-    if(!ordinary){
+    if(!capturePositions||patches){
         draw.indexed=true;draw.indexedPrimitiveCount=0;draw.vertices=count;
-        if(!strip||!stripCut){draw.indexedPrimitiveCount=graphicsPrimitives(draw.topology,count);return true;}
+        if(!stripCut){draw.indexedPrimitiveCount=graphicsPrimitives(draw.topology,count);return true;}
         std::uint32_t segment=0;
         for(std::uint32_t i=0;i<count;++i){
             if(read(i)==cut){draw.indexedPrimitiveCount+=graphicsPrimitives(draw.topology,segment);segment=0;--draw.vertices;}
@@ -721,7 +784,7 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
     keys.reserve(count);
     for(std::uint32_t i=0;i<count;++i){
         const auto value=read(i);
-        if(strip&&stripCut&&value==cut)continue;
+        if(stripCut&&value==cut)continue;
         keys.push_back(value);
     }
     draw.vertices=static_cast<std::uint32_t>(keys.size());
@@ -738,15 +801,23 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
             static_cast<std::uint32_t>(std::lower_bound(keys.begin(),keys.end(),value)-keys.begin());
     };
     const auto vertices=draw.topology==1?1u:draw.topology<=3?2u:3u;
+    const bool lineAdjacency=adjacency&&draw.topology<=11;
+    const auto assemblyVertices=adjacency?(lineAdjacency?4u:6u):vertices;
+    const auto primitiveStep=strip?(draw.topology==13?2u:1u):assemblyVertices;
     std::uint32_t segment=0,first=0,previous=0,older=0;
     for(std::uint32_t i=0;i<count;++i){
         const auto value=read(i);
-        if(strip&&stripCut&&value==cut){segment=0;continue;}
+        if(stripCut&&value==cut){segment=0;continue;}
         const auto index=ordinal(value);
         if(!segment)first=index;
         ++segment;
-        if(segment>=vertices&&(strip||segment%vertices==0)){
-            if(draw.topology==1)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{index,index,index});
+        if(segment>=assemblyVertices&&(segment-assemblyVertices)%primitiveStep==0){
+            if(adjacency){
+                const auto start=i-(assemblyVertices-1);
+                const auto last=ordinal(read(start+(lineAdjacency?2u:4u)));
+                draw.primitiveIndices.insert(draw.primitiveIndices.end(),{
+                    ordinal(read(start+(lineAdjacency?1u:0u))),ordinal(read(start+2)),last});
+            }else if(draw.topology==1)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{index,index,index});
             else if(vertices==2)draw.primitiveIndices.insert(draw.primitiveIndices.end(),{previous,index,index});
             else draw.primitiveIndices.insert(draw.primitiveIndices.end(),{draw.topology==6?first:older,previous,index});
         }
@@ -760,7 +831,8 @@ bool prepareIndexedGraphicsStatistics(GraphicsStatisticsDraw &draw,const void *d
 bool graphicsStatisticsSize(const GraphicsStatisticsDraw &draw,std::uint64_t &bytes)
 {
     bytes=0;
-    if(draw.topology<1||draw.topology>6||(!draw.indexed&&!draw.vertices)||!draw.instances)return false;
+    const bool supported=(draw.topology>=1&&draw.topology<=6)||(draw.topology>=10&&draw.topology<=13);
+    if(!supported||(!draw.indexed&&!draw.vertices)||!draw.instances)return false;
     const auto entries=std::uint64_t(draw.indexed?draw.captureVertices:draw.vertices)*draw.instances;
     if(entries>(UINT32_MAX-QueryCaptureDataOffset)/16)return false;
     bytes=QueryCaptureDataOffset+entries*16;
@@ -821,7 +893,7 @@ bool clipGraphicsStatistics(id<MTLCommandBuffer> submission,const NativeQueryHea
     const auto primitives=graphicsInputPrimitiveCount(draw);
     if(!primitives)return true;
     const std::uint32_t args[]={draw.indexed?draw.captureVertices:draw.vertices,primitives,draw.instances,
-        draw.topology,draw.depthClip,draw.indexed?1u:0u,0u};
+        draw.topology,draw.depthClip,draw.indexed?1u:0u,0u,0u};
     id<MTLBuffer> indices=nil;
     if(draw.indexed){
         const auto indexBytes=std::uint64_t(draw.primitiveIndices.size())*sizeof(std::uint32_t);
@@ -848,7 +920,12 @@ bool meshStatisticsSize(const MeshStatisticsDraw &draw,std::uint64_t &bytes,std:
 {
     bytes=0;stride=0;
     if(draw.vertices>256u||draw.primitives>256u||!draw.primitiveVertices||draw.primitiveVertices>3u)return false;
-    const auto row=(std::uint64_t(QueryMeshRecordHeaderBytes)+
+    const bool geometry=draw.geometryStream!=UINT32_MAX;
+    if(geometry){
+        if(draw.geometryStream>=4||draw.vertices!=3||draw.primitives!=1||draw.capturesCull||
+            draw.clipCount>QueryGeometryMaxClipDistances)return false;
+    }else if(draw.clipCount)return false;
+    const auto row=geometry?queryGeometryRecordStride(draw.clipCount):(std::uint64_t(QueryMeshRecordHeaderBytes)+
         std::uint64_t(draw.vertices)*QueryMeshVertexBytes+std::uint64_t(draw.primitives)*
         (draw.capturesCull?QueryMeshCullPrimitiveBytes:QueryMeshPrimitiveBytes)+15)&~UINT64_C(15);
     if(!row||row>UINT32_MAX||draw.groups>(UINT32_MAX-QueryCaptureDataOffset)/row)return false;
@@ -869,7 +946,6 @@ bool initializeMeshStatistics(id<MTLCommandBuffer> submission,id<MTLBuffer> scra
     static_assert(sizeof(Initial)==QueryCaptureDataOffset);
     initial.capacity=draw.groups;
     if(draw.geometryStream!=UINT32_MAX){
-        if(draw.geometryStream>=4||draw.vertices!=3||draw.primitives!=1||stride!=QueryGeometryRecordStride)return false;
         initial.vertices=draw.geometryStream;initial.primitives=0;
         initial.counters[0]=draw.iaVertices;initial.counters[1]=draw.iaPrimitives;
     }else{initial.vertices=draw.vertices;initial.primitives=draw.primitives;}
@@ -893,7 +969,7 @@ bool clipMeshStatistics(id<MTLCommandBuffer> submission,const NativeQueryHeap &h
     std::uint64_t bytes=0;std::uint32_t stride=0;
     if(!scratch||!heap.statisticsClipper||!meshStatisticsSize(draw,bytes,stride)||bytes>scratch.length)return false;
     if(!draw.groups||!draw.primitives)return true;
-    const std::uint32_t args[]={draw.vertices,draw.primitives,draw.groups,draw.primitiveVertices,draw.depthClip,draw.capturesCull?3u:2u,stride};
+    const std::uint32_t args[]={draw.vertices,draw.primitives,draw.groups,draw.primitiveVertices,draw.depthClip,draw.capturesCull?3u:2u,stride,draw.clipCount};
     auto encoder=[submission computeCommandEncoder];if(!encoder)return false;
     if(wait)[encoder waitForFence:fence];
     [encoder setComputePipelineState:heap.statisticsClipper];

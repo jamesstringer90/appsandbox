@@ -25,6 +25,7 @@ typedef struct {
     char    os_type[32];
     char    disk_directory[1024];  /* Optional disk parent; metadata stays in Application Support. */
     char    admin_user[64];
+    char    keyboard_source[256];
     char    admin_pass[512];       /* UTF-8 storage for up to 127 Windows UTF-16 units. */
     int     ram_mb;
     int     hdd_gb;
@@ -136,6 +137,8 @@ BOOL asb_mac_vm_clipboard_sharing_enabled(AsbVmId vm_id);
 BOOL asb_mac_vm_set_clipboard_sharing_enabled(AsbVmId vm_id, BOOL enabled);
 int asb_mac_vm_display_monitor_state(AsbVmId vm_id);
 int asb_mac_vm_set_display_monitor_enabled(AsbVmId vm_id, BOOL enabled);
+int asb_mac_vm_display_hdr_state(AsbVmId vm_id);
+int asb_mac_vm_set_display_hdr_enabled(AsbVmId vm_id, BOOL enabled);
 BOOL asb_mac_vm_sas_supported(AsbVmId vm_id);
 int asb_mac_vm_send_sas(AsbVmId vm_id);
 
@@ -169,6 +172,9 @@ BOOL asb_mac_have_gui_session(void);
  * binds the in-process framebuffer directly (no frame channel / display driver),
  * so readiness is simply running && agent_online -- nothing to probe. */
 int  asb_mac_open_display(AsbVmId vm_id);
+@class NSWindow;
+void asb_mac_set_grid_host(NSWindow *host);
+void asb_mac_place_display(AsbVmId vm_id, NSRect frame);
 
 /* Close the VM's display window if open (no-op otherwise). */
 void asb_mac_close_display(AsbVmId vm_id);

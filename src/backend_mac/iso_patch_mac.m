@@ -11,56 +11,137 @@
 #import "../../tools/provision/win_provision.h"  /* shared answer-file generator (same source the Windows backend uses) */
 
 
-static NSString *windows_input_locale_for_source(NSString *sourceID) {
-    if (!sourceID.length) return nil;
-    NSDictionary<NSString *, NSString *> *layouts = @{
-        @"com.apple.keylayout.ABC": @"0409:00000409",
-        @"com.apple.keylayout.US": @"0409:00000409",
-        @"com.apple.keylayout.USInternational-PC": @"0409:00020409",
-        @"com.apple.keylayout.Dvorak": @"0409:00010409",
-        @"com.apple.keylayout.Dvorak-Left": @"0409:00030409",
-        @"com.apple.keylayout.Dvorak-Right": @"0409:00040409",
-        @"com.apple.keylayout.British": @"0809:00000809",
-        @"com.apple.keylayout.British-PC": @"0809:00000809",
-        @"com.apple.keylayout.German": @"0407:00000407",
-        @"com.apple.keylayout.German-DIN-2137": @"0407:00000407",
-        @"com.apple.keylayout.Austrian": @"0c07:00000407",
-        @"com.apple.keylayout.SwissGerman": @"0807:00000807",
-        @"com.apple.keylayout.French": @"040c:0000040c",
-        @"com.apple.keylayout.French-PC": @"040c:0000040c",
-        @"com.apple.keylayout.CanadianFrench-PC": @"0c0c:00001009",
-        @"com.apple.keylayout.SwissFrench": @"100c:0000100c",
-        @"com.apple.keylayout.Spanish-ISO": @"0c0a:0000040a",
-        @"com.apple.keylayout.Italian-Pro": @"0410:00000410",
-        @"com.apple.keylayout.Portuguese": @"0816:00000816",
-        @"com.apple.keylayout.Brazilian-ABNT2": @"0416:00010416",
-        @"com.apple.keylayout.Russian": @"0419:00000419",
-        @"com.apple.keylayout.RussianWin": @"0419:00000419",
-        @"com.apple.keylayout.PolishPro": @"0415:00000415",
-        @"com.apple.inputmethod.SCIM.ITABC": @"zh-CN",
-        @"com.apple.inputmethod.TCIM.Zhuyin": @"zh-TW",
-        @"com.apple.inputmethod.TCIM.Cangjie": @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{4BDF9F03-C7D3-11D4-B2AB-0080C882687E}",
-        @"com.apple.inputmethod.TCIM.Sucheng": @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{6024B45F-5C54-11D4-B921-0080C882687E}",
-        @"com.apple.inputmethod.Korean.2SetKorean": @"ko-KR"
+typedef struct {
+    const char *name;
+    unsigned language, klid;
+    const char *layout, *variant;
+} MacKeyboardLayout;
+
+static const MacKeyboardLayout *keyboard_layout_for_source(NSString *sourceID) {
+    NSString *prefix = @"com.apple.keylayout.";
+    if (![sourceID hasPrefix:prefix]) return NULL;
+    static const MacKeyboardLayout layouts[] = {
+        { "ABC", 0x0409, 0x00000409, "us", "mac" },
+        { "ABC-India", 0x4009, 0x00004009, NULL, NULL },
+        { "Albanian", 0x041c, 0x0000041c, NULL, NULL },
+        { "Arabic", 0x0401, 0x00000401, "ara", "mac" },
+        { "Arabic-AZERTY", 0x0401, 0x00020401, NULL, NULL },
+        { "Arabic-NorthAfrica", 0x0401, 0x00020401, NULL, NULL },
+        { "Arabic-QWERTY", 0x0401, 0x00000401, NULL, NULL },
+        { "ArabicPC", 0x0401, 0x00000401, NULL, NULL },
+        { "Australian", 0x0c09, 0x00000409, NULL, NULL },
+        { "Austrian", 0x0c07, 0x00000407, "at", "mac" },
+        { "Azeri", 0x042c, 0x0000042c, NULL, NULL },
+        { "Bangla", 0x0445, 0x00000445, NULL, NULL },
+        { "Belgian", 0x0813, 0x00000813, NULL, NULL },
+        { "Brazilian", 0x0416, 0x00000416, NULL, NULL },
+        { "Brazilian-ABNT2", 0x0416, 0x00010416, NULL, NULL },
+        { "British", 0x0809, 0x00000809, "gb", "mac" },
+        { "British-PC", 0x0809, 0x00000809, NULL, NULL },
+        { "Bulgarian", 0x0402, 0x00030402, NULL, NULL },
+        { "Bulgarian-Phonetic", 0x0402, 0x00020402, NULL, NULL },
+        { "Byelorussian", 0x0423, 0x00000423, NULL, NULL },
+        { "Canadian", 0x1009, 0x00000409, NULL, NULL },
+        { "Canadian-CSA", 0x0c0c, 0x00011009, NULL, NULL },
+        { "CanadianFrench-PC", 0x0c0c, 0x00001009, NULL, NULL },
+        { "Colemak", 0x0409, 0x00060409, NULL, NULL },
+        { "Croatian", 0x041a, 0x0000041a, NULL, NULL },
+        { "Croatian-PC", 0x041a, 0x0000041a, NULL, NULL },
+        { "Czech", 0x0405, 0x00000405, NULL, NULL },
+        { "Czech-QWERTY", 0x0405, 0x00010405, NULL, NULL },
+        { "Danish", 0x0406, 0x00000406, "dk", "mac" },
+        { "Devanagari", 0x0439, 0x00000439, NULL, NULL },
+        { "Dutch", 0x0413, 0x00000413, "nl", "mac" },
+        { "Dvorak", 0x0409, 0x00010409, "us", "dvorak-mac" },
+        { "Dvorak-Left", 0x0409, 0x00030409, NULL, NULL },
+        { "DVORAK-QWERTYCMD", 0x0409, 0x00010409, NULL, NULL },
+        { "Dvorak-Right", 0x0409, 0x00040409, NULL, NULL },
+        { "Estonian", 0x0425, 0x00000425, NULL, NULL },
+        { "Finnish", 0x040b, 0x0000040b, "fi", "mac" },
+        { "French", 0x040c, 0x0000040c, "fr", "mac" },
+        { "French-PC", 0x040c, 0x0000040c, NULL, NULL },
+        { "Georgian-QWERTY", 0x0437, 0x00010437, NULL, NULL },
+        { "German", 0x0407, 0x00000407, "de", "mac" },
+        { "German-DIN-2137", 0x0407, 0x00000407, NULL, NULL },
+        { "Greek", 0x0408, 0x00000408, NULL, NULL },
+        { "GreekPolytonic", 0x0408, 0x00060408, NULL, NULL },
+        { "Gujarati", 0x0447, 0x00000447, NULL, NULL },
+        { "Gurmukhi", 0x0446, 0x00000446, NULL, NULL },
+        { "Hebrew", 0x040d, 0x0000040d, NULL, NULL },
+        { "Hebrew-PC", 0x040d, 0x0000040d, NULL, NULL },
+        { "Hebrew-QWERTY", 0x040d, 0x0000040d, "il", "phonetic" },
+        { "Hungarian", 0x040e, 0x0000040e, NULL, NULL },
+        { "Hungarian-QWERTY", 0x040e, 0x0001040e, NULL, NULL },
+        { "Icelandic", 0x040f, 0x0000040f, "is", "mac" },
+        { "Irish", 0x1809, 0x00001809, NULL, NULL },
+        { "Italian", 0x0410, 0x00000410, "it", "mac" },
+        { "Italian-Pro", 0x0410, 0x00000410, NULL, NULL },
+        { "Kannada", 0x044b, 0x0000044b, NULL, NULL },
+        { "Kazakh", 0x043f, 0x0000043f, NULL, NULL },
+        { "LatinAmerican", 0x080a, 0x0000080a, NULL, NULL },
+        { "Latvian", 0x0426, 0x00010426, NULL, NULL },
+        { "Lithuanian", 0x0427, 0x00010427, NULL, NULL },
+        { "Malayalam", 0x044c, 0x0000044c, NULL, NULL },
+        { "Nepali", 0x0461, 0x00000461, NULL, NULL },
+        { "Norwegian", 0x0414, 0x00000414, "no", "mac" },
+        { "Persian", 0x0429, 0x00000429, NULL, NULL },
+        { "Persian-ISIRI2901", 0x0429, 0x00050429, NULL, NULL },
+        { "Polish", 0x0415, 0x00010415, NULL, NULL },
+        { "PolishPro", 0x0415, 0x00000415, NULL, NULL },
+        { "Portuguese", 0x0816, 0x00000816, "pt", "mac" },
+        { "Romanian", 0x0418, 0x00020418, NULL, NULL },
+        { "Romanian-Standard", 0x0418, 0x00010418, NULL, NULL },
+        { "Russian", 0x0419, 0x00000419, "ru", "mac" },
+        { "Russian-Phonetic", 0x0419, 0x00020419, "ru", "phonetic" },
+        { "RussianWin", 0x0419, 0x00000419, NULL, NULL },
+        { "Serbian", 0x0c1a, 0x00000c1a, NULL, NULL },
+        { "Serbian-Latin", 0x081a, 0x0000081a, NULL, NULL },
+        { "Sinhala", 0x045b, 0x0000045b, NULL, NULL },
+        { "Slovak", 0x041b, 0x0000041b, NULL, NULL },
+        { "Slovak-QWERTY", 0x041b, 0x0001041b, NULL, NULL },
+        { "Slovenian", 0x0424, 0x00000424, NULL, NULL },
+        { "Spanish", 0x0c0a, 0x0000040a, NULL, NULL },
+        { "Spanish-ISO", 0x0c0a, 0x0000040a, NULL, NULL },
+        { "Swedish", 0x041d, 0x0000041d, "se", "mac" },
+        { "Swedish-Pro", 0x041d, 0x0000041d, NULL, NULL },
+        { "SwissFrench", 0x100c, 0x0000100c, "ch", "fr_mac" },
+        { "SwissGerman", 0x0807, 0x00000807, "ch", "de_mac" },
+        { "Telugu", 0x044a, 0x0000044a, NULL, NULL },
+        { "Thai", 0x041e, 0x0000041e, NULL, NULL },
+        { "Thai-PattaChote", 0x041e, 0x0001041e, NULL, NULL },
+        { "Turkish", 0x041f, 0x0001041f, NULL, NULL },
+        { "Turkish-QWERTY", 0x041f, 0x0000041f, NULL, NULL },
+        { "Turkish-QWERTY-PC", 0x041f, 0x0000041f, NULL, NULL },
+        { "Turkish-Standard", 0x041f, 0x0001041f, NULL, NULL },
+        { "Ukrainian", 0x0422, 0x00000422, "ua", "macOS" },
+        { "Ukrainian-PC", 0x0422, 0x00000422, NULL, NULL },
+        { "Urdu", 0x0420, 0x00000420, NULL, NULL },
+        { "US", 0x0409, 0x00000409, "us", "mac" },
+        { "USExtended", 0x0409, 0x00020409, NULL, NULL },
+        { "USInternational-PC", 0x0409, 0x00020409, NULL, NULL },
+        { "Vietnamese", 0x042a, 0x0000042a, NULL, NULL },
     };
-    NSString *locale = sourceID ? layouts[sourceID] : nil;
-    if (!locale && [sourceID hasPrefix:@"com.apple.inputmethod.Kotoeri."])
-        locale = @"ja-JP";
-    return locale;
+    const char *name = [sourceID substringFromIndex:prefix.length].UTF8String;
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i)
+        if (!strcmp(name, layouts[i].name)) return &layouts[i];
+    return NULL;
 }
 
-static NSString *windows_input_locale(void) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (!source) return nil;
-    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
-    NSString *locale = windows_input_locale_for_source(sourceID);
-    if (sourceID && !locale)
-        NSLog(@"Windows keyboard: no input profile mapping for %@", sourceID);
-    CFRelease(source);
-    return locale;
+static NSString *windows_input_locale_for_source(NSString *sourceID) {
+    const MacKeyboardLayout *key = keyboard_layout_for_source(sourceID);
+    if (key) return [NSString stringWithFormat:@"%04x:%08x", key->language, key->klid];
+    if ([sourceID isEqualToString:@"com.apple.inputmethod.TCIM.Cangjie"])
+        return @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{4BDF9F03-C7D3-11D4-B2AB-0080C882687E}";
+    if ([sourceID isEqualToString:@"com.apple.inputmethod.TCIM.Sucheng"])
+        return @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{6024B45F-5C54-11D4-B921-0080C882687E}";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.Kotoeri."]) return @"ja-JP";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.Korean."]) return @"ko-KR";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.SCIM."]) return @"zh-CN";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.TCIM."]) return @"zh-TW";
+    return nil;
 }
 
-static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity) {
+static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity, NSString *sourceID) {
     NSString *identifier = NSLocale.currentLocale.localeIdentifier;
     const char *owner = getenv("SUDO_USER");
     if (getuid() == 0 && owner && *owner) {
@@ -76,26 +157,25 @@ static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size
         if ([parts[key] length]) [tag addObject:parts[key]];
     asb_linux_locale_from_tag([tag componentsJoinedByString:@"-"].UTF8String, locale, capacity);
     settings->locale = locale;
+    if (!sourceID.length) return;
 
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (!source) return;
-    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
-    NSString *profile = windows_input_locale_for_source(sourceID);
-    const char *idField = strchr(profile.UTF8String ?: "", ':');
-    uint32_t klid = 0;
-    if (idField && strlen(++idField) == 8) {
-        char *end = NULL;
-        unsigned long value = strtoul(idField, &end, 16);
-        if (*end == '\0') klid = (uint32_t)value;
+    const MacKeyboardLayout *key = keyboard_layout_for_source(sourceID);
+    const char *layout = NULL, *variant = "";
+    if (key) {
+        if (key->layout) {
+            layout = key->layout;
+            variant = key->variant;
+            if (!strcmp(layout, "us") && KBGetLayoutType(LMGetKbdType()) == kKeyboardISO)
+                variant = !strcmp(variant, "dvorak-mac") ? "dvorak-mac-iso" : "mac-iso";
+        } else {
+            layout = asb_linux_xkb_layout(key->klid, &variant);
+        }
     }
-    const char *variant;
-    const char *layout = asb_linux_xkb_layout(klid, &variant);
     const char *inputMethod = NULL;
-    NSArray<NSString *> *macLayouts = @[@"com.apple.keylayout.ABC", @"com.apple.keylayout.British",
-        @"com.apple.keylayout.French", @"com.apple.keylayout.German", @"com.apple.keylayout.Italian",
-        @"com.apple.keylayout.Portuguese", @"com.apple.keylayout.Russian"];
-    if (sourceID && [macLayouts containsObject:sourceID]) variant = "mac";
-    CFTypeRef type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType);
+    NSDictionary *filter = @{ (__bridge NSString *)kTISPropertyInputSourceID: sourceID };
+    NSArray *sources = key ? nil : CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true));
+    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
+    CFTypeRef type = source ? TISGetInputSourceProperty(source, kTISPropertyInputSourceType) : NULL;
     if (type && !CFEqual(type, kTISTypeKeyboardLayout)) {
         NSArray<NSString *> *languages = (__bridge NSArray *)TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
         NSDictionary *language = [NSLocale componentsFromLocaleIdentifier:languages.firstObject ?: @""];
@@ -120,10 +200,40 @@ static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size
     settings->keyboard = layout;
     settings->keyboard_variant = *variant ? variant : NULL;
     settings->input_method = inputMethod;
-    CFRelease(source);
 }
 
 @implementation IsoPatchMac
+
++ (NSString *)currentKeyboardSourceID {
+    uid_t uid = VmDir.ownerUID;
+    if (geteuid() == 0 && uid != 0) {
+        NSTask *task = [NSTask new];
+        NSPipe *output = [NSPipe pipe];
+        task.launchPath = @"/bin/launchctl";
+        task.arguments = @[@"asuser", [NSString stringWithFormat:@"%u", uid], @"/usr/bin/sudo", @"-n", @"-H",
+                           @"-u", [NSString stringWithFormat:@"#%u", uid], @"--",
+                           NSBundle.mainBundle.executablePath, @"--keyboard-source"];
+        task.standardOutput = output;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        task.terminationHandler = ^(NSTask *finished) { dispatch_semaphore_signal(done); };
+        if ([task launchAndReturnError:nil]) {
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+                [task terminate];
+            } else if (task.terminationStatus == 0) {
+                NSData *data = output.fileHandleForReading.readDataToEndOfFile;
+                NSString *identifier = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (identifier.length) return identifier;
+            }
+        }
+        NSLog(@"Could not read the desktop user's keyboard source. Using guest defaults.");
+        return @"";
+    }
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    if (!source) return @"";
+    NSString *identifier = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+    CFRelease(source);
+    return identifier ?: @"";
+}
 
 + (nullable NSString *)toolPath {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -460,6 +570,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
                          vmName:(NSString *)vmName
                       adminUser:(NSString *)adminUser
                       adminPass:(NSString *)adminPass
+                 keyboardSource:(NSString *)sourceID
                            lang:(nullable NSString *)lang
                          diskGb:(int)diskGb
                        testMode:(BOOL)testMode
@@ -484,7 +595,9 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
                               ? sshMsiPath.lastPathComponent : nil;
     BOOL hasOverride = (lang.length > 0);
     NSString *initialLang = hasOverride ? lang : @"en-US";
-    NSString *inputLocale = windows_input_locale();
+    NSString *inputLocale = windows_input_locale_for_source(sourceID);
+    if (sourceID.length && !inputLocale)
+        NSLog(@"Windows keyboard: no input profile mapping for %@", sourceID);
     if (!write_unattend_xml([provDir stringByAppendingPathComponent:@"unattend.xml"],
                             vmName, adminUser, adminPass, initialLang, inputLocale, testMode, templateMode) ||
         !write_prov_scripts(provDir, sshMsiName, templateMode == 2)) {
@@ -590,8 +703,8 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
 }
 
 + (nullable NSString *)ensureSignedWinPayloadZipCached {
-    return ensure_download_cached(@"AppSandbox-0.1.16-win-arm64.zip",
-        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.16/AppSandbox-0.1.16-win-arm64.zip", 300);
+    return ensure_download_cached(@"AppSandbox-0.1.19-win-arm64.zip",
+        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip", 300);
 }
 
 + (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
@@ -601,6 +714,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
                      adminPass:(NSString *)password
                         diskGb:(int)diskGb
                     sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
                       progress:(IsoPatchProgress)progress
                     completion:(IsoPatchCompletion)completion {
     char hash[110];
@@ -627,7 +741,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
     char locale[48];
     AsbLinuxProvisioning settings = { .user = user.UTF8String, .password_hash = hash,
         .hostname = hostname.UTF8String, .timezone = timezone.UTF8String, .ssh_enabled = sshEnabled };
-    read_linux_region(&settings, locale, sizeof(locale));
+    read_linux_region(&settings, locale, sizeof(locale), sourceID);
     NSString *manifestPath = [directory stringByAppendingPathComponent:@"manifest.tsv"];
     int staged = asb_linux_write_manifest(directory.fileSystemRepresentation,
                                          manifestPath.fileSystemRepresentation, &settings);
@@ -697,6 +811,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
 + (void)stageAgentIntoDiskAtURL:(NSURL *)diskURL
                agentResourceDir:(NSString *)agentResDir
                        adminUser:(NSString *)adminUser
+                  keyboardSource:(NSString *)sourceID
                     computerName:(NSString *)computerName
                           diskGb:(int)diskGb
                      sshEnabled:(BOOL)sshEnabled
@@ -744,6 +859,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
         @"--wait-for-user", adminUser,
     ] mutableCopy];
     if (sshEnabled) [args addObject:@"--enable-ssh"];
+    if (sourceID.length) [args addObjectsFromArray:@[@"--keyboard-source", sourceID]];
     if (computerName.length) {
         [args addObject:@"--computer-name"];
         [args addObject:computerName];
