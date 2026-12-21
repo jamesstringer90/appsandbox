@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="230" height="40" viewBox="0 0 230 40">
+  <rect width="230" height="40" rx="8" fill="#326fda"/>
+  <g fill="white">
+    <g transform="translate(35 10) scale(.625)"><path fill-rule="evenodd" d="M6 2h20q4 0 4 4v20q0 4-4 4H6q-4 0-4-4V6q0-4 4-4Zm10 1q-4 7-4 14h4q0 6 2 12h1.8q-2-6-2-14h-4q.5-6 4-12ZM8 9v5h2V9zm14 0v5h2V9zM7 20q9 8 18 0v-2q-9 7-18 0Z"/></g>
+    <text x="62" y="25.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="550">Download for Mac</text>
+  </g>
+</svg>

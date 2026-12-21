@@ -1,162 +1,179 @@
-<img width="1028" height="446" alt="App Sandbox" src="https://github.com/user-attachments/assets/f66dcaff-201e-4cf5-8e23-bc480338f353" />
+<h1 align="center"><img src="src/app_mac/Assets.xcassets/AppIcon.appiconset/icon_256x256.png" width="56" height="56" align="absmiddle" alt=""> App Sandbox</h1>
 
+<p align="center">
+  <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
+  Play games, run 3D apps or give each AI agent its own desktop.<br>
+  <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
+</p>
 
-# App Sandbox
+<p align="center">
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download App Sandbox for Windows 11 Home or Pro on Intel or AMD"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download App Sandbox for macOS on Apple silicon"></a>
+</p>
 
-App Sandbox is a virtual machine app for Windows and macOS that's focused on performance and ease of use.
+<p align="center">
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>
+</p>
 
-[![All-time downloads](https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?style=for-the-badge&label=All-time%20downloads)](https://github.com/jamesstringer90/appsandbox/releases) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/gzKH2C3yzD)
+[![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-Windows features:
-- Works on Windows 11 Home or Pro, without Hyper-V
-- Windows 11 or Ubuntu 26.04 LTS VM Support
-- Zero touch install
-- Copy and Paste
-- 2 Channel Audio
-- GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12, 11, 10, 9 (Windows only), OpenGL, Vulkan, CUDA, OpenCL
-- When an NVIDIA GPU is shared, DLSS and CUDA is supported
-- GPU Hardware Video Decoder/Encoder support
-- HDR (Windows and Ubuntu 26.04 Guests)
-- Up to four gamepads with rumble in Windows and Ubuntu VMs
-- **Match window size** follows your display's refresh rate up to **240 Hz** in GPU-enabled Windows and Ubuntu VMs
-- SSH via Hyper-V socket proxy (no network required)
-- File Transfer
-- Snapshots
-- Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
-- Host to client hot-key support
-- Provision and boot with / without internet
-- Supports running Claude Cowork and Docker inside the VM thanks to Nested Virtualization Support
-- Local API, MCP server, and Python SDK
+## Use your PC or Mac to easily spawn multiple VMs that share your GPU
 
-Mac features:
-- macOS or Windows 11 ARM, or Ubuntu 26.04 ARM VM support
-- Zero touch install
-- Copy and Paste
-- GPU Acceleration via Paravirtualization (GPU-PV) with support for DirectX 12 (Windows only), OpenGL, Vulkan, Metal (macOS only)
-- GPU Hardware Video Decoder/Encoder support
-- HDR (Windows and Ubuntu 26.04 Guests)
-- Up to four gamepads with rumble in Windows and Ubuntu VMs
-- 2 Channel Audio
-- SSH via virtio-vsock (no network required)
-- File Transfer
-- Host to client hot-key support
-- Multiple resolution options as well as optional dynamic resolution, and fullscreen mode
-- **Match window size** follows your display's refresh rate up to **120 Hz** in GPU-enabled Windows and Ubuntu VMs
-- Provision and boot with / without internet
-- Local API, MCP server, and Python SDK
+Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
 
-Requirements:
-Windows 11 with an x64 Processor or macOS 27 or newer (M Series)
+<p align="center">
+  <picture>
+    <source media="(max-width: 540px)" srcset="docs/gpu-sharing-mobile.png">
+    <img src="docs/gpu-sharing.png" width="768" alt="Your desktop and two VMs share one physical GPU through the host graphics driver. The Windows 11 and Ubuntu VMs each have a virtual GPU.">
+  </picture>
+</p>
 
-## About App Sandbox
+Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). You don’t need to enable the Hyper-V role or install Linux, Proxmox or QEMU separately.
 
-App Sandbox creates and runs full desktop virtual machines — Windows 11, Ubuntu, and
-macOS. It is free and open-source (MIT), distributed as prebuilt binaries (EV-signed on
-Windows, Apple-Developer-signed on macOS) on its
-[Releases](https://github.com/jamesstringer90/appsandbox/releases) page. Use the graphical
-UI or automate it through the API, MCP server, or Python SDK. Pick an OS and an installer
-image, and App Sandbox provisions the disk, runs an unattended install, and boots the
-guest. You supply a Windows or Ubuntu ISO; macOS guests download their restore image
-automatically. It runs on a Windows 11 (x64) PC or an Apple Silicon Mac, including laptops.
+### Gaming and 3D on Windows 11 Home or Pro
 
-**Runs on Windows 11 Home, without Hyper-V.** On Windows, App Sandbox does not use Hyper-V
-or Hyper-V Manager; it creates and runs VMs through the Windows Host Compute System (HCS)
-and Host Compute Network (HCN) APIs, which require only the *Virtual Machine Platform*
-feature. Hyper-V is limited to Windows 11 Pro and Enterprise, while Virtual Machine
-Platform is available on Windows 11 Home, so a Windows 11 Pro license is not required.
-Virtual Machine Platform is the same Windows feature WSL2 uses.
+GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its installed driver with your VMs.
 
-**What you can use it for:**
-- A full Windows or Ubuntu **desktop** VM — a complete graphical OS with GPU acceleration
-  (OpenGL, Vulkan, CUDA, DLSS, D3D) — for building and testing your own software on a clean install.
-- Running a program in a VM, kept separate from your main OS and files.
-- Developing and testing Windows drivers: a built-in **Test Mode** enables test-signing
-  inside the guest, so the host's Secure Boot and boot configuration are left unchanged.
-- Running a computer-use AI agent (such as Claude's computer use model) in its own VM. App
-  Sandbox provides the desktop and the VM; the agent's own model loop runs inside the guest.
-  Several agents can run at once, each in its own VM, on a single laptop or desktop.
-- Creating GPU-accelerated (**GPU-PV**) VMs, from the GUI or the headless API.
-- Scripting the VM lifecycle from code — create, snapshot, branch, SSH into, and delete
-  GPU-accelerated VMs — with the Python SDK.
+<p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
-**API and MCP.** App Sandbox supports automation through a local HTTP API, MCP
-server, and Python SDK on Windows and macOS, with the GUI or in headless mode.
-See the [API, MCP, and Python SDK documentation](tools/headless-api/README.md)
-for setup and usage.
+- **Gaming** — Fullscreen, HDR, up to **240 Hz** and up to four gamepads with rumble.
+- **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
+- **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12) in Windows, plus Vulkan and OpenGL in Windows and Ubuntu.
+- **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
-**How it works:** this repo also aims to be a working example of creating full desktop VMs
-programmatically with the Windows HCS/HCN APIs and Apple's Virtualization.framework. On
-Windows, App Sandbox submits a hand-built HCS machine document to `computecore.dll` /
-`computenetwork.dll` — the HCS/HCN layer that also underlies WSL2 and Windows Sandbox —
-rather than going through Hyper-V Manager. GPU acceleration uses GPU paravirtualization
-(GPU-PV) to share the host's installed GPU with the guest — the same WSL2 path, not a
-dedicated passthrough (no VFIO/IOMMU, no second GPU). Windows guests get DirectX 12, 11, 10, 9, OpenGL,
-Vulkan, CUDA, and OpenCL; Ubuntu guests the same minus DirectX; macOS guests Metal. A custom
-**IddCx** indirect display driver and a virtual audio device carry the screen and sound, and
-guest↔host clipboard, audio, input, and SSH run over **Hyper-V sockets**. Guest disks are
-built by an in-repo tool with support for ext4, squashfs, qcow2, and VHDX. On macOS, App
-Sandbox uses Apple's **Virtualization.framework** (`VZVirtualMachine`, `VZMacOSInstaller`)
-over **virtio-vsock**. On Windows, Linux (Ubuntu) guests reach the GPU through a custom
-DRM/KMS kernel module (`asb_drm`), Microsoft's WSL2 `dxgkrnl`, and a custom Mesa build. The
-apps are native C / Objective-C with an HTML/JS UI (WebView2 on Windows, WKWebView on macOS).
+### GPU acceleration on Apple silicon
 
-Windows guests on macOS use **QEMU 11.1.3** with HVF acceleration, built from our
-public [asb-qemu fork](https://github.com/jamesstringer90/asb-qemu/tree/asb-ivshmem-11.1.3).
-It preserves our four ivshmem changes, including support on macOS and the optional
-`x-device-id` override. QEMU, its libraries, and firmware ship inside the macOS app.
-See the [QEMU build notes](vendor/qemu-ivshmem/README.md) for the pinned source and
-rebuild instructions.
+Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windows 11 and Ubuntu VMs. Our custom **App Sandbox Metal GPU** driver lets them share your Mac’s GPU.
 
-# Tips:
-The default username is `user` and the default password is `test123`
+<p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
-**How to upgrade an existing VM**
+- **Display and input** — Fullscreen, HDR and up to four gamepads with rumble in Windows and Ubuntu.
+- **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
+- **macOS VMs** — Metal graphics with Apple’s built-in virtual GPU.
+- **Video** — Hardware encoding and decoding in macOS, Windows and Ubuntu VMs.
 
-1. [Download the latest App Sandbox](https://github.com/jamesstringer90/appsandbox/releases/latest) for your computer.
-2. Extract and open the new version of App Sandbox, then launch your existing VM.
-3. Copy the ZIP you downloaded and paste it into the VM. For a Windows VM on a Mac, use the **Windows ARM64 ZIP** from the same release instead.
-4. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside it. **Save your work before running the upgrader. The VM will restart automatically.**
-   - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y**.
+## Get started
+
+- **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
+- **macOS 27+ on Apple silicon** — Extract the ZIP and open **AppSandbox.app**.
+
+<p align="center"><img src="docs/app-sandbox-list.png" width="720" alt="App Sandbox on Mac with Windows, Ubuntu and macOS running"></p>
+
+### Create a virtual machine
+
+Click **New Sandbox**, choose an OS and select its installer. Click **Create Sandbox** to install and boot it automatically.
+
+<p align="center"><img src="docs/new-sandbox.png" width="640" alt="New Sandbox with Windows 11, Ubuntu and macOS on a Mac"></p>
+
+- **Windows 11** — [Intel or AMD ISO](https://www.microsoft.com/software-download/windows11) or [ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64) for Macs and Windows on Arm.
+- **Ubuntu** — [26.04 LTS Desktop ISO](https://ubuntu.com/download/desktop) for your processor.
+- **macOS** — App Sandbox downloads the installer from Apple on your Mac.
+
+> **Default VM login** — Username `user` · Password `test123`<br>
+> You can change both under **Guest access** during setup.
+
+### Ask your AI agent to do it
+
+Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the connection steps. Then paste this into your AI chat.
+
+<p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
+
+> Use App Sandbox MCP to create Windows 11 and Ubuntu VMs with GPU acceleration. Check my hardware, ask me for the ISOs and confirm the settings before starting.
+
+## App Sandbox Swarm Manager
+
+Watch your AI agents work in parallel, each in its own VM.
+
+[![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+
+> Use App Sandbox MCP to open Swarm Manager. Assign one subagent per VM to build a different Blender model for a space scene. Export each model as a GLB file.
+
+## Quick tips
+
+**Right-click the VM window’s title bar** to open the viewer menu. In Windows and Ubuntu VMs, you can mute audio, toggle clipboard sharing and use these controls.
+
+- **Transmit Keyboard Hotkeys** sends shortcuts to the VM.
+- **Match window size** adjusts the VM’s resolution as you resize the window.
+- **File transfer** copies files and folders without networking or clipboard sharing. It never overwrites existing files.
+- **Borderless fullscreen** is available on Windows. To exit, move the pointer to the very top center of the screen and click **Exit fullscreen** when it appears.
+
+**Using a gamepad?** Connect it to your computer, click inside a Windows or Ubuntu VM and press a face button (A, B, X, Y or equivalent). Repeat for up to four controllers.
+
+<details>
+<summary><strong>Upgrade an App Sandbox VM</strong></summary>
+
+**Windows and macOS VMs** — Save your work first. The upgrade restarts the VM automatically.
+
+1. [Download App Sandbox](https://github.com/jamesstringer90/appsandbox/releases) for your computer. Extract it, open the new version and start your VM.
+2. Copy the downloaded ZIP into the VM. **For a Windows VM on a Mac**, use the **Windows Arm64 ZIP** from the same release instead.
+3. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside.
+4. Run the upgrader inside the VM.
+   - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y** to install.
    - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
 
-**Ubuntu** — Create a new VM to get the latest guest components, or ask Claude or Codex to help you update them manually in your existing VM.
+**Ubuntu VMs** — Create a new VM for the latest guest components, or ask your AI assistant to help update your existing VM manually.
 
-[Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
+</details>
 
-**Gamepads** — Connect your controllers to your computer, click inside the VM window and press a face button (A, B, X, Y or equivalent) on each controller to join.
+<details>
+<summary><strong>Test GPU acceleration on Windows</strong></summary>
 
-When your VM is running and open, right clicking its title bar will show several options like transmit hotkeys, mute audio and match window size where your VM display dynamically resizes to your viewers size.
+On a Windows PC, download [gpu-test.zip](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.2/gpu-test.zip), extract it inside your Windows VM and run `gpu-test.exe`.
 
-[Windows] Need a high performance remote desktop to remotely access your VM? [Phaze](https://phaze.app) works well  
+Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL and Vulkan. A missing or incorrectly rendered cube points to a problem with that graphics API. Individual games can still have compatibility issues even if all six pass.
 
-[Windows] You can check if the GPU-PV driver setup is working by running gpu-test.exe inside your App Sandbox Windows VM, gpu-test.exe will show a box with 6 rotating cubes, each using a different rendering engine (D3D9, D3D10, D3D11, D3D12, OpenGL and Vulkan).  If one or more fail, they will not correctly show a rotating cube for that rendering API.  [gpu-test.zip](https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.2/gpu-test.zip). Note: The rendering API succeeding means that the GPU-PV worked, but sometimes games or apps are coded in such a way that they will not detect the GPU-PV system correctly and still show an error.
+</details>
 
-## How to support the project
+<details>
+<summary><strong>Connect over SSH or remote desktop</strong></summary>
 
-Show people on Reddit, Twitter, Youtube, Tiktok or your favorite forum how you use App Sandbox to do something cool.  Even if you just mention it's one of the tools in your workflow that would be super helpful, and will bring a lot of awareness to the project!  
+- **SSH** — When creating the VM, select **SSH server**, then **Deploy SSH key**. This lets your AI agent [run commands over SSH](tools/headless-api/README.md#ssh-and-key-deployment) without a password prompt, even with guest networking disabled.
+- **Remote desktop** — For remote access to a Windows VM, try [Phaze](https://phaze.app).
 
-## Sharing fixes and features
+</details>
 
-Thank you for sharing fixes and ideas! Pull requests, including AI-assisted changes
-from your own fork, are welcome as suggestions. They are unlikely to be formally
-reviewed or merged, but contributions that help shape a change will be credited.
-See the [contribution guidelines](CONTRIBUTING.md) for details.
+<details>
+<summary><strong>Templates, disk space and Windows tools</strong></summary>
 
-## License
+- [Build a template](tools/headless-api/README.md#templates-snapshots-and-branches) for Windows guests on either host or macOS guests on Mac.
+- Grow the disk in **Edit** with the VM stopped and no snapshots or branches. Growth is permanent. The system volume expands on the next boot.
+- On Windows hosts with nested virtualization, run Docker or Claude Cowork inside a Windows VM. For driver development, **Test Mode** enables test-signing inside the guest.
 
-AppSandbox is licensed under the [MIT License](LICENSE) — Copyright (c) 2026 James Stringer.
+</details>
 
-Guest drivers and bundled third-party components retain their own licenses,
-including [asb-dxgkrnl](https://github.com/jamesstringer90/asb-dxgkrnl),
-[asb-mesa](https://github.com/jamesstringer90/asb-mesa), and QEMU.
-AppSandbox's Linux DRM module (`tools/linux/asb_drm/`) is dual-licensed MIT OR
-GPL-2.0. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for component
-licenses and source links.
+## Guides
 
-## Acknowledgements
+[API & Python SDK](tools/headless-api/README.md) · [MCP tools](tools/headless-api/README.md#mcp-tools) · [File transfers](tools/headless-api/README.md#file-transfers) · [SSH](tools/headless-api/README.md#streaming-ssh-sessions) · [Snapshots](tools/headless-api/README.md#templates-snapshots-and-branches) · [All releases](https://github.com/jamesstringer90/appsandbox/releases)
 
-Beyond my own experience building [Easy-GPU-PV](https://github.com/jamesstringerparsec/Easy-GPU-PV), I found [NanaBox](https://github.com/M2Team/NanaBox) to be a really helpful resource for understanding HCS.
+<details>
+<summary><strong>Technical deep dive · Why App Sandbox?</strong></summary>
 
-## Author
+**Free and [MIT-licensed](LICENSE).** [James Stringer](https://www.linkedin.com/in/jamesstringerphotography/), creator of [Easy-GPU-PV](https://github.com/jamesstringer90/Easy-GPU-PV) (5,000+ GitHub stars), has shipped [20+ App Sandbox releases](https://github.com/jamesstringer90/appsandbox/releases).
 
-[James Stringer](https://www.linkedin.com/in/jamesstringerphotography/) — author of [Easy-GPU-PV](https://github.com/jamesstringerparsec/Easy-GPU-PV).
+**Signed downloads.** App Sandbox LLC ships [EV-signed Windows binaries](tools/sign/SIGNING.md) for x64 and Arm64 with Microsoft-signed driver catalogs. The [Mac app](tools/sign/SIGNING_MAC.md) is signed with Developer ID and notarized by Apple.
+
+**Windows 11 Home or Pro.** Run multiple VMs through [Host Compute System](src/backend_win/hcs_vm.c) and Virtual Machine Platform. Home users don’t need the [Hyper-V role](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/get-started/install-hyper-v) or a Pro upgrade.
+
+**Games and 3D apps on Windows.** [GPU-PV](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization) shares your GPU with VMs while you keep using your PC. Windows 11 guests support D3D12, D3D11, Vulkan, OpenGL, HDR, up to 240 Hz and up to [four controllers with rumble](src/core/gamepad.h). [VirtualBox 7.2](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/guestadditions.html) lists Direct3D 11.0 or 11.1 for those guests. Game compatibility varies.
+
+**Cross-platform testing on Mac.** Run [macOS](src/backend_mac/vz_vm.m), [Windows and Ubuntu](src/backend_mac/qemu_vm.m) side by side on Apple silicon. Our [Windows driver](tools/gpu-umd) sends D3D12 and D3D11 commands to [Metal](tools/gpu-worker-mac). [Parallels Desktop 27](https://www.parallels.com/blogs/parallels-desktop-power-user-tips/) lists up to DirectX 11.1 for Windows 11 on Arm.
+
+**Persistent desktops.** [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/) discards changes on close. App Sandbox keeps each VM’s disk. On Windows hosts, [branch a snapshot](src/backend_win/snapshot.c) to test changes without copying the entire disk.
+
+**Full MCP support and headless automation.** The built-in [MCP server](src/core/mcp_server.c) exposes the [HTTP API’s VM operations](src/core/api_operations.c). Create VMs, transfer files and run commands over SSH from your AI client or the [Python SDK](tools/headless-api/asb.py). Both work in [headless mode](tools/headless-api/README.md#start-appsandbox).
+
+**Computer use in parallel.** Give each agent its own desktop. Agents can take screenshots and send mouse and keyboard input with viewers closed. Watch them in [Swarm Manager](tools/headless-api/README.md#swarm-manager) or [take over one VM](tools/headless-api/README.md#desktop-input-and-user-control) while the others keep working.
+
+**D3D12 test results** · Windows 11 ARM64 on an M5 Max · [Windows HLK](reports/HLK-PASS-LIST.md) · [vkd3d-proton](reports/VKD3D-PROTON-PASS-LIST.md)
+
+</details>
+
+## Community
+
+Thanks to [NanaBox](https://github.com/M2Team/NanaBox) for the HCS reference.
+
+[Join App Sandbox on Discord](https://discord.gg/gzKH2C3yzD)
+
+I welcome [pull requests](CONTRIBUTING.md), including AI-assisted work, as suggestions. I rarely review or merge them directly, but I credit contributions that shape a change.
+
+[MIT](LICENSE) © 2026 James Stringer. The [Linux DRM module](tools/linux/asb_drm) is dual-licensed MIT or GPL-2.0. Bundled components retain their own licenses. See [third-party notices](THIRD-PARTY-NOTICES.md) and [QEMU source and build notes](vendor/qemu-ivshmem/README.md).
