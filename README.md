@@ -89,7 +89,7 @@ and confirm the settings before starting.
 
 Watch your AI agents work in parallel, each in its own VM.
 
-[![Animation of eight simulated agents building different 3D models in Blender-style editors across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+[![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
 
 ```text
 Use App Sandbox MCP to open
