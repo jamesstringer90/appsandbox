@@ -96,15 +96,16 @@ and confirm the settings before starting.
 
 ## App Sandbox Swarm Manager
 
-Watch your AI agents test different features of the same build in parallel, each in its own VM.
+Watch your AI agents work in parallel, each in its own VM.
 
-[![Eight agents test materials, orbit, move, scale, roughness, zoom, subdivision and export in separate Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+[![Animation of eight simulated agents building different 3D models in Blender-style editors across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
 
 ```text
-Open Swarm Manager with App Sandbox MCP.
-Test the same build of my app in each VM.
-Give each subagent a different feature
-to test. Leave failures open for me.
+Use App Sandbox MCP to open
+Swarm Manager. Assign one subagent
+per VM to build a different Blender
+model for a space scene. Export
+each model as a GLB file.
 ```
 
 ## Guides
