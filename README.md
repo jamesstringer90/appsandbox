@@ -17,11 +17,18 @@
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## One GPU, multiple VMs
+## One PC or Mac, three desktops
 
-![One GPU powers a Windows 11 VM running a game, your desktop editing video and an Ubuntu VM rendering a 3D model.](docs/gpu-sharing.svg)
+Keep using your PC or Mac while both VMs share its GPU.
 
-Share your GPU with Windows and Ubuntu VMs using **GPU paravirtualization (GPU-PV)** on Windows or **App Sandbox Metal GPU** on Mac.
+<p align="center">
+  <picture>
+    <source media="(max-width: 540px)" srcset="docs/gpu-sharing-mobile.png">
+    <img src="docs/gpu-sharing.png" width="768" alt="Your desktop and two VMs share one physical GPU through the host graphics driver. The Windows 11 and Ubuntu VMs each have a virtual GPU.">
+  </picture>
+</p>
+
+Windows uses **GPU paravirtualization (GPU-PV)**. Apple silicon Macs use **App Sandbox Metal GPU** for Windows and Ubuntu VMs.
 
 ### Gaming on Windows 11 Home
 
