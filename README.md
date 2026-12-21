@@ -41,13 +41,13 @@ Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to tw
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12), Vulkan and OpenGL.
 - **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
 
-### Gaming and 3D on Apple silicon
+### GPU acceleration on Apple silicon
 
 Our custom **App Sandbox Metal GPU** driver lets Windows 11 and Ubuntu VMs share your Mac’s GPU.
 
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
-- **Gaming** — Fullscreen, HDR, up to **120 Hz** and up to four gamepads with rumble.
+- **Display and input** — Fullscreen, HDR, up to **120 Hz** and up to four gamepads with rumble.
 - **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
 - **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
 
