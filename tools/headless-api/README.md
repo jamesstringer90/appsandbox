@@ -1,9 +1,16 @@
-# AppSandbox API, MCP, and Python SDK
+# App Sandbox API, MCP and Python SDK
 
-Create and manage desktop VMs, capture screenshots, send mouse and keyboard input,
-run commands over SSH, and subscribe to status events. The local HTTP/JSON API,
-MCP server, and dependency-free Python SDK (`asb.py`) are available with the GUI
-or in headless mode. They operate on the same VMs and viewers.
+One local server manages every VM on the host. An AI client can use MCP to
+deploy a build, run it over SSH and test the graphical app with a mouse,
+keyboard or virtual controller. You can watch each desktop in Swarm Manager
+or run the same tests with the viewers closed.
+
+[Connect an MCP client](#mcp) · [Swarm Manager](#swarm-manager) ·
+[File transfers](#file-transfers) · [Desktop input](#desktop-input-and-user-control) ·
+[SSH](#streaming-ssh-sessions) · [HTTP routes](#http-routes)
+
+To list VMs from Python, open App Sandbox and run this beside [asb.py](asb.py).
+The SDK uses only the Python standard library.
 
 ```python
 import asb
@@ -18,7 +25,8 @@ for vm in c.list():
 
 **The regular AppSandbox GUI automatically starts both the API and MCP server.**
 Open AppSandbox normally to use either service. Headless mode is optional and
-runs the same services without the management window.
+runs the same services without the management window. Swarm Manager and
+host monitor discovery require the desktop app.
 
 To run in headless mode, launch the host from an elevated terminal.
 
@@ -61,7 +69,9 @@ per-run bearer token to `host.json`:
 
 The file contains `endpoint`, `port`, `token`, `pid`, `version`, `apiVersion`,
 `mcpEndpoint`, and `mcpTransport`. Read it after starting AppSandbox so clients
-use the current connection details.
+use the current connection details. Treat the token like a password.
+A connected client can control VMs and access files on the host. Keep
+`host.json` and its contents out of prompts, logs and source control.
 
 ### Python
 
@@ -99,13 +109,51 @@ name, HTTP method, path, and input schema. Python exposes it through
 
 ### MCP
 
-Configure an MCP client for Streamable HTTP using the discovery file's
-`mcpEndpoint` and an `Authorization: Bearer <token>` header. The MCP endpoint is
-`/mcp` on the same listener as the HTTP API.
+1. Open App Sandbox and select **MCP online** in the toolbar.
+2. Choose **ChatGPT desktop**, **Codex CLI**, **Claude Code**, **GitHub Copilot in VS Code**
+   or **Other MCP client**. Follow the instructions for your client on this computer.
+3. Start a new session and ask for a read-only check.
+
+> Use the App Sandbox vm_list tool to list my VMs and their current states. Make no changes.
+
+For manual setup, choose **Streamable HTTP**. Use `mcpEndpoint` from
+`host.json` as the URL and send `Authorization: Bearer <token>` with the
+current token. The endpoint is `/mcp` on the API listener. A remote connector
+cannot reach this computer's loopback address directly.
+
+The token changes each time App Sandbox restarts. Rerun the launch command
+shown in the app or update the client's header. If the port changed, update
+the URL too.
+
+### Run a test across VMs
+
+Give each worker a different VM. Your AI client manages the workers and
+chooses which tools they can use. One worker can operate a guest while you
+use another.
+
+1. Call `api_version` for host capabilities and `vm_list` for persistent IDs.
+   Use each entry's `id` as `vm_id`. Use `template_list` for template IDs.
+2. Start stopped guests with `vm_start`. Follow [status events](#status-events)
+   or check `vm_status` until each guest is online. Open [Swarm Manager](#swarm-manager)
+   if you want to watch.
+3. [Transfer the build](#file-transfers) and check completion. Use
+   [SSH](#streaming-ssh-sessions) for command output and `screenshot` for
+   the actual desktop. Neither takes control of the guest's input.
+4. For UI tests, [request control](#desktop-input-and-user-control) of that
+   VM, then send `input` actions. Check the result with a fresh screenshot.
+   Finish with `input_finish` and close any SSH sessions.
+
+### MCP tools
+
+Use `tools/list` to discover the tools and argument schemas on the connected
+version. If you implement a client, send `initialize`, retain the returned
+`Mcp-Session-Id` and send `notifications/initialized` before listing or calling
+tools. Use the same session for event subscriptions and reads.
 
 | Tool group | Tools |
 |---|---|
 | Discovery | `api_version`, `host_status`, `vm_list` |
+| Swarm Manager | `host_monitors`, `grid_open`, `grid_fullscreen`, `grid_status`, `grid_configure`, `grid_close` |
 | VMs | `vm_status`, `vm_create`, `vm_edit`, `vm_start`, `vm_shutdown`, `vm_stop`, `vm_delete` |
 | Templates | `template_list`, `template_status`, `template_create`, `template_delete` |
 | Viewer | `display_status`, `display_configure`, `display_open`, `display_close`, `send_sas` |
@@ -162,11 +210,9 @@ The OS identifiers are `windows11`, `ubuntu2604lts`, and `macos27`, selecting
 Windows 11, Ubuntu 26.04 LTS, and macOS 27 respectively. No other Linux distribution
 or Ubuntu version is supported. Use `osName` and `guestOsNames` for display labels.
 
-Windows guests support direct Unicode input through the AppSandbox guest input
-helper. Native macOS and Ubuntu guests support physical keys and text
-representable by the host keyboard layout. Native macOS accepts the physical
-keys covered by its key mapping. Unsupported host or guest features return
-`501 not_supported`; malformed arguments return `400 invalid_arg`.
+Windows and Ubuntu guests support [literal Unicode input and virtual gamepads](#input-actions)
+with compatible guest components. Native macOS guests accept mapped physical
+keys and text representable by the host keyboard layout.
 
 Windows and Ubuntu guest screenshots require their AppSandbox guest display
 components. Native macOS screenshots use the VM display. Screenshot capture,
@@ -196,7 +242,8 @@ A VM status object contains:
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
-hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName
+hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName,
+diskResizeSupported, fileTransferSupported, agentVersion
 ```
 
 Both hosts derive `state` using the same order:
@@ -209,6 +256,9 @@ Both hosts derive `state` using the same order:
 | `stopping` | Running VM has a shutdown request in progress |
 | `installing` | Powered on, with installation incomplete |
 | `online` | Installation complete and guest agent online |
+
+The guest agent is the service installed inside the VM. Its version is
+reported as `agentVersion`. Your AI client runs separately.
 
 Use `running` to check whether the VM is powered on and `agentOnline` for guest
 agent availability. `building` and `progress` report provisioning progress.
@@ -232,7 +282,7 @@ code, created = c.create(
     ramMb=8192,
     cpuCores=4,
     networkMode=1,
-    testMode=True,
+    gpuMode=1,
     adminUser="user",
     adminPass="test123",
     sshEnabled=True,
@@ -303,7 +353,10 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 `host()` returns `hostCores`, `hostRamMb`, `freeGb`, `vmCores`, `vmRamMb`,
 `vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id` and
 `name`. Windows also reports `location`. On Mac, the Metal entry includes
-`minMemoryMb`, `maxMemoryMb` and `defaultMemoryMb`. Check `gpuWorkerReady`
+`minMemoryMb`, `maxMemoryMb`, `defaultMemoryMb` and `defaultFor`. When creating
+a VM, omit both `gpuMode` and `gpuId` to use Metal for guest types listed in
+`defaultFor`. Windows template builds on Mac use software graphics. Choose
+Metal when deploying the VM from the template. Check `gpuWorkerReady`
 and `gpuAcceptedMemoryMb` in the running VM's status to verify activation.
 
 `edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `networkMode`,
@@ -346,11 +399,85 @@ Use `snap_index=-2` for branches of the base disk. The base disk itself is not
 a deletable snapshot; its branches can be renamed or deleted. Snapshot and
 branch indices must be integers within the operation's supported range.
 
+## Swarm Manager
+
+Swarm Manager shows every running VM, including those started with
+`openDisplay: false`. Opening it brings standalone viewers into one workspace.
+Closing it returns to List and leaves the guests running. The workspace
+requires the desktop app on Windows or macOS. A headless host returns
+`501 not_supported` for these tools.
+
+| MCP tool | Arguments and result |
+|---|---|
+| `host_monitors` | Read `monitors`. Each entry has `id`, `name`, `primary`, desktop bounds (`x`, `y`, `width`, `height`) and `gridFullscreen`. Coordinates increase right and down from the primary display. |
+| `grid_open` | Open a regular window or leave fullscreen. |
+| `grid_fullscreen` | Pass `monitorId` from `host_monitors`. Omit `expandedVmId` or use `"all"` to show every VM. Pass a running VM ID to enlarge it. |
+| `grid_status` | Read `active`, layout and ordered `panes`. In List this returns `{"active":false}`. |
+| `grid_configure` | Change one or more settings in an active workspace. |
+| `grid_close` | Return to List without stopping VMs. |
+
+For example, ask your agent to put Swarm Manager fullscreen on the monitor
+to the right, give the Windows VM 60% of the width and stack the others
+beside it. The agent can match the monitor by position, call `grid_fullscreen`
+with its ID, then call `grid_configure` with the Windows VM first. Replace
+the example ID with the actual running VM's ID.
+
+```json
+{"layout":"left","mainPercent":60,"order":["vm-0123456789abcdef"],"expandedVmId":"all"}
+```
+
+- `layout` accepts `auto`, `grid`, `columns`, `stack`, `left`, `right`, `top` or `bottom`.
+  The last four place the first VM on that side. Set `mainPercent` from 30 to 75 in steps of 5.
+- `order` accepts up to 32 unique running VM IDs. Omitted VMs follow.
+  Use `[]` for library order. `expandedVmId` selects one VM or `"all"`.
+- `reset: true` restores defaults before applying other settings.
+
+Changes are asynchronous. After acceptance, check `grid_status` for the
+requested state and `host_monitors` for fullscreen placement. If you receive
+a conflict during a transition, check the state before retrying.
+Pane bounds (`left`, `top`, `right`, `bottom`) are in the host window. For
+guest input, use pixels from that VM's screenshot.
+
+Python uses the same operation names and argument keys as MCP.
+
+```python
+print(c.operation("host_monitors"))
+print(c.operation("grid_status"))
+```
+
+## File transfers
+
+Check `fileTransferSupported` in `vm_status` before copying.
+Use these tools to copy builds into a guest or collect test artifacts without
+guest networking, SSH or clipboard sharing. They require a compatible guest
+agent. File contents travel directly between the host and guest.
+
+| MCP tool | Arguments in addition to `vm_id` |
+|---|---|
+| `file_list` | Set `side` to `host` or `guest`. Omit `path` for the home directory. Pass `nextOffset` as `offset` for the next page. The maximum `limit` is 512. |
+| `file_transfer_start` | Set `direction` to `toGuest` or `fromGuest`, `mode` to `file` or `directory`, and `hostPath` and `guestPath` to the exact paths including the destination name. |
+| `file_transfer_batch` | Use the same direction and two directory paths. Pass `items` with up to 128 immediate children, each with a `name` and `mode`. |
+| `file_transfer_list` | List recent transfers for the VM. |
+| `file_transfer_status` | Pass the returned `transferId` as `transfer_id`. Batch results have a separate ID for each entry in `transfers`. |
+| `file_transfer_cancel` | Pass `transfer_id`, then check status until the job ends. |
+
+A queued copy can still fail. Check `state` for `completed`, `failed` or
+`cancelled`. Progress includes `bytesTransferred`, `bytesTotal` (null until
+known), `filesCompleted` and `bytesPerSecond`. Existing destinations are
+never overwritten. For `symbolic_links_present`, ask whether to omit links
+or cancel. Retry with `skipSymbolicLinks: true` only if the user chooses
+to omit them.
+
+The Python methods have the same names. Use `host_path`, `guest_path` and
+`skip_symbolic_links` for their keyword arguments.
+
 ## Viewers and screenshots
 
 | Python method | Result or effect |
 |---|---|
-| `display_status(name)` | `{open, ready}` without opening a viewer |
+| `display_status(name)` | Read viewer and guest display settings without opening a viewer |
+| `configure_display(name, fullscreen=..., hdr_enabled=..., automatically_disable_extra_displays=...)` | Set one or more supported options |
+| `send_sas(name)` | Request Ctrl+Alt+Del in a supported Windows guest |
 | `display_ready(name)` | Whether the display is ready to open |
 | `open_display(name)` | `(status, body)`; open or focus the local viewer |
 | `close_display(name)` | `(status, body)`; close the local viewer |
@@ -362,9 +489,23 @@ window is closed. Opening the window requires a ready guest display and a
 host session that can show windows. If AppSandbox itself runs in a
 non-interactive session, `open_display` returns `409 no_display`.
 
-Use `start(name, open_display=False)` in Python, or `openDisplay: false` with
-HTTP/MCP, to start without automatically opening the viewer. Closing the
-viewer does not stop the VM or finish an agent's input task.
+Use `start(name, open_display=False)` in Python or `openDisplay: false` with
+`vm_start` to skip the standalone viewer. Closing a viewer leaves the VM
+and its input task running. In Swarm Manager, `display_open` brings the
+VM into view and `display_close` leaves the pane open. Use `grid_close` to
+leave the workspace.
+
+Read `display_status` before sending changes and again to confirm them.
+
+- `open` and `ready` describe viewer presence and display readiness.
+  To change `fullscreen` on an open standalone viewer, call `display_configure`.
+  Use `grid_fullscreen` for Swarm Manager.
+- `hdrEnabled` and `automaticallyDisableExtraDisplays` are null until a
+  guest reports support. Set only options reported as booleans. Send HDR
+  and the saved extra-display setting in separate requests. HDR control is
+  available on supported Windows and Ubuntu guests.
+- Call `send_sas` only when `sasSupported` is true. Verify the Windows
+  security screen with a screenshot after the request is accepted.
 
 Screenshots work with the viewer open or closed and do not claim desktop
 input. A screenshot returns:
@@ -394,7 +535,8 @@ prevent capture; callers may retry a failed screenshot.
 
 ## Desktop input and user control
 
-Desktop input uses an exclusive human/agent control session. The agent supplies
+Each VM has its own human/agent input session. Assign one worker per VM.
+Only one side can send desktop input at a time. The agent supplies
 its `identity`, model `vendor`, `model`, and task `purpose` when requesting
 control. Use `unknown` when vendor or model information is unavailable.
 Identity, vendor, and model are limited to 80 characters each; purpose is
@@ -446,11 +588,22 @@ and `2` middle. Keys use PC set-1 scan codes; `down` defaults to true and
 | `scroll` | `delta`, from `-12000` through `12000` |
 | `key` | `scan` from `1` through `255`, `down`, `extended` |
 | `text` | `text`; types physical keys using the host keyboard layout |
-| `unicode` | `text`; direct Unicode text input for supported Windows guests |
+| `unicode` | `text` containing literal characters for Windows or Ubuntu |
+| `gamepad` | Full controller state for a slot on Windows or Ubuntu |
 
-`unicode` requires Unicode support in the Windows guest input helper. Native
-macOS and Ubuntu guests reject this action with `501 not_supported`; use `key`
-or layout-representable `text` instead.
+Use `key` for shortcuts and `text` to type through the host keyboard layout.
+Use `unicode` for literal text such as `東京 café` regardless of layout.
+Focus a text field first. Ubuntu requires a compatible GNOME session after
+login. Older Windows guest components can ignore Unicode even when dispatch
+succeeds. Verify the resulting text. Native macOS guests accept mapped keys
+and layout-representable `text` only.
+
+For example, after acquiring control and focusing the input field, pass
+this action in the `input` tool's `actions` array.
+
+```json
+{"type":"unicode","text":"東京 café"}
+```
 
 Coordinates must fall within the supplied dimensions, which support widths
 from `2` through `7680` and heights from `2` through `4320`. A batch supports
@@ -470,6 +623,26 @@ The acknowledgement is `injector_processed` for the guest input-helper path
 or `virtual_device_dispatched` for native macOS. It reports input dispatch,
 not completion of the guest application's response; inspect a screenshot or
 the guest's output to verify the result.
+
+### Virtual gamepads
+
+On supported Windows and Ubuntu guests, each `gamepad` action replaces the
+entire state of one slot. Omitted buttons and axes return to neutral.
+A slot defaults to 0 and accepts 0–3. Set `connected` to false with no
+active inputs to unplug it.
+
+| Fields | Values |
+|---|---|
+| `buttons` | Unique entries from `a`, `b`, `x`, `y`, `up`, `down`, `left`, `right`, `lb`, `rb`, `ls`, `rs`, `menu`, `view`, `guide`, `share` |
+| `lx`, `ly`, `rx`, `ry` | Stick axes from −32768 to 32767. Positive Y is up. |
+| `lt`, `rt` | Triggers from 0 to 1023 |
+
+To test a controller prompt, send `{"type":"gamepad","slot":0}` in
+`actions`. Acknowledgement can precede device startup. Check
+`input_status` for `gamepads[0].active` and `gamepadError`. Once active,
+send a state with `"buttons":["a"]`, then a neutral state to release it.
+Use `motorSequence`, `low`, `high`, `leftTrigger`, `rightTrigger` and
+`durationMs` on the slot to inspect rumble feedback.
 
 ## SSH and key deployment
 
@@ -504,14 +677,22 @@ the guest. Close each session when finished.
 
 | Python method | Result |
 |---|---|
-| `ssh_open(name, command="")` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |
+| `ssh_open(name, command="", pty=False)` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |
 | `ssh_read(name, ssh_session_id, timeout_ms=1000)` | `(status, body)` with IDs, `running`, `exitCode`, `stdinError`, `stdoutBase64`, `stderrBase64` |
 | `ssh_write(name, ssh_session_id, data="", close_stdin=False)` | `(status, body)` with IDs, `queuedBytes`, and `stdinClosing` |
 | `ssh_close(name, ssh_session_id)` | `(status, body)` with IDs and `closed: true` |
 
 All methods accept `vm_id=...`. `ssh_read` accepts waits from `0` through
 `10000` milliseconds. Empty output with `running: true` means the command is
-still working. Once it exits, drain both output streams before closing.
+still working. Read until `running` is false and both streams are empty.
+The host reclaims drained sessions. Use `ssh_close` for cleanup even if
+you exit early.
+
+For interactive programs such as PowerShell, pass `pty: true` to `ssh_open`
+(`pty=True` in Python). Send a carriage return (`\r`) for Enter. Terminal mode
+can echo input, include escape sequences and merge stdout and stderr.
+Exit the shell before closing. For a command that needs no input, leave
+`pty` off and close stdin immediately after opening the session.
 
 `ssh_write` accepts Python `str` as UTF-8 text or `bytes` as binary stdin.
 HTTP/MCP use either `stdin` or `stdinBase64`, never both. `closeStdin: true`
@@ -538,6 +719,9 @@ if code != 200:
     raise RuntimeError(opened)
 session_id = opened["sshSessionId"]
 try:
+    code, result = c.ssh_write("dev", session_id, close_stdin=True)
+    if code != 200:
+        raise RuntimeError(result)
     while True:
         code, output = c.ssh_read("dev", session_id)
         if code != 200:
@@ -587,6 +771,9 @@ place of `/template-ids/{template_id}`.
 | Method | Path | Operation |
 |---|---|---|
 | GET | `/version`, `/host`, `/operations` | Version/capabilities, host capacity, operation catalogue |
+| GET | `/host/monitors` | List host monitors and fullscreen placement |
+| POST | `/host/grid/window` | Open windowed Swarm Manager |
+| GET, POST, PUT, DELETE | `/host/grid` | Read Swarm Manager state, open fullscreen, configure or close |
 | GET | `/vms` | List VMs |
 | POST | `/vms` | Create VM |
 | GET, PUT | `/vm-ids/{vm_id}` | VM status or edit |
@@ -607,7 +794,7 @@ place of `/template-ids/{template_id}`.
 | POST, DELETE | `/vm-ids/{vm_id}/input/control` | Request control or finish work |
 | POST | `/vm-ids/{vm_id}/input/wait` | Wait for control; optional `timeoutMs` |
 | GET | `/vm-ids/{vm_id}/sshInfo` | SSH connection details |
-| POST | `/vm-ids/{vm_id}/ssh/sessions` | Open SSH session; optional `command` |
+| POST | `/vm-ids/{vm_id}/ssh/sessions` | Open SSH session with optional `command` and `pty` |
 | POST | `/vm-ids/{vm_id}/ssh/sessions/{ssh_session_id}/read` | Read stdout/stderr and exit state; optional `timeoutMs` |
 | GET, POST, DELETE | `/vm-ids/{vm_id}/ssh/sessions/{ssh_session_id}` | Read, write stdin, or close session |
 | GET, POST | `/vm-ids/{vm_id}/snapshots` | List or take snapshots |
@@ -618,6 +805,7 @@ place of `/template-ids/{template_id}`.
 
 ## HTTP status and errors
 
+Swarm Manager changes return `202` with `accepted: true`.
 Successful VM and template lifecycle actions return `202` with `ok`,
 `accepted`, `action`, `id`, and `name`. Status queries, edits, screenshots,
 input, and SSH use `200` on success. Wait for lifecycle status to confirm
