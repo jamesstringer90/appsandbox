@@ -3,7 +3,7 @@
 <p align="center">
   <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
   Play games, run 3D apps or give each AI agent its own desktop.<br>
-  Free and open source · <a href="LICENSE">MIT license</a> · <a href="https://discord.gg/gzKH2C3yzD">Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a>
+  <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## Share the GPU you already own
+## Use your PC to easily spawn multiple VMs that share your GPU
 
 Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
 
@@ -47,9 +47,10 @@ Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windo
 
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
-- **Display and input** — Fullscreen, HDR and up to four gamepads with rumble.
-- **3D graphics** — D3D12 and D3D11 in Windows, OpenGL and Vulkan in Windows and Ubuntu, and Metal in macOS.
-- **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
+- **Display and input** — Fullscreen, HDR and up to four gamepads with rumble in Windows and Ubuntu.
+- **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
+- **macOS VMs** — Metal graphics with Apple’s built-in virtual GPU.
+- **Video** — Hardware encoding and decoding in macOS, Windows and Ubuntu VMs.
 
 Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, display and application.
 
@@ -184,6 +185,8 @@ Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL 
 
 Thanks to [NanaBox](https://github.com/M2Team/NanaBox) for the HCS reference.
 
-Share what you’re running on [Discord](https://discord.gg/gzKH2C3yzD). I welcome [pull requests](CONTRIBUTING.md), including AI-assisted work, as suggestions. I rarely review or merge them directly, but I credit contributions that shape a change.
+[Join App Sandbox on Discord](https://discord.gg/gzKH2C3yzD)
+
+I welcome [pull requests](CONTRIBUTING.md), including AI-assisted work, as suggestions. I rarely review or merge them directly, but I credit contributions that shape a change.
 
 [MIT](LICENSE) © 2026 James Stringer. The [Linux DRM module](tools/linux/asb_drm) is dual-licensed MIT or GPL-2.0. Bundled components retain their own licenses. See [third-party notices](THIRD-PARTY-NOTICES.md) and [QEMU source and build notes](vendor/qemu-ivshmem/README.md).
