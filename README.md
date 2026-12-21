@@ -48,7 +48,7 @@ Our custom **App Sandbox Metal GPU** driver lets Windows 11 and Ubuntu VMs share
 <p align="center"><img src="docs/metal-gpu.png" width="570" alt="App Sandbox Metal GPU selected in New Sandbox on Mac"></p>
 
 - **Gaming** — Fullscreen, HDR, up to **120 Hz** and up to four gamepads with rumble.
-- **3D graphics** — OpenGL and Vulkan in Windows and Ubuntu, plus D3D12 and D3D11 in Windows.
+- **3D graphics** — D3D12 and D3D11 in Windows, plus OpenGL and Vulkan in Windows and Ubuntu.
 - **Video** — Hardware video encoding and decoding in Windows and Ubuntu.
 
 Vulkan via Mesa’s Dozen driver is experimental. Features vary by GPU, driver, display and application.
