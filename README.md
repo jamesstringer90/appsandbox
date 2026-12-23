@@ -2,7 +2,6 @@
 
 <p align="center">
   <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
-  Play games, run 3D apps or give each AI agent its own desktop.<br>
   <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
 </p>
 
@@ -12,14 +11,22 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
 </p>
 
 [![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
-## Use your PC or Mac to easily spawn multiple VMs that share your GPU
+## What can I do with App Sandbox?
 
-Keep using your PC or Mac while one or more VMs share its CPU, memory and GPU.
+- **Run a second desktop.** Open Windows or Ubuntu in a window. Your apps, files and settings stay there between sessions.
+- **Play games and run 3D apps.** Share your GPU with your VMs. The live viewer supports fullscreen gaming at up to 240 Hz on Windows or 120 Hz on Mac.
+- **Give your AI agent its own desktop.** Keep using your mouse and keyboard while Codex CLI or Claude Code controls a VM through MCP, even with the viewer closed.
+- **AI-driven game and app testing.** Ask your agent to press Start in a DirectX 12 game with a virtual gamepad and show you the next screen, or capture PNG screenshots of two builds in separate Windows VMs.
+- **Run AI tests in parallel.** Have agents check Windows, Ubuntu and macOS builds on one Apple silicon Mac.
+
+## Share your GPU across virtual machines on your PC or Mac
+
+Play a Windows game in one VM and try Ubuntu in another while you keep working on your own desktop. Open either VM in a window or switch to fullscreen.
 
 <p align="center">
   <picture>
@@ -36,7 +43,7 @@ GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its ins
 
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
-- **Gaming** — Fullscreen, HDR, up to **240 Hz** and up to four gamepads with rumble.
+- **Gaming** — Play fullscreen, turn on HDR and connect up to four gamepads with rumble. The live viewer supports up to **240 Hz**.
 - **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12) in Windows, plus Vulkan and OpenGL in Windows and Ubuntu.
 - **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
@@ -71,22 +78,6 @@ Click **New Sandbox**, choose an OS and select its installer. Click **Create San
 
 > **Default VM login** — Username `user` · Password `test123`<br>
 > You can change both under **Guest access** during setup.
-
-### Ask your AI agent to do it
-
-Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the connection steps. Then paste this into your AI chat.
-
-<p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
-
-> Use App Sandbox MCP to create Windows 11 and Ubuntu VMs with GPU acceleration. Check my hardware, ask me for the ISOs and confirm the settings before starting.
-
-## App Sandbox Swarm Manager
-
-Watch your AI agents work in parallel, each in its own VM.
-
-[![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
-
-> Use App Sandbox MCP to open Swarm Manager. Assign one subagent per VM to build a different Blender model for a space scene. Export each model as a GLB file.
 
 ## Quick tips
 
@@ -141,6 +132,34 @@ Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL 
 
 </details>
 
+## AI-driven game and app testing
+
+You can also give an AI agent its own desktop. Ask Codex CLI or Claude Code to test your game or app in a VM while you keep working. Your mouse and keyboard stay free.
+
+Through App Sandbox’s built-in [MCP server](tools/headless-api/README.md#mcp), your AI agent can click, type, use a virtual gamepad and take screenshots to check what happened, even with the viewer closed. For your own automated tests, use the [HTTP API or Python SDK](tools/headless-api/README.md).
+
+### Connect your AI agent
+
+Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the connection steps. Then paste this into your AI chat.
+
+<p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
+
+> Use App Sandbox MCP to open Calculator in my Windows VM. Calculate 37 × 12 and tell me what appears on the display.
+
+### What to ask your AI agent to test
+
+- **Playtest a DirectX 12 game.** Ask your AI agent to press Start on a [virtual gamepad](tools/headless-api/README.md#virtual-gamepads) in a Windows VM and check that the first level loads. If it gets stuck, have the agent send you a screenshot.
+- **Test an app on three operating systems.** On one Apple silicon Mac, have AI agents check the Windows, Ubuntu and macOS builds in parallel and report which ones passed.
+- **Compare two builds.** Have your AI agent run each build in its own Windows VM, use your replay tools to pause at the same checkpoint and capture [screenshots](tools/headless-api/README.md#viewers-and-screenshots) to compare lighting or layout side by side.
+
+### App Sandbox Swarm Manager
+
+Watch your AI agents work live in one window, each in its own VM.
+
+[![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
+
+> Use App Sandbox MCP to open Swarm Manager. Assign one subagent per VM to build a different Blender model for a space scene. Export each model as a GLB file.
+
 ## Guides
 
 [API & Python SDK](tools/headless-api/README.md) · [MCP tools](tools/headless-api/README.md#mcp-tools) · [File transfers](tools/headless-api/README.md#file-transfers) · [SSH](tools/headless-api/README.md#streaming-ssh-sessions) · [Snapshots](tools/headless-api/README.md#templates-snapshots-and-branches) · [All releases](https://github.com/jamesstringer90/appsandbox/releases)
@@ -162,7 +181,7 @@ Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL 
 
 **Full MCP support and headless automation.** The built-in [MCP server](src/core/mcp_server.c) exposes the [HTTP API’s VM operations](src/core/api_operations.c). Create VMs, transfer files and run commands over SSH from your AI client or the [Python SDK](tools/headless-api/asb.py). Both work in [headless mode](tools/headless-api/README.md#start-appsandbox).
 
-**Computer use in parallel.** Give each agent its own desktop. Agents can take screenshots and send mouse and keyboard input with viewers closed. Watch them in [Swarm Manager](tools/headless-api/README.md#swarm-manager) or [take over one VM](tools/headless-api/README.md#desktop-input-and-user-control) while the others keep working.
+**AI computer use in parallel.** Give each AI agent its own desktop. Agents can take screenshots and send mouse and keyboard input with viewers closed. Watch them in [Swarm Manager](tools/headless-api/README.md#swarm-manager) or [take over one VM](tools/headless-api/README.md#desktop-input-and-user-control) while the others keep working.
 
 **D3D12 test results** · Windows 11 ARM64 on an M5 Max · [Windows HLK](reports/HLK-PASS-LIST.md) · [vkd3d-proton](reports/VKD3D-PROTON-PASS-LIST.md)
 
