@@ -170,7 +170,7 @@ Use one VM per agent. On a Windows PC, test Windows and Ubuntu side by side. On 
 
 For an AI agent swarm, use your AI client to assign one agent to each VM and handle retries. Open [Swarm Manager](tools/headless-api/README.md#swarm-manager) in the desktop app to watch all your VMs in one window or full screen on a second monitor. Minimize it to keep the tests running out of sight.
 
-[![Illustrated Swarm Manager workflow with CAD on Windows, Blender on Ubuntu and video editing on macOS](docs/swarm-second-display.webp)](docs/swarm-second-display.webp)
+[![Swarm Manager demo showing three agents working in parallel on a headphone design in Windows 11, Ubuntu and macOS](docs/swarm-second-display.webp)](docs/swarm-second-display.webp)
 
 Choose **Enlarge viewer** on one VM and [**Take control**](tools/headless-api/README.md#desktop-input-and-user-control) to try a step yourself. **Return control** hands input back to the agent. **Show all viewers** restores the layout. The other VMs keep working throughout.
 
