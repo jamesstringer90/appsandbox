@@ -1,28 +1,28 @@
 <h1 align="center"><img src="src/app_mac/Assets.xcassets/AppIcon.appiconset/icon_256x256.png" width="56" height="56" align="absmiddle" alt=""> App Sandbox</h1>
 
 <p align="center">
-  <strong>GPU-accelerated virtual machines for Windows 11 Home or Pro and macOS.</strong><br>
+  <strong>Local GPU-accelerated virtual machines for Windows 11 Home or Pro and Apple silicon Macs.</strong><br>
   <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download App Sandbox for Windows 11 Home or Pro on Intel or AMD"></a>
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download App Sandbox for macOS on Apple silicon"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download for Windows x64"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download for Apple silicon"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
 </p>
 
-[![Codex testing one 3D app on Windows 11, Ubuntu and macOS in App Sandbox Swarm Manager](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
+[![Codex testing Orbit Studio across three VMs](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
 ## What can I do with App Sandbox?
 
-- **Run a second desktop.** Open Windows or Ubuntu in a window. Your apps, files and settings stay there between sessions.
-- **Play games and run 3D apps.** Share your GPU with your VMs. The live viewer supports fullscreen gaming at up to 240 Hz on Windows or 120 Hz on Mac.
-- **Give your AI agent its own desktop.** Keep using your mouse and keyboard while Codex CLI or Claude Code controls a VM through MCP, even with the viewer closed.
-- **AI-driven game and app testing.** Ask your agent to press Start in a DirectX 12 game with a virtual gamepad and show you the next screen, or capture PNG screenshots of two builds in separate Windows VMs.
-- **Run AI tests in parallel.** Have agents check Windows, Ubuntu and macOS builds on one Apple silicon Mac.
+- **Run a second desktop.** Windows and Ubuntu VMs keep your apps and files between sessions.
+- **Play games on Windows 11 Home.** Share one GPU without dedicated passthrough. Play DirectX 12 games with DLSS on compatible NVIDIA RTX hardware.
+- **Keep your mouse and keyboard free.** Run ChatGPT Skydive inside a Windows VM if available, or connect Codex CLI or Claude Code from your computer over MCP.
+- **Playtest while you work.** Let an agent play your game with a virtual controller while you edit.
+- **Test in parallel.** Watch Windows, Ubuntu and macOS VMs on a second monitor with Swarm Manager on Mac.
 
 ## Share your GPU across virtual machines on your PC or Mac
 
@@ -35,7 +35,7 @@ Play a Windows game in one VM and try Ubuntu in another while you keep working o
   </picture>
 </p>
 
-Create Windows 11 and Ubuntu VMs on either platform. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). You don’t need to enable the Hyper-V role or install Linux, Proxmox or QEMU separately.
+Create Windows 11 and Ubuntu VMs on either platform. Windows 11 Home uses **Virtual Machine Platform** and needs no Pro upgrade or second GPU. Macs also support [up to two macOS VMs](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=2). You don’t need to enable the Hyper-V role or install Linux, Proxmox or QEMU separately.
 
 ### Gaming and 3D on Windows 11 Home or Pro
 
@@ -134,31 +134,54 @@ Look for **six rotating cubes**, one each for D3D9, D3D10, D3D11, D3D12, OpenGL 
 
 ## AI-driven game and app testing
 
-You can also give an AI agent its own desktop. Ask Codex CLI or Claude Code to test your game or app in a VM while you keep working. Your mouse and keyboard stay free.
+Give your test build its own VM. Your agent can click, type and take screenshots with the viewer closed. Open it to watch live or step in when a test gets stuck.
 
-Through App Sandbox’s built-in [MCP server](tools/headless-api/README.md#mcp), your AI agent can click, type, use a virtual gamepad and take screenshots to check what happened, even with the viewer closed. For your own automated tests, use the [HTTP API or Python SDK](tools/headless-api/README.md).
+### Set up computer use
 
-### Connect your AI agent
+**From the host**, open **MCP online** in App Sandbox. Choose [Codex CLI, Claude Code, ChatGPT desktop or another MCP client](tools/headless-api/README.md#mcp) and follow the connection steps. Start a new chat and try this first.
 
-Click **MCP online**, choose your [AI client](tools/headless-api/README.md#mcp) and follow the connection steps. Then paste this into your AI chat.
+> Use App Sandbox MCP to list my VMs. In my running Windows test VM, open Calculator, calculate 37 × 12 and show me a screenshot of the result. Return control when you finish.
 
 <p align="center"><a href="tools/headless-api/README.md#mcp"><img src="docs/connect-mcp.png" width="570" alt="Connect an AI client to App Sandbox using the local MCP URL"></a></p>
 
-> Use App Sandbox MCP to open Calculator in my Windows VM. Calculate 37 × 12 and tell me what appears on the display.
+**For ChatGPT Skydive**, install and sign in to ChatGPT inside the Windows VM. If Skydive is available there, start it in that window. Its clicks and typing stay on the guest desktop while you work on your own PC. This path uses the copy of ChatGPT in the VM and needs no host MCP connection.
 
-### What to ask your AI agent to test
+### Playtest a Windows game while you edit
 
-- **Playtest a DirectX 12 game.** Ask your AI agent to press Start on a [virtual gamepad](tools/headless-api/README.md#virtual-gamepads) in a Windows VM and check that the first level loads. If it gets stuck, have the agent send you a screenshot.
-- **Test an app on three operating systems.** On one Apple silicon Mac, have AI agents check the Windows, Ubuntu and macOS builds in parallel and report which ones passed.
-- **Compare two builds.** Have your AI agent run each build in its own Windows VM, use your replay tools to pause at the same checkpoint and capture [screenshots](tools/headless-api/README.md#viewers-and-screenshots) to compare lighting or layout side by side.
+[Transfer the build](tools/headless-api/README.md#file-transfers) to a Windows VM. For example, export your Godot project for Windows and copy the entire export folder. Start the game in the guest or let your agent launch it over [SSH](tools/headless-api/README.md#streaming-ssh-sessions) if you enabled it during setup. Give the agent a save point and a specific failure to look for.
+
+> Use App Sandbox MCP and a [virtual Xbox controller](tools/headless-api/README.md#virtual-gamepads) to test the gate in my DirectX 12 build. Load the courtyard save before each run. Approach straight on, along the left wall and jumping from the right. Check that the gate opens once and the player stays on the floor. If a route fails, repeat it and send me the steps and a screenshot.
+
+[![Illustrated playtest with a Windows game in a VM beside the developer’s level editor](docs/game-playtest.jpg)](docs/game-playtest.jpg)
+
+After a fix, run the same routes again. To test multiplayer, put two VMs in the same match. Open the gate on one client and check that the other player can walk through it, even after reconnecting.
+
+### Test one app across operating systems
+
+Use one VM per agent. On a Windows PC, test Windows and Ubuntu side by side. On an Apple silicon Mac with macOS 27 or later, add a macOS VM. Give each guest the matching installer for its OS and CPU architecture.
+
+> Test the same commit in the Windows, Ubuntu and macOS VMs in parallel. Open the sample project, change the material to coral, save and reopen it. Send me one screenshot per OS and the first step that failed on each desktop.
+
+**Automate desktop QA after each commit.** In a local software factory, your CI runner can use the [Python SDK or HTTP API](tools/headless-api/README.md#run-a-test-across-vms) to start the VMs, transfer each build and collect screenshots and logs. Keep the commit ID with each result so you can reproduce a failure.
+
+**Compare two builds.** Put the original and recompiled builds in separate Windows VMs. Use your replay tools to pause both at the same checkpoint. Capture [native-resolution PNGs](tools/headless-api/README.md#viewers-and-screenshots) and compare the lighting, textures or layout.
 
 ### App Sandbox Swarm Manager
 
-Watch your AI agents work live in one window, each in its own VM.
+For an AI agent swarm, use your AI client to assign one agent to each VM and handle retries. Open [Swarm Manager](tools/headless-api/README.md#swarm-manager) in the desktop app to watch all your VMs in one window or full screen on a second monitor. Minimize it to keep the tests running out of sight.
+
+[![Illustrated Swarm Manager workflow with CAD on Windows, Blender on Ubuntu and video editing on macOS](docs/swarm-second-display.webp)](docs/swarm-second-display.webp)
+
+Choose **Enlarge viewer** on one VM and [**Take control**](tools/headless-api/README.md#desktop-input-and-user-control) to try a step yourself. **Return control** hands input back to the agent. **Show all viewers** restores the layout. The other VMs keep working throughout.
+
+<details>
+<summary><strong>Example with eight Windows VMs</strong></summary>
 
 [![Swarm Manager showing eight agents building different 3D models for a space scene across eight Windows 11 VMs](docs/swarm-windows.gif)](tools/headless-api/README.md#swarm-manager)
 
 > Use App Sandbox MCP to open Swarm Manager. Assign one subagent per VM to build a different Blender model for a space scene. Export each model as a GLB file.
+
+</details>
 
 ## Guides
 
