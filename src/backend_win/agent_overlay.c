@@ -213,9 +213,12 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
         PostMessageW(s->notify,s->fullscreen_message,FALSE,0);
     else if (s->fullscreen && !IsRectEmpty(&s->exit_bounds) && !wcscmp(text,L"viewer_options"))
         PostMessageW(s->notify,s->options_message,(WPARAM)-1,0);
-    else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14) &&
-        text[14]>=L'0' && text[14]<=L'9' && !text[15])
-        PostMessageW(s->notify,s->options_message,text[14]-L'0',0);
+    else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14)) {
+        wchar_t *end;
+        unsigned long option=wcstoul(text+14,&end,10);
+        if (text[14]>=L'0' && text[14]<=L'9' && !*end && option<16)
+            PostMessageW(s->notify,s->options_message,option,0);
+    }
     else if (!wcscmp(text,L"take_control") && active(s)) {
         s->state=ASB_CONTROL_USER;
         s->waiting=TRUE;

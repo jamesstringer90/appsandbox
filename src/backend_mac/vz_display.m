@@ -236,11 +236,6 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     if (_preparingInput) --_preparingInput;
     [self updateInputControl];
 }
-- (void)populateViewerOptions:(NSMenu *)menu {
-    NSMenuItem *item = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
-    item.target = self;
-    item.state = asb_mac_vm_clipboard_sharing_enabled(self.vmId) ? NSControlStateValueOn : NSControlStateValueOff;
-}
 
 - (NSEvent *)routeViewerInput:(NSEvent *)event {
     if (event.window!=self.window) return event;
@@ -248,7 +243,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
         NSPoint location = event.locationInWindow;
         if (location.y >= NSMaxY(self.window.contentLayoutRect) && location.y < self.window.frame.size.height) {
             [AsbVmMenuPanel showInWindow:self.window atPoint:[self.window convertPointToScreen:location] alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
+                                 viewer:(AsbViewerWindow *)self.window toolbar:0 actions:nil select:nil];
             return nil;
         }
     }
@@ -273,10 +268,6 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     if (_inputMonitor) [NSEvent removeMonitor:_inputMonitor];_inputMonitor=nil;
     [_inputTimer invalidate];_inputTimer=nil;
     [_overlay invalidate];_overlay=nil;
-}
-- (void)toggleClipboardSharing:(id)sender {
-    (void)sender;
-    asb_mac_vm_set_clipboard_sharing_enabled(self.vmId, !asb_mac_vm_clipboard_sharing_enabled(self.vmId));
 }
 - (void)dealloc { [self stopInputMonitor]; }
 
@@ -336,7 +327,6 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
         viewer.vmName = vm.name;
         viewer.vmId = vmId;
         __weak VzDisplayWindow *weakSelf = self;
-        viewer.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
         viewer.gridWillResize = ^(NSSize size) { [weakSelf updateGridDisplayForSize:size]; };
     }
     self.userClosed=offscreen;

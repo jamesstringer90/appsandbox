@@ -23,6 +23,7 @@
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
 #include <ks.h>
@@ -30,8 +31,11 @@
 #include <wtsapi32.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <setupapi.h>
+#include "../vad/microphone.h"
 #include "../transport/asb_transport.h"   /* AF_HYPERV on PC, ivshmem on Mac */
 
+#pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "wtsapi32.lib")
@@ -46,48 +50,14 @@ DEFINE_GUID(APPSANDBOX_IID_IAudioClient,
     0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
 DEFINE_GUID(APPSANDBOX_IID_IAudioCaptureClient,
     0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
+DEFINE_GUID(APPSANDBOX_IID_IAudioSessionManager2,
+    0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F);
 DEFINE_GUID(APPSANDBOX_KSDATAFORMAT_SUBTYPE_PCM,
     0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(APPSANDBOX_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
-/* ---- Hyper-V socket definitions ---- */
-
-#define AF_HYPERV 34
-
-typedef struct _SOCKADDR_HV {
-    ADDRESS_FAMILY Family;
-    USHORT Reserved;
-    GUID VmId;
-    GUID ServiceId;
-} SOCKADDR_HV;
-
-static const GUID HV_GUID_WILDCARD =
-    { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
-
-/* Audio channel: {A5B0CAFE-0004-4000-8000-000000000001} */
-static const GUID AUDIO_SERVICE_GUID =
-    { 0xa5b0cafe, 0x0004, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 } };
-
-/* ---- Wire protocol ---- */
-
-#define AUDIO_HEADER_MAGIC  0x31415341u  /* 'ASA1' little-endian */
-
-#pragma pack(push, 1)
-typedef struct {
-    UINT32 magic;
-    UINT32 sample_rate;
-    UINT16 channels;
-    UINT16 bits_per_sample;
-    UINT16 format_tag;       /* 1 = WAVE_FORMAT_PCM, 3 = WAVE_FORMAT_IEEE_FLOAT */
-    UINT16 block_align;
-} AudioHeader;
-
-typedef struct {
-    UINT32 bytes;
-} AudioFrameHeader;
-#pragma pack(pop)
-
+static const GUID VadCaptureCategory = { STATIC_KSCATEGORY_CAPTURE };
 static const wchar_t VAD_DEVICE_NAME[] = L"App Sandbox Virtual Audio";
 
 /* Capture poll interval — 5 ms gives good latency without burning CPU. */
@@ -124,9 +94,7 @@ static BOOL send_all(AsbConn *c, const void *buf, int len)
     return asb_send(c, buf, len) == len;
 }
 
-/* ---- Find the VAD render endpoint by friendly name ---- */
-
-static IMMDevice *find_vad_device(void)
+static IMMDevice *find_vad_device(EDataFlow flow)
 {
     IMMDeviceEnumerator *pEnum = NULL;
     IMMDeviceCollection *pColl = NULL;
@@ -142,7 +110,7 @@ static IMMDevice *find_vad_device(void)
         return NULL;
     }
 
-    hr = pEnum->lpVtbl->EnumAudioEndpoints(pEnum, eRender, DEVICE_STATE_ACTIVE, &pColl);
+    hr = pEnum->lpVtbl->EnumAudioEndpoints(pEnum, flow, DEVICE_STATE_ACTIVE, &pColl);
     if (FAILED(hr)) {
         audio_log("EnumAudioEndpoints failed (0x%08lx).", hr);
         pEnum->lpVtbl->Release(pEnum);
@@ -150,7 +118,7 @@ static IMMDevice *find_vad_device(void)
     }
 
     pColl->lpVtbl->GetCount(pColl, &count);
-    audio_log("Enumerated %u active render endpoints.", count);
+    audio_log("Enumerated %u active %s endpoints.", count, flow == eRender ? "render" : "capture");
 
     for (i = 0; i < count; i++) {
         IMMDevice *pDev = NULL;
@@ -283,14 +251,103 @@ static void teardown_capture(IAudioClient *pClient,
     if (pwfx)     CoTaskMemFree(pwfx);
 }
 
-/* ---- Stream loop: drain packets, send over socket ---- */
+static HANDLE microphone_open(void)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(&VadCaptureCategory, NULL, NULL, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
+    HANDLE mic = INVALID_HANDLE_VALUE;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &VadCaptureCategory, i, &iface); ++i) {
+        DWORD size = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &size, NULL);
+        if (size < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = malloc(size);
+        if (!detail) break;
+        detail->cbSize = sizeof(*detail);
+        if (SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, size, NULL, NULL)) {
+            wchar_t *ref = wcsrchr(detail->DevicePath, L'\\');
+            if (ref && !_wcsicmp(ref + 1, ASB_VAD_MIC_WAVE))
+                mic = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        }
+        free(detail);
+        if (mic != INVALID_HANDLE_VALUE) break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return mic;
+}
 
-static BOOL stream_loop(AsbConn *s,
+struct AsbMicDevice {
+    HANDLE filter;
+    IAudioSessionManager2 *sessions;
+};
+
+unsigned asb_mic_capture_state(AsbMicDevice *device)
+{
+    IAudioSessionEnumerator *list = NULL;
+    if (!device->sessions || FAILED(IAudioSessionManager2_GetSessionEnumerator(device->sessions, &list))) return 0;
+    int count = 0;
+    unsigned result = SUCCEEDED(IAudioSessionEnumerator_GetCount(list, &count)) ? ASB_MIC_CAPTURE_IDLE : 0;
+    for (int i = 0; i < count; ++i) {
+        IAudioSessionControl *session = NULL;
+        if (FAILED(IAudioSessionEnumerator_GetSession(list, i, &session))) {
+            result = 0;
+            continue;
+        }
+        AudioSessionState state;
+        HRESULT hr = IAudioSessionControl_GetState(session, &state);
+        IAudioSessionControl_Release(session);
+        if (FAILED(hr)) result = 0;
+        else if (state == AudioSessionStateActive) {
+            result = ASB_MIC_CAPTURE_ACTIVE;
+            break;
+        }
+    }
+    IAudioSessionEnumerator_Release(list);
+    return result;
+}
+
+int asb_mic_write(AsbMicDevice *device, const int16_t *pcm, unsigned frames, int final)
+{
+    if (device->filter == INVALID_HANDLE_VALUE) {
+        device->filter = microphone_open();
+        if (device->filter == INVALID_HANDLE_VALUE) return -1;
+        IMMDevice *input = find_vad_device(eCapture);
+        if (input) {
+            IMMDevice_Activate(input, &APPSANDBOX_IID_IAudioSessionManager2, CLSCTX_ALL, NULL, (void **)&device->sessions);
+            IMMDevice_Release(input);
+        }
+    }
+    static const GUID set = ASB_VAD_MIC_SET;
+    KSPROPERTY request = {0};
+    request.Set = set;
+    request.Id = !frames ? ASB_VAD_MIC_RESET : final ? ASB_VAD_MIC_FINAL : ASB_VAD_MIC_WRITE;
+    request.Flags = KSPROPERTY_TYPE_SET;
+    DWORD done = 0;
+    int16_t zero = 0;
+    if (DeviceIoControl(device->filter, IOCTL_KS_PROPERTY, &request, sizeof(request),
+                        frames ? (void *)pcm : &zero, frames ? frames * 2 : sizeof(zero), &done, NULL)) {
+        DWORD level = 0;
+        request.Id = ASB_VAD_MIC_LEVEL;
+        request.Flags = KSPROPERTY_TYPE_GET;
+        if (DeviceIoControl(device->filter, IOCTL_KS_PROPERTY, &request, sizeof(request),
+                            &level, sizeof(level), &done, NULL) && done == sizeof(level)) return (int)level;
+    }
+    audio_log("Microphone endpoint rejected audio (%lu)", GetLastError());
+    CloseHandle(device->filter);
+    device->filter = INVALID_HANDLE_VALUE;
+    if (device->sessions) IAudioSessionManager2_Release(device->sessions);
+    device->sessions = NULL;
+    return -1;
+}
+
+static BOOL stream_loop(AsbConn *s, AsbMicDevice *mic,
                         IAudioCaptureClient *pCapture,
                         const WAVEFORMATEX *pwfx)
 {
     /* Silence buffer for AUDCLNT_BUFFERFLAGS_SILENT packets — zero once. */
     static BYTE silence[64 * 1024];
+    AsbMicReceiver rx = {0};
 
     for (;;) {
         UINT32 packetLen = 0;
@@ -298,12 +355,7 @@ static BOOL stream_loop(AsbConn *s,
 
         Sleep(AUDIO_POLL_MS);
 
-        /* ivshmem only: detect a host disconnect while idle. During silence there is no PCM to send,
-           so the send_all calls below never fire; asb_poll reports when the host has dropped the slot
-           so we fall back to the accept loop. On a Windows (AF_HYPERV) host a disconnect is reported
-           by send_all failing, so this idle poll is only needed on the ivshmem backend. */
-        if (asb_transport_is_ivshmem() && asb_poll(s, 0) < 0)
-            return FALSE;
+        if (asb_mic_receive(s, &rx, mic) < 0) return FALSE;
 
         /* Drain everything that's queued right now. */
         for (;;) {
@@ -367,7 +419,7 @@ static void handle_client(AsbConn *s)
     WAVEFORMATEX *pwfx = NULL;
     AudioHeader hdr;
 
-    pDevice = find_vad_device();
+    pDevice = find_vad_device(eRender);
     if (!pDevice) {
         audio_log("VAD device unavailable, dropping client.");
         return;
@@ -398,7 +450,13 @@ static void handle_client(AsbConn *s)
     audio_log("Capture started: %u Hz, %u ch, %u bit, tag=%u.",
               hdr.sample_rate, hdr.channels, hdr.bits_per_sample, hdr.format_tag);
 
-    stream_loop(s, pCapture, pwfx);
+    AsbMicDevice mic = { INVALID_HANDLE_VALUE, NULL };
+    stream_loop(s, &mic, pCapture, pwfx);
+    if (mic.filter != INVALID_HANDLE_VALUE) {
+        asb_mic_write(&mic, NULL, 0, 0);
+        if (mic.filter != INVALID_HANDLE_VALUE) CloseHandle(mic.filter);
+    }
+    if (mic.sessions) IAudioSessionManager2_Release(mic.sessions);
 
     audio_log("Stream loop ended (host disconnected or error).");
     teardown_capture(pClient, pCapture, pwfx);
@@ -443,6 +501,7 @@ int main(void)
             continue;
         }
         audio_log("Host connected.");
+        asb_set_timeout(c, 0, 2000);
         handle_client(c);
         asb_close(c);
         audio_log("Host disconnected.");

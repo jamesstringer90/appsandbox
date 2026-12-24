@@ -39,6 +39,7 @@
  */
 
 #include "asb_transport.h"
+#include "asb_audio.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,14 +53,12 @@
 
 #include <alsa/asoundlib.h>
 
-#define AUDIO_HEADER_MAGIC  0x31415341u   /* 'ASA1' */
-
 /* Negotiated format. snd-aloop requires the capture and playback halves
  * to have matching hw_params — we can't negotiate independently. PipeWire
  * opens its end as S32_LE / 48k / 2ch / 1024-frame period, so we follow
  * suit. WASAPI on the host side accepts S32 PCM via format_tag=1
  * (WAVE_FORMAT_PCM) and bits_per_sample=32. */
-#define SAMPLE_RATE         48000
+#define SAMPLE_RATE         ASB_MIC_RATE
 #define CHANNELS            2
 #define BITS_PER_SAMPLE     32
 #define BLOCK_ALIGN         ((CHANNELS * BITS_PER_SAMPLE) / 8)   /* 8 */
@@ -72,21 +71,7 @@
 /* snd-aloop pairs playback subdev N on device 0 with capture subdev N
  * on device 1. We capture subdev 0 (hw:Loopback,1,0); the WirePlumber
  * policy routes desktop playback to the matching hw:Loopback,0,0. */
-#define LOOPBACK_CAPTURE_PCM   "hw:Loopback,1,0"
-
-#pragma pack(push, 1)
-struct audio_header {
-    uint32_t magic;
-    uint32_t sample_rate;
-    uint16_t channels;
-    uint16_t bits_per_sample;
-    uint16_t format_tag;
-    uint16_t block_align;
-};
-struct audio_frame_header {
-    uint32_t bytes;
-};
-#pragma pack(pop)
+#define LOOPBACK_PCM   "hw:Loopback,1,0"
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int s) { (void)s; g_stop = 1; }
@@ -103,15 +88,15 @@ static void aud_log(const char *fmt, ...)
 
 /* ---- ALSA capture from snd-aloop ---- */
 
-static snd_pcm_t *open_loopback_capture(void)
+static snd_pcm_t *open_loopback(snd_pcm_stream_t stream)
 {
     snd_pcm_t *pcm = NULL;
     snd_pcm_hw_params_t *hw = NULL;
     int rc;
 
-    rc = snd_pcm_open(&pcm, LOOPBACK_CAPTURE_PCM, SND_PCM_STREAM_CAPTURE, 0);
+    rc = snd_pcm_open(&pcm, LOOPBACK_PCM, stream, SND_PCM_NONBLOCK);
     if (rc < 0) {
-        aud_log("snd_pcm_open %s: %s", LOOPBACK_CAPTURE_PCM, snd_strerror(rc));
+        aud_log("snd_pcm_open %s: %s", LOOPBACK_PCM, snd_strerror(rc));
         return NULL;
     }
 
@@ -165,8 +150,8 @@ static snd_pcm_t *open_loopback_capture(void)
         snd_pcm_hw_params_get_rate       (hw, &actual_rate, &dir);
         snd_pcm_hw_params_get_period_size(hw, &pp, &dir);
         snd_pcm_hw_params_get_buffer_size(hw, &bp);
-        aud_log("capturing from %s @ %u Hz, %u ch, S32_LE, period=%lu, buffer=%lu",
-                LOOPBACK_CAPTURE_PCM, actual_rate, CHANNELS,
+        aud_log("audio device %s @ %u Hz, %u ch, S32_LE, period=%lu, buffer=%lu",
+                LOOPBACK_PCM, actual_rate, CHANNELS,
                 (unsigned long)pp, (unsigned long)bp);
     }
     return pcm;
@@ -174,13 +159,92 @@ static snd_pcm_t *open_loopback_capture(void)
 
 /* ---- session: handshake + stream loop ---- */
 
+struct AsbMicDevice {
+    snd_pcm_t *pcm;
+    int playing;
+    int glitches;
+};
+
+unsigned asb_mic_capture_state(AsbMicDevice *mic)
+{
+    if (!mic->pcm) return 0;
+    FILE *status = fopen("/proc/asound/Loopback/pcm0c/sub0/status", "r");
+    if (!status) return 0;
+    char line[64], state[32];
+    unsigned result = 0;
+    if (fgets(line, sizeof(line), status)) {
+        if (!strcmp(line, "closed\n")) result = ASB_MIC_CAPTURE_IDLE;
+        else if (sscanf(line, "state: %31s", state) == 1)
+            result = !strcmp(state, "RUNNING") ? ASB_MIC_CAPTURE_ACTIVE : ASB_MIC_CAPTURE_IDLE;
+    }
+    fclose(status);
+    return result;
+}
+
+static int microphone_push(AsbMicDevice *mic, const int16_t *samples, unsigned count)
+{
+    int32_t data[ASB_MIC_FRAMES] = {0};
+    if (samples)
+        for (unsigned i = 0; i < count; ++i) data[i] = (int32_t)samples[i] * 65536;
+    void *channels[2] = { data, data };
+    snd_pcm_sframes_t n = snd_pcm_writen(mic->pcm, channels, count);
+    if (n == -EPIPE && snd_pcm_prepare(mic->pcm) >= 0) {
+        if (mic->playing) mic->glitches |= ASB_MIC_UNDERRUN;
+        n = snd_pcm_writen(mic->pcm, channels, count);
+    }
+    if (n == -EAGAIN || (n >= 0 && n < (snd_pcm_sframes_t)count)) {
+        if (samples) mic->glitches |= ASB_MIC_OVERRUN;
+        return 0;
+    }
+    return n < 0 ? -1 : 1;
+}
+
+int asb_mic_write(AsbMicDevice *mic, const int16_t *samples, unsigned count, int final)
+{
+    if (!mic->pcm) {
+        mic->pcm = open_loopback(SND_PCM_STREAM_PLAYBACK);
+        if (!mic->pcm) return -1;
+        snd_pcm_sw_params_t *sw;
+        snd_pcm_sw_params_alloca(&sw);
+        if (snd_pcm_sw_params_current(mic->pcm, sw) < 0 ||
+            snd_pcm_sw_params_set_start_threshold(mic->pcm, sw, FRAMES_PER_PACKET * 2) < 0 ||
+            snd_pcm_sw_params(mic->pcm, sw) < 0) goto failed;
+    }
+    if (!count) {
+        mic->playing = 0;
+        mic->glitches = 0;
+        if (snd_pcm_drop(mic->pcm) < 0 || snd_pcm_prepare(mic->pcm) < 0) goto failed;
+        return 0;
+    }
+    if (microphone_push(mic, samples, count) < 0) goto failed;
+    mic->playing = !final;
+    snd_pcm_sframes_t delay = 0;
+    if (snd_pcm_delay(mic->pcm, &delay) < 0 || delay < 0) delay = 0;
+    int level = (int)delay | mic->glitches;
+    mic->glitches = 0;
+    return level;
+failed:
+    snd_pcm_close(mic->pcm);
+    mic->pcm = NULL;
+    return -1;
+}
+
+static void microphone_idle(AsbMicDevice *mic)
+{
+    if (!mic->pcm || mic->playing) return;
+    snd_pcm_sframes_t delay = 0;
+    if (snd_pcm_delay(mic->pcm, &delay) < 0 || delay < 0) delay = 0;
+    while (delay < FRAMES_PER_PACKET * 2 && microphone_push(mic, NULL, ASB_MIC_FRAMES) > 0)
+        delay += ASB_MIC_FRAMES;
+}
+
 static void serve(AsbConn *client)
 {
     asb_set_timeout(client, 0, 2000);
-    snd_pcm_t *pcm = open_loopback_capture();
+    snd_pcm_t *pcm = open_loopback(SND_PCM_STREAM_CAPTURE);
     if (!pcm) return;
 
-    struct audio_header h = {
+    AudioHeader h = {
         .magic           = AUDIO_HEADER_MAGIC,
         .sample_rate     = SAMPLE_RATE,
         .channels        = CHANNELS,
@@ -194,18 +258,6 @@ static void serve(AsbConn *client)
         return;
     }
 
-    /* Stream loop. snd_pcm_readn blocks until a period's worth of frames
-     * is available — the snd-aloop kernel module fills its ring as soon
-     * as the playback side writes, so this also paces our send rate.
-     *
-     * When nothing is playing into the loopback, snd-aloop returns -EIO
-     * (no producer). Recover and keep the connection open by sending
-     * silence at the same cadence — keeps the host's WASAPI render alive
-     * and avoids the connect/disconnect churn the host would otherwise
-     * see while the desktop is idle. */
-    /* Non-interleaved capture: snd-aloop requires it (see access mode
-     * comment in open_loopback_capture). Read into per-channel arrays
-     * and interleave into `interleaved[]` for the wire send. */
     int32_t left[FRAMES_PER_PACKET];
     int32_t right[FRAMES_PER_PACKET];
     void *channel_bufs[CHANNELS] = { left, right };
@@ -219,8 +271,16 @@ static void serve(AsbConn *client)
        sent at ~2x realtime and overflowed the host render ring (L13). */
     const long packet_ns = (long)FRAMES_PER_PACKET * 1000000000L / SAMPLE_RATE; /* ~21.33 ms */
 
+    AsbMicReceiver mic = {0};
+    AsbMicDevice input = {0};
     while (!g_stop) {
+        if (asb_mic_receive(client, &mic, &input) < 0) break;
+        microphone_idle(&input);
         snd_pcm_sframes_t n = snd_pcm_readn(pcm, channel_bufs, FRAMES_PER_PACKET);
+        if (n == -EAGAIN) {
+            snd_pcm_wait(pcm, 5);
+            continue;
+        }
         if (n == -EPIPE || n == -EIO) {
             if (!eio_warned) {
                 aud_log("readi err %s (%ld) — shipping silence",
@@ -228,7 +288,7 @@ static void serve(AsbConn *client)
                 eio_warned = 1;
             }
             snd_pcm_prepare(pcm);
-            struct audio_frame_header fh = { .bytes = BYTES_PER_PACKET };
+            AudioFrameHeader fh = { .bytes = BYTES_PER_PACKET };
             if (asb_send(client, &fh, sizeof(fh)) != (int)sizeof(fh)) break;
             if (asb_send(client, silence, BYTES_PER_PACKET) != (int)BYTES_PER_PACKET) break;
             /* Pace at one packet per period. */
@@ -250,12 +310,13 @@ static void serve(AsbConn *client)
             ((int32_t *)interleaved)[i * 2 + 1] = right[i];
         }
         size_t bytes = (size_t)n * BLOCK_ALIGN;
-        struct audio_frame_header fh = { .bytes = (uint32_t)bytes };
+        AudioFrameHeader fh = { .bytes = (uint32_t)bytes };
         if (asb_send(client, &fh, sizeof(fh)) != (int)sizeof(fh)) break;
         if (asb_send(client, interleaved, bytes) != (int)bytes) break;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* resync timer */
     }
 
+    if (input.pcm) snd_pcm_close(input.pcm);
     aud_log("session ended");
     snd_pcm_drop(pcm);
     snd_pcm_close(pcm);

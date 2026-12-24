@@ -135,7 +135,7 @@ CVadWaveStream::Init
 
     m_pPortStream = PortStream_;
     InitializeListHead(&m_NotificationList);
-    m_ulNotificationIntervalMs = 0;
+    m_hnsNotificationInterval = 0;
 
     KeInitializeSpinLock(&m_PositionSpinLock);
 
@@ -234,11 +234,15 @@ CVadWaveStream::NonDelegatingQueryInterface
     {
         *Object = PVOID(PMINIPORTWAVERTSTREAMNOTIFICATION(this));
     }
-    else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTOutputStream))
+    else if (m_bCapture && IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTInputStream))
+    {
+        *Object = PVOID(PMINIPORTWAVERTINPUTSTREAM(this));
+    }
+    else if (!m_bCapture && IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTOutputStream))
     {
         *Object = PVOID(PMINIPORTWAVERTOUTPUTSTREAM(this));
     }
-    else if (IsEqualGUIDAligned(Interface, IID_IDrmAudioStream))
+    else if (!m_bCapture && IsEqualGUIDAligned(Interface, IID_IDrmAudioStream))
     {
         *Object = (PVOID)(IDrmAudioStream*)this;
     }
@@ -270,14 +274,14 @@ NTSTATUS CVadWaveStream::AllocateBufferWithNotification
 {
     PAGED_CODE();
 
-    ULONG ulBufferDurationMs = 0;
-
     if ((0 == RequestedSize_) || (RequestedSize_ < m_pWfExt->Format.nBlockAlign))
     {
         return STATUS_UNSUCCESSFUL;
     }
 
-    if ((NotificationCount_ == 0) || (RequestedSize_ % NotificationCount_ != 0))
+    if ((NotificationCount_ == 0) || (RequestedSize_ % NotificationCount_ != 0) ||
+        (m_bCapture && ((RequestedSize_ / NotificationCount_) % m_pWfExt->Format.nBlockAlign ||
+                        (RequestedSize_ / NotificationCount_) < m_ulDmaMovementRate / 1000)))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -301,10 +305,15 @@ NTSTATUS CVadWaveStream::AllocateBufferWithNotification
     }
 
     m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
+    if (!m_pDmaBuffer) {
+        m_pPortStream->FreePagesFromMdl(pBufferMdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (m_bCapture) RtlZeroMemory(m_pDmaBuffer, RequestedSize_);
     m_ulNotificationsPerBuffer = NotificationCount_;
     m_ulDmaBufferSize = RequestedSize_;
-    ulBufferDurationMs = (RequestedSize_ * 1000) / m_ulDmaMovementRate;
-    m_ulNotificationIntervalMs = ulBufferDurationMs / NotificationCount_;
+    m_hnsNotificationInterval = (ULONGLONG)(RequestedSize_ / NotificationCount_) * 10000000 / m_ulDmaMovementRate;
+    if (!m_bCapture) m_hnsNotificationInterval -= m_hnsNotificationInterval % 10000;
 
     *AudioBufferMdl_ = pBufferMdl;
     *ActualSize_ = RequestedSize_;
@@ -518,6 +527,11 @@ NTSTATUS CVadWaveStream::AllocateAudioBuffer
     }
 
     m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
+    if (!m_pDmaBuffer) {
+        m_pPortStream->FreePagesFromMdl(pBufferMdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (m_bCapture) RtlZeroMemory(m_pDmaBuffer, RequestedSize_);
 
     m_ulDmaBufferSize = RequestedSize_;
     m_ulNotificationsPerBuffer = 0;
@@ -777,7 +791,7 @@ NTSTATUS CVadWaveStream::SetCurrentWritePositionInternal(
         _ulCurrentWritePosition,
         0);
 
-    if (m_ulNotificationIntervalMs > 0)
+    if (m_hnsNotificationInterval > 0)
     {
         if (m_ulCurrentWritePosition == _ulCurrentWritePosition)
         {
@@ -815,6 +829,9 @@ NTSTATUS CVadWaveStream::SetState
             KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
 
             m_llPacketCounter = 0;
+            m_hnsDPCTimeCarryForward = 0;
+            m_hnsElapsedTimeCarryForward = 0;
+            m_byteDisplacementCarryForward = 0;
             m_ullPlayPosition = 0;
             m_ullWritePosition = 0;
             m_ullLinearPosition = 0;
@@ -840,7 +857,7 @@ NTSTATUS CVadWaveStream::SetState
             if (m_KsState > KSSTATE_PAUSE)
             {
                 // Run -> Pause
-                if (m_ulNotificationIntervalMs > 0)
+                if (m_hnsNotificationInterval > 0)
                 {
                     ExCancelTimer(m_pNotificationTimer, NULL);
                     KeFlushQueuedDpcs();
@@ -867,7 +884,7 @@ NTSTATUS CVadWaveStream::SetState
             ullPerfCounterTemp = KeQueryPerformanceCounter(&m_ullPerformanceCounterFrequency);
             m_ullLastDPCTimeStamp = m_ullDmaTimeStamp = KSCONVERT_PERFORMANCE_TIME(m_ullPerformanceCounterFrequency.QuadPart, ullPerfCounterTemp);
 
-            if (m_ulNotificationIntervalMs > 0)
+            if (m_hnsNotificationInterval > 0)
             {
                 ExSetTimer
                 (
@@ -882,6 +899,7 @@ NTSTATUS CVadWaveStream::SetState
         }
     }
 
+    if (m_bCapture) m_pMiniport->SetMicrophoneRunning(State_ == KSSTATE_RUN);
     m_KsState = State_;
 
     return ntStatus;
@@ -905,9 +923,11 @@ NTSTATUS CVadWaveStream::SetFormat
 #pragma code_seg()
 VOID CVadWaveStream::UpdatePosition
 (
-    _In_ LARGE_INTEGER ilQPC
+    _In_ LARGE_INTEGER ilQPC,
+    _In_ BOOLEAN notification
 )
 {
+    if (m_bCapture && m_ulNotificationsPerBuffer && !notification) return;
     // Convert ticks to 100ns units
     LONGLONG  hnsCurrentTime = KSCONVERT_PERFORMANCE_TIME(m_ullPerformanceCounterFrequency.QuadPart, ilQPC);
 
@@ -917,6 +937,19 @@ VOID CVadWaveStream::UpdatePosition
 
     ULONG ByteDisplacement = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) / 1000;
     m_byteDisplacementCarryForward = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) % 1000;
+
+    if (m_bCapture) {
+        if (!m_pDmaBuffer || !m_ulDmaBufferSize) return;
+        if (m_ulNotificationsPerBuffer) {
+            ByteDisplacement = m_ulDmaBufferSize / m_ulNotificationsPerBuffer;
+            m_PacketStart = ilQPC.QuadPart - ((ULONG64)ByteDisplacement * m_ullPerformanceCounterFrequency.QuadPart / m_ulDmaMovementRate);
+        }
+        ULONG size = min(ByteDisplacement, m_ulDmaBufferSize);
+        ULONG offset = (ULONG)((m_ullWritePosition + ByteDisplacement - size) % m_ulDmaBufferSize);
+        ULONG first = min(size, m_ulDmaBufferSize - offset);
+        m_pMiniport->ReadMicrophone(m_pDmaBuffer + offset, first);
+        if (size > first) m_pMiniport->ReadMicrophone(m_pDmaBuffer, size - first);
+    }
 
     // Increment presentation position even after last buffer is rendered
     m_ullPresentationPosition += ByteDisplacement;
@@ -942,8 +975,6 @@ VOID CVadWaveStream::UpdatePosition
     {
         m_bLastBufferRendered = TRUE;
     }
-
-    // Audio data is silently discarded — no read/write of the DMA buffer
 
     // Advance the DMA position and wrap at buffer length
     m_ullPlayPosition = m_ullWritePosition =
@@ -1015,11 +1046,11 @@ VadTimerNotifyRT
 
     LONGLONG  hnsCurrentTime = KSCONVERT_PERFORMANCE_TIME(_this->m_ullPerformanceCounterFrequency.QuadPart, qpc);
 
-    ULONG TimeElapsedInMS = (ULONG)(hnsCurrentTime - _this->m_ullLastDPCTimeStamp + _this->m_hnsDPCTimeCarryForward) / 10000;
+    ULONGLONG elapsed = hnsCurrentTime - _this->m_ullLastDPCTimeStamp + _this->m_hnsDPCTimeCarryForward;
 
-    if (TimeElapsedInMS >= _this->m_ulNotificationIntervalMs)
+    if (elapsed >= _this->m_hnsNotificationInterval)
     {
-        _this->m_hnsDPCTimeCarryForward = hnsCurrentTime - _this->m_ullLastDPCTimeStamp + _this->m_hnsDPCTimeCarryForward - (_this->m_ulNotificationIntervalMs * 10000);
+        _this->m_hnsDPCTimeCarryForward = elapsed - _this->m_hnsNotificationInterval;
         _this->m_ullLastDPCTimeStamp = hnsCurrentTime;
         bufferCompleted = TRUE;
     }
@@ -1029,7 +1060,8 @@ VadTimerNotifyRT
         goto End;
     }
 
-    _this->UpdatePosition(qpc);
+    if (_this->m_bCapture && _this->m_KsState != KSSTATE_RUN) goto End;
+    _this->UpdatePosition(qpc, TRUE);
 
     if (!_this->m_bEoSReceived)
     {
@@ -1043,7 +1075,7 @@ VadTimerNotifyRT
 
     PADAPTERCOMMON  pAdapterComm = _this->m_pMiniport->GetAdapterCommObj();
 
-    if (!_this->IsCurrentWaveRTWritePositionUpdated() && !_this->m_bEoSReceived)
+    if (!_this->m_bCapture && !_this->IsCurrentWaveRTWritePositionUpdated() && !_this->m_bEoSReceived)
     {
         pAdapterComm->WriteEtwEvent(eMINIPORT_GLITCH_REPORT,
                                     _this->m_ullLinearPosition,
@@ -1073,4 +1105,23 @@ VadTimerNotifyRT
 End:
     KeReleaseSpinLock(&_this->m_PositionSpinLock, oldIrql);
     return;
+}
+
+#pragma code_seg()
+_Use_decl_annotations_
+NTSTATUS CVadWaveStream::GetReadPacket(ULONG *number, DWORD *flags, ULONG64 *qpc, BOOL *more)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PositionSpinLock, &irql);
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    ULONG packet = (ULONG)(m_llPacketCounter - 1);
+    if (m_ulNotificationsPerBuffer && m_llPacketCounter && packet != m_ulLastOsReadPacket) {
+        m_ulLastOsReadPacket = *number = packet;
+        *flags = 0;
+        *qpc = m_PacketStart;
+        *more = FALSE;
+        status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&m_PositionSpinLock, irql);
+    return status;
 }

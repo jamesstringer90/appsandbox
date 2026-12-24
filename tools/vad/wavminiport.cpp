@@ -1,5 +1,6 @@
 #pragma warning (disable : 4127)
 
+#include <ntddk.h>
 #include "driverdefs.h"
 #include <limits.h>
 #include "pinnodes.h"
@@ -192,7 +193,6 @@ CVadWaveMiniport::Init
     m_plVolumeLevel = NULL;
     RtlZeroMemory(&m_MixDrmRights, sizeof(m_MixDrmRights));
 
-    if (IsRenderDevice())
     {
         if (m_ulMaxSystemStreams == 0)
         {
@@ -206,7 +206,7 @@ CVadWaveMiniport::Init
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (!NT_SUCCESS(Port_->QueryInterface(IID_IDrmPort2, (PVOID *)&m_pDrmPort)))
+        if (IsRenderDevice() && !NT_SUCCESS(Port_->QueryInterface(IID_IDrmPort2, (PVOID *)&m_pDrmPort)))
         {
             m_pDrmPort = NULL;
         }
@@ -434,19 +434,10 @@ CVadWaveMiniport::ValidateStreamCreate
 
     NTSTATUS ntStatus = STATUS_NOT_SUPPORTED;
 
-    if (_Capture)
+    if (_Pin < m_DeviceFormatsAndModesCount && IsSystemPin(_Pin) && !!_Capture == !IsRenderDevice())
     {
-        // Capture not supported
-        ntStatus = STATUS_NOT_SUPPORTED;
+        VERIFY_PIN_INSTANCE_RESOURCES_AVAILABLE(ntStatus, m_ulSystemAllocated, m_ulMaxSystemStreams);
     }
-    else
-    {
-        if (IsSystemRenderPin(_Pin))
-        {
-            VERIFY_PIN_INSTANCE_RESOURCES_AVAILABLE(ntStatus, m_ulSystemAllocated, m_ulMaxSystemStreams);
-        }
-    }
-
     return ntStatus;
 }
 
@@ -529,14 +520,14 @@ ULONG CVadWaveMiniport::GetPinSupportedDeviceModes(
 
 //=============================================================================
 #pragma code_seg()
-BOOL CVadWaveMiniport::IsSystemRenderPin(ULONG nPinId)
+BOOL CVadWaveMiniport::IsSystemPin(ULONG nPinId)
 {
     AcquireFormatsAndModesLock();
 
     PINTYPE pinType = m_DeviceFormatsAndModes[nPinId].PinType;
 
     ReleaseFormatsAndModesLock();
-    return (pinType == SystemRenderPin);
+    return pinType == SystemRenderPin || pinType == SystemCapturePin;
 }
 
 //=============================================================================
@@ -567,7 +558,7 @@ CVadWaveMiniport::StreamCreated
 
     DPF_ENTER(("[CVadWaveMiniport::StreamCreated]"));
 
-    if (IsSystemRenderPin(_Pin))
+    if (IsSystemPin(_Pin))
     {
         ALLOCATE_PIN_INSTANCE_RESOURCES(m_ulSystemAllocated);
         streams = m_SystemStreams;
@@ -608,12 +599,12 @@ CVadWaveMiniport::StreamClosed
 
     DPF_ENTER(("[CVadWaveMiniport::StreamClosed]"));
 
-    if (IsSystemRenderPin(_Pin))
+    if (IsSystemPin(_Pin))
     {
         FREE_PIN_INSTANCE_RESOURCES(m_ulSystemAllocated);
         streams = m_SystemStreams;
         count = m_ulMaxSystemStreams;
-        updateDrmRights = true;
+        updateDrmRights = IsRenderDevice() != FALSE;
     }
 
     if (streams != NULL)
@@ -797,7 +788,7 @@ CVadWaveMiniport::PropertyHandlerProposedFormat
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (IsSystemRenderPin(kspPin->PinId))
+    if (IsSystemPin(kspPin->PinId))
     {
         ntStatus = STATUS_SUCCESS;
     }
@@ -1143,7 +1134,9 @@ VadWaveFilterHandler
 
     pWaveHelper->AddRef();
 
-    if (IsEqualGUIDAligned(*PropertyRequest->PropertyItem->Set, KSPROPSETID_Pin))
+    if (IsEqualGUIDAligned(*PropertyRequest->PropertyItem->Set, VadMicrophoneSet))
+        ntStatus = pWaveHelper->MicrophoneProperty(PropertyRequest);
+    else if (IsEqualGUIDAligned(*PropertyRequest->PropertyItem->Set, KSPROPSETID_Pin))
     {
         switch (PropertyRequest->PropertyItem->Id)
         {
@@ -1201,3 +1194,82 @@ exit:
 }
 
 #pragma code_seg()
+NTSTATUS CVadWaveMiniport::MicrophoneProperty(PPCPROPERTY_REQUEST request)
+{
+    BYTE packet[ASB_MIC_PACKET_BYTES];
+    ULONG size = request->ValueSize;
+    if (IsRenderDevice() || !request->Value || !size || size > sizeof(packet) || (size & 1))
+        return STATUS_INVALID_PARAMETER;
+    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_TCB_PRIVILEGE), UserMode)) return STATUS_ACCESS_DENIED;
+    KIRQL irql;
+    if (request->PropertyItem->Id == ASB_VAD_MIC_LEVEL) {
+        if (!(request->Verb & KSPROPERTY_TYPE_GET) || size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
+        KeAcquireSpinLock(&m_MicLock, &irql);
+        ULONG level = (m_MicBytes / 2) | m_MicGlitches;
+        m_MicGlitches = 0;
+        KeReleaseSpinLock(&m_MicLock, irql);
+        RtlCopyMemory(request->Value, &level, sizeof(level));
+        return STATUS_SUCCESS;
+    }
+    if (!(request->Verb & KSPROPERTY_TYPE_SET)) return STATUS_INVALID_PARAMETER;
+    ULONG operation = request->PropertyItem->Id;
+    if (operation != ASB_VAD_MIC_WRITE && operation != ASB_VAD_MIC_FINAL && operation != ASB_VAD_MIC_RESET)
+        return STATUS_INVALID_PARAMETER;
+    RtlCopyMemory(packet, request->Value, size);
+    KeAcquireSpinLock(&m_MicLock, &irql);
+    ULONGLONG now = KeQueryInterruptTime();
+    if (operation == ASB_VAD_MIC_RESET || now - m_MicLastWrite > 2000000) {
+        m_MicRead = m_MicBytes = 0;
+        m_MicStarted = m_MicEnd = FALSE;
+        m_MicGlitches = 0;
+    }
+    if (m_MicRunning && operation != ASB_VAD_MIC_RESET) {
+        if (size > sizeof(m_MicData) - m_MicBytes) {
+            m_MicGlitches |= ASB_MIC_OVERRUN;
+            ULONG discard = size - ((ULONG)sizeof(m_MicData) - m_MicBytes);
+            m_MicBytes -= discard;
+            m_MicRead = (m_MicRead + discard) % sizeof(m_MicData);
+        }
+        m_MicEnd = operation == ASB_VAD_MIC_FINAL;
+        ULONG pos = (m_MicRead + m_MicBytes) % sizeof(m_MicData);
+        ULONG first = min(size, (ULONG)sizeof(m_MicData) - pos);
+        RtlCopyMemory(m_MicData + pos, packet, first);
+        RtlCopyMemory(m_MicData, packet + first, size - first);
+        m_MicBytes += size;
+        m_MicLastWrite = now;
+    }
+    KeReleaseSpinLock(&m_MicLock, irql);
+    return STATUS_SUCCESS;
+}
+
+void CVadWaveMiniport::SetMicrophoneRunning(BOOLEAN running)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&m_MicLock, &irql);
+    m_MicRunning = running;
+    if (!running) {
+        m_MicRead = m_MicBytes = 0;
+        m_MicStarted = m_MicEnd = FALSE;
+    }
+    KeReleaseSpinLock(&m_MicLock, irql);
+}
+
+void CVadWaveMiniport::ReadMicrophone(BYTE *target, ULONG length)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&m_MicLock, &irql);
+    if (KeQueryInterruptTime() - m_MicLastWrite > 2000000) m_MicBytes = 0;
+    if (m_MicBytes >= 4 * ASB_MIC_PACKET_BYTES || m_MicEnd) m_MicStarted = TRUE;
+    ULONG size = m_MicStarted ? min(length, m_MicBytes) : 0;
+    if (m_MicStarted && size < length) {
+        if (!m_MicEnd) m_MicGlitches |= ASB_MIC_UNDERRUN;
+        m_MicStarted = m_MicEnd = FALSE;
+    }
+    ULONG first = min(size, (ULONG)sizeof(m_MicData) - m_MicRead);
+    RtlCopyMemory(target, m_MicData + m_MicRead, first);
+    RtlCopyMemory(target + first, m_MicData, size - first);
+    m_MicRead = (m_MicRead + size) % sizeof(m_MicData);
+    m_MicBytes -= size;
+    KeReleaseSpinLock(&m_MicLock, irql);
+    RtlZeroMemory(target + size, length - size);
+}

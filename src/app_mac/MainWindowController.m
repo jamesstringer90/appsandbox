@@ -391,6 +391,17 @@ static CGRect skydiveOverlay(pid_t pid, CGRect screen) {
         __weak typeof(self) weakSelf = self;
         _overlayTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
             [weakSelf checkOverlay];
+            for (NSWindow *child in weakSelf.window.childWindows) {
+                if (![child isKindOfClass:AsbViewerWindow.class]) continue;
+                AsbViewerWindow *viewer = (AsbViewerWindow *)child;
+                uint32_t state = viewer.sharingState;
+                if (viewer.lastGridOptions == state) continue;
+                viewer.lastGridOptions = state;
+                char identity[ASB_VM_ID_TEXT_SIZE];
+                asb_vm_id_format(viewer.vmId, identity);
+                ui_post_message(@{@"type": @"gridOptions", @"vmId": @(identity),
+                                  @"enabled": @(state & 0xffff), @"checked": @(state >> 16)});
+            }
         }];
         _overlayTimer.tolerance = 0.025;
         [self checkOverlay];

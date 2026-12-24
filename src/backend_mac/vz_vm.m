@@ -11,20 +11,14 @@ static BOOL g_no_audio = NO;
 
 void vz_vm_set_no_audio(BOOL no_audio) { g_no_audio = no_audio; }
 
-static VZVirtioSoundDeviceConfiguration *BuildAudio(BOOL withInput) {
+static VZVirtioSoundDeviceConfiguration *BuildAudio(void) {
     VZVirtioSoundDeviceConfiguration *audio = [[VZVirtioSoundDeviceConfiguration alloc] init];
-    NSMutableArray *streams = [NSMutableArray array];
-    if (withInput) {
-        VZVirtioSoundDeviceInputStreamConfiguration *input =
-            [[VZVirtioSoundDeviceInputStreamConfiguration alloc] init];
-        input.source = [[VZHostAudioInputStreamSource alloc] init];
-        [streams addObject:input];
-    }
+    VZVirtioSoundDeviceInputStreamConfiguration *input =
+        [[VZVirtioSoundDeviceInputStreamConfiguration alloc] init];
     VZVirtioSoundDeviceOutputStreamConfiguration *output =
         [[VZVirtioSoundDeviceOutputStreamConfiguration alloc] init];
     output.sink = [[VZHostAudioOutputStreamSink alloc] init];
-    [streams addObject:output];
-    audio.streams = streams;
+    audio.streams = @[input, output];
     return audio;
 }
 
@@ -126,7 +120,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.pointingDevices = @[[[VZMacTrackpadConfiguration alloc] init],
                                 [[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
     config.keyboards = @[[[VZUSBKeyboardConfiguration alloc] init]];
-    config.audioDevices = @[BuildAudio(YES)];
+    config.audioDevices = @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
     if (![config validateWithError:error]) return nil;
@@ -186,9 +180,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.pointingDevices = @[[[VZMacTrackpadConfiguration alloc] init],
                                 [[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
     config.keyboards = @[[[VZUSBKeyboardConfiguration alloc] init]];
-    /* Headless daemons run without audio: the host-mic input stream would
-       block on a TCC prompt no daemon can show. (The GUI keeps full audio.) */
-    config.audioDevices = g_no_audio ? @[] : @[BuildAudio(YES)];
+    config.audioDevices = g_no_audio ? @[] : @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
     if (![config validateWithError:error]) return nil;

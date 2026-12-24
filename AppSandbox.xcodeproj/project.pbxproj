@@ -36,6 +36,7 @@
         A5BF00000000000000000006 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
         A5BF00000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000013; };
+        A5BF10000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF10000000000000000013; };
         A5BF00000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000017; };
         A5BF00000000000000000005 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000018; };
         A5B100000000000000000001   = {isa = PBXBuildFile; fileRef = A5B100000000000000000003  ; };
@@ -130,6 +131,7 @@
 		4017000000000000000000BB /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB /* IOKit.framework */; };
 		4014000000000000000000BB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
+		A5BF10000000000000000007 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A5BF10000000000000000008 /* AVFoundation.framework */; };
 		/* Framework target — Headers (public) */
 		6012000000000000000000BB /* asb_types.h in Headers */ = {isa = PBXBuildFile; fileRef = 1018000000000000000000AA /* asb_types.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */ = {isa = PBXBuildFile; fileRef = A90F00000000000000000001 /* appsandbox-upgrade.m */; };
@@ -251,6 +253,10 @@
         A5BF00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_json.c; sourceTree = "<group>"; };
         A5BF00000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_contract.c; sourceTree = "<group>"; };
         A5BF00000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_operations.c; sourceTree = "<group>"; };
+        A5BF10000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = microphone.c; sourceTree = "<group>"; };
+        A5BF10000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_io.h; sourceTree = "<group>"; };
+        A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = microphone.h; sourceTree = "<group>"; };
+        A5BF10000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = viewer_options.h; sourceTree = "<group>"; };
         A5BF00000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_json.h; sourceTree = "<group>"; };
         A5BF00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_contract.h; sourceTree = "<group>"; };
         A5BF00000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_operations.h; sourceTree = "<group>"; };
@@ -314,6 +320,7 @@
 		3005000000000000000000AA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3006000000000000000000AA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		3007000000000000000000AA /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
+		A5BF10000000000000000008 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		1020000000000000000000CC /* iso-patch-mac.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "iso-patch-mac.m"; sourceTree = "<group>"; };
 		10E100000000000000000001 /* win_disk.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = win_disk.c; path = "tools/iso-patch-mac/engine/win_disk.c"; sourceTree = SOURCE_ROOT; };
 		10E100000000000000000002 /* blockio.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = blockio.c; path = "tools/iso-patch-mac/engine/blockio.c"; sourceTree = SOURCE_ROOT; };
@@ -397,6 +404,7 @@
 				A5B4D0000000000000000016,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
 				4015000000000000000000BB /* AudioToolbox.framework in Frameworks */,
+				A5BF10000000000000000007 /* AVFoundation.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -570,6 +578,10 @@
                 A5BF00000000000000000011,
                 A5BF00000000000000000012,
                 A5BF00000000000000000013,
+                A5BF10000000000000000013,
+                A5BF10000000000000000016,
+                A5BF10000000000000000014,
+                A5BF10000000000000000015,
                 A5BF00000000000000000014,
                 A5BF00000000000000000015,
                 A5BF00000000000000000016,
@@ -661,6 +673,7 @@
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
 				3007000000000000000000AA /* AudioToolbox.framework */,
+				A5BF10000000000000000008 /* AVFoundation.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -1016,6 +1029,7 @@
 				2032000000000000000000BB /* vm_clipboard_mac.m in Sources */,
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
 				2061000000000000000000BB /* qemu_vm.m in Sources */,
+                A5BF10000000000000000003,
 				2064000000000000000000BB /* idd_display.m in Sources */,
 				2065000000000000000000BB /* asb_gpu_display.m in Sources */,
 			);

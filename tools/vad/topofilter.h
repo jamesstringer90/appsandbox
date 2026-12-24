@@ -214,4 +214,18 @@ PCFILTER_DESCRIPTOR SpeakerTopoFilterDescriptor =
     NULL                                            // Categories
 };
 
+static PCPIN_DESCRIPTOR MicrophoneTopologyPins[] = {
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, SIZEOF_ARRAY(SpeakerTopoPinDataRangePointersBridge),
+        SpeakerTopoPinDataRangePointersBridge, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_MICROPHONE, NULL, 0 } },
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, SIZEOF_ARRAY(SpeakerTopoPinDataRangePointersBridge),
+        SpeakerTopoPinDataRangePointersBridge, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0 } }
+};
+static PCCONNECTION_DESCRIPTOR MicrophoneTopologyConnections[] = {
+    { PCFILTER_NODE, 0, PCFILTER_NODE, 1 }
+};
+static PCFILTER_DESCRIPTOR MicrophoneTopologyFilter = {
+    0, NULL, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(MicrophoneTopologyPins), MicrophoneTopologyPins,
+    sizeof(PCNODE_DESCRIPTOR), 0, NULL, SIZEOF_ARRAY(MicrophoneTopologyConnections), MicrophoneTopologyConnections, 0, NULL
+};
+
 #endif // _APPSANDBOXVAD_TOPOFILTER_H_

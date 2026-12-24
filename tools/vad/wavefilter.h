@@ -328,4 +328,57 @@ PCFILTER_DESCRIPTOR SpeakerWaveFilterDescriptor =
     NULL                                            // Categories
 };
 
+static KSDATAFORMAT_WAVEFORMATEXTENSIBLE MicrophoneFormat = {
+    { sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE), 0, 0, 0,
+      STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO), STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
+      STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX) },
+    { { WAVE_FORMAT_EXTENSIBLE, 1, ASB_MIC_RATE, ASB_MIC_RATE * 2, 2, 16, sizeof(WAVEFORMATEXTENSIBLE)-sizeof(WAVEFORMATEX) },
+      16, KSAUDIO_SPEAKER_MONO, STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM) }
+};
+
+static MODE_AND_DEFAULT_FORMAT MicrophoneModes[] = {
+    { STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT, &MicrophoneFormat.DataFormat },
+    { STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW, &MicrophoneFormat.DataFormat }
+};
+
+static PIN_DEVICE_FORMATS_AND_MODES MicrophoneFormats[] = {
+    { SystemCapturePin, &MicrophoneFormat, 1, MicrophoneModes, SIZEOF_ARRAY(MicrophoneModes) },
+    { BridgePin, NULL, 0, NULL, 0 }
+};
+
+static KSDATARANGE_AUDIO MicrophoneRange = {
+    { sizeof(KSDATARANGE_AUDIO), KSDATARANGE_ATTRIBUTES, 0, 0,
+      STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO), STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
+      STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX) },
+    1, 16, 16, ASB_MIC_RATE, ASB_MIC_RATE
+};
+static PKSDATARANGE MicrophoneRanges[] = {
+    PKSDATARANGE(&MicrophoneRange), PKSDATARANGE(&VadDataRangeAttributeList)
+};
+static PCPIN_DESCRIPTOR MicrophoneWavePins[] = {
+    { 1, 1, 0, NULL, { 0, NULL, 0, NULL, SIZEOF_ARRAY(MicrophoneRanges), MicrophoneRanges,
+        KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_SINK, &KSCATEGORY_AUDIO, &KSAUDFNAME_RECORDING_CONTROL, 0 } },
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, SIZEOF_ARRAY(SpeakerWaveDataRangePointersBridge),
+        SpeakerWaveDataRangePointersBridge, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0 } }
+};
+static PCCONNECTION_DESCRIPTOR MicrophoneWaveConnections[] = {
+    { PCFILTER_NODE, 1, PCFILTER_NODE, 0 }
+};
+static PCPROPERTY_ITEM MicrophoneProperties[] = {
+    { &KSPROPSETID_Pin, KSPROPERTY_PIN_PROPOSEDATAFORMAT,
+      KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT, VadWaveFilterHandler },
+    { &KSPROPSETID_Pin, KSPROPERTY_PIN_PROPOSEDATAFORMAT2,
+      KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT, VadWaveFilterHandler },
+    { &VadMicrophoneSet, ASB_VAD_MIC_LEVEL, KSPROPERTY_TYPE_GET, VadWaveFilterHandler },
+    { &VadMicrophoneSet, ASB_VAD_MIC_FINAL, KSPROPERTY_TYPE_SET, VadWaveFilterHandler },
+    { &VadMicrophoneSet, ASB_VAD_MIC_WRITE, KSPROPERTY_TYPE_SET, VadWaveFilterHandler },
+    { &VadMicrophoneSet, ASB_VAD_MIC_RESET, KSPROPERTY_TYPE_SET, VadWaveFilterHandler }
+};
+DEFINE_PCAUTOMATION_TABLE_PROP(AutomationMicrophone, MicrophoneProperties);
+static PCFILTER_DESCRIPTOR MicrophoneWaveFilter = {
+    0, &AutomationMicrophone, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(MicrophoneWavePins),
+    MicrophoneWavePins, sizeof(PCNODE_DESCRIPTOR), 0, NULL, SIZEOF_ARRAY(MicrophoneWaveConnections),
+    MicrophoneWaveConnections, 0, NULL
+};
+
 #endif // _APPSANDBOXVAD_WAVEFILTER_H_

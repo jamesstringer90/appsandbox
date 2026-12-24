@@ -1,10 +1,13 @@
 #import <Cocoa/Cocoa.h>
-#include <stdint.h>
+#include "../core/viewer_options.h"
 
 FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
-@interface AsbViewerWindow:NSWindow
+@interface AsbViewerWindow:NSWindow <NSMenuDelegate>
 @property(nonatomic,copy) NSString *vmName;
 @property(nonatomic) uint64_t vmId;
+@property(nonatomic) BOOL microphoneInBackground;
+@property(nonatomic,readonly) uint32_t sharingState;
+@property(nonatomic) uint32_t lastGridOptions;
 @property(nonatomic,readonly) BOOL viewerFullscreen;
 @property(nonatomic,readonly) BOOL inGrid;
 @property(nonatomic,copy) void (^gridWillResize)(NSSize size);
@@ -19,7 +22,7 @@ FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 
 @interface AsbVmMenuPanel : NSPanel
 + (void)showInWindow:(NSWindow *)host atPoint:(NSPoint)point alignRight:(BOOL)alignRight
-              viewer:(AsbViewerWindow *)viewer actions:(NSArray<NSDictionary *> *)actions
+              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar actions:(NSArray<NSDictionary *> *)actions
               select:(void (^)(NSString *action))select;
 @end
 

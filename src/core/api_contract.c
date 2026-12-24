@@ -487,6 +487,8 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
     *session_id=0;
+    if (!wcscmp(path,L"microphone")) return get?L"microphone_status":!strcmp(method,"PUT")?L"microphone_configure":NULL;
+    if (post && !wcscmp(path,L"microphone/inject")) return L"microphone_inject";
     if (post && !wcscmp(path,L"screenshot")) return L"screenshot";
     if (!wcscmp(path,L"input")) return get?L"input_status":post?L"input":NULL;
     if (!wcscmp(path,L"input/control")) return post?L"request_control":del?L"finish":NULL;

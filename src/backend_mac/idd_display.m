@@ -1,4 +1,5 @@
 #include "asb_events.h"
+#include "idd_io.h"
 /*
  * idd_display.m -- live Windows-guest IDD desktop + input over ivshmem (ch2 + ch3).
  *
@@ -117,15 +118,7 @@ typedef struct {
 } WireCursorHeader;
 #pragma pack(pop)
 
-/* ---- ch4 AUDIO wire format (mirror of tools/agent/appsandbox-audio.c). The guest sends one
- * AudioHeader (format) then a stream of AudioFrameHeader+PCM. ---- */
-#define AUDIO_HEADER_MAGIC 0x31415341u        /* 'ASA1' */
 #define PCM_RING_SZ        (1u << 20)          /* 1 MiB PCM jitter buffer */
-#pragma pack(push, 1)
-typedef struct { uint32_t magic, sample_rate; uint16_t channels, bits_per_sample, format_tag, block_align; } AudioHeader;
-typedef struct { uint32_t bytes; } AudioFrameHeader;
-#pragma pack(pop)
-
 /* ---- ch5/ch6 CLIPBOARD wire protocol (mirror of src/backend_win/vm_clipboard.c). Host is the
  * connector on both: ch5 = Mac->Win writer, ch6 = Win->Mac reader.
  * FORMAT_LIST -> DATA_REQ -> DATA_RESP; the guest sends CLIP_READY_MAGIC once it accepts. ---- */
@@ -154,7 +147,6 @@ void *idd_audio_thread(void *arg);
 void *idd_clip_writer_thread(void *arg);
 void *idd_clip_reader_thread(void *arg);
 int   idd_rd_full(int fd, void *buf, int len);
-int   idd_wr_full(int fd, const void *buf, int len);
 static BOOL idd_clip_discard(int fd, uint32_t length) {
     uint8_t bytes[4096];
     while (length) {
@@ -369,6 +361,56 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)recordAbsoluteMove:(NSPoint)point;
 @end
 
+static void microphoneInput(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer,
+                            const AudioTimeStamp *time, UInt32 packets, const AudioStreamPacketDescription *descs)
+{
+    (void)time; (void)packets; (void)descs;
+    asb_mic_samples(context,buffer->mAudioData,buffer->mAudioDataByteSize/2);
+    AudioQueueEnqueueBuffer(queue,buffer,0,NULL);
+}
+
+void *asb_mic_capture_start(AsbMicrophone *mic, const char *endpoint)
+{
+    AudioStreamBasicDescription format = {ASB_MIC_RATE,kAudioFormatLinearPCM,
+        kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,2,1,2,1,16,0};
+    AudioQueueRef queue = NULL;
+    if (AudioQueueNewInput(&format,microphoneInput,mic,NULL,NULL,0,&queue)) return NULL;
+    CFStringRef device = CFStringCreateWithCString(NULL, endpoint, kCFStringEncodingUTF8);
+    OSStatus err = device ? AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &device, sizeof(device)) : paramErr;
+    if (device) CFRelease(device);
+    if (err) {
+        AudioQueueDispose(queue, true);
+        return NULL;
+    }
+    for (unsigned i=0;i<4;++i) {
+        AudioQueueBufferRef buf;
+        if (AudioQueueAllocateBuffer(queue,ASB_MIC_FRAMES*2,&buf) || AudioQueueEnqueueBuffer(queue,buf,0,NULL)) {
+            AudioQueueDispose(queue,true);
+            return NULL;
+        }
+    }
+    if (!AudioQueueStart(queue,NULL)) {
+        for (unsigned i = 0; i < 50; ++i) {
+            if (asb_mic_capture_poll(queue)) return queue;
+            usleep(5000);
+        }
+    }
+    AudioQueueDispose(queue,true);
+    return NULL;
+}
+
+void asb_mic_capture_stop(void *source)
+{
+    AudioQueueStop(source,true);
+    AudioQueueDispose(source,true);
+}
+
+int asb_mic_capture_poll(void *source)
+{
+    UInt32 running=0, size=sizeof(running);
+    return !AudioQueueGetProperty(source,kAudioQueueProperty_IsRunning,&running,&size) && running;
+}
+
 @interface IddDisplayWindow () <NSWindowDelegate>
 @property (nonatomic, copy)   NSString *name;
 @property (nonatomic, strong) AsbIvshmemTransport *transport;
@@ -544,7 +586,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t          _pcmCapacity, _pcmFrameBytes;
     uint8_t           _pcmSilence;
     pthread_mutex_t   _pcmLock;
-    BOOL              _audioMuted;
 
     /* ch5/ch6 CLIPBOARD published fds (guarded by _inputLock, the shared fd-publication lock). The
        NSPasteboard changeCount we set ourselves, so the writer doesn't echo a Windows->Mac paste
@@ -645,6 +686,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
 - (void)loadDisplaySettings {
     NSDictionary *settings = [VmDir displaySettingsForVm:self.name];
+    NSNumber *background = settings[@"microphoneInBackground"];
+    ((AsbViewerWindow *)self.window).microphoneInBackground = [background isKindOfClass:NSNumber.class] && background.intValue == 1;
     NSNumber *match = settings[@"matchWindowSize"];
     _matchWindowPreferred = ![match isKindOfClass:NSNumber.class] || match.boolValue;
     if (!settings.count) { [self saveDisplaySettings]; return; }
@@ -661,11 +704,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)setClipboardSyncEnabled:(BOOL)enabled { atomic_store(&_clipSyncEnabled, enabled); }
-
-- (void)toggleClipboardSharing:(id)sender {
-    (void)sender;
-    asb_mac_vm_set_clipboard_sharing_enabled(self.vmId, !self.clipboardSharingEnabled);
-}
 
 - (void)toggleAudioMute:(id)sender {
     (void)sender;
@@ -798,14 +836,12 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)populateViewerOptions:(NSMenu *)menu {
     NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
     mute.target = self;
+    mute.tag = ASB_VIEWER_MUTE;
     mute.state = _audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
                                        action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
     hotkeys.target = self;
     hotkeys.state = _transmitHotkeys ? NSControlStateValueOn : NSControlStateValueOff;
-    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
-    clipboard.target = self;
-    clipboard.state = self.clipboardSharingEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
     NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
         action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
@@ -870,7 +906,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
             [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
+                                 viewer:(AsbViewerWindow *)self.window toolbar:0 actions:nil select:nil];
             return nil;
         }
     }
@@ -1375,8 +1411,16 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self installEventMonitor];
     if (!_threadsStarted) {
         _threadsStarted = YES;
+        __block CFTimeInterval optionsDue = 0;
         self.timer = [NSTimer timerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer *t) {
             (void)t;
+            if (!((AsbViewerWindow *)self.window).inGrid && CACurrentMediaTime() >= optionsDue) {
+                optionsDue = CACurrentMediaTime() + 0.25;
+                AsbMicrophoneStatus mic = asb_mic_status(self.vmId);
+                NSString *subtitle = mic.active ? @"Microphone shared" : mic.enabled ? @"Microphone paused" :
+                    mic.authorized ? @"Microphone muted" : @"";
+                if (![self.window.subtitle isEqualToString:subtitle]) self.window.subtitle = subtitle;
+            }
             [self renderTick];
         }];
         /* Common modes so renderTick keeps firing DURING a live window resize (event-tracking run-loop
@@ -2292,13 +2336,16 @@ static __weak IddDisplayWindow *g_mouseOwner;
         _audioFd = fd;
         pthread_mutex_unlock(&_pcmLock);
 
+        AsbMicrophone *mic = NULL;
         AudioHeader h;
         if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
             [self audioQueueStart:&h]) {
+            mic = asb_mic_open(self.vmId, (uintptr_t)fd);
             for (;;) {
                 if (_stop) break;
                 AudioFrameHeader fh;
                 if (!idd_rd_full(fd, &fh, sizeof(fh))) break;
+                if (asb_mic_reply(mic, fh.bytes)) continue;
                 uint32_t remaining = fh.bytes;
                 if (!remaining || remaining > 4 * 1024 * 1024 || remaining % _pcmFrameBytes) break;
                 uint8_t tmp[16384];
@@ -2312,6 +2359,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             }
         }
     closed:
+        asb_mic_close(mic);
         if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
         pthread_mutex_lock(&_pcmLock);
         if (_audioFd == fd) _audioFd = -1;
@@ -2875,6 +2923,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _gamepads = nil;
     [_agentOverlay invalidate];_agentOverlay=nil;
     if (_stop) return;
+    asb_mic_viewer_focus(self.vmId, NO, NO);
     atomic_fetch_add(&_clipGeneration, 1);
     [self setClipboardSyncEnabled:NO];
     [self releaseMouseCapture];
@@ -2983,19 +3032,6 @@ static void idd_aq_cb(void *u, AudioQueueRef aq, AudioQueueBufferRef buf)
     [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
     buf->mAudioDataByteSize = cap;
     AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
-}
-
-/* Blocking write of exactly len bytes to the transport fd (peer of idd_rd_full). NO on error. */
-int idd_wr_full(int fd, const void *buf, int len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    int off = 0;
-    while (off < len) {
-        ssize_t n = send(fd, p + off, (size_t)(len - off), 0);
-        if (n <= 0) return 0;
-        off += (int)n;
-    }
-    return 1;
 }
 
 /* ---- Clipboard format converters (CF_DIB <-> PNG, CF_HTML wrapper, etc.). ---- */

@@ -29,6 +29,7 @@
 #include <wincrypt.h>
 #include <string.h>
 #include "api_json.h"
+#include "microphone.h"
 #include "api_operations.h"
 #include "api_contract.h"
 #include "mcp_server.h"
@@ -794,6 +795,16 @@ static char *base64(const BYTE *data,DWORD bytes)
     return result;
 }
 
+static DWORD decode_base64(const wchar_t *text,BYTE **bytes,DWORD *size)
+{
+    if (!*text) return 0;
+    DWORD flags=CRYPT_STRING_BASE64|CRYPT_STRING_STRICT;
+    if (!CryptStringToBinaryW(text,0,flags,NULL,size,NULL,NULL)) return ERROR_INVALID_PARAMETER;
+    *bytes=malloc(*size);
+    if (!*bytes) return ERROR_NOT_ENOUGH_MEMORY;
+    return CryptStringToBinaryW(text,0,flags,*bytes,size,NULL,NULL)?0:ERROR_INVALID_PARAMETER;
+}
+
 static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *json,HeadlessResult *result)
 {
     DWORD error=0;
@@ -841,12 +852,7 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
                 char *text=utf8(value);
                 if (!text) error=ERROR_INVALID_PARAMETER;
                 else { bytes=(BYTE *)text;size=(DWORD)strlen(text); }
-            } else if (value[0] && (!CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,NULL,&size,NULL,NULL) || size>65536)) error=ERROR_INVALID_PARAMETER;
-            else {
-                bytes=malloc(size?size:1);
-                if (!bytes) error=ERROR_NOT_ENOUGH_MEMORY;
-                else if (size && !CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,bytes,&size,NULL,NULL)) error=ERROR_INVALID_PARAMETER;
-            }
+            } else error=decode_base64(value,&bytes,&size);
         }
         if (!error) error=asb_ssh_write(target->id,session,bytes,size,close_stdin);
         free(value);free(bytes);
@@ -1019,6 +1025,27 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
     if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
+    if (!wcsncmp(operation,L"microphone_",11)) {
+        if (!wcscmp(operation,L"microphone_configure")) {
+            int enable;
+            if (!api_json_bool(&json,api_json_field(&json,0,L"enabled"),&enable)) error=ERROR_INVALID_PARAMETER;
+            else error=asb_mic_configure(target->id,enable,NULL);
+        } else if (!wcscmp(operation,L"microphone_inject")) {
+            int offset=0,final=1,flag=api_json_field(&json,0,L"final");
+            wchar_t *text=calloc(ASB_MIC_CHUNK_BASE64 + 1,sizeof(*text));
+            BYTE *pcm=NULL;DWORD size=0;
+            if (!text) error=ERROR_NOT_ENOUGH_MEMORY;
+            else if (!integer(&json,0,L"offsetFrames",&offset,0,FALSE) ||
+                (flag!=-1 && !api_json_bool(&json,flag,&final)) ||
+                !api_json_string(&json,api_json_field(&json,0,L"pcmBase64"),text,ASB_MIC_CHUNK_BASE64 + 1))
+                error=ERROR_INVALID_PARAMETER;
+            else error=decode_base64(text,&pcm,&size);
+            if (!error) error=asb_mic_inject(target->id,pcm,size,(unsigned)offset,final);
+            free(text);free(pcm);
+        }
+        if (!error && !(result->json=asb_mic_status_json(target->id))) error=ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
     if (!wcscmp(operation,L"screenshot")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
         AsbCapture capture;
@@ -1085,7 +1112,7 @@ done:
     if (session) asb_input_release(session);
     for (int i=0;i<count;++i) free(actions[i].text);
     free(tokens);
-    if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4)); }
+    if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4) && wcsncmp(operation,L"microphone_",11)); }
 }
 
 typedef struct {

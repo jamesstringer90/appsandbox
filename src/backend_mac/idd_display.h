@@ -30,6 +30,7 @@
    report displayOpen and to reap a self-closed window before reopening. */
 @property (nonatomic) BOOL userClosed;
 @property (nonatomic, readonly) uint64_t vmId;
+@property (nonatomic, readonly) BOOL audioMuted;
 
 /* `transport` is the VM's ivshmem transport (QemuVm.transport), available once the
    VM is Running. `name` titles the window. The controller starts a ch2 reader

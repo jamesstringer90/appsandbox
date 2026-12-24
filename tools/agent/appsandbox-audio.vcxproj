@@ -157,6 +157,7 @@ xcopy /Y "$(TargetPath)" "$(SolutionDir)release\resources\"</Command>
   <ItemGroup>
     <ClCompile Include="appsandbox-audio.c" />
     <ClCompile Include="..\transport\asb_transport.c" />
+    <ClCompile Include="..\transport\asb_microphone.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -32,6 +32,10 @@
     X("tools/transport/asb_clipboard_temp.c", "agent-src/transport/asb_clipboard_temp.c") \
     X("tools/transport/asb_clipboard_temp.h", "agent-src/transport/asb_clipboard_temp.h")
 
+#define UBUNTU_CLIENT_MICROPHONE_FILES(X) \
+    X("tools/transport/asb_audio.h", "agent-src/transport/asb_audio.h") \
+    X("tools/transport/asb_microphone.c", "agent-src/transport/asb_microphone.c")
+
 #define UBUNTU_CLIENT_IVSHMEM_FILES(X) \
     X("tools/transport/asb_transport.c", "agent-src/transport/asb_transport.c") \
     X("tools/transport/asb_transport.h", "agent-src/transport/asb_transport.h") \

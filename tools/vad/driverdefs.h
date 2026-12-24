@@ -9,6 +9,8 @@
 #include <wdfminiport.h>
 #include <Ntstrsafe.h>
 #include "poolalloc.h"
+#include "microphone.h"
+static const GUID VadMicrophoneSet = ASB_VAD_MIC_SET;
 
 //=============================================================================
 // Pool tags
