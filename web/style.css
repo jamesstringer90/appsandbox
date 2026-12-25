@@ -190,7 +190,7 @@ button.primary:disabled { background: #2a3a4a; border-color: #3a4a5a; }
     color: var(--text);
 }
 .template-dropdown-item:hover { background: #383a40; }
-.template-dropdown-item button, button.template-dropdown-item { border: none; background: transparent; }
+.template-dropdown-item button { border: none; background: transparent; }
 .template-dropdown-item .tpl-name {
     flex: 1;
     padding: 0 4px;
@@ -1032,8 +1032,8 @@ tr.selected td { background: #1a3a5a; }
 #create-vm-overlay .modal-form-body { padding: 2px 24px 19px; margin: 0; }
 #create-vm-overlay .modal-buttons { padding: 14px 24px; border-top: 1px solid #ffffff14; }
 #create-vm-overlay .modal-buttons button:first-child { margin-right: auto; }
-#os-type { display: flex; gap: 10px; }
-#os-type label {
+.create-choices { display: flex; gap: 10px; }
+.create-choices label {
     flex: 1;
     position: relative;
     display: flex;
@@ -1047,13 +1047,15 @@ tr.selected td { background: #1a3a5a; }
     font-weight: 550;
     cursor: pointer;
 }
-#os-type input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.create-choices input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 #os-type svg { width: 21px; height: 21px; fill: currentColor; }
 #os-type [href="#i-windows11"] { color: #63aeff; }
 #os-type [href="#i-ubuntu2604lts"] { color: #ff895c; }
-#os-type label:hover { background: #303138; }
-#os-type label:has(:checked) { border-color: #74a7ff; background: #273651; }
-#os-type label:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.create-choices label:hover { background: #303138; }
+.create-choices label:has(:checked) { border-color: #74a7ff; background: #273651; }
+.create-choices label:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+#install-source label { gap: 7px; min-height: 36px; height: auto; padding: 5px; text-align: center; }
+#install-source svg { flex: none; width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.7; }
 #create-vm-overlay h4 {
     font-size: 14px;
     font-weight: 600;
@@ -1068,10 +1070,8 @@ tr.selected td { background: #1a3a5a; }
 .create-field .host-info { color: var(--text-dim); font-size: 11px; line-height: 15px; }
 .create-field .field-warn:empty, .create-field .host-info:empty { display: none; }
 .create-field .field-warn { flex: none; }
-.install-image { flex: 1.65; }
 .image-row { display: flex; align-items: center; gap: 8px; height: 32px; }
 .image-row input { flex: 1; }
-.source-or { align-self: flex-end; line-height: 32px; color: var(--text-dim); }
 .disk-heading, .create-options { display: flex; align-items: center; }
 #btn-disk-location { padding: 0; margin-left: auto; height: 16px; color: var(--accent); background: none; border: none; }
 #btn-disk-location:hover { text-decoration: underline; }
@@ -1095,10 +1095,9 @@ tr.selected td { background: #1a3a5a; }
 .create-options label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .create-options input { width: 15px; height: 15px; accent-color: #397ceb; }
 @media (max-width: 620px) {
-    #os-type label { flex-direction: column; gap: 4px; height: 62px; font-size: 12px; }
+    .create-choices label { flex-direction: column; gap: 4px; height: 62px; font-size: 12px; }
     .create-line { flex-wrap: wrap; gap: 10px; }
     .create-field { flex-basis: 140px; }
-    .install-image { flex-basis: 210px; }
     #create-vm-overlay .modal-buttons { padding: 12px; }
 }
 .prereq-progress {

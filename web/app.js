@@ -55,7 +55,7 @@ function sendCmd(action, data) {
 }
 
 if (hostBridge.isMac) {
-    var hide = document.querySelectorAll('.win-only, .windows-host-only, .needs-linux-version');
+    var hide = document.querySelectorAll('.win-only, .windows-host-only');
     for (var i = 0; i < hide.length; i++) hide[i].style.display = 'none';
 }
 
@@ -68,25 +68,52 @@ function selectedOsType() {
     return document.querySelector('#os-type input:checked').value;
 }
 
+var installMedia = {
+    windows11: { name: 'Windows 11 Home from Microsoft', format: 'ISO or ESD', extensions: /\.(iso|esd)$/i },
+    ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', format: 'ISO', extensions: /\.iso$/i },
+    macos27: { name: 'macOS 27 from Apple', format: 'IPSW', extensions: /\.ipsw$/i }
+};
+
+function installSource() {
+    return document.querySelector('#install-source input:checked').value;
+}
+
+function applyInstallSource() {
+    var source = installSource();
+    var fromTemplate = source === 'template';
+    var available = document.getElementById('template-dropdown-list').childElementCount > 0;
+    document.getElementById('download-info').hidden = source !== 'auto';
+    document.querySelector('.image-row').hidden = source !== 'file';
+    document.getElementById('template-dropdown').hidden = !fromTemplate || !available;
+    document.getElementById('no-templates').hidden = !fromTemplate || available;
+    document.getElementById('btn-create-template').hidden = fromTemplate || selectedOsType() === 'ubuntu2604lts';
+    if (!fromTemplate) selectedTemplate = null;
+    document.getElementById('template-dropdown-selected').textContent = selectedTemplate
+        ? templateLabel(selectedTemplate) : 'Choose a template';
+    closeTemplateDropdown();
+    updateDiskMinimum();
+    updateMacCreateGpu();
+    updateCreateButtons();
+}
+
 function applyOsTypeUI() {
     var modal = document.getElementById('create-vm-overlay');
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
+    var media = installMedia[osType];
     var image = document.getElementById('image-path');
-    if (image.dataset.os && image.dataset.os !== osType) image.value = '';
-    image.dataset.os = osType;
-    var selected = currentTemplates.find(function(t) { return t.name === document.getElementById('template-select').value; });
-    if (selected && selected.osType !== osType) selectTemplate('', templateDefaultLabel());
-    modal.querySelectorAll('.templates-supported').forEach(function(el) {
-        el.style.display = (isWindows || osType === 'macos27') ? '' : 'none';
-    });
+    image.value = '';
+    image.placeholder = 'Path to ' + media.format;
+    document.getElementById('image-choice').textContent = 'Choose ' + media.format;
+    document.getElementById('download-info').textContent = 'Downloads ' + media.name + ' if the image isn’t already cached.';
+    var templateOption = document.querySelector('#install-source input[value="template"]');
+    templateOption.disabled = isLinux;
+    templateOption.parentElement.hidden = isLinux;
+    if (isLinux && templateOption.checked) document.querySelector('#install-source input[value="auto"]').checked = true;
     populateTemplates(currentTemplates);
-    updateDiskMinimum();
     var winOnly = modal.querySelectorAll('.win-only');
-    var needsIso = modal.querySelectorAll('.needs-iso');
     var needsWindows = modal.querySelectorAll('.needs-windows');
-    var needsLinuxVersion = modal.querySelectorAll('.needs-linux-version');
     /* .win-only = template/snapshot features that exist only on a Windows *host*;
        never shown on a Mac host, even for a Windows guest. */
     for (var i = 0; i < winOnly.length; i++)
@@ -94,13 +121,6 @@ function applyOsTypeUI() {
     /* .needs-windows = Windows-*guest* options (Test Mode); shown for a Windows
        guest on EITHER host (a Windows-on-Mac VM uses it too), hidden otherwise. */
     for (var w = 0; w < needsWindows.length; w++) needsWindows[w].style.display = isWindows ? '' : 'none';
-    /* ISO picker shows for both Windows and Linux now. */
-    for (var j = 0; j < needsIso.length; j++) needsIso[j].style.display = (isWindows || isLinux) ? '' : 'none';
-    document.getElementById('macos-image-source').style.display = osType === 'macos27' ? '' : 'none';
-    /* Linux distribution dropdown is dormant — kept in the DOM but always
-       hidden so the cloud-image code path can be revived without
-       re-adding the markup. */
-    for (var k = 0; k < needsLinuxVersion.length; k++) needsLinuxVersion[k].style.display = 'none';
     /* Swap the default VM name between OS conventions, but only when the
        field still holds the *other* OS's untouched default — never clobber a
        name the user typed. Linux hostnames must be lowercase. */
@@ -110,8 +130,6 @@ function applyOsTypeUI() {
     revalidateVmName();
     revalidateUsername();
     revalidatePassword();
-    updateMacCreateGpu();
-    updateCreateButtons();
 }
 
 /* Unified dispatch. Native code on either platform calls
@@ -181,7 +199,9 @@ window.onHostMessage = function(msg) {
         case 'forceStopCheck': onForceStopCheck(msg); break;
         case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
         case 'adapters':      populateAdapters(msg); break;
-        case 'templates':     populateTemplates(msg.templates); break;
+        case 'templates':
+            if (JSON.stringify(msg.templates) !== JSON.stringify(currentTemplates)) populateTemplates(msg.templates);
+            break;
         case 'alert':
             if (pendingConfirm) appendLog(msg.message);
             else showModal('Error', msg.message, 'OK');
@@ -455,7 +475,7 @@ function updateMacCreateGpu() {
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
     var select = document.getElementById('gpu-mode');
-    document.getElementById('template-gpu-hint').hidden = !isWindows || !!document.getElementById('template-select').value;
+    document.getElementById('template-gpu-hint').hidden = !isWindows || installSource() === 'template';
     select.options[0].hidden = isWindows;
     select.options[0].disabled = isWindows;
     select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
@@ -566,39 +586,28 @@ function setEditAdapter(target) {
 /* ---- Templates ---- */
 
 var currentTemplates = [];
-var selectedTemplateId = null;
+var selectedTemplate = null;
 
-function templatesForSelectedOS() {
-    var osType = selectedOsType();
-    return currentTemplates.filter(function(t) { return t.osType === osType; });
-}
-
-function templateDefaultLabel() {
-    var n = templatesForSelectedOS().length;
-    if (n === 0) return '(None)';
-    return '(' + n + ' template' + (n === 1 ? '' : 's') + ' available)';
+function templateLabel(template) {
+    return template.name + ' [' + (template.osName || template.osType) + ']';
 }
 
 function populateTemplates(templates) {
     currentTemplates = templates || [];
+    var osType = selectedOsType();
     var list = document.getElementById('template-dropdown-list');
-    var hidden = document.getElementById('template-select');
     list.innerHTML = '';
-
-    /* Default (None) item — always shows "None" inside the list */
-    var noneItem = document.createElement('button');
-    noneItem.className = 'template-dropdown-item';
-    noneItem.innerHTML = '<span class="tpl-name">(None)</span>';
-    noneItem.addEventListener('click', function() { selectTemplate('', templateDefaultLabel()); });
-    list.appendChild(noneItem);
-
-    templatesForSelectedOS().forEach(function(t) {
+    var selected = null;
+    currentTemplates.forEach(function(t) {
+        if (t.osType !== osType) return;
+        if (selectedTemplate && (selectedTemplate.id ? t.id === selectedTemplate.id : t.name === selectedTemplate.name))
+            selected = t;
         var item = document.createElement('div');
         item.className = 'template-dropdown-item';
 
         var nameSpan = document.createElement('button');
         nameSpan.className = 'tpl-name';
-        nameSpan.textContent = t.name + ' [' + (t.osName || t.osType) + ']';
+        nameSpan.textContent = templateLabel(t);
         item.appendChild(nameSpan);
 
         var delBtn = document.createElement('button');
@@ -614,41 +623,20 @@ function populateTemplates(templates) {
         item.appendChild(delBtn);
 
         item.addEventListener('click', function() {
-            selectTemplate(t.name, t.name + ' [' + (t.osName || t.osType) + ']');
+            selectedTemplate = t;
+            applyInstallSource();
         });
         list.appendChild(item);
     });
 
-    /* If the currently selected template was deleted, reset */
-    if (hidden.value !== '') {
-        var found = currentTemplates.some(function(t) {
-            return selectedTemplateId ? t.id === selectedTemplateId : t.name === hidden.value;
-        });
-        if (!found) selectTemplate('', templateDefaultLabel());
-    } else {
-        /* No template selected — update default label in case count changed */
-        document.getElementById('template-dropdown-selected').textContent = templateDefaultLabel();
-    }
+    selectedTemplate = selected;
+    applyInstallSource();
     revalidateVmName();
-}
-
-function selectTemplate(value, label) {
-    document.getElementById('template-select').value = value;
-    document.getElementById('template-dropdown-selected').textContent = label;
-    closeTemplateDropdown();
-    if (value !== '') {
-        document.getElementById('image-path').value = '';
-    }
-    var template = currentTemplates.find(function(t) { return t.name === value; });
-    selectedTemplateId = template ? template.id || null : null;
-    updateDiskMinimum();
-    updateMacCreateGpu();
-    updateCreateButtons();
 }
 
 function updateDiskMinimum() {
     var minimum = selectedOsType() === 'ubuntu2604lts' ? 40 : 64;
-    var template = currentTemplates.find(function(t) { return t.id === selectedTemplateId; });
+    var template = selectedTemplate;
     if (template && template.hddGb) minimum = Math.max(minimum, template.hddGb);
     var disk = document.getElementById('hdd-size');
     if (Number(disk.value) === Number(disk.min)) disk.value = minimum;
@@ -687,9 +675,8 @@ function onDeleteTemplate(name, id) {
 /* ---- Browse result ---- */
 
 function onBrowseResult(path) {
-    if (path) {
+    if (path && installSource() === 'file') {
         document.getElementById('image-path').value = path;
-        selectTemplate('', templateDefaultLabel());
         updateCreateButtons();
     }
 }
@@ -767,6 +754,13 @@ function createGpu(isTemplate) {
     return selectedGpu('gpu-mode');
 }
 
+function imagePathError() {
+    if (installSource() !== 'file') return null;
+    var media = installMedia[selectedOsType()];
+    var path = document.getElementById('image-path').value.trim();
+    return media.extensions.test(path) ? null : 'Choose an ' + media.format + ' file.';
+}
+
 function createValidationError(isTemplate) {
     var osType = selectedOsType();
     if (hostBridge.isMac && createGpu(isTemplate).gpuId === metalGpuId) {
@@ -775,9 +769,9 @@ function createValidationError(isTemplate) {
     }
     if (isTemplate && osType !== 'windows11' && osType !== 'macos27')
         return 'Templates require a Windows or macOS guest.';
-    if (isTemplate && document.getElementById('template-select').value)
-        return 'Select an OS image to build a new template.';
-    var error = validateVmName(document.getElementById('vm-name').value.trim()) ||
+    if (installSource() === 'template' && (isTemplate || !selectedTemplate))
+        return 'Choose a template.';
+    var error = imagePathError() || validateVmName(document.getElementById('vm-name').value.trim()) ||
         validateDiskDirectory(document.getElementById('disk-directory').value.trim()) ||
         validateUsername(document.getElementById('admin-user').value.trim(), isTemplate) ||
         validatePassword(document.getElementById('admin-pass').value);
@@ -804,10 +798,8 @@ function createValidationError(isTemplate) {
 }
 
 function updateCreateButtons() {
-    var windows = selectedOsType() === 'windows11';
-    var template = document.getElementById('template-select').value;
-    document.getElementById('image-path').placeholder = template ? 'Path to ISO or ESD' :
-        windows ? 'Auto-download Windows 11 Home' : 'Auto-download Ubuntu 26.04 LTS';
+    document.getElementById('image-warn').textContent = document.getElementById('image-path').value.trim()
+        ? imagePathError() || '' : '';
     document.getElementById('btn-create').disabled = !!createValidationError(false);
     document.getElementById('btn-create-template').disabled = !!createValidationError(true);
 }
@@ -815,12 +807,6 @@ function updateCreateButtons() {
 /* Wire up change events */
 document.getElementById('create-vm-overlay').addEventListener('input', updateCreateButtons);
 document.getElementById('create-vm-overlay').addEventListener('change', updateCreateButtons);
-document.getElementById('image-path').addEventListener('input', function() {
-    if (this.value.trim() !== '') {
-        selectTemplate('', templateDefaultLabel());
-    }
-    updateCreateButtons();
-});
 
 /* RAM must be 2 MB-aligned: snap an odd entry down by 1 when the field is committed. */
 document.getElementById('ram-size').addEventListener('change', function() {
@@ -898,9 +884,7 @@ onNetModeChange();
 function gatherConfig(isTemplate) {
     var osType = selectedOsType();
     var gpu = createGpu(isTemplate);
-    /* Same ISO-picker path for Windows and Linux. The cloud-image
-       Linux-version dropdown is dormant (see applyOsTypeUI). */
-    var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
+    var imagePath = installSource() === 'file' ? document.getElementById('image-path').value.trim() : undefined;
     return {
         name:        document.getElementById('vm-name').value.trim(),
         osType:      osType,
@@ -908,8 +892,8 @@ function gatherConfig(isTemplate) {
         diskDirectory: document.getElementById('disk-directory').value.trim() ===
             (lastHostInfo && lastHostInfo.defaultDiskDirectory) ? '' :
             document.getElementById('disk-directory').value.trim(),
-        templateName: selectedTemplateId ? undefined : document.getElementById('template-select').value,
-        templateId: selectedTemplateId || undefined,
+        templateName: selectedTemplate && !selectedTemplate.id ? selectedTemplate.name : undefined,
+        templateId: selectedTemplate?.id || undefined,
         hddGb:       document.getElementById('hdd-size').valueAsNumber,
         ramMb:       alignRamMb(document.getElementById('ram-size').valueAsNumber),
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
@@ -934,12 +918,6 @@ function onSshToggle() {
     var dep = document.getElementById('ssh-deploy-key');
     dep.disabled = !ssh;
     if (!ssh) dep.checked = false;
-}
-
-function clearCreateForm() {
-    document.getElementById('image-path').value = '';
-    selectTemplate('', templateDefaultLabel());
-    updateCreateButtons();
 }
 
 function validateVmName(name) {
@@ -1053,7 +1031,6 @@ function onCreateVm() {
     var cfg = gatherConfig();
     if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
-    clearCreateForm();
     closeCreateModal();
 }
 
@@ -1064,7 +1041,6 @@ function onCreateTemplate() {
     cfg.isTemplate = true;
     if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
-    clearCreateForm();
     closeCreateModal();
 }
 
@@ -1074,10 +1050,9 @@ function openCreateModal() {
     closeDiskLocationModal(false);
     /* Reset to defaults every time the modal opens */
     document.getElementById('vm-name').value = 'MyAppSandbox';
-    document.getElementById('image-path').value = '';
+    document.querySelector('#install-source input[value="auto"]').checked = true;
     document.getElementById('disk-directory').value = (lastHostInfo && lastHostInfo.defaultDiskDirectory) || '';
     revalidateDiskDirectory();
-    selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
     createGpuAutomatic = true;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
