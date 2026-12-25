@@ -22,7 +22,8 @@ FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 
 @interface AsbVmMenuPanel : NSPanel
 + (void)showInWindow:(NSWindow *)host atPoint:(NSPoint)point alignRight:(BOOL)alignRight
-              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar actions:(NSArray<NSDictionary *> *)actions
+              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar shortcut:(NSInteger)shortcut
+             actions:(NSArray<NSDictionary *> *)actions
               select:(void (^)(NSString *action))select;
 @end
 

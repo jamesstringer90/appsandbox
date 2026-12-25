@@ -815,7 +815,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
             [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 actions:nil select:nil];
+                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
             return nil;
         }
     }

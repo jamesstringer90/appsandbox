@@ -392,6 +392,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbVmMenuPanel {
     __weak AsbViewerWindow *_viewer;
+    __weak NSWindow *_host;
+    NSInteger _submenuTag;
     NSArray<NSMenuItem *> *_items;
     void (^_select)(NSString *);
     id _outsideClick;
@@ -401,13 +403,28 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 static AsbVmMenuPanel *activeVmMenu;
 
 + (void)showInWindow:(NSWindow *)host atPoint:(NSPoint)point alignRight:(BOOL)alignRight
-              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar actions:(NSArray<NSDictionary *> *)actions
+              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar shortcut:(NSInteger)shortcut
+             actions:(NSArray<NSDictionary *> *)actions
               select:(void (^)(NSString *))select {
     [activeVmMenu dismiss];
     if (!host.visible || !host.screen || host.attachedSheet) return;
     NSMenu *options = [NSMenu new];
     options.autoenablesItems = NO;
     [viewer populateViewerMenu:options];
+    NSString *title = @"Window Options";
+    if (shortcut) {
+        NSMenuItem *item = [options itemWithTag:shortcut];
+        if (!item.enabled) return;
+        if (!item.submenu) {
+            if (item.target && item.action) [NSApp sendAction:item.action to:item.target from:item];
+            return;
+        }
+        title = item.title;
+        options = item.submenu;
+        [options update];
+        actions = nil;
+        toolbar = 0;
+    }
     for (NSMenuItem *item in options.itemArray)
         if (item.tag & toolbar & ASB_VIEWER_TOOLBAR) [options removeItem:item];
     NSMutableArray<NSMenuItem *> *items = [options.itemArray mutableCopy];
@@ -441,6 +458,8 @@ static AsbVmMenuPanel *activeVmMenu;
                                                     backing:NSBackingStoreBuffered defer:NO];
     activeVmMenu = panel;
     panel->_viewer = viewer;
+    panel->_host = host;
+    panel->_submenuTag = shortcut;
     panel->_items = items;
     panel->_select = [select copy];
     panel.releasedWhenClosed = NO;
@@ -458,7 +477,7 @@ static AsbVmMenuPanel *activeVmMenu;
     view.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
     view.layer.borderWidth = 1;
     if (viewer) {
-        NSTextField *heading = [NSTextField labelWithString:@"Window Options"];
+        NSTextField *heading = [NSTextField labelWithString:title];
         heading.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
         heading.textColor = [NSColor colorWithWhite:1 alpha:0.67];
         heading.frame = NSMakeRect(15, height - 24, width - 30, 16);
@@ -493,6 +512,12 @@ static AsbVmMenuPanel *activeVmMenu;
             NSFontAttributeName:font, NSParagraphStyleAttributeName:style,
             NSForegroundColorAttributeName:item.enabled ? color : [color colorWithAlphaComponent:0.4]}];
         [button setAccessibilityLabel:item.title];
+        if (item.submenu) {
+            NSTextField *arrow = [NSTextField labelWithString:@"›"];
+            arrow.frame = NSMakeRect(width - 31, floor((rowHeight - 18) / 2), 12, 18);
+            arrow.textColor = [NSColor colorWithWhite:1 alpha:0.67];
+            [button addSubview:arrow];
+        }
         if (item.state == NSControlStateValueOn) {
             NSTextField *tick = [NSTextField labelWithString:@"✓"];
             tick.frame = NSMakeRect(7, floor((rowHeight - 18) / 2), 16, 18);
@@ -547,17 +572,26 @@ static AsbVmMenuPanel *activeVmMenu;
     NSMenuItem *item = _items[button.tag];
     AsbViewerWindow *viewer = _viewer;
     void (^select)(NSString *) = _select;
+    NSInteger submenu = _submenuTag;
+    if (item.submenu && viewer && !viewer.attachedSheet && (!viewer.inGrid || viewer.visible)) {
+        [AsbVmMenuPanel showInWindow:_host atPoint:NSMakePoint(NSMinX(self.frame), NSMaxY(self.frame)) alignRight:NO
+                             viewer:viewer toolbar:0 shortcut:item.tag actions:nil select:nil];
+        return;
+    }
     [self dismiss];
     if (viewer.inGrid && !viewer.visible) return;
-    if (item.submenu && viewer && !viewer.attachedSheet) {
-        [item.submenu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
-    } else if (item.representedObject) {
+    if (item.representedObject && !item.action) {
         if (select) select(item.representedObject);
     } else if (viewer && !viewer.attachedSheet && item.target) {
         NSMenu *current = [NSMenu new];
         current.autoenablesItems = NO;
         [viewer populateViewerMenu:current];
+        if (submenu) {
+            current = [current itemWithTag:submenu].submenu;
+            [current update];
+        }
         for (NSMenuItem *option in current.itemArray) {
+            if (option.representedObject != item.representedObject && ![option.representedObject isEqual:item.representedObject]) continue;
             if (option.action == item.action && option.target == item.target && option.enabled && option.state == item.state) {
                 [NSApp sendAction:option.action to:option.target from:option];
                 break;

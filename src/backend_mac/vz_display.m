@@ -243,7 +243,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
         NSPoint location = event.locationInWindow;
         if (location.y >= NSMaxY(self.window.contentLayoutRect) && location.y < self.window.frame.size.height) {
             [AsbVmMenuPanel showInWindow:self.window atPoint:[self.window convertPointToScreen:location] alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 actions:nil select:nil];
+                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
             return nil;
         }
     }
