@@ -78,14 +78,24 @@ static int lock_image(const image_path_char *path)
     }
 }
 
+enum { IMAGE_ATTEMPTS = 5 };
+
+void image_download_error(int result, const char *name)
+{
+    printf("ERROR:Could not download or verify %s", name);
+    if (result > 0) printf(" after %d attempts", IMAGE_ATTEMPTS);
+    if (result >= 400 && result < 600) printf(" (HTTP %d)", result);
+    printf(". Try again or choose a local image.\n");
+    fflush(stdout);
+}
+
 int image_response(ImageTransfer *t, int status, int64_t length, const char *range)
 {
-    if (status == 408 || status == 429 || (status >= 500 && status < 600)) return 1;
     if (status == 416 && t->offset) {
         if (image_truncate(image_fd(t->file)) || image_seek(t->file, 0, SEEK_SET)) return -1;
         t->offset = 0;
-        return 1;
     }
+    if (status >= 400 && status < 600) return status;
     if (status == 200) {
         if (t->offset && (image_truncate(image_fd(t->file)) || image_seek(t->file, 0, SEEK_SET))) return -1;
         t->offset = 0;
@@ -165,19 +175,19 @@ int image_download(const image_path_char *dst, const char *identity, int64_t siz
         if (image_truncate(image_fd(t.file)) || image_seek(t.file, 0, SEEK_SET)) goto done;
         t.offset = 0;
     }
-    for (int retry = 0; !size || t.offset < size; retry++) {
+    for (int attempt = 1; !size || t.offset < size; attempt++) {
         image_check_cancelled();
         progress(size ? (int)(100 * t.offset / size) : 0, t.offset ? "Download resuming" : "Downloading image");
         t.total = 0;
         int status = image_request(url, &t);
         if (fflush(t.file) || t.failed || status < 0) goto done;
         if (!status && t.total && t.offset == t.total) break;
-        if (retry >= 6) goto done;
-        progress(t.total ? (int)(100 * t.offset / t.total) : 0, "Download reconnecting");
-        for (int i = 0; i < (4 << retry); ++i) {
-            image_check_cancelled();
-            image_sleep(250);
+        if (attempt == IMAGE_ATTEMPTS) {
+            result = status ? status : 1;
+            goto done;
         }
+        progress(t.total ? (int)(100 * t.offset / t.total) : 0, "Download reconnecting");
+        image_sleep(1000);
     }
     int failed = fclose(t.file);
     t.file = NULL;

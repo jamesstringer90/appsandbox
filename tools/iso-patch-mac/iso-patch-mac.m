@@ -806,9 +806,10 @@ static int cmd_fetch_ipsw(int argc, char **argv) {
     CC_SHA256(url.bytes, (CC_LONG)url.length, digest);
     NSMutableString *identity = [NSMutableString string];
     for (size_t i = 0; i < sizeof digest; i++) [identity appendFormat:@"%02x", digest[i]];
-    if (image_download(outPath.fileSystemRepresentation, identity.UTF8String, 0,
-                       image.URL.absoluteString.UTF8String, 0)) {
-        emit_error(@"macOS image download failed. Retry to resume the download.");
+    int result = image_download(outPath.fileSystemRepresentation, identity.UTF8String, 0,
+                                image.URL.absoluteString.UTF8String, 0);
+    if (result) {
+        image_download_error(result, "macOS");
         return 4;
     }
     emit_done(outPath);
@@ -1151,8 +1152,9 @@ static NSString *bw_fetch_windows(NSString *cache, const WindowsMedia *file) {
     }
     emit_log([NSString stringWithFormat:@"Microsoft Windows 11 Home ARM64: %@ (%.2f GB)", @(file->url).lastPathComponent, file->size / 1e9]);
     NSString *dst = [cache stringByAppendingPathComponent:[@(file->hash) stringByAppendingPathExtension:@"esd"]];
-    if (image_download(dst.fileSystemRepresentation, file->hash, file->size, file->url, 1)) {
-        emit_error(@"Unable to download or verify Windows 11 Home. Retry or choose a local ISO or ESD.");
+    int result = image_download(dst.fileSystemRepresentation, file->hash, file->size, file->url, 1);
+    if (result) {
+        image_download_error(result, "Windows 11 Home");
         return nil;
     }
     return dst;
@@ -1239,8 +1241,9 @@ static BOOL extract_ubuntu_iso(NSString *iso, NSString *cache) {
     if (!iso.length) {
         char path[PATH_MAX];
         emit_progress(0, @"Checking image");
-        if (ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path)) {
-            emit_error(@"Could not download or verify Ubuntu Desktop. Retry or choose a local ISO.");
+        int result = ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path);
+        if (result) {
+            image_download_error(result, "Ubuntu Desktop");
             return NO;
         }
         iso = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];

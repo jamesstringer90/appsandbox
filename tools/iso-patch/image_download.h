@@ -23,4 +23,5 @@ int image_response(ImageTransfer *transfer, int status, int64_t length, const ch
 int image_write(ImageTransfer *transfer, const void *buffer, size_t size);
 int image_download(const image_path_char *destination, const char *identity, int64_t size,
                    const char *url, int verify);
+void image_download_error(int result, const char *name);
 void image_check_cancelled(void);

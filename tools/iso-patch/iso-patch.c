@@ -738,8 +738,9 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
     char expected_language[32] = {0};
     wchar_t boot_language[32] = {0};
     if (!iso_path_arg[0]) {
-        if (!output_path_arg || windows_fetch_esd(iso_path,MAX_PATH,expected_language)) {
-            log_err(L"Could not download or verify Windows 11 Home. Retry or choose a local ISO or ESD.");
+        int download = output_path_arg ? windows_fetch_esd(iso_path, MAX_PATH, expected_language) : -1;
+        if (download) {
+            image_download_error(download, "Windows 11 Home");
             return 1;
         }
     } else if (!GetFullPathNameW(iso_path_arg, MAX_PATH, iso_path, NULL) ||

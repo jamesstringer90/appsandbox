@@ -1313,17 +1313,55 @@ static void autostart_after_install(AsbVmId vm_id, NSURL *diskURL) {
     });
 }
 
+static void remove_vm_record(int idx) {
+    stop_agent_for(idx);
+    g_vz_refs[idx] = nil;
+    g_display_refs[idx] = nil;
+
+    for (int i = idx; i < g_vm_count - 1; i++) {
+        g_vms[i] = g_vms[i + 1];
+        g_vz_refs[i] = g_vz_refs[i + 1];
+        g_display_refs[i] = g_display_refs[i + 1];
+        g_agent_refs[i] = g_agent_refs[i + 1];
+        g_ssh_proxy_refs[i] = g_ssh_proxy_refs[i + 1];
+        g_clipboard_refs[i] = g_clipboard_refs[i + 1];
+        g_qemu_refs[i] = g_qemu_refs[i + 1];
+        g_transport_refs[i] = g_transport_refs[i + 1];
+    }
+    g_vm_count--;
+    memset(&g_vms[g_vm_count], 0, sizeof(AsbVmMac));
+    g_vz_refs[g_vm_count] = nil;
+    g_display_refs[g_vm_count] = nil;
+    g_agent_refs[g_vm_count] = nil;
+    g_ssh_proxy_refs[g_vm_count] = nil;
+    g_clipboard_refs[g_vm_count] = nil;
+    g_qemu_refs[g_vm_count] = nil;
+    g_transport_refs[g_vm_count] = nil;
+
+    save_vm_list();
+}
+
 static void finish_install(int idx, NSError *error) {
     if (idx < 0 || idx >= g_vm_count) return;
     AsbVmId vm_id = g_vms[idx].unique_id;
     if (error) {
+        BOOL download = asb_api_image_stage(asb_mac_vm_is_building(&g_vms[idx]), g_vms[idx].install_status)[0] != 0;
         g_vms[idx].template_source = 0;
         g_vms[idx].install_progress = -1;
         g_vms[idx].install_status[0] = '\0';
         post_log("[%s] Install failed: %s", g_vms[idx].name,
                  error.localizedDescription.UTF8String);
-        post_alert(g_vms[idx].unique_id, "Install failed: %s",
-                   error.localizedDescription.UTF8String);
+        post_alert(vm_id, "Install failed: %s", error.localizedDescription.UTF8String);
+        if (download) {
+            NSString *name = @(g_vms[idx].name);
+            NSURL *state = vm_state_url(&g_vms[idx]);
+            if (state) {
+                unlink(state.fileSystemRepresentation);
+                if (g_vms[idx].disk_directory[0]) rmdir([VmDir diskDirectoryForVm:name].fileSystemRepresentation);
+                rmdir(state.URLByDeletingLastPathComponent.fileSystemRepresentation);
+            }
+            remove_vm_record(idx);
+        }
         post_list_changed();
         return;
     }
@@ -1495,13 +1533,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                 memset(g_vms[j].admin_pass, 0, sizeof(g_vms[j].admin_pass));
                 g_vms[j].template_source = 0;
                 if (err) {
-                    post_log("[%s] Windows disk build failed: %s",
-                             g_vms[j].name, err.localizedDescription.UTF8String);
-                    post_alert(g_vms[j].unique_id, "Windows disk build failed: %s",
-                               err.localizedDescription.UTF8String);
-                    g_vms[j].install_progress = -1;
-                    g_vms[j].install_status[0] = '\0';
-                    post_list_changed();
+                    finish_install(j, err);
                     return;
                 }
                 post_log("[%s] Windows disk built; booting to finish install in the guest.", g_vms[j].name);
@@ -2517,31 +2549,7 @@ static int delete_instance(AsbVmId vm_id,BOOL template_resource) {
         return BACKEND_ERR_FAILED;
     }
 
-    stop_agent_for(idx);
-    g_vz_refs[idx] = nil;
-    g_display_refs[idx] = nil;
-
-    for (int i = idx; i < g_vm_count - 1; i++) {
-        g_vms[i] = g_vms[i + 1];
-        g_vz_refs[i] = g_vz_refs[i + 1];
-        g_display_refs[i] = g_display_refs[i + 1];
-        g_agent_refs[i] = g_agent_refs[i + 1];
-        g_ssh_proxy_refs[i] = g_ssh_proxy_refs[i + 1];
-        g_clipboard_refs[i] = g_clipboard_refs[i + 1];
-        g_qemu_refs[i] = g_qemu_refs[i + 1];
-        g_transport_refs[i] = g_transport_refs[i + 1];
-    }
-    g_vm_count--;
-    memset(&g_vms[g_vm_count], 0, sizeof(AsbVmMac));
-    g_vz_refs[g_vm_count] = nil;
-    g_display_refs[g_vm_count] = nil;
-    g_agent_refs[g_vm_count] = nil;
-    g_ssh_proxy_refs[g_vm_count] = nil;
-    g_clipboard_refs[g_vm_count] = nil;
-    g_qemu_refs[g_vm_count] = nil;
-    g_transport_refs[g_vm_count] = nil;
-
-    save_vm_list();
+    remove_vm_record(idx);
     post_log("[%s] VM deleted", name);
     post_list_changed();
     return BACKEND_OK;

@@ -1562,6 +1562,18 @@ static void iso_patch_progress(AsbVmId id, const char *progress)
     if (vm) notify_progress(vm_handle(vm), percent, staging, g_progress_ud);
 }
 
+static void discard_failed_build(int idx, VmInstance *inst, const wchar_t *dir, const wchar_t *error)
+{
+    BOOL download = asb_api_image_stage(TRUE, inst->vhdx_step)[0] != 0;
+    asb_log(L"Error creating VM \"%s\": %s", inst->name, error);
+    remove_vm_record(idx);
+    LeaveCriticalSection(&g_cs);
+    remove_dir_recursive(dir);
+    save_vm_list();
+    notify_removed(idx, g_removed_ud);
+    if (download) asb_alert(error);
+}
+
 static DWORD WINAPI vhdx_create_thread(LPVOID param)
 {
     VhdxCreateArgs *args = (VhdxCreateArgs *)param;
@@ -1915,14 +1927,8 @@ done:
                 save_vm_list();
             } else {
                 /* VHDX never created - remove VM from list and clean up files */
-                asb_log(L"Error creating VM \"%s\": %s", inst->name, args->error_msg);
-                remove_vm_record(idx);
+                discard_failed_build(idx, inst, args->vhdx_dir, args->error_msg);
                 inst = NULL;
-                LeaveCriticalSection(&g_cs);
-                /* Delete leftover directory so a retry doesn't hit FILE_EXISTS */
-                remove_dir_recursive(args->vhdx_dir);
-                save_vm_list();
-                notify_removed(idx, g_removed_ud);
             }
 
             if (inst) notify_state(vm_handle(inst), inst->running, g_state_ud);
@@ -2458,13 +2464,8 @@ done:
                     asb_alert(L"Failed to start VM, check its configuration.");
                 save_vm_list();
             } else {
-                asb_log(L"Error creating VM \"%s\": %s", inst->name, args->error_msg);
-                remove_vm_record(idx);
+                discard_failed_build(idx, inst, args->vhdx_dir, args->error_msg);
                 inst = NULL;
-                LeaveCriticalSection(&g_cs);
-                remove_dir_recursive(args->vhdx_dir);
-                save_vm_list();
-                notify_removed(idx, g_removed_ud);
             }
 
             if (inst) notify_state(vm_handle(inst), inst->running, g_state_ud);
