@@ -392,7 +392,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbVmMenuPanel {
     __weak AsbViewerWindow *_viewer;
-    __weak NSWindow *_host;
+    AsbVmMenuPanel *_submenu;
     NSInteger _submenuTag;
     NSArray<NSMenuItem *> *_items;
     void (^_select)(NSString *);
@@ -406,7 +406,8 @@ static AsbVmMenuPanel *activeVmMenu;
               viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar shortcut:(NSInteger)shortcut
              actions:(NSArray<NSDictionary *> *)actions
               select:(void (^)(NSString *))select {
-    [activeVmMenu dismiss];
+    AsbVmMenuPanel *parent = host == activeVmMenu ? activeVmMenu : nil;
+    if (!parent) [activeVmMenu dismiss];
     if (!host.visible || !host.screen || host.attachedSheet) return;
     NSMenu *options = [NSMenu new];
     options.autoenablesItems = NO;
@@ -439,7 +440,8 @@ static AsbVmMenuPanel *activeVmMenu;
     if (!items.count) return;
     NSFont *font = [NSFont systemFontOfSize:13];
     NSRect area = NSInsetRect(host.screen.visibleFrame, 6, 6);
-    CGFloat topInset = viewer ? 29 : 6;
+    BOOL showHeading = viewer && !parent;
+    CGFloat topInset = showHeading ? 29 : 6;
     CGFloat width = 206, height = topInset + 6;
     NSInteger rows = 0;
     for (NSMenuItem *item in items) {
@@ -451,14 +453,13 @@ static AsbVmMenuPanel *activeVmMenu;
     height += rows * rowHeight;
     CGFloat x = alignRight ? point.x - width : point.x;
     CGFloat y = point.y - height;
-    if (y < NSMinY(area) && point.y + height <= NSMaxY(area)) y = point.y;
+    if (parent && x + width > NSMaxX(area)) x = NSMinX(parent.frame) - width + 1;
+    if (!parent && y < NSMinY(area) && point.y + height <= NSMaxY(area)) y = point.y;
     NSRect frame = NSMakeRect(MIN(MAX(x, NSMinX(area)), NSMaxX(area) - width),
                               MIN(MAX(y, NSMinY(area)), NSMaxY(area) - height), width, height);
     AsbVmMenuPanel *panel = [[self alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
                                                     backing:NSBackingStoreBuffered defer:NO];
-    activeVmMenu = panel;
     panel->_viewer = viewer;
-    panel->_host = host;
     panel->_submenuTag = shortcut;
     panel->_items = items;
     panel->_select = [select copy];
@@ -476,7 +477,7 @@ static AsbVmMenuPanel *activeVmMenu;
     view.layer.cornerRadius = 9;
     view.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
     view.layer.borderWidth = 1;
-    if (viewer) {
+    if (showHeading) {
         NSTextField *heading = [NSTextField labelWithString:title];
         heading.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
         heading.textColor = [NSColor colorWithWhite:1 alpha:0.67];
@@ -527,6 +528,13 @@ static AsbVmMenuPanel *activeVmMenu;
         }
         [view addSubview:button];
     }
+    if (parent) {
+        parent->_submenu = panel;
+        [parent addChildWindow:panel ordered:NSWindowAbove];
+        [panel orderFront:nil];
+        return;
+    }
+    activeVmMenu = panel;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     for (NSWindow *owner in (viewer && viewer != host ? @[host, viewer] : @[host])) {
         for (NSNotificationName name in @[NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification,
@@ -540,14 +548,14 @@ static AsbVmMenuPanel *activeVmMenu;
     panel->_outsideClick = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
         handler:^NSEvent *(NSEvent *event) {
             AsbVmMenuPanel *menu = weakPanel;
-            if (!menu || event.window == menu) return event;
+            if (!menu || event.window == menu || (menu->_submenu && event.window == menu->_submenu)) return event;
             [menu dismiss];
             return nil;
         }];
     [panel makeKeyAndOrderFront:nil];
 }
 
-- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return !self.parentWindow; }
 
 - (void)ownerChanged:(NSNotification *)notification {
     (void)notification;
@@ -559,8 +567,17 @@ static AsbVmMenuPanel *activeVmMenu;
     [self dismiss];
 }
 
+- (void)closeSubmenu {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateSubmenu) object:nil];
+    if (!_submenu) return;
+    [self removeChildWindow:_submenu];
+    [_submenu orderOut:nil];
+    _submenu = nil;
+}
+
 - (void)dismiss {
     if (activeVmMenu != self || !_outsideClick) return;
+    [self closeSubmenu];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSEvent removeMonitor:_outsideClick];
     _outsideClick = nil;
@@ -574,11 +591,15 @@ static AsbVmMenuPanel *activeVmMenu;
     void (^select)(NSString *) = _select;
     NSInteger submenu = _submenuTag;
     if (item.submenu && viewer && !viewer.attachedSheet && (!viewer.inGrid || viewer.visible)) {
-        [AsbVmMenuPanel showInWindow:_host atPoint:NSMakePoint(NSMinX(self.frame), NSMaxY(self.frame)) alignRight:NO
+        if (_submenu && _submenu->_submenuTag == item.tag) return;
+        [self closeSubmenu];
+        [self highlight:button];
+        NSPoint point = [self convertPointToScreen:NSMakePoint(NSWidth(self.frame) - 1, NSMaxY(button.frame) + 6)];
+        [AsbVmMenuPanel showInWindow:self atPoint:point alignRight:NO
                              viewer:viewer toolbar:0 shortcut:item.tag actions:nil select:nil];
         return;
     }
-    [self dismiss];
+    [activeVmMenu dismiss];
     if (viewer.inGrid && !viewer.visible) return;
     if (item.representedObject && !item.action) {
         if (select) select(item.representedObject);
@@ -606,6 +627,16 @@ static AsbVmMenuPanel *activeVmMenu;
     button.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.1].CGColor;
 }
 
+- (void)updateSubmenu {
+    if (activeVmMenu != self || !_highlight) return;
+    if (!NSPointInRect(self.mouseLocationOutsideOfEventStream, _highlight.frame)) {
+        if (!_submenu) [self highlight:nil];
+        return;
+    }
+    if (_items[_highlight.tag].submenu) [self choose:_highlight];
+    else [self closeSubmenu];
+}
+
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeMouseMoved) {
         NSButton *hover = nil;
@@ -613,20 +644,30 @@ static AsbVmMenuPanel *activeVmMenu;
             if ([view isKindOfClass:NSButton.class] && [(NSButton *)view isEnabled] && NSPointInRect(event.locationInWindow, view.frame))
                 hover = (NSButton *)view;
         }
-        if (_highlight != hover) [self highlight:hover];
+        if (_highlight != hover && (hover || !_submenu)) {
+            [self highlight:hover];
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateSubmenu) object:nil];
+            if (hover && (_submenu || _items[hover.tag].submenu))
+                [self performSelector:@selector(updateSubmenu) withObject:nil afterDelay:0.18];
+        }
     } else if (event.type == NSEventTypeKeyDown) {
+        if (_submenu && (event.keyCode == kVK_LeftArrow || event.keyCode == kVK_Escape)) {
+            [self closeSubmenu];
+            return;
+        }
         if (event.keyCode == kVK_Escape) { [self dismiss]; return; }
-        if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [_highlight performClick:nil]; return; }
+        AsbVmMenuPanel *menu = _submenu ?: self;
+        if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [menu->_highlight performClick:nil]; return; }
         if (event.keyCode == kVK_DownArrow || event.keyCode == kVK_UpArrow || event.keyCode == kVK_Tab) {
             BOOL back = event.keyCode == kVK_UpArrow || (event.keyCode == kVK_Tab && (event.modifierFlags & NSEventModifierFlagShift));
-            NSArray *views = self.contentView.subviews;
+            NSArray *views = menu.contentView.subviews;
             NSInteger count = views.count;
-            NSInteger i = _highlight ? [views indexOfObject:_highlight] : (back ? 0 : count - 1);
+            NSInteger i = menu->_highlight ? [views indexOfObject:menu->_highlight] : (back ? 0 : count - 1);
             for (NSInteger n = 0; n < count; n++) {
                 i = (i + (back ? -1 : 1) + count) % count;
                 NSButton *button = views[i];
                 if ([button isKindOfClass:NSButton.class] && button.enabled) {
-                    [self highlight:button];
+                    [menu highlight:button];
                     break;
                 }
             }
