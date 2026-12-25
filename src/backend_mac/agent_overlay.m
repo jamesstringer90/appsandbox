@@ -421,7 +421,7 @@ static AsbVmMenuPanel *activeVmMenu;
         }
         title = item.title;
         options = item.submenu;
-        [options update];
+        [options.delegate menuNeedsUpdate:options];
         actions = nil;
         toolbar = 0;
     }
@@ -588,7 +588,7 @@ static AsbVmMenuPanel *activeVmMenu;
         [viewer populateViewerMenu:current];
         if (submenu) {
             current = [current itemWithTag:submenu].submenu;
-            [current update];
+            [current.delegate menuNeedsUpdate:current];
         }
         for (NSMenuItem *option in current.itemArray) {
             if (option.representedObject != item.representedObject && ![option.representedObject isEqual:item.representedObject]) continue;
