@@ -1233,10 +1233,11 @@ function updateStatusCell(td, vm) {
     } else if (vm.buildingVhdx) {
         needsSpinner = true;
         const percent = ' (' + (vm.vhdxProgress || 0) + '%)';
-        const stage = vm.installStatus || '';
-        if (stage === 'Downloading image' || stage === 'Download resuming') label = 'Downloading' + percent;
-        else if (stage.startsWith('Download') || stage === 'Verifying image') label = stage;
-        else if (stage.startsWith('Checking ') && stage.includes('image')) label = 'Checking image';
+        if (vm.imageStage === 'downloading') label = 'Downloading' + percent;
+        else if (vm.imageStage === 'queued') label = 'Waiting for download';
+        else if (vm.imageStage === 'reconnecting') label = 'Reconnecting…';
+        else if (vm.imageStage === 'checking') label = 'Checking image…';
+        else if (vm.imageStage === 'verifying') label = 'Verifying image…';
         else label = vm.vhdxStaging ? 'Staging files…' :
             (vm.isTemplate ? 'Building Template' : 'Building Disk') + percent;
         className = 'status-building';
@@ -1628,7 +1629,7 @@ function renderMachines() {
         updateStatusCell(entry.querySelector('.vm-status'), vm);
         entry.classList.toggle('provisioning', !vm.displayOpen || vm.isTemplate);
         const progress = entry.querySelector('progress');
-        progress.hidden = !vm.buildingVhdx || vm.vhdxStaging;
+        progress.hidden = !vm.buildingVhdx || vm.vhdxStaging || !!vm.imageStage && vm.imageStage !== 'downloading';
         if (!progress.hidden) progress.value = vm.vhdxProgress || 0;
         const snapshotLabel = !hostBridge.isMac && (vm.hasSnapshots
             ? snapshotPath(vm, selectedSnap.get(vm.id) || 'current') : 'No snapshots');

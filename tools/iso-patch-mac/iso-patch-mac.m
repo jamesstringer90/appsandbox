@@ -793,7 +793,7 @@ static int cmd_fetch_ipsw(int argc, char **argv) {
     if (!outPath) { emit_error(@"fetch-ipsw: --output required"); return 2; }
 
     __block VZMacOSRestoreImage *image = nil;
-    emit_status(@"Checking macOS image");
+    emit_status(@"Checking image");
     [VZMacOSRestoreImage fetchLatestSupportedWithCompletionHandler:^(VZMacOSRestoreImage *img, NSError *err) {
         image = img;
         if (!img) emit_error(err.localizedDescription ?: @"No supported restore image");
@@ -1238,7 +1238,7 @@ static BOOL extract_ubuntu_iso(NSString *iso, NSString *cache) {
     g_worker_tmp = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:temp length:strlen(temp)];
     if (!iso.length) {
         char path[PATH_MAX];
-        emit_progress(0, @"Checking Ubuntu image");
+        emit_progress(0, @"Checking image");
         if (ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path)) {
             emit_error(@"Could not download or verify Ubuntu Desktop. Retry or choose a local ISO.");
             return NO;
@@ -1699,7 +1699,7 @@ static int cmd_build_windows(int argc, char **argv) {
     BOOL automatic = !resourcesOnly && !iso.length;
     if (automatic && lang.length && !preferredLanguages.count) [preferredLanguages addObject:lang];
     __block WindowsMedia windowsFile = {0};
-    if (automatic) emit_progress(0, @"Checking Windows image");
+    if (automatic) emit_progress(0, @"Checking image");
     dispatch_apply(automatic ? 2 : 1, DISPATCH_APPLY_AUTO, ^(size_t i) {
         if (i) bw_windows_catalog(preferredLanguages.count ? preferredLanguages : NSLocale.preferredLanguages, &windowsFile);
         else (void)run_tool(@"/usr/bin/unzip", @[@"-o", @"-q", signedZip, @"-d", signedDir], NULL, NULL);

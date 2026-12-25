@@ -292,13 +292,13 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, disk_directory);
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
-        "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
+        "\"building\":%s,\"imageStage\":\"%ls\",\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
         "\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
         v->install_complete ? "true" : "false", v->building_vhdx ? "true" : "false",
-        v->vhdx_progress,
+        asb_api_image_stage(v->building_vhdx, v->vhdx_step), v->vhdx_progress,
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
@@ -327,9 +327,10 @@ static int append_template_json(char *out,int cap,int pos,AsbTemplateId id)
     pos=append_wstr(out,cap,pos,asb_api_guest_os_type(index>=0?asb_template_os_type(index):builder->os_type));
     pos+=sprintf_s(out+pos,cap-pos,",\"osName\":");
     pos=append_wstr(out,cap,pos,asb_api_guest_os_name(index>=0?asb_template_os_type(index):builder->os_type));
-    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s,\"progress\":%d}",
+    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s,\"imageStage\":\"%ls\",\"progress\":%d}",
         index>=0?asb_template_hdd_gb(index):builder->hdd_gb,index>=0?"true":"false",
-        index>=0?"ready":"building",index>=0?"false":"true",index>=0?100:builder->vhdx_progress);
+        index>=0?"ready":"building",index>=0?"false":"true",
+        index>=0?L"":asb_api_image_stage(builder->building_vhdx,builder->vhdx_step),index>=0?100:builder->vhdx_progress);
     return pos;
 }
 

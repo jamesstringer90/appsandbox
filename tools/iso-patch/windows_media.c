@@ -221,7 +221,7 @@ int windows_fetch_esd(wchar_t *path, size_t capacity, char *language)
     BYTE der[16384];
     DWORD len = sizeof(pem);
     int result = -1;
-    log_progress(0,L"Checking Windows image");
+    log_progress(0,L"Checking image");
     if (!GetSystemDirectoryW(paths.system,MAX_PATH) || ubuntu_archive_temp_dir(paths.temp)) return -1;
     if (swprintf_s(cert,MAX_PATH,L"%s\\update.crt",paths.temp)<0 ||
         swprintf_s(body,MAX_PATH,L"%s\\query.json",paths.temp)<0 ||

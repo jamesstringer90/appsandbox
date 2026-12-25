@@ -1191,6 +1191,7 @@ static int handle_request(int fd, HttpReq *r) {
                 info=@{@"id":@(id),@"name":name,@"osType":guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
                     @"osName":guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),@"hddGb":@(vm->hdd_gb),
                     @"ready":@((BOOL)vm->template_ready),@"state":vm->template_ready?@"ready":@"building",
+                    @"imageStage":@(asb_api_image_stage(asb_mac_vm_is_building(vm), vm->install_status)),
                     @"building":@((BOOL)!vm->template_ready),@"progress":@(vm->template_ready?100:vm->install_progress)};
                 if (!strcmp(r->method,"DELETE")) rc=asb_mac_template_delete(identity);
             }

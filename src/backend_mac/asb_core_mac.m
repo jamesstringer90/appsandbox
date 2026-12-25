@@ -2765,6 +2765,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"vhdxProgress":    @(vm->install_progress < 0 ? 0 : vm->install_progress),
         @"installComplete": @(vm->install_complete),
         @"installStatus":   [NSString stringWithUTF8String:vm->install_status],
+        @"imageStage":      @(asb_api_image_stage(asb_mac_vm_is_building(vm), vm->install_status)),
         @"sshEnabled":      @(vm->ssh_enabled),
         @"sshPort":         @(vm->ssh_port),
         @"sshState":        @((vm->ssh_key_deployed && vm->ssh_state == 2) ? 4 : vm->ssh_state),
@@ -2789,7 +2790,7 @@ NSArray<NSDictionary *> *asb_mac_templates(void) {
         [templates addObject:@{ @"id": @(identity), @"name": @(vm->name),
                                 @"osType": guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
                                 @"osName": guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type), @"hddGb": @(vm->hdd_gb),
-                                @"ready":@YES,@"state":@"ready",@"building":@NO,@"progress":@100 }];
+                                @"ready":@YES,@"state":@"ready",@"building":@NO,@"imageStage":@"",@"progress":@100 }];
     }
     return templates;
 }

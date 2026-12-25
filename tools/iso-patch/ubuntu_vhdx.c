@@ -527,7 +527,7 @@ int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
     char resolved[MAX_PATH * 4] = {0};
     if (!iso_path[0]) {
         wchar_t cache[MAX_PATH], temp[MAX_PATH];
-        log_progress(0, L"Checking Ubuntu image");
+        log_progress(0, L"Checking image");
         if (image_cache_dir(cache) || ubuntu_archive_temp_dir(temp)) return 1;
         int error = ubuntu_fetch_iso(cache, temp, cached);
         ubuntu_archive_remove_tree(temp);
