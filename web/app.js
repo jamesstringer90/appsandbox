@@ -15,6 +15,7 @@ let lastRowsHeight = 0;
 let lastMaxRowsHeight = 0;
 let lastHostInfo = null;
 let diskSpaceInfo = null;
+let cachedImages = {};
 let diskSpaceRequestId = 0;
 let diskSpaceTimer = null;
 let diskSpacePending = false;
@@ -78,6 +79,13 @@ function installSource() {
     return document.querySelector('#install-source input:checked').value;
 }
 
+function updateDownloadChoice() {
+    var osType = selectedOsType();
+    var cached = cachedImages[osType];
+    document.getElementById('download-choice').textContent = cached ? 'Use cached image' : 'Download automatically';
+    document.getElementById('download-info').textContent = (cached ? '' : 'Downloads ') + installMedia[osType].name;
+}
+
 function applyInstallSource() {
     var source = installSource();
     var fromTemplate = source === 'template';
@@ -106,7 +114,7 @@ function applyOsTypeUI() {
     image.value = '';
     image.placeholder = 'Path to ' + media.format;
     document.getElementById('image-choice').textContent = 'Choose ' + media.format;
-    document.getElementById('download-info').textContent = 'Downloads ' + media.name + ' if the image isn’t already cached.';
+    updateDownloadChoice();
     var templateOption = document.querySelector('#install-source input[value="template"]');
     templateOption.disabled = isLinux;
     templateOption.parentElement.hidden = isLinux;
@@ -545,6 +553,8 @@ function refreshDiskSpaceInfo(keepPrevious) {
 function onDiskSpace(msg) {
     if (msg.requestId !== diskSpaceRequestId || msg.path !== selectedDiskDirectory()) return;
     diskSpacePending = false;
+    cachedImages = msg.cachedImages || {};
+    updateDownloadChoice();
     diskSpaceInfo = {
         path: msg.path,
         freeGb: typeof msg.freeGb === 'number' && Number.isFinite(msg.freeGb) ? msg.freeGb : -1

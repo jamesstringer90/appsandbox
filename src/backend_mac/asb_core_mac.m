@@ -1985,7 +1985,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     }
 
     NSURL *cachedIpsw = [[[VmDir vmsRootDirectory] URLByDeletingLastPathComponent]
-                            URLByAppendingPathComponent:@"restore-macos27.ipsw"];
+                            URLByAppendingPathComponent:ASB_RESTORE_IMAGE_NAME];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:cachedIpsw.path]) {
         post_log("Using cached restore image: %s", cachedIpsw.path.UTF8String);

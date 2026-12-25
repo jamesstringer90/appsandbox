@@ -2,6 +2,7 @@
 #include "ubuntu_archive.h"
 #include "prefetch_build_deps.h"
 #include "image_download.h"
+#include "image_cache.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,6 @@ int ubuntu_fetch_iso(const sqfs_path_char *cache, const sqfs_path_char *temp, sq
         prefetch_http_download(MEDIA_TEXT(UBUNTU_RELEASE_URL "SHA256SUMS"), sums)) return -1;
     FILE *file = MEDIA_OPEN(sums);
     if (!file) return -1;
-    const char prefix[] = "ubuntu-26.04";
     char line[512], name[128], hash[65], url[256];
     int latest = -1;
     while (fgets(line, sizeof line, file)) {
@@ -42,16 +42,8 @@ int ubuntu_fetch_iso(const sqfs_path_char *cache, const sqfs_path_char *temp, sq
         if (strspn(line, "0123456789abcdef") != 64 || line[64] != ' ' ||
             (line[65] != '*' && line[65] != ' ')) continue;
         const char *filename = line + 66;
-        if (strncmp(filename, prefix, sizeof prefix - 1) || strlen(filename) >= sizeof name) continue;
-        const char *suffix = filename + sizeof prefix - 1;
-        int point = 0;
-        if (*suffix == '.') {
-            size_t digits = strspn(++suffix, "0123456789");
-            if (!digits || digits > 6) continue;
-            point = atoi(suffix);
-            suffix += digits;
-        }
-        if (strcmp(suffix, "-desktop-" IP_DEB_ARCH_A ".iso") || point <= latest) continue;
+        int point = ubuntu_desktop_point(filename);
+        if (point <= latest || strlen(filename) >= sizeof name) continue;
         latest = point;
         memcpy(name, filename, strlen(filename) + 1);
         memcpy(hash, line, 64);

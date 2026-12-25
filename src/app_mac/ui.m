@@ -21,6 +21,7 @@
 #include "api_contract.h"
 #include "headless.h"
 #include "../core/file_transfer.h"
+#include "../../tools/iso-patch/image_cache.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -475,7 +476,20 @@ static void handleGetDiskSpace(NSDictionary *msg) {
      * request so the UI can discard a reply after the user chooses another path. */
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int freeGb = validPath ? [HostInfo freeGbForDirectory:path] : -1;
+        NSURL *cache = [VmDir vmsRootDirectory].URLByDeletingLastPathComponent;
+        CachedImages images = {0};
+        BOOL macOS = NO;
+        for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:cache
+                includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+            struct stat st;
+            if (lstat(file.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+            NSString *name = file.lastPathComponent;
+            if ([name isEqualToString:ASB_RESTORE_IMAGE_NAME]) macOS = YES;
+            else image_cache_entry(&images, name.UTF8String);
+        }
         ui_post_message(@{ @"type": @"diskSpace", @"path": path,
+                    @"cachedImages": @{ @"windows11": @(images.windows), @"ubuntu2604lts": @(images.ubuntu),
+                                        @"macos27": @(macOS) },
                     @"requestId": requestId, @"freeGb": @(freeGb) });
     });
 }

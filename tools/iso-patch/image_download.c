@@ -1,4 +1,5 @@
 #include "image_download.h"
+#include "image_cache.h"
 #include "prefetch_build_deps.h"
 #include <string.h>
 #include <errno.h>
@@ -11,11 +12,9 @@
 #include <windows.h>
 #include <io.h>
 #include <share.h>
-#include <shlwapi.h>
 int image_cache_dir(wchar_t *path)
 {
-    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
-    if (!length || length >= MAX_PATH || !PathAppendW(path, L"AppSandbox")) return -1;
+    if (image_cache_path(path)) return -1;
     return CreateDirectoryW(path, NULL) || GetLastError() == ERROR_ALREADY_EXISTS ? 0 : -1;
 }
 

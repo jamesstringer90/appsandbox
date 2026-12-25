@@ -173,15 +173,8 @@
             </div>
             <div class="create-line">
                 <div class="create-field">
-                    <label for="vm-name">Sandbox name</label>
-                    <input type="text" id="vm-name" value="MyAppSandbox" aria-describedby="vm-name-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
-                    <span class="field-warn" id="vm-name-warn" aria-live="polite"></span>
-                </div>
-            </div>
-            <div class="create-line">
-                <div class="create-field">
                     <div id="install-source" class="create-choices" role="radiogroup" aria-label="Installation source" onchange="applyInstallSource()">
-                        <label><input type="radio" name="source" value="auto" checked><svg aria-hidden="true"><use href="#i-network"/></svg>Download automatically</label>
+                        <label><input type="radio" name="source" value="auto" checked><svg aria-hidden="true"><use href="#i-network"/></svg><span id="download-choice">Download automatically</span></label>
                         <label><input type="radio" name="source" value="file"><svg aria-hidden="true"><use href="#i-files"/></svg><span id="image-choice">Choose ISO</span></label>
                         <label><input type="radio" name="source" value="template"><svg aria-hidden="true"><use href="#i-branch"/></svg>Create from template</label>
                     </div>
@@ -199,6 +192,13 @@
                 </div>
             </div>
 
+            <div class="create-line">
+                <div class="create-field">
+                    <label for="vm-name">Sandbox name</label>
+                    <input type="text" id="vm-name" value="MyAppSandbox" aria-describedby="vm-name-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
+                    <span class="field-warn" id="vm-name-warn" aria-live="polite"></span>
+                </div>
+            </div>
             <h4>Hardware</h4>
             <div class="create-line">
                 <div class="create-field">
