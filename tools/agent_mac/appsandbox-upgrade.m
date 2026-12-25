@@ -225,7 +225,12 @@ static BOOL job_loaded(NSDictionary *job)
 static BOOL stop_job(NSDictionary *job)
 {
     if (!job_loaded(job)) return YES;
-    (void)command(@"/bin/launchctl", @[@"bootout", job_target(job)], NO);
+    if (command(@"/bin/launchctl", @[@"bootout", job_target(job)], NO) == 0) {
+        for (unsigned i = 0; i < 50; ++i) {
+            if (!job_loaded(job)) return YES;
+            usleep(100000);
+        }
+    }
     return !job_loaded(job);
 }
 
@@ -453,8 +458,8 @@ static int install_upgrade(BOOL quiet, BOOL force)
     message = @"Could not stop the AppSandbox guest services.";
     for (NSDictionary *job in jobs) {
         if (!job_loaded(job)) continue;
-        if (!stop_job(job)) goto rollback;
         [stopped addObject:job];
+        if (!stop_job(job)) goto rollback;
     }
     message = @"Could not replace an installed guest component.";
     for (size_t i = 0; i < COUNT(files); i++) {
