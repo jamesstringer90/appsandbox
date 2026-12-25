@@ -14,7 +14,7 @@
 #include "asb_types.h"
 #include "asb_events.h"
 #include "api_contract.h"
-#include "microphone.h"
+#include "audio_session.h"
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"

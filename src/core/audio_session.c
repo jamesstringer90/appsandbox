@@ -1,4 +1,4 @@
-#include "microphone.h"
+#include "audio_session.h"
 #include "api_operations.h"
 #include "idd_io.h"
 #include "asb_vm_id.h"
@@ -347,7 +347,7 @@ static int start_worker(AsbMicrophone *m)
 #endif
 }
 
-AsbMicrophone *asb_mic_open(uint64_t id, uintptr_t socket)
+static AsbMicrophone *mic_open(uint64_t id, uintptr_t socket)
 {
     AsbMicrophone *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
@@ -372,7 +372,7 @@ AsbMicrophone *asb_mic_open(uint64_t id, uintptr_t socket)
     return m;
 }
 
-int asb_mic_reply(AsbMicrophone *m, uint32_t value)
+static int mic_reply(AsbMicrophone *m, uint32_t value)
 {
     if ((value & 0xff000000) == ASB_MIC_REPORT) {
         if (m) {
@@ -402,8 +402,51 @@ int asb_mic_reply(AsbMicrophone *m, uint32_t value)
     return 1;
 }
 
-void asb_mic_close(AsbMicrophone *m)
+int asb_audio_open(AsbAudioSession *session, uint64_t id, uintptr_t socket, void *context)
 {
+    AudioHeader *h = &session->format;
+    session->socket = socket;
+    session->context = context;
+    session->mic = NULL;
+    session->remaining = 0;
+    if (!asb_audio_read(session, h, sizeof(*h), 0) || h->magic != AUDIO_HEADER_MAGIC ||
+        !h->sample_rate || h->sample_rate > 384000 || !h->channels || h->channels > 32)
+        return 0;
+    unsigned bits = h->bits_per_sample;
+    if (h->format_tag == 1) {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return 0;
+    } else if (h->format_tag != 3 || (bits != 32 && bits != 64)) return 0;
+    uint16_t align = (uint16_t)(h->channels * bits / 8);
+    if (h->block_align && h->block_align != align) return 0;
+    h->block_align = align;
+    session->mic = mic_open(id, socket);
+    return 1;
+}
+
+unsigned asb_audio_receive(AsbAudioSession *session)
+{
+    unsigned align = session->format.block_align;
+    while (!session->remaining) {
+        AudioFrameHeader header;
+        if (!asb_audio_read(session, &header, sizeof(header), 1)) return 0;
+        if (mic_reply(session->mic, header.bytes)) continue;
+        if (!header.bytes || header.bytes > 4 * 1024 * 1024 || header.bytes % align) return 0;
+        session->remaining = header.bytes;
+    }
+    unsigned bytes = session->remaining;
+    if (bytes > sizeof(session->pcm)) {
+        bytes = sizeof(session->pcm);
+        bytes -= bytes % align;
+    }
+    if (!asb_audio_read(session, session->pcm, (int)bytes, 0)) return 0;
+    session->remaining -= bytes;
+    return bytes / align;
+}
+
+void asb_audio_close(AsbAudioSession *session)
+{
+    AsbMicrophone *m = session->mic;
+    session->mic = NULL;
     if (!m) return;
     enter();
     AsbMicrophone **p = &sessions;

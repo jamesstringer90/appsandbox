@@ -1,7 +1,7 @@
 #import "vm_audio.h"
 #import <AudioToolbox/AudioToolbox.h>
 #include "headless_vm.h"
-#include "microphone.h"
+#include "audio_session.h"
 #include "idd_io.h"
 #include "../../tools/transport/asb_transport.h"
 #include <fcntl.h>
@@ -12,6 +12,12 @@
 #define PCM_RING_SZ (1u << 20)
 #define PCM_CAPACITY_MS 160u
 #define PCM_PREROLL_BUFFERS 2u
+
+int asb_audio_read(AsbAudioSession *session, void *data, int size, int idle)
+{
+    (void)idle;
+    return idd_rd_full((int)session->socket, data, size);
+}
 
 static void microphoneInput(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer,
                             const AudioTimeStamp *time, UInt32 packets, const AudioStreamPacketDescription *descs)
@@ -163,30 +169,14 @@ static void speaker_output(void *u, AudioQueueRef aq, AudioQueueBufferRef buf);
         _audioFd = fd;
         pthread_mutex_unlock(&_pcmLock);
 
-        AsbMicrophone *mic = NULL;
-        AudioHeader h;
-        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
-            [self audioQueueStart:&h]) {
-            mic = asb_mic_open(_target.id, (uintptr_t)fd);
-            for (;;) {
-                if (_stop) break;
-                AudioFrameHeader fh;
-                if (!idd_rd_full(fd, &fh, sizeof(fh))) break;
-                if (asb_mic_reply(mic, fh.bytes)) continue;
-                uint32_t remaining = fh.bytes;
-                if (!remaining || remaining > 4 * 1024 * 1024 || remaining % _pcmFrameBytes) break;
-                uint8_t tmp[16384];
-                while (remaining > 0) {
-                    uint32_t chunk = MIN(remaining, (uint32_t)sizeof(tmp));
-                    chunk -= chunk % _pcmFrameBytes;
-                    if (!idd_rd_full(fd, tmp, (int)chunk)) { remaining = 0; goto closed; }
-                    [self pcmPush:tmp len:chunk];
-                    remaining -= chunk;
-                }
-            }
+        AsbAudioSession session;
+        if (asb_audio_open(&session, _target.id, (uintptr_t)fd, NULL) &&
+            [self audioQueueStart:&session.format]) {
+            unsigned frames;
+            while (!_stop && (frames = asb_audio_receive(&session)) != 0)
+                [self pcmPush:session.pcm len:frames * session.format.block_align];
         }
-    closed:
-        asb_mic_close(mic);
+        asb_audio_close(&session);
         if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
         pthread_mutex_lock(&_pcmLock);
         if (_audioFd == fd) _audioFd = -1;
@@ -197,13 +187,7 @@ static void speaker_output(void *u, AudioQueueRef aq, AudioQueueBufferRef buf);
 }
 
 - (BOOL)audioQueueStart:(const AudioHeader *)h {
-    if (!_pcm || !h->sample_rate || h->sample_rate > 384000 || !h->channels || h->channels > 32 ||
-        (h->format_tag == 1 ? (h->bits_per_sample != 8 && h->bits_per_sample != 16 &&
-            h->bits_per_sample != 24 && h->bits_per_sample != 32) :
-            (h->format_tag != 3 || (h->bits_per_sample != 32 && h->bits_per_sample != 64))))
-        return NO;
-    uint32_t frameBytes = h->channels * h->bits_per_sample / 8;
-    if (h->block_align && h->block_align != frameBytes) return NO;
+    uint32_t frameBytes = h->block_align;
     AudioStreamBasicDescription asbd = {0};
     asbd.mSampleRate       = h->sample_rate;
     asbd.mFormatID         = kAudioFormatLinearPCM;

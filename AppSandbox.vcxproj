@@ -212,9 +212,9 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClCompile Include="src\app_win\webview2_bridge.c" />
     <ClCompile Include="src\app_win\headless.c" />
     <ClCompile Include="src\core\api_operations.c" />
-    <ClCompile Include="src\core\microphone.c" />
+    <ClCompile Include="src\core\audio_session.c" />
     <ClInclude Include="src\core\idd_io.h" />
-    <ClInclude Include="src\core\microphone.h" />
+    <ClInclude Include="src\core\audio_session.h" />
     <ClInclude Include="src\core\viewer_options.h" />
     <ClCompile Include="src\core\api_json.c" />
     <ClCompile Include="src\core\api_contract.c" />

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "microphone.h"
+#include "audio_session.h"
 
 enum {
     ASB_VIEWER_CLIPBOARD = 1u << 2,

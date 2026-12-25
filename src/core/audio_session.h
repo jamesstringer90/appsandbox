@@ -10,9 +10,20 @@ typedef struct {
     uint32_t queued, sent, dropped, error, underruns, overruns, buffered, guest_capture;
 } AsbMicrophoneStatus;
 
-AsbMicrophone *asb_mic_open(uint64_t id, uintptr_t socket);
-int asb_mic_reply(AsbMicrophone *mic, uint32_t value);
-void asb_mic_close(AsbMicrophone *mic);
+typedef struct {
+    AudioHeader format;
+    AsbMicrophone *mic;
+    void *context;
+    uintptr_t socket;
+    uint32_t remaining;
+    uint8_t pcm[16384];
+} AsbAudioSession;
+
+int asb_audio_open(AsbAudioSession *session, uint64_t id, uintptr_t socket, void *context);
+int asb_audio_read(AsbAudioSession *session, void *data, int size, int idle);
+unsigned asb_audio_receive(AsbAudioSession *session);
+void asb_audio_close(AsbAudioSession *session);
+
 char *asb_mic_status_json(uint64_t id);
 AsbMicrophoneStatus asb_mic_status(uint64_t id);
 void asb_mic_viewer_focus(uint64_t id, int focused, int allow_background);

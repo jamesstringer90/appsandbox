@@ -274,9 +274,9 @@
         A5BF00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_json.c; sourceTree = "<group>"; };
         A5BF00000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_contract.c; sourceTree = "<group>"; };
         A5BF00000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_operations.c; sourceTree = "<group>"; };
-        A5BF10000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = microphone.c; sourceTree = "<group>"; };
+        A5BF10000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = audio_session.c; sourceTree = "<group>"; };
         A5BF10000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_io.h; sourceTree = "<group>"; };
-        A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = microphone.h; sourceTree = "<group>"; };
+        A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = audio_session.h; sourceTree = "<group>"; };
         A5BF10000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = viewer_options.h; sourceTree = "<group>"; };
         A5BF00000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_json.h; sourceTree = "<group>"; };
         A5BF00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_contract.h; sourceTree = "<group>"; };

@@ -29,7 +29,7 @@
 #include <wincrypt.h>
 #include <string.h>
 #include "api_json.h"
-#include "microphone.h"
+#include "audio_session.h"
 #include "api_operations.h"
 #include "api_contract.h"
 #include "mcp_server.h"

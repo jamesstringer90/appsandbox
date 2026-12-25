@@ -1410,6 +1410,11 @@ int asb_mic_capture_poll(void *context)
     }
 }
 
+int asb_audio_read(AsbAudioSession *session, void *data, int size, int idle)
+{
+    return recv_exact(session->context, (SOCKET)session->socket, data, size, idle ? RECV_AUDIO : RECV_PAYLOAD);
+}
+
 static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -1420,14 +1425,13 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
     IAudioClient *pAC = NULL;
     IAudioRenderClient *pRC = NULL;
     WAVEFORMATEX *renderfmt = NULL;
-    BYTE *scratch = NULL;
-    UINT32 scratch_cap = 0;
     UINT32 buf_frames = 0;
     UINT32 render_block_align = 0;
     HANDLE render_event = NULL;
     HANDLE audio_task = NULL;
     DWORD audio_task_index = 0;
-    AudioHeader hdr;
+    AsbAudioSession session;
+    const AudioHeader *hdr = &session.format;
     BOOL stream_started = FALSE;
     BOOL session_logged = FALSE;
     int  header_misses = 0;
@@ -1439,7 +1443,6 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 
     /* Outer retry loop — keep trying to connect to the guest capture helper */
     while (!d->stop) {
-        AsbMicrophone *mic = NULL;
         GUID svc; hcs_service_guid(d->os_type, 4, &svc);
         SOCKET s = connect_to_hv_service(&d->runtime_id, &svc, 1000);
         if (s == INVALID_SOCKET) {
@@ -1453,20 +1456,19 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
            The guest closes without sending a header when the VAD endpoint
            isn't ready yet (e.g. before user login / audio stack init).
            Log only the first miss per run so we don't spam. */
-        if (!recv_exact(d, s, &hdr, sizeof(hdr), RECV_PAYLOAD) || hdr.magic != AUDIO_HEADER_MAGIC) {
+        if (!asb_audio_open(&session, d->vm_id, s, d)) {
             if (header_misses == 0)
                 idd_log(d, L"Audio header bad/absent - guest not ready, retrying quietly.");
             header_misses++;
             goto session_cleanup;
         }
 
-        mic = asb_mic_open(d->vm_id, s);
         idd_log(d, L"Audio connected (GUID :0004).");
         session_logged = TRUE;
         header_misses = 0;
 
         idd_log(d, L"Audio header: %lu Hz, %u ch, %u bits, tag=%u.",
-                 hdr.sample_rate, hdr.channels, hdr.bits_per_sample, hdr.format_tag);
+                 hdr->sample_rate, hdr->channels, hdr->bits_per_sample, hdr->format_tag);
 
         /* Set up WASAPI render on the default endpoint */
         hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL,
@@ -1490,12 +1492,11 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         renderfmt = (WAVEFORMATEX *)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
         if (!renderfmt) goto session_cleanup;
         ZeroMemory(renderfmt, sizeof(WAVEFORMATEX));
-        renderfmt->wFormatTag      = hdr.format_tag;
-        renderfmt->nChannels       = hdr.channels;
-        renderfmt->nSamplesPerSec  = hdr.sample_rate;
-        renderfmt->wBitsPerSample  = hdr.bits_per_sample;
-        renderfmt->nBlockAlign     = hdr.block_align ? hdr.block_align
-                                     : (WORD)((hdr.channels * hdr.bits_per_sample) / 8);
+        renderfmt->wFormatTag      = hdr->format_tag;
+        renderfmt->nChannels       = hdr->channels;
+        renderfmt->nSamplesPerSec  = hdr->sample_rate;
+        renderfmt->wBitsPerSample  = hdr->bits_per_sample;
+        renderfmt->nBlockAlign     = hdr->block_align;
         renderfmt->nAvgBytesPerSec = renderfmt->nSamplesPerSec * renderfmt->nBlockAlign;
         renderfmt->cbSize          = 0;
         render_block_align         = renderfmt->nBlockAlign;
@@ -1525,31 +1526,9 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 
         /* Receive loop */
         while (!d->stop) {
-            AudioFrameHeader fh;
-            UINT32 frames_in_payload;
+            UINT32 frames_in_payload = asb_audio_receive(&session);
             UINT32 frame_offset = 0;
-
-            if (!recv_exact(d, s, &fh, sizeof(fh), RECV_AUDIO)) break;
-            if (asb_mic_reply(mic, fh.bytes)) continue;
-            if (fh.bytes == 0 || fh.bytes > 4 * 1024 * 1024 ||
-                !render_block_align || fh.bytes % render_block_align) break;
-
-            if (fh.bytes > scratch_cap) {
-                BYTE *nb = scratch
-                    ? (BYTE *)HeapReAlloc(GetProcessHeap(), 0, scratch, fh.bytes)
-                    : (BYTE *)HeapAlloc(GetProcessHeap(), 0, fh.bytes);
-                if (!nb) break;
-                scratch = nb;
-                scratch_cap = fh.bytes;
-            }
-            if (!recv_exact(d, s, scratch, (int)fh.bytes, RECV_PAYLOAD)) break;
-
-            /* Host-side mute: keep draining the socket but don't push to WASAPI */
-            if (d->audio_muted) continue;
-
-            frames_in_payload = fh.bytes / render_block_align;
-            if (frames_in_payload == 0) continue;
-
+            if (!frames_in_payload) break;
             while (frame_offset < frames_in_payload && !d->stop && !d->audio_muted) {
                 UINT32 padding, free_frames, frames_to_write;
                 BYTE *dst;
@@ -1573,7 +1552,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
                 if (frames_to_write > free_frames) frames_to_write = free_frames;
                 hr = IAudioRenderClient_GetBuffer(pRC, frames_to_write, &dst);
                 if (FAILED(hr)) goto session_cleanup;
-                memcpy(dst, scratch + (size_t)frame_offset * render_block_align,
+                memcpy(dst, session.pcm + (size_t)frame_offset * render_block_align,
                     (size_t)frames_to_write * render_block_align);
                 hr = IAudioRenderClient_ReleaseBuffer(pRC, frames_to_write, 0);
                 if (FAILED(hr)) goto session_cleanup;
@@ -1588,7 +1567,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         }
 
 session_cleanup:
-        asb_mic_close(mic);
+        asb_audio_close(&session);
         if (stream_started && pAC) {
             IAudioClient_Stop(pAC);
             stream_started = FALSE;
@@ -1615,7 +1594,6 @@ session_cleanup:
         }
     }
 
-    if (scratch) HeapFree(GetProcessHeap(), 0, scratch);
     if (audio_task) AvRevertMmThreadCharacteristics(audio_task);
     if (com_ok)  CoUninitialize();
     return 0;
