@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		ABAD00000000000000000012 = {isa = PBXBuildFile; fileRef = ABAD00000000000000000008; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		ABAD00000000000000000010 = {isa = PBXBuildFile; fileRef = ABAD00000000000000000006; };
+		ABAD0000000000000000000F = {isa = PBXBuildFile; fileRef = ABAD00000000000000000005; };
+		ABAD0000000000000000000E = {isa = PBXBuildFile; fileRef = ABAD00000000000000000004; };
+		ABAD0000000000000000000B = {isa = PBXBuildFile; fileRef = ABAD00000000000000000001; };
         A5B4D0000000000000000010 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000000; };
         A5B4D0000000000000000015 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000005; };
         A5B4D0000000000000000016 = {isa = PBXBuildFile; fileRef = A5B4D0000000000000000006; };
@@ -36,6 +41,7 @@
         A5BF00000000000000000006 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
         A5BF00000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000013; };
+        A5BF10000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF10000000000000000013; };
         A5BF00000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000017; };
         A5BF00000000000000000005 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000018; };
         A5B100000000000000000001   = {isa = PBXBuildFile; fileRef = A5B100000000000000000003  ; };
@@ -130,6 +136,7 @@
 		4017000000000000000000BB /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB /* IOKit.framework */; };
 		4014000000000000000000BB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3005000000000000000000AA /* Security.framework */; };
 		4015000000000000000000BB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3007000000000000000000AA /* AudioToolbox.framework */; };
+		A5BF10000000000000000007 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A5BF10000000000000000008 /* AVFoundation.framework */; };
 		/* Framework target — Headers (public) */
 		6012000000000000000000BB /* asb_types.h in Headers */ = {isa = PBXBuildFile; fileRef = 1018000000000000000000AA /* asb_types.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A90F00000000000000000003 /* appsandbox-upgrade.m in Sources */ = {isa = PBXBuildFile; fileRef = A90F00000000000000000001 /* appsandbox-upgrade.m */; };
@@ -139,6 +146,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		ABAD00000000000000000014 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B001000000000000000000AA;
+			proxyType = 1;
+			remoteGlobalIDString = ABAD00000000000000000015;
+			remoteInfo = AppSandboxAudio;
+		};
 		D002000000000000000000BB /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = B001000000000000000000AA /* Project object */;
@@ -206,6 +220,7 @@
 			dstSubfolderSpec = 7;
 			files = (
 				6030000000000000000000DD /* appsandbox-agent in Embed agent_mac */,
+				ABAD00000000000000000012,
 				6031000000000000000000DD /* com.appsandbox.agent.plist in Embed agent_mac */,
 				6032000000000000000000DD /* com.appsandbox.firstboot.plist in Embed agent_mac */,
 				6033000000000000000000DD /* firstboot.sh in Embed agent_mac */,
@@ -218,6 +233,14 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		ABAD00000000000000000008 = {isa = PBXFileReference; lastKnownFileType = wrapper.cfbundle; path = "AppSandboxAudio.driver"; sourceTree = BUILT_PRODUCTS_DIR; };
+		ABAD00000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "vm_audio.h"; sourceTree = "<group>"; };
+		ABAD00000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "vm_audio.m"; sourceTree = "<group>"; };
+		ABAD00000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../transport/asb_microphone.c"; sourceTree = "<group>"; };
+		ABAD00000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "audio.m"; sourceTree = "<group>"; };
+		ABAD00000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "audio.h"; sourceTree = "<group>"; };
+		ABAD00000000000000000002 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "audio.plist"; sourceTree = "<group>"; };
+		ABAD00000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "audio_driver.m"; sourceTree = "<group>"; };
         A5B4D0000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "src/backend_mac/vm_gamepad.m"; sourceTree = SOURCE_ROOT; };
         A5B4D0000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/backend_mac/vm_gamepad.h"; sourceTree = SOURCE_ROOT; };
         A5B4D0000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "src/core/gamepad.h"; sourceTree = SOURCE_ROOT; };
@@ -251,6 +274,10 @@
         A5BF00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_json.c; sourceTree = "<group>"; };
         A5BF00000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_contract.c; sourceTree = "<group>"; };
         A5BF00000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_operations.c; sourceTree = "<group>"; };
+        A5BF10000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = audio_session.c; sourceTree = "<group>"; };
+        A5BF10000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_io.h; sourceTree = "<group>"; };
+        A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = audio_session.h; sourceTree = "<group>"; };
+        A5BF10000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = viewer_options.h; sourceTree = "<group>"; };
         A5BF00000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_json.h; sourceTree = "<group>"; };
         A5BF00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_contract.h; sourceTree = "<group>"; };
         A5BF00000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_operations.h; sourceTree = "<group>"; };
@@ -314,6 +341,7 @@
 		3005000000000000000000AA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3006000000000000000000AA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		3007000000000000000000AA /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
+		A5BF10000000000000000008 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		1020000000000000000000CC /* iso-patch-mac.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "iso-patch-mac.m"; sourceTree = "<group>"; };
 		10E100000000000000000001 /* win_disk.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = win_disk.c; path = "tools/iso-patch-mac/engine/win_disk.c"; sourceTree = SOURCE_ROOT; };
 		10E100000000000000000002 /* blockio.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = blockio.c; path = "tools/iso-patch-mac/engine/blockio.c"; sourceTree = SOURCE_ROOT; };
@@ -397,6 +425,7 @@
 				A5B4D0000000000000000016,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
 				4015000000000000000000BB /* AudioToolbox.framework in Frameworks */,
+				A5BF10000000000000000007 /* AVFoundation.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -515,6 +544,11 @@
 			children = (
 
 				1030000000000000000000DD /* appsandbox-agent.m */,
+				ABAD00000000000000000005,
+				ABAD00000000000000000004,
+				ABAD00000000000000000003,
+				ABAD00000000000000000002,
+				ABAD00000000000000000001,
 				1031000000000000000000DD /* com.appsandbox.agent.plist */,
 				1032000000000000000000DD /* com.appsandbox.firstboot.plist */,
 				1033000000000000000000DD /* firstboot.sh */,
@@ -570,6 +604,10 @@
                 A5BF00000000000000000011,
                 A5BF00000000000000000012,
                 A5BF00000000000000000013,
+                A5BF10000000000000000013,
+                A5BF10000000000000000016,
+                A5BF10000000000000000014,
+                A5BF10000000000000000015,
                 A5BF00000000000000000014,
                 A5BF00000000000000000015,
                 A5BF00000000000000000016,
@@ -634,6 +672,8 @@
 				1062000000000000000000AA /* qemu_vm.m */,
 				1065000000000000000000AA /* idd_display.h */,
 				1064000000000000000000AA /* idd_display.m */,
+				ABAD00000000000000000007,
+				ABAD00000000000000000006,
 				1066000000000000000000AA /* asb_gpu_display.m */,
 				1067000000000000000000AA /* asb_gpu_display.h */,
 			);
@@ -661,6 +701,7 @@
 				3006000000000000000000AA /* Foundation.framework */,
                 A5B1C0000000000000000004,
 				3007000000000000000000AA /* AudioToolbox.framework */,
+				A5BF10000000000000000008 /* AVFoundation.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -673,6 +714,7 @@
 				C020000000000000000000CC /* iso-patch-mac */,
 				C030000000000000000000DD /* appsandbox-agent */,
 				C040000000000000000000EE /* appsandbox-clipboard */,
+				ABAD00000000000000000008,
 				A90F00000000000000000002 /* appsandbox-upgrade */,
 			);
 			name = Products;
@@ -693,6 +735,17 @@
 /* End PBXHeadersBuildPhase section */
 
 /* Begin PBXNativeTarget section */
+		ABAD00000000000000000015 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = ABAD00000000000000000016;
+			buildPhases = (ABAD00000000000000000017, ABAD00000000000000000018, );
+			buildRules = ();
+			dependencies = ();
+			name = AppSandboxAudio;
+			productName = AppSandboxAudio;
+			productReference = ABAD00000000000000000008;
+			productType = "com.apple.product-type.bundle";
+		};
 		8003000000000000000000AA /* AppSandbox */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 8002000000000000000000AA /* Build configuration list for PBXNativeTarget "AppSandbox" */;
@@ -713,6 +766,7 @@
 				D001000000000000000000BB /* PBXTargetDependency */,
 				E020000000000000000000CC /* PBXTargetDependency */,
 				E030000000000000000000DD /* PBXTargetDependency */,
+				ABAD0000000000000000001B,
 				E040000000000000000000EE /* PBXTargetDependency */,
 				A90F0000000000000000000A /* PBXTargetDependency */,
 			);
@@ -846,6 +900,7 @@
 				8010000000000000000000BB /* AppSandboxCore */,
 				8020000000000000000000CC /* iso-patch-mac */,
 				8030000000000000000000DD /* appsandbox-agent */,
+				ABAD00000000000000000015,
 				8040000000000000000000EE /* appsandbox-clipboard */,
 				A90F00000000000000000008 /* appsandbox-upgrade */,
 			);
@@ -853,6 +908,21 @@
 /* End PBXProject section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		ABAD00000000000000000018 = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Stamp version from Directory.Build.props";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/tools/sign/stamp-version.sh\"\n";
+		};
 		A007000000000000000000AA /* Mark bin/ as clean-safe */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -961,6 +1031,12 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		ABAD00000000000000000017 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (ABAD0000000000000000000B, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A001000000000000000000AA /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1016,7 +1092,9 @@
 				2032000000000000000000BB /* vm_clipboard_mac.m in Sources */,
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
 				2061000000000000000000BB /* qemu_vm.m in Sources */,
+                A5BF10000000000000000003,
 				2064000000000000000000BB /* idd_display.m in Sources */,
+				ABAD00000000000000000010,
 				2065000000000000000000BB /* asb_gpu_display.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1062,6 +1140,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				2030000000000000000000DD /* appsandbox-agent.m in Sources */,
+				ABAD0000000000000000000E,
+				ABAD0000000000000000000F,
                 A5F110000000000000000003,
                 A5F110000000000000000004,
 			);
@@ -1088,6 +1168,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		ABAD0000000000000000001B = {
+			isa = PBXTargetDependency;
+			target = ABAD00000000000000000015;
+			targetProxy = ABAD00000000000000000014;
+		};
 		D001000000000000000000BB /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 8010000000000000000000BB /* AppSandboxCore */;
@@ -1116,6 +1201,40 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		ABAD0000000000000000001A = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				INFOPLIST_FILE = tools/agent_mac/audio.plist;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = ("-framework", CoreFoundation, );
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.audio;
+				PRODUCT_NAME = AppSandboxAudio;
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = driver;
+			};
+			name = Release;
+		};
+		ABAD00000000000000000019 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B0B0000000000000000000FF;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGNING_ALLOWED = YES;
+				INFOPLIST_FILE = tools/agent_mac/audio.plist;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = ("-framework", CoreFoundation, );
+				PRODUCT_BUNDLE_IDENTIFIER = com.appsandbox.audio;
+				PRODUCT_NAME = AppSandboxAudio;
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = driver;
+			};
+			name = Debug;
+		};
 		/* Project-level Debug */
 		9001000000000000000000AA /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1470,6 +1589,12 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		ABAD00000000000000000016 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (ABAD00000000000000000019, ABAD0000000000000000001A, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		8001000000000000000000AA /* Build configuration list for PBXProject "AppSandbox" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

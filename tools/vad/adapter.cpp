@@ -272,7 +272,7 @@ NTSTATUS AddDevice
 //=============================================================================
 #pragma code_seg("PAGE")
 NTSTATUS
-InstallEndpointRenderFilters(
+InstallEndpointFilters(
     _In_ PDEVICE_OBJECT     _pDeviceObject,
     _In_ PIRP               _pIrp,
     _In_ PADAPTERCOMMON     _pAdapterCommon,
@@ -296,7 +296,7 @@ InstallEndpointRenderFilters(
         &unknownWave,
         NULL, NULL);
 
-    if (unknownWave)
+    if (unknownWave && _pAeMiniports->DeviceType == eSpeakerDevice)
     {
         ntStatus = unknownWave->QueryInterface(IID_IPortClsEtwHelper, (PVOID *)&pPortClsEtwHelper);
         if (NT_SUCCESS(ntStatus))
@@ -316,20 +316,20 @@ InstallEndpointRenderFilters(
 //=============================================================================
 #pragma code_seg("PAGE")
 NTSTATUS
-InstallAllRenderFilters(
+InstallAllFilters(
     _In_ PDEVICE_OBJECT _pDeviceObject,
     _In_ PIRP           _pIrp,
     _In_ PADAPTERCOMMON _pAdapterCommon
     )
 {
     NTSTATUS            ntStatus;
-    PENDPOINT_MINIPAIR* ppAeMiniports   = g_RenderEndpoints;
+    PENDPOINT_MINIPAIR* ppAeMiniports   = g_Endpoints;
 
     PAGED_CODE();
 
-    for (ULONG i = 0; i < g_cRenderEndpoints; ++i, ++ppAeMiniports)
+    for (ULONG i = 0; i < g_cEndpoints; ++i, ++ppAeMiniports)
     {
-        ntStatus = InstallEndpointRenderFilters(_pDeviceObject, _pIrp, _pAdapterCommon, *ppAeMiniports);
+        ntStatus = InstallEndpointFilters(_pDeviceObject, _pIrp, _pAdapterCommon, *ppAeMiniports);
         IF_FAILED_JUMP(ntStatus, Exit);
     }
 
@@ -382,7 +382,7 @@ StartDevice
     ntStatus = PcRegisterAdapterPowerManagement(PUNKNOWN(pAdapterCommon), DeviceObject);
     IF_FAILED_JUMP(ntStatus, Exit);
 
-    ntStatus = InstallAllRenderFilters(DeviceObject, Irp, pAdapterCommon);
+    ntStatus = InstallAllFilters(DeviceObject, Irp, pAdapterCommon);
     IF_FAILED_JUMP(ntStatus, Exit);
 
 Exit:

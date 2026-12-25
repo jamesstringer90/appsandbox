@@ -1,4 +1,5 @@
 #include "asb_events.h"
+#include "idd_io.h"
 /*
  * idd_display.m -- live Windows-guest IDD desktop + input over ivshmem (ch2 + ch3).
  *
@@ -26,7 +27,6 @@
 #import "vm_gamepad.h"
 #include "headless_vm.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
-#import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <IOSurface/IOSurface.h>
@@ -117,15 +117,6 @@ typedef struct {
 } WireCursorHeader;
 #pragma pack(pop)
 
-/* ---- ch4 AUDIO wire format (mirror of tools/agent/appsandbox-audio.c). The guest sends one
- * AudioHeader (format) then a stream of AudioFrameHeader+PCM. ---- */
-#define AUDIO_HEADER_MAGIC 0x31415341u        /* 'ASA1' */
-#define PCM_RING_SZ        (1u << 20)          /* 1 MiB PCM jitter buffer */
-#pragma pack(push, 1)
-typedef struct { uint32_t magic, sample_rate; uint16_t channels, bits_per_sample, format_tag, block_align; } AudioHeader;
-typedef struct { uint32_t bytes; } AudioFrameHeader;
-#pragma pack(pop)
-
 /* ---- ch5/ch6 CLIPBOARD wire protocol (mirror of src/backend_win/vm_clipboard.c). Host is the
  * connector on both: ch5 = Mac->Win writer, ch6 = Win->Mac reader.
  * FORMAT_LIST -> DATA_REQ -> DATA_RESP; the guest sends CLIP_READY_MAGIC once it accepts. ---- */
@@ -150,11 +141,8 @@ typedef struct { uint32_t path_len; uint64_t file_size; uint8_t is_directory; } 
 /* pthread trampolines + the blocking fd reader/writer (defined after the controller; used by it). */
 void *idd_display_thread(void *arg);
 void *idd_input_thread(void *arg);
-void *idd_audio_thread(void *arg);
 void *idd_clip_writer_thread(void *arg);
 void *idd_clip_reader_thread(void *arg);
-int   idd_rd_full(int fd, void *buf, int len);
-int   idd_wr_full(int fd, const void *buf, int len);
 static BOOL idd_clip_discard(int fd, uint32_t length) {
     uint8_t bytes[4096];
     while (length) {
@@ -164,8 +152,6 @@ static BOOL idd_clip_discard(int fd, uint32_t length) {
     }
     return YES;
 }
-/* AudioQueue output callback: pull from the owning window's PCM jitter buffer (pad silence on underrun). */
-static void idd_aq_cb(void *u, AudioQueueRef aq, AudioQueueBufferRef buf);
 /* Clipboard format converters (Windows wire form <-> Mac pasteboard data). */
 static NSData *idd_cfhtml_to_html(const uint8_t *d, uint32_t n);
 static NSData *idd_html_to_cfhtml(NSData *frag);
@@ -378,13 +364,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 /* ch2/ch3/ch4/ch5/ch6 reader loops, run on pthreads via the C trampolines below. */
 - (void)displayLoop;
 - (void)inputLoop;
-- (void)audioLoop;
 - (void)clipWriterLoop;
 - (void)clipReaderLoop;
-/* ch4 audio: published fd (so teardown can shutdown() the blocking recv) + PCM jitter buffer. */
-- (void)pcmPush:(const uint8_t *)p len:(uint32_t)n;
-- (void)pcmPull:(uint8_t *)out len:(uint32_t)n;
-- (BOOL)audioQueueStart:(const AudioHeader *)h;
 /* ch5/ch6 clipboard: published fds for teardown + protocol helpers. */
 - (void)setClipWriterFd:(int)fd;
 - (void)setClipReaderFd:(int)fd;
@@ -534,18 +515,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
        thread's blocking recv (idd_rd_full). Guarded by _inputLock (shared fd-publication lock). */
     volatile int      _displayFd;
 
-    /* ch4 AUDIO. The reader thread connects ch4, reads the AudioHeader + PCM frames into the PCM
-       jitter buffer; a CoreAudio AudioQueue callback pulls from it. _audioFd is published (like
-       _displayFd) so teardown can shutdown() the blocking recv. */
-    volatile int      _audioFd;
-    AudioQueueRef     _aq;
-    uint8_t          *_pcm;          /* PCM_RING_SZ jitter buffer */
-    volatile uint32_t _pcmHead, _pcmTail;
-    uint32_t          _pcmCapacity, _pcmFrameBytes;
-    uint8_t           _pcmSilence;
-    pthread_mutex_t   _pcmLock;
-    BOOL              _audioMuted;
-
     /* ch5/ch6 CLIPBOARD published fds (guarded by _inputLock, the shared fd-publication lock). The
        NSPasteboard changeCount we set ourselves, so the writer doesn't echo a Windows->Mac paste
        straight back. */
@@ -559,7 +528,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     /* Reader threads + lifecycle. _stop is set on close; the threads connect, loop, and exit. */
     pthread_t         _displayThread;
     pthread_t         _inputThread;
-    pthread_t         _audioThread;
     pthread_t         _clipWriterThread;
     pthread_t         _clipReaderThread;
     BOOL              _threadsStarted;
@@ -607,18 +575,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _viewerMetrics.inputEnabled = inputMetrics && !strcmp(inputMetrics, "1");
     _stop = 1;
     _displayFd = -1;
-    _audioFd = -1;
     _clipWriterFd = -1;
     _clipReaderFd = -1;
     atomic_init(&_clipSuppress, -1);
     atomic_init(&_shareClipboard, YES);
     atomic_init(&_clipSyncEnabled, NO);
     atomic_init(&_clipGeneration, 1);
-    _pcm = malloc(PCM_RING_SZ);
     pthread_mutex_init(&_fbLock, NULL);
     pthread_mutex_init(&_curLock, NULL);
     pthread_mutex_init(&_inputLock, NULL);
-    pthread_mutex_init(&_pcmLock, NULL);
     pthread_mutex_init(&_inqLock, NULL);
     pthread_cond_init(&_inqCond, NULL);
 
@@ -661,20 +626,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)setClipboardSyncEnabled:(BOOL)enabled { atomic_store(&_clipSyncEnabled, enabled); }
-
-- (void)toggleClipboardSharing:(id)sender {
-    (void)sender;
-    asb_mac_vm_set_clipboard_sharing_enabled(self.vmId, !self.clipboardSharingEnabled);
-}
-
-- (void)toggleAudioMute:(id)sender {
-    (void)sender;
-    pthread_mutex_lock(&_pcmLock);
-    _audioMuted = !_audioMuted;
-    _pcmHead = _pcmTail = 0;
-    pthread_mutex_unlock(&_pcmLock);
-    self.window.title = [NSString stringWithFormat:@"%@%@ — Display", _audioMuted ? @"🔇 " : @"", self.name];
-}
 
 - (void)toggleTransmitHotkeys:(id)sender {
     (void)sender;
@@ -796,16 +747,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (void)populateViewerOptions:(NSMenu *)menu {
-    NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
-    mute.target = self;
-    mute.state = _audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
                                        action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
     hotkeys.target = self;
     hotkeys.state = _transmitHotkeys ? NSControlStateValueOn : NSControlStateValueOff;
-    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
-    clipboard.target = self;
-    clipboard.state = self.clipboardSharingEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
     NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
         action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
@@ -870,7 +815,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             [self.window makeKeyAndOrderFront:nil];
             [self.window makeFirstResponder:self.view];
             [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
+                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
             return nil;
         }
     }
@@ -1385,9 +1330,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
         [[NSRunLoop currentRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
         pthread_create(&_displayThread, NULL, idd_display_thread, (__bridge void *)self);
         pthread_create(&_inputThread,   NULL, idd_input_thread,   (__bridge void *)self);
-        /* ch4 audio + ch5/ch6 clipboard reader threads — same lifecycle as display/input: connect in
-           a loop honoring _stop, publish their fds so teardown can shutdown() the blocking recv. */
-        pthread_create(&_audioThread,      NULL, idd_audio_thread,       (__bridge void *)self);
         pthread_create(&_clipWriterThread, NULL, idd_clip_writer_thread, (__bridge void *)self);
         pthread_create(&_clipReaderThread, NULL, idd_clip_reader_thread, (__bridge void *)self);
     }
@@ -2242,125 +2184,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
 }
 
-#pragma mark - Audio (ch4 -> CoreAudio AudioQueue)
-
-/* PCM jitter buffer (byte ring). The reader thread pushes; the AudioQueue callback pulls.
-   Full => drop oldest so latency stays bounded. */
-- (void)pcmPush:(const uint8_t *)p len:(uint32_t)n {
-    pthread_mutex_lock(&_pcmLock);
-    if (_audioMuted || !_pcmCapacity || n % _pcmFrameBytes) {
-        pthread_mutex_unlock(&_pcmLock); return;
-    }
-    uint32_t limit = _pcmCapacity - _pcmFrameBytes;
-    if (n > limit) { p += n - limit; n = limit; }
-    uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
-    if (n > limit - used) _pcmHead = (_pcmHead + n - (limit - used)) % _pcmCapacity;
-    uint32_t first = MIN(n, _pcmCapacity - _pcmTail);
-    memcpy(_pcm + _pcmTail, p, first);
-    memcpy(_pcm, p + first, n - first);
-    _pcmTail = (_pcmTail + n) % _pcmCapacity;
-    pthread_mutex_unlock(&_pcmLock);
-}
-- (void)pcmPull:(uint8_t *)out len:(uint32_t)n {
-    pthread_mutex_lock(&_pcmLock);
-    uint32_t got = 0;
-    if (!_audioMuted && _pcmCapacity) {
-        uint32_t used = (_pcmTail + _pcmCapacity - _pcmHead) % _pcmCapacity;
-        got = MIN(n - n % _pcmFrameBytes, used);
-        uint32_t first = MIN(got, _pcmCapacity - _pcmHead);
-        memcpy(out, _pcm + _pcmHead, first);
-        memcpy(out + first, _pcm, got - first);
-        _pcmHead = (_pcmHead + got) % _pcmCapacity;
-    }
-    if (got < n) memset(out + got, _pcmSilence, n - got);
-    pthread_mutex_unlock(&_pcmLock);
-}
-
-/* Drain the guest's PCM stream off the ch4 fd into the jitter buffer and play it via an AudioQueue.
-   Connect in a loop (like displayLoop): a fresh accept re-sends the AudioHeader. On EOF/error we
-   stop the queue and reconnect. The fd is published so teardown can shutdown() the blocking recv. */
-- (void)audioLoop {
-    while (!_stop) {
-        int fd = [_transport connectChannel:ASB_CH_AUDIO timeoutMs:2000];
-        if (fd < 0) { if (_stop) break; usleep(200000); continue; }
-        pthread_mutex_lock(&_pcmLock);
-        if (_stop) {
-            pthread_mutex_unlock(&_pcmLock);
-            close(fd);
-            break;
-        }
-        _audioFd = fd;
-        pthread_mutex_unlock(&_pcmLock);
-
-        AudioHeader h;
-        if (idd_rd_full(fd, &h, sizeof(h)) && h.magic == AUDIO_HEADER_MAGIC &&
-            [self audioQueueStart:&h]) {
-            for (;;) {
-                if (_stop) break;
-                AudioFrameHeader fh;
-                if (!idd_rd_full(fd, &fh, sizeof(fh))) break;
-                uint32_t remaining = fh.bytes;
-                if (!remaining || remaining > 4 * 1024 * 1024 || remaining % _pcmFrameBytes) break;
-                uint8_t tmp[16384];
-                while (remaining > 0) {
-                    uint32_t chunk = MIN(remaining, (uint32_t)sizeof(tmp));
-                    chunk -= chunk % _pcmFrameBytes;
-                    if (!idd_rd_full(fd, tmp, (int)chunk)) { remaining = 0; goto closed; }
-                    [self pcmPush:tmp len:chunk];
-                    remaining -= chunk;
-                }
-            }
-        }
-    closed:
-        if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
-        pthread_mutex_lock(&_pcmLock);
-        if (_audioFd == fd) _audioFd = -1;
-        pthread_mutex_unlock(&_pcmLock);
-        close(fd);
-        if (!_stop) usleep(100000);
-    }
-}
-
-/* Build + start the AudioQueue for the guest's PCM format. */
-- (BOOL)audioQueueStart:(const AudioHeader *)h {
-    if (!_pcm || !h->sample_rate || h->sample_rate > 384000 || !h->channels || h->channels > 32 ||
-        (h->format_tag == 1 ? (h->bits_per_sample != 8 && h->bits_per_sample != 16 &&
-            h->bits_per_sample != 24 && h->bits_per_sample != 32) :
-            (h->format_tag != 3 || (h->bits_per_sample != 32 && h->bits_per_sample != 64))))
-        return NO;
-    uint32_t frameBytes = h->channels * h->bits_per_sample / 8;
-    if (h->block_align && h->block_align != frameBytes) return NO;
-    AudioStreamBasicDescription asbd = {0};
-    asbd.mSampleRate       = h->sample_rate;
-    asbd.mFormatID         = kAudioFormatLinearPCM;
-    asbd.mFormatFlags      = (h->format_tag == 3) ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
-                                                  : (kAudioFormatFlagIsPacked |
-                                                     (h->bits_per_sample == 8 ? 0 : kAudioFormatFlagIsSignedInteger));
-    asbd.mChannelsPerFrame = h->channels;
-    asbd.mBitsPerChannel   = h->bits_per_sample;
-    asbd.mBytesPerFrame    = frameBytes;
-    asbd.mFramesPerPacket  = 1;
-    asbd.mBytesPerPacket   = asbd.mBytesPerFrame;
-    if (AudioQueueNewOutput(&asbd, idd_aq_cb, (__bridge void *)self, NULL, NULL, 0, &_aq) != noErr) { _aq = NULL; return NO; }
-    pthread_mutex_lock(&_pcmLock);
-    _pcmHead = _pcmTail = 0;
-    _pcmFrameBytes = frameBytes;
-    _pcmSilence = h->format_tag == 1 && h->bits_per_sample == 8 ? 0x80 : 0;
-    uint32_t frames = (uint32_t)MIN((uint64_t)PCM_RING_SZ / frameBytes,
-                                   MAX(2ull, (uint64_t)h->sample_rate * 40 / 1000));
-    _pcmCapacity = frames * frameBytes;
-    pthread_mutex_unlock(&_pcmLock);
-    UInt32 bufBytes = MAX(1u, h->sample_rate / 100) * frameBytes;
-    for (int i = 0; i < 3; i++) {
-        AudioQueueBufferRef b;
-        if (AudioQueueAllocateBuffer(_aq, bufBytes, &b) != noErr) return NO;
-        memset(b->mAudioData, _pcmSilence, bufBytes);
-        b->mAudioDataByteSize = bufBytes;
-        if (AudioQueueEnqueueBuffer(_aq, b, 0, NULL) != noErr) return NO;
-    }
-    return AudioQueueStart(_aq, NULL) == noErr;
-}
-
 #pragma mark - Clipboard fd publication (guarded by _inputLock)
 
 - (void)setClipWriterFd:(int)fd {
@@ -2905,17 +2728,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
     int crfd = _clipReaderFd; _clipReaderFd = -1;
     pthread_mutex_unlock(&_inputLock);
     if (dfd >= 0) shutdown(dfd, SHUT_RDWR);
-    /* Audio + clipboard threads block in recv on their published fd; shutdown() forces EOF so the
-       join below can't hang (same close-hang fix as display). */
-    pthread_mutex_lock(&_pcmLock);
-    if (_audioFd >= 0) shutdown(_audioFd, SHUT_RDWR);
-    pthread_mutex_unlock(&_pcmLock);
     if (cwfd >= 0) shutdown(cwfd, SHUT_RDWR);
     if (crfd >= 0) shutdown(crfd, SHUT_RDWR);
     if (_threadsStarted) {
         pthread_join(_displayThread, NULL);
         pthread_join(_inputThread, NULL);
-        pthread_join(_audioThread, NULL);
         pthread_join(_clipWriterThread, NULL);
         pthread_join(_clipReaderThread, NULL);
         _threadsStarted = NO;
@@ -2924,8 +2741,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pthread_mutex_lock(&_inqLock);
     _inqHead = _inqTail = 0;
     pthread_mutex_unlock(&_inqLock);
-    /* The audio thread stops its own AudioQueue on exit, but make sure nothing lingers. */
-    if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); _aq = NULL; }
 }
 
 - (void)dealloc {
@@ -2937,11 +2752,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     free(_fb);
     free(_curBlob);
-    free(_pcm);
     pthread_mutex_destroy(&_fbLock);
     pthread_mutex_destroy(&_curLock);
     pthread_mutex_destroy(&_inputLock);
-    pthread_mutex_destroy(&_pcmLock);
     pthread_mutex_destroy(&_inqLock);
     pthread_cond_destroy(&_inqCond);
 }
@@ -2959,11 +2772,6 @@ void *idd_input_thread(void *arg)
     @autoreleasepool { [(__bridge IddDisplayWindow *)arg inputLoop]; }
     return NULL;
 }
-void *idd_audio_thread(void *arg)
-{
-    @autoreleasepool { [(__bridge IddDisplayWindow *)arg audioLoop]; }
-    return NULL;
-}
 void *idd_clip_writer_thread(void *arg)
 {
     @autoreleasepool { [(__bridge IddDisplayWindow *)arg clipWriterLoop]; }
@@ -2973,29 +2781,6 @@ void *idd_clip_reader_thread(void *arg)
 {
     @autoreleasepool { [(__bridge IddDisplayWindow *)arg clipReaderLoop]; }
     return NULL;
-}
-
-/* AudioQueue callback: fill the buffer from the owning window's PCM ring, padding silence on underrun. */
-static void idd_aq_cb(void *u, AudioQueueRef aq, AudioQueueBufferRef buf)
-{
-    IddDisplayWindow *o = (__bridge IddDisplayWindow *)u;
-    uint32_t cap = buf->mAudioDataByteSize;
-    [o pcmPull:(uint8_t *)buf->mAudioData len:cap];
-    buf->mAudioDataByteSize = cap;
-    AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
-}
-
-/* Blocking write of exactly len bytes to the transport fd (peer of idd_rd_full). NO on error. */
-int idd_wr_full(int fd, const void *buf, int len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    int off = 0;
-    while (off < len) {
-        ssize_t n = send(fd, p + off, (size_t)(len - off), 0);
-        if (n <= 0) return 0;
-        off += (int)n;
-    }
-    return 1;
 }
 
 /* ---- Clipboard format converters (CF_DIB <-> PNG, CF_HTML wrapper, etc.). ---- */
@@ -3049,20 +2834,6 @@ static NSData *idd_image_to_dib(NSData *img)
     if (!rep) return nil;
     NSData *bmp = [rep representationUsingType:NSBitmapImageFileTypeBMP properties:@{}];
     return (bmp.length > 14) ? [bmp subdataWithRange:NSMakeRange(14, bmp.length - 14)] : nil;
-}
-
-/* Blocking read of exactly len bytes from the transport fd. Returns NO on EOF/error. The fd is the
-   blocking AF_UNIX end the pump bridges to the ch2 g2h ring. */
-int idd_rd_full(int fd, void *buf, int len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    int got = 0;
-    while (got < len) {
-        ssize_t n = recv(fd, p + got, (size_t)(len - got), 0);
-        if (n <= 0) return 0;   /* EOF or error -> caller reconnects */
-        got += (int)n;
-    }
-    return 1;
 }
 
 /* Aspect-preserving fit (letterbox/pillarbox) of a frameW x frameH frame inside a viewW x viewH view:

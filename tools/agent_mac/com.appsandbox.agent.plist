@@ -10,6 +10,8 @@
     </array>
     <key>MachServices</key>
     <dict>
+        <key>com.appsandbox.agent.audio</key>
+        <true/>
         <key>com.appsandbox.agent.clipboard</key>
         <true/>
     </dict>

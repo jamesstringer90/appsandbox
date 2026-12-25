@@ -139,6 +139,13 @@ window.onHostMessage = function(msg) {
             break;
         }
         case 'gridMonitors': showGridMonitors(msg.monitors); break;
+        case 'gridOptions': {
+            const entry = rowCache[msg.vmId];
+            if (!entry || !gridMode) break;
+            entry.gridOptions = msg;
+            updateGridOptions(entry);
+            break;
+        }
         case 'gridOpen':
             if (msg.vmId && !gridMode) break;
             if (msg.expandedVmId) expandedVm = msg.expandedVmId === 'all' ? null : msg.expandedVmId;
@@ -1316,6 +1323,46 @@ function updateSpecs(entry, vm) {
     spec('network', netNames[vm.networkMode] || 'None', 'Network mode');
 }
 
+const viewerShortcuts = [
+    ['mic', 'Microphone', 1 << 10],
+    ['speaker', 'Audio', 1 << 4],
+    ['clipboard', 'Clipboard', 1 << 2],
+    ['files', 'File transfer', 1 << 5]
+];
+const micFlags = {enabled: 1 << 11, active: 1 << 12, idle: 1 << 13, inUse: 1 << 14};
+
+function updateGridOptions(entry) {
+    const {enabled = 0, checked = 0} = entry.gridOptions || {};
+    for (const button of entry.querySelectorAll('[data-shortcut]')) {
+        const bit = Number(button.dataset.shortcut);
+        const on = !!(checked & bit);
+        let icon = button.dataset.vmAction, label;
+        button.disabled = !(enabled & bit);
+        if (icon === 'mic') {
+            const state = checked & micFlags.inUse ? 'active' : checked & micFlags.idle ? 'idle' :
+                checked & micFlags.active ? 'unknown' : 'off';
+            button.dataset.capture = state;
+            label = state === 'active' ? 'Microphone shared — guest capture active' :
+                state === 'idle' ? 'Microphone shared — guest capture idle' :
+                state === 'unknown' ? 'Microphone shared — guest capture status unavailable' :
+                checked & micFlags.enabled ? 'Microphone paused' : on ? 'Microphone muted' : 'Share microphone';
+        } else if (icon === 'speaker') {
+            if (on) icon = 'speaker-off';
+            label = on ? 'Unmute audio' : 'Mute audio';
+            button.setAttribute('aria-pressed', String(on));
+        } else if (icon === 'clipboard') {
+            if (on) icon = 'clipboard-on';
+            label = on ? 'Stop sharing clipboard' : 'Share clipboard';
+            button.classList.toggle('on', on);
+            button.setAttribute('aria-pressed', String(on));
+        } else label = 'File transfer';
+        if (button.disabled) label = button.dataset.menuLabel + ' unavailable';
+        button.title = label;
+        button.setAttribute('aria-label', label);
+        button.querySelector('use').setAttribute('href', '#i-' + icon);
+    }
+}
+
 function updateRow(entry, vm, snapshotLabel) {
     var busy = vm.buildingVhdx || vm.starting;
     entry.setAttribute('aria-label', vm.name);
@@ -1344,7 +1391,17 @@ function updateRow(entry, vm, snapshotLabel) {
         : vmAction('start', 'Start', canStartVm(vm), function() { onStartVm(vmIndexById(vm.id)); }, 'Start the VM');
     primary.append(vm.running ? 'Open' : 'Start');
     actions.replaceChildren(primary);
+    if (!gridMode || !vm.displayOpen) entry.gridOptions = null;
     if (gridMode && hasViewer(vm)) {
+        if (vm.displayOpen) {
+            for (const [action, label, bit] of viewerShortcuts) {
+                const button = vmAction(action, label, false, () => showWindowOptions(button, vm.id));
+                button.dataset.shortcut = bit;
+                if (action === 'mic') button.setAttribute('aria-haspopup', 'menu');
+                actions.appendChild(button);
+            }
+            updateGridOptions(entry);
+        }
         var zoom = vm.id === expandedVm;
         actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? 'Show all viewers' : 'Enlarge viewer', true, function() {
             expandedVm = expandedVm === vm.id ? null : vm.id;
@@ -1880,7 +1937,7 @@ function paneRects(mode, count, bounds) {
             var score = 0;
             for (var r = 0; r < n; r++) {
                 var cols = Math.floor(count / n) + (r < count % n ? 1 : 0);
-                var aspect = Math.max(1, width / cols - 2) / Math.max(1, height / n - 18);
+                var aspect = Math.max(1, width / cols - 2) / Math.max(1, height / n - 24);
                 score += cols * Math.abs(Math.log(aspect * 9 / 16));
             }
             if (score < best) { rows = n; best = score; }
@@ -1979,16 +2036,16 @@ function layoutViewers() {
         style.setProperty('--height', height * 100 + '%');
         let titleInset = 0, actionsInset = 0;
         const headerTop = bounds.top + top * bounds.height;
-        if (gridOverlay && headerTop < gridOverlay.bottom && headerTop + 17 > gridOverlay.top) {
+        if (gridOverlay && headerTop < gridOverlay.bottom && headerTop + 23 > gridOverlay.top) {
             const start = bounds.left + left * bounds.width;
             const end = start + width * bounds.width;
             const leftSpace = gridOverlay.left - start;
             const rightSpace = end - gridOverlay.right;
             if (end > gridOverlay.left && start < gridOverlay.right) {
-                if (rightSpace < 190 && leftSpace > rightSpace)
-                    actionsInset = Math.min(end - gridOverlay.left, Math.max(0, end - start - 200));
+                if (rightSpace < 240 && leftSpace > rightSpace)
+                    actionsInset = Math.min(end - gridOverlay.left, Math.max(0, end - start - 280));
                 else if (leftSpace < 130 && rightSpace > leftSpace)
-                    titleInset = Math.min(gridOverlay.right - start, Math.max(0, end - start - 200));
+                    titleInset = Math.min(gridOverlay.right - start, Math.max(0, end - start - 280));
             }
         }
         style.setProperty('--title-inset', titleInset + 'px');
@@ -2067,9 +2124,13 @@ function closeLog() {
 
 function showWindowOptions(button, id) {
     const rect = button.getBoundingClientRect();
+    let toolbar = 0;
+    for (const item of button.parentElement.querySelectorAll('[data-shortcut]'))
+        if (item.offsetWidth) toolbar |= Number(item.dataset.shortcut);
     sendCmd('vmContextMenu', {
-        vmId: id, items: [{action: button.dataset.vmAction, label: button.dataset.menuLabel}],
-        x: Math.round(hostBridge.isMac ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
+        vmId: id, items: [{action: 'window-options', label: 'Window Options'}],
+        shortcut: Number(button.dataset.shortcut || 0), toolbar,
+        x: Math.round(hostBridge.isMac && !button.dataset.shortcut ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
         width: innerWidth, height: innerHeight
     });
 }

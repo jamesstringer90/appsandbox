@@ -222,7 +222,7 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};
-    case 120:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
+    case ASB_NOT_IMPLEMENTED:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
     }
 }
@@ -487,6 +487,8 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
     *session_id=0;
+    if (get && !wcscmp(path,L"microphone")) return L"microphone_status";
+    if (!wcscmp(path,L"microphone/inject")) return post?L"microphone_inject":del?L"microphone_cancel":NULL;
     if (post && !wcscmp(path,L"screenshot")) return L"screenshot";
     if (!wcscmp(path,L"input")) return get?L"input_status":post?L"input":NULL;
     if (!wcscmp(path,L"input/control")) return post?L"request_control":del?L"finish":NULL;

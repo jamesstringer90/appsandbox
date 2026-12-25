@@ -14,6 +14,7 @@
 #include "asb_types.h"
 #include "asb_events.h"
 #include "api_contract.h"
+#include "audio_session.h"
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"
@@ -865,6 +866,23 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
         *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!strcmp(operation,"ssh_close"))};return 0;
     }
+    if (!strncmp(operation,"microphone_",11)) {
+        if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status") &&
+            !asb_mic_status(target->id).supported) return ASB_NOT_IMPLEMENTED;
+        unsigned error=0;
+        if (!strcmp(operation,"microphone_cancel")) {
+            error=asb_mic_cancel(target->id);
+        } else if (!strcmp(operation,"microphone_inject")) {
+            NSData *pcm=[[NSData alloc] initWithBase64EncodedString:body[@"pcmBase64"] options:0];
+            error=asb_mic_inject(target->id,pcm.bytes,(unsigned)pcm.length,[body[@"offsetFrames"] unsignedIntValue],
+                                 [body[@"final"] ?: @YES boolValue]);
+        }
+        if (error) return error;
+        char *json=asb_mic_status_json(target->id);
+        if (!json) return ASB_MEMORY;
+        *result=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:YES] options:0 error:nil];
+        return *result ? 0 : ASB_INVALID;
+    }
     if (!strcmp(operation,"screenshot")) {
         unsigned char *pixels=NULL;AsbScreenshotReply reply;uint64_t start=asb_mac_milliseconds();
         uint32_t error=asb_mac_capture(target,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:5000,&reply,&pixels);
@@ -1003,7 +1021,7 @@ static void *service_thread(void *context)
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
             if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
-            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
+            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4) && strncmp(call->operation,"microphone_",11));
             else {
                 int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
                 send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));

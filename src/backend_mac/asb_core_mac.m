@@ -330,6 +330,7 @@ static NSData *vm_state_data(const AsbVmMac *vm) {
         @"diskResizeSupported": @(vm->disk_resize_supported),
         @"installComplete": @(vm->install_complete),
         @"diskBuilt": @(vm->disk_built),
+        @"macHalAudio": @(vm->mac_hal_audio),
         @"macProvisioningPending": @(vm->mac_provisioning_pending),
         @"templateReady": @(vm->template_ready),
     };
@@ -379,6 +380,7 @@ static void load_vm_state_json(AsbVmMac *vm) {
         {@"diskResizeSupported", &vm->disk_resize_supported},
         {@"installComplete", &vm->install_complete},
         {@"diskBuilt", &vm->disk_built},
+        {@"macHalAudio", &vm->mac_hal_audio},
         {@"macProvisioningPending", &vm->mac_provisioning_pending},
         {@"templateReady", &vm->template_ready},
     };
@@ -937,6 +939,7 @@ static int open_display(int idx, NSWindow *host, NSRect frame) {
         AsbViewerWindow *viewer = (AsbViewerWindow *)display.window;
         [viewer placeInGrid:host frame:frame];
     }
+    if (qemu || vm->mac_hal_audio) [(AsbViewerWindow *)display.window startAudio];
     [display showDisplay];
     return BACKEND_OK;
 }
@@ -996,6 +999,14 @@ static void start_agent_for(int idx) {
         vm->agent_version = version;
         if (changed || vm->state_save_pending) save_vm_state_json(vm);
         if (changed) post_list_changed();
+    };
+    if (!vm_uses_qemu(idx)) agent.onHalAudio = ^{
+        int i = vm_index_of(vm_id);
+        if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running || g_vms[i].mac_hal_audio) return;
+        g_vms[i].mac_hal_audio = YES;
+        save_vm_state_json(&g_vms[i]);
+        VzDisplayWindow *display = g_display_refs[i];
+        if (display && !display.userClosed) [(AsbViewerWindow *)display.window startAudio];
     };
     agent.onDiskResizeSupported = ^{
         int i = vm_index_of(vm_id);
@@ -1375,6 +1386,7 @@ static void finish_install(int idx, NSError *error) {
         post_log("[%s] Guest integration staged; configuring macOS on first boot.", g_vms[i].name);
         g_vms[i].disk_built = YES;
         g_vms[i].template_source = 0;
+        g_vms[i].mac_hal_audio = YES;
         strlcpy(g_vms[i].install_status, "Configuring macOS",
                 sizeof(g_vms[i].install_status));
         if (!save_vm_state_json(&g_vms[i])) {
@@ -2126,6 +2138,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
 
     NSError *err = nil;
     VzVm *vm = [VzVm loadVmNamed:nsName
+                         halAudio:g_vms[idx].mac_hal_audio
                             ramMb:g_vms[idx].ram_mb
                          cpuCores:g_vms[idx].cpu_cores
                        macAddress:macAddress
@@ -2214,7 +2227,7 @@ BOOL asb_mac_vm_set_clipboard_sharing_enabled(AsbVmId vm_id, BOOL enabled) {
 void asb_mac_vm_set_audio_muted(AsbVmId vm_id, BOOL muted) {
     if (!vm_id) return;
     int idx = vm_index_of(vm_id);
-    if (idx < 0 || vm_is_linux_idx(idx)) return;
+    if (idx < 0 || vm_is_linux_idx(idx) || g_vms[idx].mac_hal_audio) return;
     VmAgentMac *agent = g_agent_refs[idx];
     if (!agent || !g_vms[idx].agent_online) return;
     NSString *cmd = muted ? @"mute" : @"unmute";

@@ -49,8 +49,8 @@ appsandbox-input: appsandbox-input.c $(CAPTURE_DIR)/asb_gamepad_worker.h $(TRANS
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Audio daemon uses libasound to talk to the kernel snd-aloop driver.
-appsandbox-audio: appsandbox-audio.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC)
-	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lasound
+appsandbox-audio: appsandbox-audio.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_audio.h $(CAPTURE_DIR)/asb_microphone.c
+	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -o $@ $< $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_microphone.c $(LDFLAGS) -lasound
 
 # Clipboard daemon: XCB (with XFIXES) for X11 selection ownership,
 # libc iconv for text format conversion. libpng would be added when

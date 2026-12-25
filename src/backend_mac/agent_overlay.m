@@ -1,4 +1,8 @@
+#import <AVFoundation/AVFoundation.h>
 #import "agent_overlay.h"
+#import "asb_core_mac.h"
+#import "vm_audio.h"
+#import "vm_dir.h"
 #import "file_explorer.h"
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -54,6 +58,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 @end
 
 @implementation AsbViewerWindow {
+    AsbVmAudio *_audio;
+    BOOL _microphoneInBackground;
     NSInteger _fullscreenTransition;
     NSColor *_gridBackground;
     BOOL _gridOpaque;
@@ -68,10 +74,22 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     if (!self) return nil;
     self.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(stopAudio:) name:NSWindowWillCloseNotification object:self];
     for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
                                       NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
         [center addObserver:self selector:@selector(fullscreenChanged:) name:name object:self];
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                                      NSWindowWillMiniaturizeNotification, NSWindowDidDeminiaturizeNotification])
+        [center addObserver:self selector:@selector(microphoneFocusChanged:) name:name object:self];
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+        [center addObserver:self selector:@selector(microphoneFocusChanged:) name:name object:NSApp];
     return self;
+}
+
+- (void)microphoneFocusChanged:(NSNotification *)notification {
+    BOOL focused = NSApp.isActive && self.isKeyWindow && !self.isMiniaturized && self.isVisible &&
+        ![notification.name isEqualToString:NSWindowWillMiniaturizeNotification];
+    asb_mic_viewer_focus(self.vmId, focused, _microphoneInBackground);
 }
 
 - (BOOL)canBecomeKeyWindow {
@@ -228,16 +246,128 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     asb_events_changed();
 }
 
+- (void)startAudio {
+    if (_audio) return;
+    NSNumber *background = [VmDir displaySettingsForVm:self.vmName][@"microphoneInBackground"];
+    _microphoneInBackground = [background isKindOfClass:NSNumber.class] && background.intValue == 1;
+    _audio = [[AsbVmAudio alloc] initWithVmId:self.vmId];
+    [self microphoneFocusChanged:nil];
+}
+
+- (void)refreshAudioStatus {
+    if (!_audio || self.inGrid) return;
+    AsbMicrophoneStatus mic = asb_mic_status(self.vmId);
+    NSString *subtitle = mic.active ? @"Microphone shared" : mic.enabled ? @"Microphone paused" :
+        mic.authorized ? @"Microphone muted" : @"";
+    if (![self.subtitle isEqualToString:subtitle]) self.subtitle = subtitle;
+}
+
+- (void)stopAudio:(NSNotification *)notification {
+    if (!_audio) return;
+    asb_mic_viewer_focus(self.vmId, NO, NO);
+    [_audio stop];
+    _audio = nil;
+}
+
+- (void)toggleAudioMute:(id)sender {
+    _audio.audioMuted = !_audio.audioMuted;
+    self.title = [NSString stringWithFormat:@"%@%@ — Display", _audio.audioMuted ? @"🔇 " : @"", self.vmName];
+}
+
+- (uint32_t)sharingState {
+    uint32_t state = asb_viewer_sharing_state(asb_mic_status(self.vmId), _audio != nil, _audio.audioMuted,
+        asb_mac_vm_clipboard_sharing_enabled(self.vmId), asb_file_supported(self.vmId));
+    return self.attachedSheet ? state & 0xffff0000u : state;
+}
+
+- (void)toggleClipboardSharing:(id)sender {
+    (void)sender;
+    asb_mac_vm_set_clipboard_sharing_enabled(self.vmId, !asb_mac_vm_clipboard_sharing_enabled(self.vmId));
+}
+
 - (void)populateViewerMenu:(NSMenu *)menu {
     [menu removeAllItems];
+    if (_audio) {
+        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
+        mute.target = self;
+        mute.tag = ASB_VIEWER_MUTE;
+        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     if (self.populateViewerOptions) self.populateViewerOptions(menu);
+    uint32_t state = self.sharingState;
+    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
+    clipboard.tag = ASB_VIEWER_CLIPBOARD;
+    clipboard.target = self;
+    clipboard.state = (state >> 16) & ASB_VIEWER_CLIPBOARD ? NSControlStateValueOn : NSControlStateValueOff;
+    NSMenuItem *share = [menu addItemWithTitle:@"Share microphone" action:nil keyEquivalent:@""];
+    share.tag = ASB_VIEWER_MICROPHONE;
+    share.enabled = (state & ASB_VIEWER_MICROPHONE) != 0;
+    share.state = (state >> 16) & ASB_VIEWER_MICROPHONE ? NSControlStateValueOn : NSControlStateValueOff;
+    if (share.enabled) {
+        NSMenu *inputs = [NSMenu new];
+        inputs.delegate = self;
+        share.submenu = inputs;
+    }
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
-    files.target=self;files.enabled=asb_file_supported(self.vmId) && !self.attachedSheet;
+    files.tag = ASB_VIEWER_FILES;
+    files.target=self;files.enabled=(state & ASB_VIEWER_FILES) != 0;
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *fullscreen = [menu addItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
                                             action:@selector(toggleFullScreen:) keyEquivalent:@""];
     fullscreen.target = self;
     fullscreen.enabled = [self canChangeFullscreen];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)inputs {
+    [inputs removeAllItems];
+    NSMenuItem *off = [inputs addItemWithTitle:@"Off" action:@selector(shareInput:) keyEquivalent:@""];
+    off.target = self;
+    off.state = asb_mic_status(self.vmId).authorized ? NSControlStateValueOff : NSControlStateValueOn;
+    NSArray *types = @[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal];
+    AVCaptureDeviceDiscoverySession *discovery = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+        mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified];
+    for (AVCaptureDevice *device in discovery.devices) {
+        NSMenuItem *item = [inputs addItemWithTitle:device.localizedName action:@selector(shareInput:) keyEquivalent:@""];
+        item.representedObject = device.uniqueID;
+        item.target = self;
+        if (asb_mic_selected(self.vmId, device.uniqueID.UTF8String)) item.state = NSControlStateValueOn;
+    }
+    [inputs addItem:NSMenuItem.separatorItem];
+    NSMenuItem *background = [inputs addItemWithTitle:@"Send microphone audio when this VM is in the background"
+        action:@selector(toggleMicrophoneBackground:) keyEquivalent:@""];
+    background.target = self;
+    background.state = _microphoneInBackground ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)toggleMicrophoneBackground:(id)sender {
+    (void)sender;
+    _microphoneInBackground = !_microphoneInBackground;
+    [self microphoneFocusChanged:nil];
+    NSError *error = nil;
+    if (![VmDir saveDisplaySettings:@{@"microphoneInBackground": @(_microphoneInBackground)} forVm:self.vmName error:&error])
+        NSLog(@"IDD [%@]: Could not save display settings: %@", self.vmName, error);
+}
+
+- (void)shareInput:(NSMenuItem *)item {
+    NSString *device = item.representedObject;
+    if (!device.length) {
+        asb_mic_configure(self.vmId, 0, "");
+        return;
+    }
+    __weak AsbViewerWindow *weakSelf = self;
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AsbViewerWindow *window = weakSelf;
+            if (!window.isVisible) return;
+            if (granted) asb_mic_configure(window.vmId, 1, device.UTF8String);
+            else {
+                NSAlert *alert = [NSAlert new];
+                alert.messageText = @"Microphone access is disabled";
+                alert.informativeText = @"Allow App Sandbox in System Settings under Privacy & Security, then Microphone.";
+                [alert beginSheetModalForWindow:window completionHandler:nil];
+            }
+        });
+    }];
 }
 
 - (void)openFileTransfer:(id)sender {
@@ -254,6 +384,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 }
 
 - (void)dealloc {
+    [self stopAudio:nil];
     if (_gridDragMonitor) [NSEvent removeMonitor:_gridDragMonitor];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
@@ -261,6 +392,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbVmMenuPanel {
     __weak AsbViewerWindow *_viewer;
+    AsbVmMenuPanel *_submenu;
+    NSInteger _submenuTag;
     NSArray<NSMenuItem *> *_items;
     void (^_select)(NSString *);
     id _outsideClick;
@@ -270,13 +403,31 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 static AsbVmMenuPanel *activeVmMenu;
 
 + (void)showInWindow:(NSWindow *)host atPoint:(NSPoint)point alignRight:(BOOL)alignRight
-              viewer:(AsbViewerWindow *)viewer actions:(NSArray<NSDictionary *> *)actions
+              viewer:(AsbViewerWindow *)viewer toolbar:(NSUInteger)toolbar shortcut:(NSInteger)shortcut
+             actions:(NSArray<NSDictionary *> *)actions
               select:(void (^)(NSString *))select {
-    [activeVmMenu dismiss];
+    AsbVmMenuPanel *parent = host == activeVmMenu ? activeVmMenu : nil;
+    if (!parent) [activeVmMenu dismiss];
     if (!host.visible || !host.screen || host.attachedSheet) return;
     NSMenu *options = [NSMenu new];
     options.autoenablesItems = NO;
     [viewer populateViewerMenu:options];
+    NSString *title = @"Window Options";
+    if (shortcut) {
+        NSMenuItem *item = [options itemWithTag:shortcut];
+        if (!item.enabled) return;
+        if (!item.submenu) {
+            if (item.target && item.action) [NSApp sendAction:item.action to:item.target from:item];
+            return;
+        }
+        title = item.title;
+        options = item.submenu;
+        [options.delegate menuNeedsUpdate:options];
+        actions = nil;
+        toolbar = 0;
+    }
+    for (NSMenuItem *item in options.itemArray)
+        if (item.tag & toolbar & ASB_VIEWER_TOOLBAR) [options removeItem:item];
     NSMutableArray<NSMenuItem *> *items = [options.itemArray mutableCopy];
     for (NSDictionary *entry in actions) {
         if (items.count && ([entry[@"action"] isEqual:@"log"] || [items.lastObject.representedObject isEqual:@"log"]))
@@ -289,7 +440,8 @@ static AsbVmMenuPanel *activeVmMenu;
     if (!items.count) return;
     NSFont *font = [NSFont systemFontOfSize:13];
     NSRect area = NSInsetRect(host.screen.visibleFrame, 6, 6);
-    CGFloat topInset = viewer ? 29 : 6;
+    BOOL showHeading = viewer && !parent;
+    CGFloat topInset = showHeading ? 29 : 6;
     CGFloat width = 206, height = topInset + 6;
     NSInteger rows = 0;
     for (NSMenuItem *item in items) {
@@ -301,13 +453,14 @@ static AsbVmMenuPanel *activeVmMenu;
     height += rows * rowHeight;
     CGFloat x = alignRight ? point.x - width : point.x;
     CGFloat y = point.y - height;
-    if (y < NSMinY(area) && point.y + height <= NSMaxY(area)) y = point.y;
+    if (parent && x + width > NSMaxX(area)) x = NSMinX(parent.frame) - width + 1;
+    if (!parent && y < NSMinY(area) && point.y + height <= NSMaxY(area)) y = point.y;
     NSRect frame = NSMakeRect(MIN(MAX(x, NSMinX(area)), NSMaxX(area) - width),
                               MIN(MAX(y, NSMinY(area)), NSMaxY(area) - height), width, height);
     AsbVmMenuPanel *panel = [[self alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
                                                     backing:NSBackingStoreBuffered defer:NO];
-    activeVmMenu = panel;
     panel->_viewer = viewer;
+    panel->_submenuTag = shortcut;
     panel->_items = items;
     panel->_select = [select copy];
     panel.releasedWhenClosed = NO;
@@ -324,8 +477,8 @@ static AsbVmMenuPanel *activeVmMenu;
     view.layer.cornerRadius = 9;
     view.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
     view.layer.borderWidth = 1;
-    if (viewer) {
-        NSTextField *heading = [NSTextField labelWithString:@"Window Options"];
+    if (showHeading) {
+        NSTextField *heading = [NSTextField labelWithString:title];
         heading.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
         heading.textColor = [NSColor colorWithWhite:1 alpha:0.67];
         heading.frame = NSMakeRect(15, height - 24, width - 30, 16);
@@ -360,6 +513,12 @@ static AsbVmMenuPanel *activeVmMenu;
             NSFontAttributeName:font, NSParagraphStyleAttributeName:style,
             NSForegroundColorAttributeName:item.enabled ? color : [color colorWithAlphaComponent:0.4]}];
         [button setAccessibilityLabel:item.title];
+        if (item.submenu) {
+            NSTextField *arrow = [NSTextField labelWithString:@"›"];
+            arrow.frame = NSMakeRect(width - 31, floor((rowHeight - 18) / 2), 12, 18);
+            arrow.textColor = [NSColor colorWithWhite:1 alpha:0.67];
+            [button addSubview:arrow];
+        }
         if (item.state == NSControlStateValueOn) {
             NSTextField *tick = [NSTextField labelWithString:@"✓"];
             tick.frame = NSMakeRect(7, floor((rowHeight - 18) / 2), 16, 18);
@@ -369,6 +528,13 @@ static AsbVmMenuPanel *activeVmMenu;
         }
         [view addSubview:button];
     }
+    if (parent) {
+        parent->_submenu = panel;
+        [parent addChildWindow:panel ordered:NSWindowAbove];
+        [panel orderFront:nil];
+        return;
+    }
+    activeVmMenu = panel;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     for (NSWindow *owner in (viewer && viewer != host ? @[host, viewer] : @[host])) {
         for (NSNotificationName name in @[NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification,
@@ -382,14 +548,14 @@ static AsbVmMenuPanel *activeVmMenu;
     panel->_outsideClick = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
         handler:^NSEvent *(NSEvent *event) {
             AsbVmMenuPanel *menu = weakPanel;
-            if (!menu || event.window == menu) return event;
+            if (!menu || event.window == menu || (menu->_submenu && event.window == menu->_submenu)) return event;
             [menu dismiss];
             return nil;
         }];
     [panel makeKeyAndOrderFront:nil];
 }
 
-- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return !self.parentWindow; }
 
 - (void)ownerChanged:(NSNotification *)notification {
     (void)notification;
@@ -401,8 +567,17 @@ static AsbVmMenuPanel *activeVmMenu;
     [self dismiss];
 }
 
+- (void)closeSubmenu {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateSubmenu) object:nil];
+    if (!_submenu) return;
+    [self removeChildWindow:_submenu];
+    [_submenu orderOut:nil];
+    _submenu = nil;
+}
+
 - (void)dismiss {
     if (activeVmMenu != self || !_outsideClick) return;
+    [self closeSubmenu];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSEvent removeMonitor:_outsideClick];
     _outsideClick = nil;
@@ -414,15 +589,30 @@ static AsbVmMenuPanel *activeVmMenu;
     NSMenuItem *item = _items[button.tag];
     AsbViewerWindow *viewer = _viewer;
     void (^select)(NSString *) = _select;
-    [self dismiss];
+    NSInteger submenu = _submenuTag;
+    if (item.submenu && viewer && !viewer.attachedSheet && (!viewer.inGrid || viewer.visible)) {
+        if (_submenu && _submenu->_submenuTag == item.tag) return;
+        [self closeSubmenu];
+        [self highlight:button];
+        NSPoint point = [self convertPointToScreen:NSMakePoint(NSWidth(self.frame) - 1, NSMaxY(button.frame) + 6)];
+        [AsbVmMenuPanel showInWindow:self atPoint:point alignRight:NO
+                             viewer:viewer toolbar:0 shortcut:item.tag actions:nil select:nil];
+        return;
+    }
+    [activeVmMenu dismiss];
     if (viewer.inGrid && !viewer.visible) return;
-    if (item.representedObject) {
+    if (item.representedObject && !item.action) {
         if (select) select(item.representedObject);
     } else if (viewer && !viewer.attachedSheet && item.target) {
         NSMenu *current = [NSMenu new];
         current.autoenablesItems = NO;
         [viewer populateViewerMenu:current];
+        if (submenu) {
+            current = [current itemWithTag:submenu].submenu;
+            [current.delegate menuNeedsUpdate:current];
+        }
         for (NSMenuItem *option in current.itemArray) {
+            if (option.representedObject != item.representedObject && ![option.representedObject isEqual:item.representedObject]) continue;
             if (option.action == item.action && option.target == item.target && option.enabled && option.state == item.state) {
                 [NSApp sendAction:option.action to:option.target from:option];
                 break;
@@ -437,6 +627,16 @@ static AsbVmMenuPanel *activeVmMenu;
     button.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.1].CGColor;
 }
 
+- (void)updateSubmenu {
+    if (activeVmMenu != self || !_highlight) return;
+    if (!NSPointInRect(self.mouseLocationOutsideOfEventStream, _highlight.frame)) {
+        if (!_submenu) [self highlight:nil];
+        return;
+    }
+    if (_items[_highlight.tag].submenu) [self choose:_highlight];
+    else [self closeSubmenu];
+}
+
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeMouseMoved) {
         NSButton *hover = nil;
@@ -444,20 +644,30 @@ static AsbVmMenuPanel *activeVmMenu;
             if ([view isKindOfClass:NSButton.class] && [(NSButton *)view isEnabled] && NSPointInRect(event.locationInWindow, view.frame))
                 hover = (NSButton *)view;
         }
-        if (_highlight != hover) [self highlight:hover];
+        if (_highlight != hover && (hover || !_submenu)) {
+            [self highlight:hover];
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateSubmenu) object:nil];
+            if (hover && (_submenu || _items[hover.tag].submenu))
+                [self performSelector:@selector(updateSubmenu) withObject:nil afterDelay:0.18];
+        }
     } else if (event.type == NSEventTypeKeyDown) {
+        if (_submenu && (event.keyCode == kVK_LeftArrow || event.keyCode == kVK_Escape)) {
+            [self closeSubmenu];
+            return;
+        }
         if (event.keyCode == kVK_Escape) { [self dismiss]; return; }
-        if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [_highlight performClick:nil]; return; }
+        AsbVmMenuPanel *menu = _submenu ?: self;
+        if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [menu->_highlight performClick:nil]; return; }
         if (event.keyCode == kVK_DownArrow || event.keyCode == kVK_UpArrow || event.keyCode == kVK_Tab) {
             BOOL back = event.keyCode == kVK_UpArrow || (event.keyCode == kVK_Tab && (event.modifierFlags & NSEventModifierFlagShift));
-            NSArray *views = self.contentView.subviews;
+            NSArray *views = menu.contentView.subviews;
             NSInteger count = views.count;
-            NSInteger i = _highlight ? [views indexOfObject:_highlight] : (back ? 0 : count - 1);
+            NSInteger i = menu->_highlight ? [views indexOfObject:menu->_highlight] : (back ? 0 : count - 1);
             for (NSInteger n = 0; n < count; n++) {
                 i = (i + (back ? -1 : 1) + count) % count;
                 NSButton *button = views[i];
                 if ([button isKindOfClass:NSButton.class] && button.enabled) {
-                    [self highlight:button];
+                    [menu highlight:button];
                     break;
                 }
             }
@@ -554,6 +764,8 @@ static AsbVmMenuPanel *activeVmMenu;
 - (void)refresh
 {
     if (_closed) return;
+    NSWindow *window = _view.window;
+    if ([window isKindOfClass:AsbViewerWindow.class]) [(AsbViewerWindow *)window refreshAudioStatus];
     if (!_input) {
         AsbMacHeadlessTarget target={0};
         if (asb_mac_target(_identity,&target)) {

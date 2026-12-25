@@ -193,6 +193,10 @@ for component in appsandbox-agent appsandbox-clipboard; do
     codesign --verify --strict "$GUEST_PAYLOAD/$component"
     ditto "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component"
 done
+driver=AppSandboxAudio.driver
+codesign --verify --strict --verbose=1 "$GUEST_PAYLOAD/$driver"
+[[ "$(lipo -archs "$GUEST_PAYLOAD/$driver/Contents/MacOS/AppSandboxAudio")" == arm64 ]] || die "wrong architecture: $driver"
+ditto "$GUEST_PAYLOAD/$driver" "$UPGRADE_PAYLOAD/$driver"
 for component in com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
     plutil -lint "$GUEST_PAYLOAD/$component"
     ditto "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component"
@@ -213,6 +217,7 @@ codesign --verify --deep --strict --verbose=1 "$UPGRADE_APP"
 for component in appsandbox-agent appsandbox-clipboard com.appsandbox.agent.plist com.appsandbox.clipboard.plist; do
     cmp -s "$GUEST_PAYLOAD/$component" "$UPGRADE_PAYLOAD/$component" || die "upgrade payload differs from release: $component"
 done
+diff -qr "$GUEST_PAYLOAD/$driver" "$UPGRADE_PAYLOAD/$driver" || die "upgrade payload differs from release: $driver"
 "$UPGRADE_APP/Contents/MacOS/appsandbox-upgrade" --verify-package
 
 if [[ "$NOTARIZE" -eq 0 ]]; then

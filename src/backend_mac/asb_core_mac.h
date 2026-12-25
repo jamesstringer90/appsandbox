@@ -50,6 +50,7 @@ typedef struct {
     BOOL    display_suppressed;
     BOOL    install_complete;
     BOOL    mac_provisioning_pending;
+    BOOL    mac_hal_audio;
 
     BOOL    disk_built;            /* disk is built + bootable — gates start (asb_mac_vm_start). Set at
                                       build/stage end for BOTH OSes, distinct from install_complete so a

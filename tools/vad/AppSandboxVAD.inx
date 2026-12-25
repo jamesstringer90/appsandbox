@@ -95,6 +95,26 @@ AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_WaveSpeaker%,    APPSANDBOXVAD.I.Wav
 AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_TopologySpeaker%,APPSANDBOXVAD.I.TopologySpeaker
 AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_TopologySpeaker%,APPSANDBOXVAD.I.TopologySpeaker
 
+AddInterface=%KSCATEGORY_AUDIO%,WaveMicrophone,APPSANDBOXVAD.I.WaveMicrophone
+AddInterface=%KSCATEGORY_CAPTURE%,WaveMicrophone,APPSANDBOXVAD.I.WaveMicrophone
+AddInterface=%KSCATEGORY_REALTIME%,WaveMicrophone,APPSANDBOXVAD.I.WaveMicrophone
+AddInterface=%KSCATEGORY_AUDIO%,TopologyMicrophone,APPSANDBOXVAD.I.TopologyMicrophone
+AddInterface=%KSCATEGORY_TOPOLOGY%,TopologyMicrophone,APPSANDBOXVAD.I.TopologyMicrophone
+
+[APPSANDBOXVAD.I.WaveMicrophone]
+AddReg=APPSANDBOXVAD.Microphone
+
+[APPSANDBOXVAD.I.TopologyMicrophone]
+AddReg=APPSANDBOXVAD.Microphone,APPSANDBOXVAD.MicrophoneEndpoint
+
+[APPSANDBOXVAD.Microphone]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%APPSANDBOXVAD.Microphone%
+
+[APPSANDBOXVAD.MicrophoneEndpoint]
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
 [APPSANDBOXVAD_SA.NT.Services]
 AddService=AppSandboxVAD,0x00000002,AppSandboxVAD_Service_Inst
 
@@ -134,6 +154,7 @@ KSNAME_TopologySpeaker="TopologySpeaker"
 
 Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
 KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
@@ -154,3 +175,4 @@ AppSandboxVAD.SvcDesc="App Sandbox Virtual Audio"
 ;; friendly names
 APPSANDBOXVAD.WaveSpeaker.szPname="App Sandbox Virtual Audio"
 APPSANDBOXVAD.TopologySpeaker.szPname="App Sandbox Virtual Audio"
+APPSANDBOXVAD.Microphone="App Sandbox Virtual Microphone"

@@ -101,8 +101,12 @@ static void showVmContextMenu(NSDictionary *message) {
     NSPoint point = NSMakePoint(NSMinX(bounds) + left * NSWidth(bounds),
         NSMinY(bounds) + (g_webView.isFlipped ? top : 1 - top) * NSHeight(bounds));
     point = [g_webView.window convertPointToScreen:[g_webView convertPoint:point toView:nil]];
-    [AsbVmMenuPanel showInWindow:g_webView.window atPoint:point alignRight:message[@"width"] != nil
-                         viewer:viewer actions:actions select:^(NSString *action) {
+    NSNumber *shortcut = message[@"shortcut"], *toolbar = message[@"toolbar"];
+    if ((shortcut && ![shortcut isKindOfClass:NSNumber.class]) || (toolbar && ![toolbar isKindOfClass:NSNumber.class])) return;
+    if (shortcut.integerValue && (!viewer.inGrid || !viewer.visible || !(shortcut.integerValue & ASB_VIEWER_TOOLBAR))) return;
+    [AsbVmMenuPanel showInWindow:g_webView.window atPoint:point alignRight:message[@"width"] != nil && !shortcut.integerValue
+                         viewer:viewer toolbar:toolbar.unsignedIntegerValue shortcut:shortcut.integerValue
+                        actions:actions select:^(NSString *action) {
         ui_post_message(@{@"type":@"vmContextAction", @"vmId":vmId, @"menuAction":action});
     }];
 }

@@ -17,6 +17,15 @@ class CVadWaveMiniport :
     public CUnknown
 {
 private:
+    KSPIN_LOCK                          m_MicLock;
+    BYTE                                m_MicData[16 * ASB_MIC_PACKET_BYTES];
+    BOOLEAN                             m_MicRunning;
+    BOOLEAN                             m_MicStarted;
+    BOOLEAN                             m_MicEnd;
+    ULONG                               m_MicGlitches;
+    ULONG                               m_MicRead;
+    ULONG                               m_MicBytes;
+    ULONGLONG                           m_MicLastWrite;
     ULONG                               m_ulSystemAllocated;
     ULONG                               m_ulMaxSystemStreams;
 
@@ -50,6 +59,9 @@ protected:
     PENDPOINT_MINIPAIR                  m_pMiniportPair;
 
 public:
+    NTSTATUS MicrophoneProperty(PPCPROPERTY_REQUEST request);
+    void SetMicrophoneRunning(BOOLEAN running);
+    void ReadMicrophone(BYTE *target, ULONG length);
     NTSTATUS EventHandler_PinCapsChange
     (
         _In_  PPCEVENT_REQUEST EventRequest
@@ -117,15 +129,10 @@ public:
         {
             RtlCopyMemory(&m_FilterDesc, MiniportPair->WaveDescriptor, sizeof(m_FilterDesc));
 
-            if (IsRenderDevice())
-            {
-                if (m_FilterDesc.PinCount > KSPIN_WAVE_RENDER_SOURCE)
-                {
-                    m_ulMaxSystemStreams = m_FilterDesc.Pins[KSPIN_WAVE_RENDER_SINK_SYSTEM].MaxFilterInstanceCount;
-                }
-            }
+            if (m_FilterDesc.PinCount) m_ulMaxSystemStreams = m_FilterDesc.Pins[0].MaxFilterInstanceCount;
         }
 
+        KeInitializeSpinLock(&m_MicLock);
         KeInitializeSpinLock(&m_DeviceFormatsAndModesLock);
         m_DeviceFormatsAndModesIrql = PASSIVE_LEVEL;
     }
@@ -187,7 +194,7 @@ protected:
         return m_DeviceType == eSpeakerDevice ? TRUE : FALSE;
     }
 
-    BOOL IsSystemRenderPin(ULONG nPinId);
+    BOOL IsSystemPin(ULONG nPinId);
     BOOL IsBridgePin(ULONG nPinId);
 
     ULONG GetSystemPinId()

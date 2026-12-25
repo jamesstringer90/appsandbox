@@ -1,0 +1,33 @@
+#pragma once
+
+#include "audio_session.h"
+
+enum {
+    ASB_VIEWER_CLIPBOARD = 1u << 2,
+    ASB_VIEWER_MUTE = 1u << 4,
+    ASB_VIEWER_FILES = 1u << 5,
+    ASB_VIEWER_MICROPHONE = 1u << 10,
+    ASB_VIEWER_MIC_ENABLED = 1u << 11,
+    ASB_VIEWER_MIC_ACTIVE = 1u << 12,
+    ASB_VIEWER_MIC_IDLE = 1u << 13,
+    ASB_VIEWER_MIC_IN_USE = 1u << 14,
+    ASB_VIEWER_TOOLBAR = ASB_VIEWER_CLIPBOARD | ASB_VIEWER_MUTE | ASB_VIEWER_FILES | ASB_VIEWER_MICROPHONE
+};
+
+static inline uint32_t asb_viewer_sharing_state(AsbMicrophoneStatus mic, int audio, int muted, int clipboard, int files)
+{
+    uint32_t enabled = ASB_VIEWER_CLIPBOARD, checked = 0;
+    if (audio) enabled |= ASB_VIEWER_MUTE;
+    if (files) enabled |= ASB_VIEWER_FILES;
+    if (mic.supported && !mic.injecting) enabled |= ASB_VIEWER_MICROPHONE;
+    if (clipboard) checked |= ASB_VIEWER_CLIPBOARD;
+    if (muted) checked |= ASB_VIEWER_MUTE;
+    if (mic.authorized) checked |= ASB_VIEWER_MICROPHONE;
+    if (mic.enabled) checked |= ASB_VIEWER_MIC_ENABLED;
+    if (mic.enabled && mic.guest_capture == ASB_MIC_CAPTURE_IDLE) checked |= ASB_VIEWER_MIC_IDLE;
+    if (mic.active) {
+        checked |= ASB_VIEWER_MIC_ACTIVE;
+        if (mic.guest_capture == ASB_MIC_CAPTURE_ACTIVE) checked |= ASB_VIEWER_MIC_IN_USE;
+    }
+    return enabled | (checked << 16);
+}

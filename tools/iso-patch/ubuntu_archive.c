@@ -202,6 +202,8 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         UBUNTU_CLIENT_TRANSFER_FILES(CLIENT_SOURCE)
     }, ivshmem[] = {
         UBUNTU_CLIENT_IVSHMEM_FILES(CLIENT_SOURCE)
+    }, microphone[] = {
+        UBUNTU_CLIENT_MICROPHONE_FILES(CLIENT_SOURCE)
     }, pointer[] = {
         UBUNTU_CLIENT_POINTER_FILES(CLIENT_SOURCE)
 #undef CLIENT_SOURCE
@@ -210,7 +212,7 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
 #define SOURCE_GROUP(files) { files, sizeof(files) / sizeof(*files) }
         SOURCE_GROUP(required), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
         SOURCE_GROUP(clipboard), SOURCE_GROUP(transfer), SOURCE_GROUP(ivshmem),
-        SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad),
+        SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad), SOURCE_GROUP(microphone),
 #undef SOURCE_GROUP
     };
     sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
@@ -223,8 +225,10 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
             if (stage && stage(context, path, entry->destination, 0) != 0) return -1;
             ++found;
         }
-        if ((found || i == 0 || (groups[i].files != gamepad && (policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES))) &&
-            found != groups[i].count) return -1;
+        if (found == groups[i].count) continue;
+        if (found || groups[i].files == required) return -1;
+        if ((policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES) &&
+            groups[i].files != gamepad && groups[i].files != microphone) return -1;
     }
     return 0;
 }

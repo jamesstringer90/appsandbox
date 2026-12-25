@@ -980,7 +980,13 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     UINT64 identity=vm->unique_id;
     VmDisplayIdd *display=viewer_for_vm(identity);
     UINT_PTR token=vm_display_idd_token(display);
-    HMENU menu=vm_display_idd_options_menu(display);
+    int shortcut=0,toolbar=0;
+    if (api_json_int(&json,api_json_field(&json,0,L"shortcut"),&shortcut) && shortcut) {
+        vm_display_idd_select_option(display,0,(UINT)shortcut);
+        return;
+    }
+    api_json_int(&json,api_json_field(&json,0,L"toolbar"),&toolbar);
+    HMENU menu=vm_display_idd_options_menu(display,(UINT)toolbar);
     if (!menu) return;
     RECT bounds;
     GetClientRect(hwnd,&bounds);
@@ -990,7 +996,7 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     DestroyMenu(menu);
     if (choice<=0 || !token || !IsWindow(hwnd) || !g_grid_active) return;
     display=viewer_for_vm(identity);
-    if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,(UINT)choice);
+    if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,(UINT)choice,0);
 }
 
 static BOOL grid_screen_rect(const ApiJson *json,int item,int width,int height,const RECT *client,RECT *rect)
@@ -1984,6 +1990,19 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pending_grid=NULL;
             on_webview2_message(pending);
             free(pending);
+        }
+        return 0;
+
+    case WM_GRID_OPTIONS:
+        if (!g_grid_active || !wp) return 0;
+        for (int i=0;i<ASB_MAX_VMS;++i) {
+            if (vm_display_idd_token(g_idd_displays[i])!=wp) continue;
+            wchar_t id[ASB_VM_ID_TEXT_SIZE],message[144];
+            asb_vm_id_format_w(g_display_vm_ids[i],id);
+            swprintf_s(message,ARRAYSIZE(message),L"{\"type\":\"gridOptions\",\"vmId\":\"%ls\",\"enabled\":%u,\"checked\":%u}",
+                id,(UINT)LOWORD(lp),(UINT)HIWORD(lp));
+            webview2_post(message);
+            break;
         }
         return 0;
 
