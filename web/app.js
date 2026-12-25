@@ -69,7 +69,7 @@ function selectedOsType() {
 }
 
 var installMedia = {
-    windows11: { name: 'Windows 11 Home from Microsoft', format: 'ISO or ESD', extensions: /\.(iso|esd)$/i },
+    windows11: { name: 'Windows 11 Home from Microsoft', format: 'ISO', extensions: /\.(iso|esd)$/i },
     ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', format: 'ISO', extensions: /\.iso$/i },
     macos27: { name: 'macOS 27 from Apple', format: 'IPSW', extensions: /\.ipsw$/i }
 };
