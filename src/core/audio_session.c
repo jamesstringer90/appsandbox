@@ -140,12 +140,18 @@ static void release_capture(AsbMicrophone *m)
     }
 }
 
-static void cancel_audio(AsbMicrophone *m)
+static void clear_clip(AsbMicrophone *m)
 {
-    m->status.enabled = m->status.injecting = 0;
+    m->status.injecting = 0;
     m->status.queued = m->frames = 0;
     free(m->clip);
     m->clip = NULL;
+}
+
+static void cancel_audio(AsbMicrophone *m)
+{
+    m->status.enabled = 0;
+    clear_clip(m);
     reset_stream(m);
 }
 
@@ -165,22 +171,33 @@ unsigned asb_mic_configure(uint64_t id, int enable, const char *local_device)
     AsbMicrophone *m = find_mic(id);
     if (!m) error = ASB_NOT_READY;
     else if (enable && !m->status.supported) error = ASB_NOT_IMPLEMENTED;
-    else if (enable && !local_device && !m->status.authorized) error = ASB_DENIED;
-    else if (local_device && ((enable && !*local_device) || strlen(local_device) >= sizeof(m->device))) error = ASB_INVALID;
-    else if (enable && !local_device && m->frames) error = ASB_BUSY;
+    else if (!local_device || (enable && !*local_device) || strlen(local_device) >= sizeof(m->device)) error = ASB_INVALID;
     else if (enable && !start_worker(m)) error = ASB_MEMORY;
     else {
-        if (!enable || (local_device && (m->frames || m->status.enabled))) cancel_audio(m);
-        if (local_device) {
-            memcpy(m->device, local_device, strlen(local_device) + 1);
-            m->status.authorized = enable;
-        }
+        if (!enable || m->frames || m->status.enabled) cancel_audio(m);
+        memcpy(m->device, local_device, strlen(local_device) + 1);
+        m->status.authorized = enable;
         if (enable) {
-            if (!m->status.enabled) m->status.guest_capture = 0;
+            m->status.guest_capture = 0;
             m->status.error = 0;
             m->status.enabled = 1;
             wake();
         }
+    }
+    leave();
+    return error;
+}
+
+unsigned asb_mic_cancel(uint64_t id)
+{
+    unsigned error = 0;
+    enter();
+    AsbMicrophone *m = find_mic(id);
+    if (!m) error = ASB_NOT_READY;
+    else if (!m->status.supported) error = ASB_NOT_IMPLEMENTED;
+    else if (m->frames) {
+        if (m->status.injecting) reset_stream(m);
+        clear_clip(m);
     }
     leave();
     return error;
@@ -272,10 +289,7 @@ static void *microphone_thread(void *arg)
             if (!m->start) m->start = now;
             uint64_t due = (now - m->start) * (ASB_MIC_RATE / 1000);
             if (due >= m->frames && !m->status.queued) {
-                free(m->clip);
-                m->clip = NULL;
-                m->frames = 0;
-                m->status.injecting = 0;
+                clear_clip(m);
                 continue;
             }
             if (m->status.queued && m->status.sent < due + 6 * ASB_MIC_FRAMES) {

@@ -870,8 +870,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status") &&
             !asb_mic_status(target->id).supported) return ASB_NOT_IMPLEMENTED;
         unsigned error=0;
-        if (!strcmp(operation,"microphone_configure")) {
-            error=asb_mic_configure(target->id,[body[@"enabled"] boolValue],NULL);
+        if (!strcmp(operation,"microphone_cancel")) {
+            error=asb_mic_cancel(target->id);
         } else if (!strcmp(operation,"microphone_inject")) {
             NSData *pcm=[[NSData alloc] initWithBase64EncodedString:body[@"pcmBase64"] options:0];
             error=asb_mic_inject(target->id,pcm.bytes,(unsigned)pcm.length,[body[@"offsetFrames"] unsignedIntValue],

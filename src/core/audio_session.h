@@ -29,6 +29,7 @@ AsbMicrophoneStatus asb_mic_status(uint64_t id);
 void asb_mic_viewer_focus(uint64_t id, int focused, int allow_background);
 int asb_mic_selected(uint64_t id, const char *device);
 unsigned asb_mic_configure(uint64_t id, int enable, const char *local_device);
+unsigned asb_mic_cancel(uint64_t id);
 unsigned asb_mic_inject(uint64_t id, const void *pcm, unsigned bytes, unsigned offset, int final);
 void asb_mic_samples(AsbMicrophone *mic, const int16_t *pcm, unsigned frames);
 void *asb_mic_capture_start(AsbMicrophone *mic, const char *device);

@@ -1026,10 +1026,8 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
     if (!wcsncmp(operation,L"microphone_",11)) {
-        if (!wcscmp(operation,L"microphone_configure")) {
-            int enable;
-            if (!api_json_bool(&json,api_json_field(&json,0,L"enabled"),&enable)) error=ERROR_INVALID_PARAMETER;
-            else error=asb_mic_configure(target->id,enable,NULL);
+        if (!wcscmp(operation,L"microphone_cancel")) {
+            error=asb_mic_cancel(target->id);
         } else if (!wcscmp(operation,L"microphone_inject")) {
             int offset=0,final=1,flag=api_json_field(&json,0,L"final");
             wchar_t *text=calloc(ASB_MIC_CHUNK_BASE64 + 1,sizeof(*text));
