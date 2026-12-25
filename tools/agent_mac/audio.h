@@ -6,6 +6,7 @@
 #define ASB_AUDIO_BUFFER_KEY "audio-v1"
 #define ASB_AUDIO_CAPACITY (ASB_MIC_FRAMES * 16)
 #define ASB_AUDIO_CAPABILITY "audio:hal"
+#define ASB_AUDIO_SPEAKER_UID CFSTR("com.appsandbox.audio.output")
 #define ASB_AUDIO_DRIVER "AppSandboxAudio.driver"
 #define ASB_AUDIO_DIRECTORY "Library/Audio/Plug-Ins/HAL"
 

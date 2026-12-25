@@ -10,7 +10,6 @@ typedef AudioServerPlugInDriverRef Driver;
 typedef const AudioObjectPropertyAddress *Address;
 enum { Plugin = kAudioObjectPlugInObject, Mic = 2, Input = 3, Speakers = 4, Output = 5, Period = 16384 };
 #define MIC_UID CFSTR("com.appsandbox.audio.input")
-#define SPEAKER_UID CFSTR("com.appsandbox.audio.output")
 
 static AudioServerPlugInDriverInterface interface;
 static AudioServerPlugInDriverInterface *driver = &interface;
@@ -163,7 +162,7 @@ static OSStatus property(AudioObjectID object, Address address, UInt32 qualifier
                             if (qualifier_size != sizeof(CFStringRef) || !qualifier || !*(CFStringRef *)qualifier)
                                 return kAudioHardwareBadPropertySizeError;
                             CFStringRef uid = *(CFStringRef *)qualifier;
-                            value = CFEqual(uid, MIC_UID) ? Mic : CFEqual(uid, SPEAKER_UID) ? Speakers : kAudioObjectUnknown;
+                            value = CFEqual(uid, MIC_UID) ? Mic : CFEqual(uid, ASB_AUDIO_SPEAKER_UID) ? Speakers : kAudioObjectUnknown;
                         }
                         break;
                     case kAudioPlugInPropertyResourceBundle: string = CFSTR(""); break;
@@ -171,7 +170,7 @@ static OSStatus property(AudioObjectID object, Address address, UInt32 qualifier
                 }
             } else if (device) {
                 switch (address->mSelector) {
-                    case kAudioDevicePropertyDeviceUID: string = mic ? MIC_UID : SPEAKER_UID; break;
+                    case kAudioDevicePropertyDeviceUID: string = mic ? MIC_UID : ASB_AUDIO_SPEAKER_UID; break;
                     case kAudioDevicePropertyModelUID: string = CFSTR("com.appsandbox.audio"); break;
                     case kAudioDevicePropertyTransportType: value = kAudioDeviceTransportTypeVirtual; break;
                     case kAudioDevicePropertyClockDomain:

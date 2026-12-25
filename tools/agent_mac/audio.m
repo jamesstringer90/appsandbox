@@ -1,3 +1,4 @@
+#import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -90,6 +91,36 @@ static void update_driver(xpc_connection_t peer, xpc_object_t event)
     pthread_mutex_unlock(&guard);
 }
 
+static AudioDeviceID audio_device(CFStringRef uid)
+{
+    AudioObjectPropertyAddress property = {
+        kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID device;
+    UInt32 size = sizeof(device);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &property, sizeof(uid), &uid, &size, &device) != noErr)
+        return kAudioObjectUnknown;
+    return device;
+}
+
+static void select_speakers(void)
+{
+    AudioDeviceID legacy = audio_device(CFSTR("AVIODevice"));
+    if (legacy == kAudioObjectUnknown) return;
+    AudioDeviceID speakers = audio_device(ASB_AUDIO_SPEAKER_UID);
+    if (speakers == kAudioObjectUnknown) return;
+    const AudioObjectPropertySelector defaults[] = {
+        kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice
+    };
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        AudioObjectPropertyAddress property = {defaults[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioDeviceID device;
+        UInt32 size = sizeof(device);
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &property, 0, NULL, &size, &device) == noErr && device == legacy)
+            AudioObjectSetPropertyData(kAudioObjectSystemObject, &property, 0, NULL, sizeof(speakers), &speakers);
+    }
+}
+
 static void serve(AsbConn *client)
 {
     AudioHeader header = {AUDIO_HEADER_MAGIC, ASB_MIC_RATE, 2, 32, 3, 8};
@@ -107,6 +138,8 @@ static void serve(AsbConn *client)
     mic.buffer->played = mic.buffer->produced;
     pthread_mutex_unlock(&guard);
     int ok = asb_send(client, &header, sizeof(header)) == sizeof(header);
+    static dispatch_once_t once;
+    if (ok) dispatch_once(&once, ^{ select_speakers(); });
     int wait = 5;
     while (ok) {
         int ready = asb_poll(client, wait);
