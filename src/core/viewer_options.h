@@ -24,9 +24,9 @@ static inline uint32_t asb_viewer_sharing_state(AsbMicrophoneStatus mic, int aud
     if (muted) checked |= ASB_VIEWER_MUTE;
     if (mic.authorized) checked |= ASB_VIEWER_MICROPHONE;
     if (mic.enabled) checked |= ASB_VIEWER_MIC_ENABLED;
+    if (mic.enabled && mic.guest_capture == ASB_MIC_CAPTURE_IDLE) checked |= ASB_VIEWER_MIC_IDLE;
     if (mic.active) {
         checked |= ASB_VIEWER_MIC_ACTIVE;
-        if (mic.guest_capture == ASB_MIC_CAPTURE_IDLE) checked |= ASB_VIEWER_MIC_IDLE;
         if (mic.guest_capture == ASB_MIC_CAPTURE_ACTIVE) checked |= ASB_VIEWER_MIC_IN_USE;
     }
     return enabled | (checked << 16);

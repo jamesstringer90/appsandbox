@@ -19,6 +19,11 @@ int asb_mic_receive(AsbConn *client, AsbMicReceiver *rx, AsbMicDevice *device)
         if (rx->used < sizeof(uint32_t) + size) continue;
         rx->used = 0;
         if (!probe && !rx->ready) continue;
+        if (probe && rx->ready) {
+            uint32_t response = ASB_MIC_REPORT | asb_mic_capture_state(device);
+            if (asb_send(client, &response, sizeof(response)) != sizeof(response)) return -1;
+            continue;
+        }
         int last = (rx->packet.bytes & ASB_MIC_FINAL) != 0;
         int level = asb_mic_write(device, size ? rx->packet.pcm : NULL, size / 2, last);
         rx->ready = level >= 0;

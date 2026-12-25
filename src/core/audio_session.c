@@ -63,6 +63,11 @@ static AsbMicrophone *find_mic(uint64_t id)
     return NULL;
 }
 
+static unsigned guest_capture(AsbMicrophone *m)
+{
+    return now_ms() - m->reported <= 1000 ? m->status.guest_capture : 0;
+}
+
 AsbMicrophoneStatus asb_mic_status(uint64_t id)
 {
     AsbMicrophoneStatus result = {0};
@@ -70,7 +75,7 @@ AsbMicrophoneStatus asb_mic_status(uint64_t id)
     AsbMicrophone *m = find_mic(id);
     if (m) {
         result = m->status;
-        if (result.guest_capture && now_ms() - m->reported > 1000) result.guest_capture = 0;
+        result.guest_capture = guest_capture(m);
     }
     leave();
     return result;
@@ -117,9 +122,14 @@ void asb_mic_viewer_focus(uint64_t id, int focused, int allow_background)
     leave();
 }
 
-static int live_capture(AsbMicrophone *m)
+static int sharing(AsbMicrophone *m)
 {
     return m->status.enabled && m->id == live_viewer && (!capture_owner || capture_owner == m);
+}
+
+static int live_capture(AsbMicrophone *m)
+{
+    return sharing(m) && guest_capture(m) == ASB_MIC_CAPTURE_ACTIVE;
 }
 
 static void release_capture(AsbMicrophone *m)
@@ -166,6 +176,7 @@ unsigned asb_mic_configure(uint64_t id, int enable, const char *local_device)
             m->status.authorized = enable;
         }
         if (enable) {
+            if (!m->status.enabled) m->status.guest_capture = 0;
             m->status.error = 0;
             m->status.enabled = 1;
             wake();
@@ -239,13 +250,15 @@ static void *microphone_thread(void *arg)
     while (!m->stop) {
         AsbMicPacket packet;
         unsigned count = 0;
-        int final = 0;
+        int final = 0, probe = 0;
+        unsigned delay_ms = 3;
         if ((!live_capture(m) || m->reset) && source) {
             leave();
             asb_mic_capture_stop(source);
             source = NULL;
             enter();
             m->status.active = 0;
+            if (!m->reset) reset_stream(m);
             continue;
         }
         if (m->reset) {
@@ -294,11 +307,13 @@ static void *microphone_thread(void *arg)
             memcpy(packet.pcm, m->live, count * 2);
             m->buffered -= count;
             memmove(m->live, m->live + count, m->buffered * 2);
+        } else if (sharing(m)) {
+            probe = 1;
         } else {
             wait_idle();
             continue;
         }
-        packet.bytes = count * 2 | (final ? ASB_MIC_FINAL : 0);
+        packet.bytes = probe ? ASB_MIC_PROBE : count * 2 | (final ? ASB_MIC_FINAL : 0);
         leave();
         int ok = idd_wr_full(m->socket, &packet, 4 + (int)count * 2);
         enter();
@@ -311,13 +326,14 @@ static void *microphone_thread(void *arg)
             break;
         }
         if (!m->reset) m->status.sent += count;
-        continue;
+        if (!probe) continue;
+        delay_ms = 50;
 delay:
         leave();
 #ifdef _WIN32
-        Sleep(3);
+        Sleep(delay_ms);
 #else
-        usleep(3000);
+        usleep(delay_ms * 1000);
 #endif
         enter();
     }
@@ -378,7 +394,7 @@ static int mic_reply(AsbMicrophone *m, uint32_t value)
         if (m) {
             enter();
             m->status.buffered = value & 0xffff;
-            if (!m->reset && (m->status.active || m->status.injecting)) {
+            if (!m->reset && (sharing(m) || m->status.injecting)) {
                 m->status.guest_capture = value & (ASB_MIC_CAPTURE_IDLE | ASB_MIC_CAPTURE_ACTIVE);
                 m->reported = now_ms();
             }
