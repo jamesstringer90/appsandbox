@@ -1237,7 +1237,6 @@ function updateStatusCell(td, vm) {
         if (stage === 'Downloading image' || stage === 'Download resuming') label = 'Downloading' + percent;
         else if (stage.startsWith('Download') || stage === 'Verifying image') label = stage;
         else if (stage.startsWith('Checking ') && stage.includes('image')) label = 'Checking image';
-        else if (stage.startsWith('Installing macOS')) label = stage;
         else label = vm.vhdxStaging ? 'Staging files…' :
             (vm.isTemplate ? 'Building Template' : 'Building Disk') + percent;
         className = 'status-building';
@@ -1250,13 +1249,7 @@ function updateStatusCell(td, vm) {
         className = 'status-building';
     } else if (vm.running && !vm.installComplete && !vm.isTemplate) {
         needsSpinner = true;
-        var defaultLabel;
-        if (vm.osType === 'macos27')      defaultLabel = 'Installing macOS 27 ';
-        else if (vm.osType === 'ubuntu2604lts') defaultLabel = 'Installing Ubuntu 26.04 LTS ';
-        else                            defaultLabel = 'Installing Windows 11 ';
-        label = (vm.installStatus && vm.installStatus.length > 0)
-            ? (vm.installStatus + ' ')
-            : defaultLabel;
+        label = 'Installing ' + (vm.osName || 'guest');
         className = 'status-building';
     } else if (gridMode && vm.running && !vm.displayOpen) {
         needsSpinner = true;
