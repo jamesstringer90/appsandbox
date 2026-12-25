@@ -313,12 +313,6 @@ static void delete_discovery(void) {
     [[NSFileManager defaultManager] removeItemAtPath:asb_api_discovery_path() error:nil];
 }
 
-/* ---- Create-input validation ----
- * Mirrors web/app.js validateVmName/validateUsername/validatePassword exactly
- * as they apply on a macOS host. osType may be "macOS" or "Windows" (anything
- * else is rejected; Windows additionally requires an ISO and disallows
- * templates), plus the numeric rules the Windows daemon enforces, so the API
- * rejects exactly what the UI would. Returns an English error (nil = valid). */
 static NSString *validate_create_mac(NSString *name, NSString *os,
                                      id user, id password,
                                      int ram_mb, int hdd_gb, int cpu_cores,
@@ -1285,11 +1279,6 @@ static int handle_request(int fd, HttpReq *r) {
             });
             if (verr) {
                 send_err(fd, 400, "Bad Request", @"invalid_arg", verr);
-                return 0;
-            }
-            if ([os.lowercaseString isEqualToString:@"windows"] && img.length == 0 && !templateName.length && !templateIdentity) {
-                send_err(fd, 400, "Bad Request", @"invalid_arg",
-                         @"A Windows ISO (imagePath) is required to create a Windows VM.");
                 return 0;
             }
 

@@ -22,6 +22,7 @@
 
 #include "ubuntu_vhdx.h"
 #include "ubuntu_media.h"
+#include "image_download.h"
 #include "ubuntu_root.h"
 #include "ubuntu_archive.h"
 #include "prefetch_build_deps.h"
@@ -522,6 +523,21 @@ cleanup:
 int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
                                   const wchar_t *out_dir, const wchar_t *mirror)
 {
+    wchar_t cached[MAX_PATH];
+    char resolved[MAX_PATH * 4] = {0};
+    if (!iso_path[0]) {
+        wchar_t cache[MAX_PATH], temp[MAX_PATH];
+        log_progress(0, L"Checking Ubuntu image");
+        if (image_cache_dir(cache) || ubuntu_archive_temp_dir(temp)) return 1;
+        int error = ubuntu_fetch_iso(cache, temp, cached);
+        ubuntu_archive_remove_tree(temp);
+        if (error || !WideCharToMultiByte(CP_UTF8, 0, cached, -1, resolved, sizeof resolved, NULL, NULL)) {
+            log_err(L"Could not download or verify Ubuntu Desktop. Retry or choose a local ISO.");
+            return 1;
+        }
+        iso_path = cached;
+        log_progress(0, L"Preparing Ubuntu disk");
+    }
     ubuntu_media_t media;
     wchar_t iso_drive;
     HANDLE iso = open_ubuntu_iso(iso_path, &iso_drive, &media);
@@ -538,7 +554,8 @@ int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
     sqfs_close(media.rootfs);
     DetachVirtualDisk(iso, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
     CloseHandle(iso);
-    if (result == 0) log_done(out_dir);
+    if (!result && resolved[0]) printf("DONE:%s\n", resolved);
+    else if (!result) log_done(out_dir);
     return result;
 }
 

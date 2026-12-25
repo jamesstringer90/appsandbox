@@ -1545,6 +1545,23 @@ static void template_copy_progress(int percent, void *context)
     if (vm) notify_progress(vm_handle(vm), percent, FALSE, g_progress_ud);
 }
 
+static void iso_patch_progress(AsbVmId id, const char *progress)
+{
+    int percent = atoi(progress);
+    const char *step = strchr(progress, ':');
+    BOOL staging = strstr(progress, "Staging") != NULL;
+    EnterCriticalSection(&g_cs);
+    VmInstance *vm = asb_find_vm_by_id(id);
+    if (vm) {
+        vm->vhdx_progress = percent;
+        vm->vhdx_staging = staging;
+        if (!step || !MultiByteToWideChar(CP_UTF8, 0, step + 1, -1, vm->vhdx_step, ARRAYSIZE(vm->vhdx_step)))
+            vm->vhdx_step[0] = 0;
+    }
+    LeaveCriticalSection(&g_cs);
+    if (vm) notify_progress(vm_handle(vm), percent, staging, g_progress_ud);
+}
+
 static DWORD WINAPI vhdx_create_thread(LPVOID param)
 {
     VhdxCreateArgs *args = (VhdxCreateArgs *)param;
@@ -1704,18 +1721,7 @@ static DWORD WINAPI vhdx_create_thread(LPVOID param)
                         if (strncmp(line, "STATUS:", 7) == 0) {
                             /* Informational */
                         } else if (strncmp(line, "PROGRESS:", 9) == 0) {
-                            int pct = atoi(line + 9);
-                            BOOL is_staging = (strstr(line + 9, "Staging") != NULL);
-                            VmInstance *pvm;
-                            EnterCriticalSection(&g_cs);
-                            pvm = asb_find_vm_by_id(args->vm_unique_id);
-                            if (pvm) {
-                                pvm->vhdx_progress = pct;
-                                pvm->vhdx_staging = is_staging;
-                            }
-                            LeaveCriticalSection(&g_cs);
-                            if (pvm)
-                                notify_progress(vm_handle(pvm), pct, is_staging, g_progress_ud);
+                            iso_patch_progress(args->vm_unique_id, line + 9);
                         } else if (strncmp(line, "ERROR:", 6) == 0) {
                             if (args->error_msg[0] == L'\0')
                                 MultiByteToWideChar(CP_ACP, 0, line + 6, -1, args->error_msg, 512);
@@ -2100,7 +2106,7 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
  * inside vhdx_create_thread, but for the Ubuntu mode (no LANG: handling).
  */
 static HRESULT run_iso_patch_ubuntu(const wchar_t *arguments,
-                                    AsbVmId vm_unique_id,
+                                    AsbVmId vm_unique_id, wchar_t *resolved_iso,
                                     wchar_t *error_msg, size_t error_msg_cap)
 {
     wchar_t exe_dir[MAX_PATH], cmdline[2048];
@@ -2162,29 +2168,14 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *arguments,
                             strncmp(line, "ERROR:prefetch:", 15) == 0)
                             asb_log(L"iso-patch: %hs", line);
                         if (strncmp(line, "PROGRESS:", 9) == 0) {
-                            int pct = atoi(line + 9);
-                            /* Match the Windows path exactly: staging flag
-                               flips only on the literal "Staging" substring,
-                               so genuine staging phases set it (e.g.
-                               "Staging grub modules") and ext4/squashfs
-                               progress lines do not. */
-                            BOOL is_staging = (strstr(line + 9, "Staging") != NULL);
-                            VmInstance *pvm;
-                            EnterCriticalSection(&g_cs);
-                            pvm = asb_find_vm_by_id(vm_unique_id);
-                            if (pvm) {
-                                pvm->vhdx_progress = pct;
-                                pvm->vhdx_staging = is_staging;
-                            }
-                            LeaveCriticalSection(&g_cs);
-                            if (pvm)
-                                notify_progress(vm_handle(pvm), pct, is_staging, g_progress_ud);
+                            iso_patch_progress(vm_unique_id, line + 9);
                         } else if (strncmp(line, "ERROR:", 6) == 0) {
                             if (error_msg && error_msg[0] == L'\0')
                                 MultiByteToWideChar(CP_ACP, 0, line + 6, -1, error_msg, (int)error_msg_cap);
                             result = E_FAIL;
                         } else if (strncmp(line, "DONE:", 5) == 0) {
-                            result = S_OK;
+                            result = !resolved_iso || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                line + 5, -1, resolved_iso, MAX_PATH) ? S_OK : E_FAIL;
                         }
                     }
                     start = ci + 1;
@@ -2252,7 +2243,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
        first-boot service planted inside the rootfs handles per-VM
        configuration. ---- */
     asb_log(L"Building Linux VHDX from %s (size=%lu GB)...",
-            args->config.image_path, args->config.hdd_gb);
+            args->config.image_path[0] ? args->config.image_path : L"Ubuntu Desktop", args->config.hdd_gb);
     /* resources_iso_path is unused for the direct-ISO flow but the field
        still exists in the config; clear it so hcs_vm doesn't try to attach. */
     args->config.resources_iso_path[0] = L'\0';
@@ -2278,7 +2269,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
             L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"",
             extras);
-        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0))) {
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, NULL, 0))) {
             args->result = E_FAIL;
             wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
                       L"Failed to download the pinned Linux guest dependencies.");
@@ -2291,6 +2282,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
             args->config.image_path, extras);
         hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                                  args->config.image_path[0] ? NULL : args->config.image_path,
                                   args->error_msg, ARRAYSIZE(args->error_msg));
         if (FAILED(hr)) {
             args->result = hr;
@@ -2307,7 +2299,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         swprintf_s(wsl_out, MAX_PATH, L"%s\\wsl-deps", extras);
         swprintf_s(args_buf, 2048,
             L"--prefetch-wsl-deps --out-dir \"%s\"", wsl_out);
-        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0)))
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, NULL, 0)))
             asb_log(L"WARN: prefetch-wsl-deps failed");
     }
 
@@ -2359,7 +2351,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
         goto done;
     }
-    hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+    hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL,
                               args->error_msg, ARRAYSIZE(args->error_msg));
     if (FAILED(hr)) {
         args->result = hr;
@@ -3016,7 +3008,6 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         }
     }
 
-    /* Linux v1: require an ISO. Templates aren't supported for Linux yet. */
     if (_wcsicmp(cfg.os_type, L"Linux") == 0) {
         if (is_template_create) {
             asb_log(L"Error: Linux templates are not supported.");
@@ -3024,10 +3015,6 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         }
         if (from_template) {
             asb_log(L"Error: Linux cannot be created from a template.");
-            return E_INVALIDARG;
-        }
-        if (cfg.image_path[0] == L'\0') {
-            asb_log(L"Error: Linux requires an ISO path.");
             return E_INVALIDARG;
         }
     }
@@ -3131,7 +3118,6 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     {
         BOOL use_vhdx_first = (!from_template &&
                                 _wcsicmp(cfg.os_type, L"Windows") == 0 &&
-                                cfg.image_path[0] != L'\0' &&
                                 (is_template_create || cfg.admin_pass[0] != L'\0'));
 
         if (use_vhdx_first || from_template) {
@@ -3240,12 +3226,7 @@ build_failed:
      * slow, so the whole flow runs on a worker thread (linux_create_thread);
      * the UI thread returns immediately. */
     {
-        /* image_path is the Ubuntu Desktop installer ISO the user picked;
-           the VHDX is built from it on the host. admin_pass flows through
-           to the guest's firstboot as a $6$ hash (see linux_create_thread). */
-        BOOL use_linux_cloud = (!from_template && !is_template_create &&
-                                _wcsicmp(cfg.os_type, L"Linux") == 0 &&
-                                cfg.image_path[0] != L'\0');
+        BOOL use_linux_cloud = !from_template && !is_template_create && _wcsicmp(cfg.os_type, L"Linux") == 0;
 
         if (use_linux_cloud) {
             LinuxCreateArgs *args;

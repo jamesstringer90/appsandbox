@@ -73,6 +73,9 @@ function applyOsTypeUI() {
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
+    var image = document.getElementById('image-path');
+    if (image.dataset.os && image.dataset.os !== osType) image.value = '';
+    image.dataset.os = osType;
     var selected = currentTemplates.find(function(t) { return t.name === document.getElementById('template-select').value; });
     if (selected && selected.osType !== osType) selectTemplate('', templateDefaultLabel());
     modal.querySelectorAll('.templates-supported').forEach(function(el) {
@@ -797,15 +800,14 @@ function createValidationError(isTemplate) {
     if (diskKnown && diskSpaceInfo.freeGb < 0) return 'Disk folder is unavailable.';
     if (diskSpacePending && !diskKnown) return 'Checking disk folder...';
 
-    var hasImage = document.getElementById('image-path').value.trim() !== '';
-    var hasTemplate = (osType === 'windows11' || osType === 'macos27') &&
-        document.getElementById('template-select').value !== '';
-    if (osType !== 'macos27' && !hasImage && (isTemplate || !hasTemplate))
-        return 'Select an OS image or an available template.';
     return null;
 }
 
 function updateCreateButtons() {
+    var windows = selectedOsType() === 'windows11';
+    var template = document.getElementById('template-select').value;
+    document.getElementById('image-path').placeholder = template ? 'Path to ISO or ESD' :
+        windows ? 'Auto-download Windows 11 Home' : 'Auto-download Ubuntu 26.04 LTS';
     document.getElementById('btn-create').disabled = !!createValidationError(false);
     document.getElementById('btn-create-template').disabled = !!createValidationError(true);
 }
@@ -1230,8 +1232,14 @@ function updateStatusCell(td, vm) {
         className = 'status-building';
     } else if (vm.buildingVhdx) {
         needsSpinner = true;
-        label = vm.vhdxStaging ? 'Staging files…' :
-            (vm.isTemplate ? 'Building Template' : 'Building Disk') + ' (' + (vm.vhdxProgress || 0) + '%)';
+        const percent = ' (' + (vm.vhdxProgress || 0) + '%)';
+        const stage = vm.installStatus || '';
+        if (stage === 'Downloading image' || stage === 'Download resuming') label = 'Downloading' + percent;
+        else if (stage.startsWith('Download') || stage === 'Verifying image') label = stage;
+        else if (stage.startsWith('Checking ') && stage.includes('image')) label = 'Checking image';
+        else if (stage.startsWith('Installing macOS')) label = stage;
+        else label = vm.vhdxStaging ? 'Staging files…' :
+            (vm.isTemplate ? 'Building Template' : 'Building Disk') + percent;
         className = 'status-building';
     } else if (vm.running && vm.shuttingDown) {
         className = 'status-shutting-down';

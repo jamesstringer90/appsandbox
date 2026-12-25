@@ -1,4 +1,7 @@
 #include "ubuntu_media.h"
+#include "ubuntu_archive.h"
+#include "prefetch_build_deps.h"
+#include "image_download.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +20,49 @@
 #define MEDIA_PREFIX "%s"
 #define MEDIA_ARCH "%s"
 #endif
+
+#if IP_IS_ARM64
+#define UBUNTU_RELEASE_URL "https://cdimage.ubuntu.com/ubuntu/releases/26.04/release/"
+#else
+#define UBUNTU_RELEASE_URL "https://releases.ubuntu.com/26.04/"
+#endif
+
+int ubuntu_fetch_iso(const sqfs_path_char *cache, const sqfs_path_char *temp, sqfs_path_char *path)
+{
+    sqfs_path_char sums[UBUNTU_ARCHIVE_PATH];
+    if (ubuntu_archive_join(sums, temp, "SHA256SUMS") ||
+        prefetch_http_download(MEDIA_TEXT(UBUNTU_RELEASE_URL "SHA256SUMS"), sums)) return -1;
+    FILE *file = MEDIA_OPEN(sums);
+    if (!file) return -1;
+    const char prefix[] = "ubuntu-26.04";
+    char line[512], name[128], hash[65], url[256];
+    int latest = -1;
+    while (fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (strspn(line, "0123456789abcdef") != 64 || line[64] != ' ' ||
+            (line[65] != '*' && line[65] != ' ')) continue;
+        const char *filename = line + 66;
+        if (strncmp(filename, prefix, sizeof prefix - 1) || strlen(filename) >= sizeof name) continue;
+        const char *suffix = filename + sizeof prefix - 1;
+        int point = 0;
+        if (*suffix == '.') {
+            size_t digits = strspn(++suffix, "0123456789");
+            if (!digits || digits > 6) continue;
+            point = atoi(suffix);
+            suffix += digits;
+        }
+        if (strcmp(suffix, "-desktop-" IP_DEB_ARCH_A ".iso") || point <= latest) continue;
+        latest = point;
+        memcpy(name, filename, strlen(filename) + 1);
+        memcpy(hash, line, 64);
+        hash[64] = 0;
+    }
+    int failed = ferror(file);
+    fclose(file);
+    if (failed || latest < 0 || ubuntu_archive_join(path, cache, name)) return -1;
+    snprintf(url, sizeof url, UBUNTU_RELEASE_URL "%s", name);
+    return image_download(path, hash, 0, url, 1);
+}
 
 #define BOOT_DIR "/boot/"
 #define KERNEL_FILE "vmlinuz-"

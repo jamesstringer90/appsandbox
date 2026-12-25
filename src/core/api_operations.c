@@ -6,7 +6,7 @@
 #define ASB_STRING(x) ASB_STRING_VALUE(x)
 #define BOOL "{\"type\":\"boolean\"}"
 #define OS_TYPE "{\"type\":\"string\",\"description\":\"windows11, ubuntu2604lts, or macos27. These identify Windows 11, Ubuntu 26.04 LTS, and macOS 27. Other Linux distributions and versions are unsupported.\"}"
-#define IMAGE "{\"type\":\"string\",\"description\":\"Host path to a Windows or Ubuntu installer ISO. Omit for macos27: AppSandbox automatically downloads and caches the macOS restore image. Omit when using a template.\"}"
+#define IMAGE "{\"type\":\"string\",\"description\":\"Host path to an installer ISO or Windows ESD. Omit to download Windows 11 Home for the host architecture and preferred language (fallback en-US), Ubuntu 26.04 LTS Desktop, or a macOS restore image on Mac. Omit when using a template.\"}"
 #define NET_ADAPTER "{\"type\":\"string\",\"description\":\"Windows External networking adapter name or the netAdapter value of an existing switch from host_status. Use an empty string for automatic adapter selection.\"}"
 #define RAM "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Even MB, at least 4096. Omitted or zero uses half host RAM, capped at 12288 MB with a 4096 MB floor. Explicit allocations may exceed the default cap.\"}"
 #define DISK "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Ubuntu 26.04 LTS: minimum and default 40 GB. Windows/macOS: minimum and default 64 GB. Omitted or zero uses the default or the larger template disk size.\"}"

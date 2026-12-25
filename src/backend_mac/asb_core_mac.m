@@ -1461,7 +1461,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
             if (sshEnabled && !sshMsi)
                 post_log("[%s] OpenSSH MSI download failed; VM will build without SSH server.", g_vms[i].name);
 
-            post_log("[%s] Building Windows disk from ISO (%d GB) ...", g_vms[i].name, diskGb);
+            post_log("[%s] Building Windows disk (%d GB) ...", g_vms[i].name, diskGb);
             post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[i].unique_id, 0, "Building Windows disk");
             post_list_changed();
 
@@ -1890,14 +1890,6 @@ int asb_mac_vm_create(const char *name, const char *os_type,
             return BACKEND_ERR_INVALID_ARG;
         }
     }
-    if (isWindows && !source && imagePath.length == 0) {
-        post_alert(0, "A Windows ISO must be selected to create a Windows VM");
-        return BACKEND_ERR_INVALID_ARG;
-    }
-    if (isLinux && !imagePath.length) {
-        post_alert(0, "An Ubuntu ISO must be selected to create an Ubuntu VM");
-        return BACKEND_ERR_INVALID_ARG;
-    }
     int idx = g_vm_count;
     AsbVmMac *vm = &g_vms[idx];
     memset(vm, 0, sizeof(*vm));
@@ -1970,18 +1962,15 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     if (isLinux) {
         run_on_main(^{
             int i = vm_index_of(vm_id);
-            if (i >= 0) start_ubuntu_build_flow(i, [NSURL fileURLWithPath:imagePath], password);
+            if (i >= 0) start_ubuntu_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil, password);
         });
         return BACKEND_OK;
     }
 
-    /* ---- Windows guest: from-scratch create from a Microsoft ISO. The user
-       picks a .iso; we apply install.wim with our own NTFS writer + stage the
-       agent/drivers, then boot via QEMU (always testMode). No IPSW, no DISM. ---- */
     if (vm->os_type[0] && strcasecmp(vm->os_type, "Windows") == 0) {
         run_on_main(^{
             int i = vm_index_of(vm_id);
-            if (i >= 0) start_windows_build_flow(i, [NSURL fileURLWithPath:imagePath]);
+            if (i >= 0) start_windows_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil);
         });
         return BACKEND_OK;
     }

@@ -1280,7 +1280,7 @@ static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
 }
 
 static const char *validate_create(const wchar_t *name, const wchar_t *os,
-                                   const wchar_t *tpl, const wchar_t *img,
+                                   const wchar_t *tpl,
                                    BOOL is_template, int ram_mb, int hdd_gb,
                                    int cpu_cores, int gpu_mode, int net_mode)
 {
@@ -1315,8 +1315,6 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
         if (tn && _wcsicmp(tn, name) == 0) return "A template with this name already exists.";
     }
 
-    /* image-or-template required; template constraints */
-    if (!from_template && (!img || !img[0])) return "An image (ISO) or template is required.";
     if (is_template && from_template)        return "Cannot create a template from another template.";
     if (is_template && !is_win)              return "Templates are only supported for Windows.";
 
@@ -1737,7 +1735,7 @@ static int handle_request(PHTTP_REQUEST req)
                 }
             }
             {
-                const char *verr = validate_create(name, os, tpl, img,
+                const char *verr = validate_create(name, os, tpl,
                     cfg.is_template, (int)cfg.ram_mb, (int)cfg.hdd_gb, (int)cfg.cpu_cores,
                     cfg.gpu_mode, cfg.network_mode);
                 if (verr) {

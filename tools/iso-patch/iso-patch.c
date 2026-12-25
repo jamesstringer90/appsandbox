@@ -21,6 +21,7 @@
 #include <stdio.h>
 
 #include "ubuntu_vhdx.h"
+#include "windows_media.h"
 #include "prefetch_build_deps.h"
 #include "prefetch_wsl_deps.h"
 #include "prefetch_repo.h"
@@ -265,7 +266,7 @@ static int run_command_with_progress(const wchar_t *cmdline, const wchar_t *pref
 
 /* Run a command and capture stdout into a caller-provided buffer.
    Returns process exit code, or -1 on failure. */
-static int run_command_capture(const wchar_t *cmdline, char *out_buf, int out_buf_size)
+int run_command_capture(const wchar_t *cmdline, char *out_buf, int out_buf_size)
 {
     SECURITY_ATTRIBUTES sa;
     HANDLE hReadPipe = NULL, hWritePipe = NULL;
@@ -734,13 +735,16 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
     /* WIM/ESD path found on ISO */
     wchar_t wim_path[MAX_PATH];
 
-    /* Resolve ISO path */
-    if (!GetFullPathNameW(iso_path_arg, MAX_PATH, iso_path, NULL)) {
-        log_err(L"Invalid path: %s", iso_path_arg);
-        return 1;
-    }
-    if (GetFileAttributesW(iso_path) == INVALID_FILE_ATTRIBUTES) {
-        log_err(L"File not found: %s", iso_path);
+    char expected_language[32] = {0};
+    wchar_t boot_language[32] = {0};
+    if (!iso_path_arg[0]) {
+        if (!output_path_arg || windows_fetch_esd(iso_path,MAX_PATH,expected_language)) {
+            log_err(L"Could not download or verify Windows 11 Home. Retry or choose a local ISO or ESD.");
+            return 1;
+        }
+    } else if (!GetFullPathNameW(iso_path_arg, MAX_PATH, iso_path, NULL) ||
+               GetFileAttributesW(iso_path) == INVALID_FILE_ATTRIBUTES) {
+        log_err(L"Invalid image path: %s", iso_path_arg);
         return 1;
     }
 
@@ -752,6 +756,29 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
         ensure_parent_dirs(vhdx_path);
     } else {
         build_output_path(vhdx_path, MAX_PATH, iso_path, L".vhdx");
+    }
+
+    BOOL esd = !_wcsicmp(PathFindExtensionW(iso_path), L".esd");
+    if (esd) {
+        wchar_t command[1024], system[MAX_PATH];
+        char listing[32768];
+        wcscpy_s(wim_path,MAX_PATH,iso_path);
+        GetSystemDirectoryW(system,MAX_PATH);
+        swprintf_s(command,ARRAYSIZE(command),L"\"%s\\dism.exe\" /English /Get-WimInfo /WimFile:\"%s\"",system,wim_path);
+        if (run_command_capture(command,listing,sizeof(listing))) {
+            log_err(L"Could not inspect the Windows ESD");
+            return 1;
+        }
+        int index = 0;
+        image_index = 0;
+        char *context = NULL;
+        for (char *line=strtok_s(listing,"\r\n",&context); line; line=strtok_s(NULL,"\r\n",&context)) {
+            if (!strncmp(line,"Index : ",8)) index=atoi(line+8);
+            if (!strcmp(line,"Name : Windows 11 Home")) { image_index=index; break; }
+        }
+        if (!image_index) { log_err(L"Windows 11 Home was not found in the ESD"); return 1; }
+        log_progress(0,L"Building disk");
+        goto inspect_image;
     }
 
     /* ---- Step 1: Mount the ISO ---- */
@@ -839,7 +866,7 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
         log_msg(L"Found %s", wim_name);
     }
 
-    /* ---- Step 2.5: Detect image language ---- */
+inspect_image:
     {
         wchar_t dism_cmd[1024];
         char dism_output[8192];
@@ -850,7 +877,11 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
             L"%s\\dism.exe /English /Get-WimInfo /WimFile:\"%s\" /Index:%d",
             sys_dir, wim_path, image_index);
         if (run_command_capture(dism_cmd, dism_output, sizeof(dism_output)) == 0) {
-            /* Look for "xx-YY (Default)" pattern in DISM output */
+            if (esd && (!strstr(dism_output,"Edition : Core\r") ||
+                !strstr(dism_output,IP_IS_ARM64 ? "Architecture : arm64" : "Architecture : x64"))) {
+                log_err(L"Unsupported Windows edition or architecture");
+                goto cleanup;
+            }
             char *p = strstr(dism_output, "(Default)");
             if (p) {
                 /* Walk backwards to find the language tag */
@@ -869,6 +900,14 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
                 }
             }
         }
+        else if (esd) { log_err(L"Could not read Windows image metadata"); goto cleanup; }
+        if (expected_language[0] && _stricmp(expected_language,detected_lang)) {
+            log_err(L"Windows image language does not match the catalog");
+            goto cleanup;
+        }
+        if (esd && strlen(detected_lang)<ARRAYSIZE(boot_language) &&
+            strspn(detected_lang,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")==strlen(detected_lang))
+            MultiByteToWideChar(CP_UTF8,0,detected_lang,-1,boot_language,ARRAYSIZE(boot_language));
         printf("LANG:%s\n", detected_lang);
         fflush(stdout);
     }
@@ -1169,8 +1208,8 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
         }
 
         swprintf_s(cmd, 1024,
-                    L"%s\\bcdboot.exe \"%s\" /s \"%s\" /f UEFI",
-                    sys_dir, windows_dir, efi_clean);
+                    L"%s\\bcdboot.exe \"%s\" /s \"%s\" /f UEFI%s%s",
+                    sys_dir, windows_dir, efi_clean, boot_language[0] ? L" /l " : L"", boot_language);
 
         ret = run_command(cmd, TRUE);
         if (ret != 0) {

@@ -383,6 +383,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"buildingVhdx", v->building_vhdx);
     jb_bool(jb, L"vhdxStaging", v->vhdx_staging);
     jb_int(jb, L"vhdxProgress", v->vhdx_progress);
+    if (v->building_vhdx) jb_string(jb, L"installStatus", v->vhdx_step);
     jb_bool(jb, L"installComplete", v->install_complete);
     jb_bool(jb, L"sshEnabled", v->ssh_enabled);
     jb_int(jb, L"sshPort", (int)v->ssh_port);
@@ -1277,6 +1278,18 @@ static void tray_add_monitor(void *context, HMONITOR monitor, const MONITORINFOE
         grid->monitors[grid->count++] = monitor;
 }
 
+static BOOL confirm_download_exit(HWND hwnd)
+{
+    for (int i=0; i<asb_vm_count(); i++) {
+        VmInstance *vm = asb_vm_instance(asb_vm_get(i));
+        if (!vm || !vm->building_vhdx || wcsncmp(vm->vhdx_step, L"Download", 8)) continue;
+        return MessageBoxW(hwnd,L"An OS image download is in progress. Quitting interrupts VM creation. "
+            L"AppSandbox can resume the download when you recreate the VM if the same image is available.\n\nQuit anyway?",
+            L"AppSandbox",MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    }
+    return TRUE;
+}
+
 static void tray_show_menu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -1363,7 +1376,7 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
         ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
-        DestroyWindow(hwnd);
+        if (confirm_download_exit(hwnd)) DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
@@ -1776,7 +1789,7 @@ static void handle_webview2_message(const wchar_t *json)
         ZeroMemory(&ofn, sizeof(ofn));
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+        ofn.lpstrFilter = L"Image Files (*.iso, *.esd)\0*.iso;*.esd\0All Files\0*.*\0";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -2352,7 +2365,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             webview2_post(L"{\"type\":\"gridClosed\"}");
             return 0;
         }
-        DestroyWindow(hwnd);
+        if (confirm_download_exit(hwnd)) DestroyWindow(hwnd);
         return 0;
     }
 

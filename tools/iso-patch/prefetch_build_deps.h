@@ -55,7 +55,8 @@ int do_prefetch_build_deps(const wchar_t *codename,
                            const wchar_t *iso_root,
                            const ubuntu_media_t *media);
 
-int prefetch_sha256_file(const wchar_t *path, char *hex_out);
 #endif
+
+int prefetch_sha256_file(const sqfs_path_char *path, char *hex_out);
 
 #endif /* PREFETCH_BUILD_DEPS_H */
