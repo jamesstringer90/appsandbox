@@ -222,7 +222,7 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};
-    case 120:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
+    case ASB_NOT_IMPLEMENTED:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
     }
 }
