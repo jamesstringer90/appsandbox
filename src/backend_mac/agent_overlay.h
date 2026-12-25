@@ -5,7 +5,6 @@ FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 @interface AsbViewerWindow:NSWindow <NSMenuDelegate>
 @property(nonatomic,copy) NSString *vmName;
 @property(nonatomic) uint64_t vmId;
-@property(nonatomic) BOOL microphoneInBackground;
 @property(nonatomic,readonly) uint32_t sharingState;
 @property(nonatomic) uint32_t lastGridOptions;
 @property(nonatomic,readonly) BOOL viewerFullscreen;
@@ -17,6 +16,7 @@ FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 @property(nonatomic,copy) void (^populateViewerOptions)(NSMenu *menu);
 - (BOOL)setFullscreenEnabled:(BOOL)enabled;
 - (void)fullscreenTransitionFinished;
+- (void)startAudio;
 - (void)populateViewerMenu:(NSMenu *)menu;
 @end
 

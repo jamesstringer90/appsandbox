@@ -67,6 +67,7 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, nullable)     VmAgentIddStatus onIddStatusChange;
 @property (nonatomic, copy, nullable)     VmAgentVersionChange onVersionChange;
 @property (nonatomic, copy, nullable)     dispatch_block_t onDiskResizeSupported;
+@property (nonatomic, copy, nullable)     dispatch_block_t onHalAudio;
 @property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
 
 @property (nonatomic, copy, nullable) NSString *gpuPayloadDirectory;

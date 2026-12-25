@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utmpx.h>
+#include "audio.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -35,6 +36,8 @@ static NSString *const live_directory = @"/Library/AppSandbox";
 static NSString *const agent_plist = @"/Library/LaunchDaemons/com.appsandbox.agent.plist";
 static NSString *const clipboard_plist = @"/Library/LaunchAgents/com.appsandbox.clipboard.plist";
 static NSFileHandle *log_handle;
+static NSString *const audio_bundle = @ASB_AUDIO_DRIVER;
+static NSString *const audio_directory = @"/" ASB_AUDIO_DIRECTORY;
 static BOOL elevated_child;
 
 static NSString *path_string(const char *path)
@@ -176,7 +179,8 @@ static BOOL expected_plist(NSString *path, NSString *label, NSString *program)
 
 static BOOL valid_payload(NSString *payload, NSString *version)
 {
-    if (!version.length) return NO;
+    if (!version.length || ![binary_version([payload stringByAppendingPathComponent:audio_bundle]) isEqual:version])
+        return NO;
     for (size_t i = 0; i < 2; i++) {
         NSString *path = [payload stringByAppendingPathComponent:path_string(files[i].name)];
         struct stat st;
@@ -278,6 +282,11 @@ static NSString *inventory(NSString *payload, NSString *target, BOOL *current, B
         NSString *shown = version ?: ([fm fileExistsAtPath:path] ? @"Unknown (legacy)" : @"Not installed");
         [table appendFormat:@"%-26s  %-18s  %s\n", name.UTF8String, shown.UTF8String, target.UTF8String];
     }
+    NSString *audio = binary_version([audio_directory stringByAppendingPathComponent:audio_bundle]);
+    if (![audio isEqual:target]) *current = NO;
+    if (audio && [audio compare:target options:NSNumericSearch] == NSOrderedDescending) *compatible = NO;
+    [table appendFormat:@"%-26s  %-18s  %s\n", audio_bundle.UTF8String,
+        (audio ?: @"Not installed").UTF8String, target.UTF8String];
     BOOL definitions_current = YES;
     for (size_t i = 2; i < COUNT(files); i++) {
         NSString *src = [payload stringByAppendingPathComponent:path_string(files[i].name)];
@@ -350,6 +359,11 @@ static int install_upgrade(BOOL quiet, BOOL force)
     NSBundle *bundle = NSBundle.mainBundle;
     NSString *payload = [bundle.resourcePath stringByAppendingPathComponent:@"agent_mac"];
     NSString *target = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+    NSString *audio = [audio_directory stringByAppendingPathComponent:audio_bundle];
+    BOOL have_audio = [fm fileExistsAtPath:audio];
+    if (!trusted_directory(@"/Library/Audio") || !trusted_directory(@"/Library/Audio/Plug-Ins") ||
+        !trusted_directory(audio_directory) || (have_audio && !trusted_directory(audio)))
+        return fail(@"The audio plug-in directory has unexpected ownership or type.", quiet);
     BOOL existed[COUNT(files)] = {0}, changed[COUNT(files)] = {0};
     if (!trusted_directory(@"/Library") || !trusted_directory(live_directory) ||
         !trusted_directory(@"/Library/LaunchDaemons") || !trusted_directory(@"/Library/LaunchAgents"))
@@ -404,7 +418,8 @@ static int install_upgrade(BOOL quiet, BOOL force)
     if (current) report(@"Force reinstalling all applicable components at the same version.");
     NSError *error = nil;
     int result = 1;
-    BOOL restored = YES, restart = NO;
+    BOOL restored = YES, restart = NO, replaced_audio = NO;
+    NSString *new_audio = [work stringByAppendingPathComponent:audio_bundle];
     NSArray<NSDictionary *> *jobs = nil;
     NSMutableArray<NSDictionary *> *stopped = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *started = [NSMutableArray array];
@@ -415,6 +430,17 @@ static int install_upgrade(BOOL quiet, BOOL force)
     if (!valid_payload(payload, target) ||
         ![fm createDirectoryAtPath:backup withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:&error])
         goto done;
+
+    message = @"Could not stage the audio driver.";
+    for (size_t i = 0; i < COUNT(asb_audio_files); ++i) {
+        NSString *relative = @(asb_audio_files[i].path);
+        NSString *destination = [new_audio stringByAppendingPathComponent:relative];
+        if (![fm createDirectoryAtPath:destination.stringByDeletingLastPathComponent
+            withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0755} error:&error] ||
+            !copy_replace([[payload stringByAppendingPathComponent:audio_bundle] stringByAppendingPathComponent:relative],
+                          destination, asb_audio_files[i].mode)) goto done;
+    }
+    if (![binary_version(new_audio) isEqual:target]) goto done;
 
     message = @"Could not back up the installed guest components.";
     for (size_t i = 0; i < COUNT(files); i++) {
@@ -436,6 +462,10 @@ static int install_upgrade(BOOL quiet, BOOL force)
                 path_string(files[i].destination), files[i].mode)) goto rollback;
         changed[i] = YES;
     }
+    message = @"Could not replace the audio driver.";
+    if (renamex_np(new_audio.fileSystemRepresentation, audio.fileSystemRepresentation,
+                   have_audio ? RENAME_SWAP : RENAME_EXCL) != 0) goto rollback;
+    replaced_audio = YES;
     message = @"Could not restart the upgraded guest services.";
     for (NSDictionary *job in [jobs reverseObjectEnumerator]) {
         [started addObject:job];
@@ -450,6 +480,8 @@ rollback:
     report(message);
     for (NSDictionary *job in started)
         if (!stop_job(job)) restored = NO;
+    if (replaced_audio && renamex_np(audio.fileSystemRepresentation, new_audio.fileSystemRepresentation,
+                                     have_audio ? RENAME_SWAP : RENAME_EXCL) != 0) restored = NO;
     for (size_t i = 0; i < COUNT(files); i++) {
         if (!changed[i]) continue;
         NSString *path = path_string(files[i].destination);

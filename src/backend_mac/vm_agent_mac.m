@@ -2,6 +2,7 @@
 #include "agent_version.h"
 #include "../core/protocol.h"
 #include "../../tools/transport/asb_files.h"
+#include "../../tools/agent_mac/audio.h"
 #import "asb_ivshmem_transport.h"
 #import "vm_plan9_mac.h"
 
@@ -465,6 +466,11 @@
                                 strncmp(line, "gpu_copy_error:", 15) == 0))
             [self stopGpuServer];
         [self logFmt:@"[%@] %s", self.vmName, line];
+        return;
+    }
+    if (strcmp(line, ASB_AUDIO_CAPABILITY) == 0) {
+        dispatch_block_t cb = self.onHalAudio;
+        if (cb) dispatch_async(dispatch_get_main_queue(), cb);
         return;
     }
     if (strcmp(line, "disk_resize:supported") == 0) {

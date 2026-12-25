@@ -867,7 +867,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!strcmp(operation,"ssh_close"))};return 0;
     }
     if (!strncmp(operation,"microphone_",11)) {
-        if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status")) return ASB_NOT_IMPLEMENTED;
+        if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status") &&
+            !asb_mic_status(target->id).supported) return ASB_NOT_IMPLEMENTED;
         unsigned error=0;
         if (!strcmp(operation,"microphone_configure")) {
             error=asb_mic_configure(target->id,[body[@"enabled"] boolValue],NULL);

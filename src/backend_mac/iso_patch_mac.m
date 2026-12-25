@@ -2,6 +2,7 @@
 #import "iso_patch_mac.h"
 #include "linux_deps.h"
 #include "linux_provision.h"
+#include "../../tools/agent_mac/audio.h"
 #import "vm_dir.h"               /* AppSandbox support root (sibling of VMs/) for the driver cache */
 #import "asb_network_mac.h"
 #import <Carbon/Carbon.h>
@@ -797,6 +798,11 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
         @"%@/firstboot.sh\tLibrary/AppSandbox/firstboot.sh\t0755\troot:wheel\n"
         @"%@/com.appsandbox.firstboot.plist\tLibrary/LaunchDaemons/com.appsandbox.firstboot.plist\t0644\troot:wheel\n",
         binPath, dir, dir, dir];
+    for (size_t i = 0; i < sizeof(asb_audio_files) / sizeof(asb_audio_files[0]); ++i) {
+        NSString *relative = [@ASB_AUDIO_DRIVER stringByAppendingPathComponent:@(asb_audio_files[i].path)];
+        [m appendFormat:@"%@/%@\t%s/%@\t%04o\troot:wheel\n",
+            dir, relative, ASB_AUDIO_DIRECTORY, relative, asb_audio_files[i].mode];
+    }
     if (haveClip) {
         [m appendFormat:@"%@\tLibrary/AppSandbox/appsandbox-clipboard\t0755\troot:wheel\n",
             clipBin];

@@ -19,3 +19,15 @@ static inline int idd_wr_full(IddSocket fd, const void *buf, int len)
     }
     return 1;
 }
+
+static inline int idd_rd_full(IddSocket fd, void *buf, int len)
+{
+    char *p = (char *)buf;
+    int got = 0;
+    while (got < len) {
+        int n = (int)recv(fd, p + got, len - got, 0);
+        if (n <= 0) return 0;
+        got += (int)n;
+    }
+    return 1;
+}

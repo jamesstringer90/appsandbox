@@ -8,12 +8,6 @@
  * transport the agent/ssh/clipboard helpers use. The result is an interactive
  * Windows desktop in a real AppKit window.
  *
- * It also owns the guest's AUDIO (ch4) and CLIPBOARD (ch5 Mac->Win writer +
- * ch6 Win->Mac reader) host consumers, tied to the same open/close lifecycle:
- * opening the window starts those reader threads (playback via CoreAudio,
- * NSPasteboard <-> Windows clipboard sync), and closing it tears them down.
- * The ring reads/writes go through blocking fd I/O over -connectChannel:timeoutMs:.
- *
  * Mirrors VzDisplayWindow's surface (-initWith.../-showDisplay/-window/userClosed)
  * so asb_core_mac's g_display_refs[] and the headless daemon treat both uniformly.
  */
@@ -30,7 +24,6 @@
    report displayOpen and to reap a self-closed window before reopening. */
 @property (nonatomic) BOOL userClosed;
 @property (nonatomic, readonly) uint64_t vmId;
-@property (nonatomic, readonly) BOOL audioMuted;
 
 /* `transport` is the VM's ivshmem transport (QemuVm.transport), available once the
    VM is Running. `name` titles the window. The controller starts a ch2 reader

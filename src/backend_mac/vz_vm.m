@@ -13,12 +13,10 @@ void vz_vm_set_no_audio(BOOL no_audio) { g_no_audio = no_audio; }
 
 static VZVirtioSoundDeviceConfiguration *BuildAudio(void) {
     VZVirtioSoundDeviceConfiguration *audio = [[VZVirtioSoundDeviceConfiguration alloc] init];
-    VZVirtioSoundDeviceInputStreamConfiguration *input =
-        [[VZVirtioSoundDeviceInputStreamConfiguration alloc] init];
     VZVirtioSoundDeviceOutputStreamConfiguration *output =
         [[VZVirtioSoundDeviceOutputStreamConfiguration alloc] init];
     output.sink = [[VZHostAudioOutputStreamSink alloc] init];
-    audio.streams = @[input, output];
+    audio.streams = @[output];
     return audio;
 }
 
@@ -120,7 +118,6 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.pointingDevices = @[[[VZMacTrackpadConfiguration alloc] init],
                                 [[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
     config.keyboards = @[[[VZUSBKeyboardConfiguration alloc] init]];
-    config.audioDevices = @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
     if (![config validateWithError:error]) return nil;
@@ -128,6 +125,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
 }
 
 + (VzVm *)loadVmNamed:(NSString *)name
+             halAudio:(BOOL)halAudio
                 ramMb:(int)ramMb
              cpuCores:(int)cpuCores
            macAddress:(VZMACAddress *)macAddress
@@ -180,7 +178,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.pointingDevices = @[[[VZMacTrackpadConfiguration alloc] init],
                                 [[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
     config.keyboards = @[[[VZUSBKeyboardConfiguration alloc] init]];
-    config.audioDevices = g_no_audio ? @[] : @[BuildAudio()];
+    config.audioDevices = (g_no_audio || halAudio) ? @[] : @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
     if (![config validateWithError:error]) return nil;

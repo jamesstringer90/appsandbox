@@ -1,7 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "agent_overlay.h"
 #import "asb_core_mac.h"
-#import "idd_display.h"
+#import "vm_audio.h"
 #import "vm_dir.h"
 #import "file_explorer.h"
 #import <WebKit/WebKit.h>
@@ -58,6 +58,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 @end
 
 @implementation AsbViewerWindow {
+    AsbVmAudio *_audio;
+    BOOL _microphoneInBackground;
     NSInteger _fullscreenTransition;
     NSColor *_gridBackground;
     BOOL _gridOpaque;
@@ -72,6 +74,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     if (!self) return nil;
     self.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(stopAudio:) name:NSWindowWillCloseNotification object:self];
     for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
                                       NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
         [center addObserver:self selector:@selector(fullscreenChanged:) name:name object:self];
@@ -86,7 +89,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 - (void)microphoneFocusChanged:(NSNotification *)notification {
     BOOL focused = NSApp.isActive && self.isKeyWindow && !self.isMiniaturized && self.isVisible &&
         ![notification.name isEqualToString:NSWindowWillMiniaturizeNotification];
-    asb_mic_viewer_focus(self.vmId, focused, self.microphoneInBackground);
+    asb_mic_viewer_focus(self.vmId, focused, _microphoneInBackground);
 }
 
 - (BOOL)canBecomeKeyWindow {
@@ -243,10 +246,36 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     asb_events_changed();
 }
 
+- (void)startAudio {
+    if (_audio) return;
+    NSNumber *background = [VmDir displaySettingsForVm:self.vmName][@"microphoneInBackground"];
+    _microphoneInBackground = [background isKindOfClass:NSNumber.class] && background.intValue == 1;
+    _audio = [[AsbVmAudio alloc] initWithVmId:self.vmId];
+    [self microphoneFocusChanged:nil];
+}
+
+- (void)refreshAudioStatus {
+    if (!_audio || self.inGrid) return;
+    AsbMicrophoneStatus mic = asb_mic_status(self.vmId);
+    NSString *subtitle = mic.active ? @"Microphone shared" : mic.enabled ? @"Microphone paused" :
+        mic.authorized ? @"Microphone muted" : @"";
+    if (![self.subtitle isEqualToString:subtitle]) self.subtitle = subtitle;
+}
+
+- (void)stopAudio:(NSNotification *)notification {
+    if (!_audio) return;
+    asb_mic_viewer_focus(self.vmId, NO, NO);
+    [_audio stop];
+    _audio = nil;
+}
+
+- (void)toggleAudioMute:(id)sender {
+    _audio.audioMuted = !_audio.audioMuted;
+    self.title = [NSString stringWithFormat:@"%@%@ — Display", _audio.audioMuted ? @"🔇 " : @"", self.vmName];
+}
+
 - (uint32_t)sharingState {
-    IddDisplayWindow *idd = [self.windowController isKindOfClass:IddDisplayWindow.class] ?
-        (IddDisplayWindow *)self.windowController : nil;
-    uint32_t state = asb_viewer_sharing_state(asb_mic_status(self.vmId), idd != nil, idd.audioMuted,
+    uint32_t state = asb_viewer_sharing_state(asb_mic_status(self.vmId), _audio != nil, _audio.audioMuted,
         asb_mac_vm_clipboard_sharing_enabled(self.vmId), asb_file_supported(self.vmId));
     return self.attachedSheet ? state & 0xffff0000u : state;
 }
@@ -258,6 +287,12 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)populateViewerMenu:(NSMenu *)menu {
     [menu removeAllItems];
+    if (_audio) {
+        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
+        mute.target = self;
+        mute.tag = ASB_VIEWER_MUTE;
+        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     if (self.populateViewerOptions) self.populateViewerOptions(menu);
     uint32_t state = self.sharingState;
     NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
@@ -301,15 +336,15 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     NSMenuItem *background = [inputs addItemWithTitle:@"Send microphone audio when this VM is in the background"
         action:@selector(toggleMicrophoneBackground:) keyEquivalent:@""];
     background.target = self;
-    background.state = self.microphoneInBackground ? NSControlStateValueOn : NSControlStateValueOff;
+    background.state = _microphoneInBackground ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)toggleMicrophoneBackground:(id)sender {
     (void)sender;
-    self.microphoneInBackground = !self.microphoneInBackground;
+    _microphoneInBackground = !_microphoneInBackground;
     [self microphoneFocusChanged:nil];
     NSError *error = nil;
-    if (![VmDir saveDisplaySettings:@{@"microphoneInBackground": @(self.microphoneInBackground)} forVm:self.vmName error:&error])
+    if (![VmDir saveDisplaySettings:@{@"microphoneInBackground": @(_microphoneInBackground)} forVm:self.vmName error:&error])
         NSLog(@"IDD [%@]: Could not save display settings: %@", self.vmName, error);
 }
 
@@ -349,6 +384,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 }
 
 - (void)dealloc {
+    [self stopAudio:nil];
     if (_gridDragMonitor) [NSEvent removeMonitor:_gridDragMonitor];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
@@ -653,6 +689,8 @@ static AsbVmMenuPanel *activeVmMenu;
 - (void)refresh
 {
     if (_closed) return;
+    NSWindow *window = _view.window;
+    if ([window isKindOfClass:AsbViewerWindow.class]) [(AsbViewerWindow *)window refreshAudioStatus];
     if (!_input) {
         AsbMacHeadlessTarget target={0};
         if (asb_mac_target(_identity,&target)) {
