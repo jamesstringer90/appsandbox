@@ -40,6 +40,18 @@ typedef struct {
 
 typedef struct wim wim_t;
 
+typedef struct {
+    uint64_t start, file_offset;
+    uint32_t size, stored;
+} wim_solid_chunk_t;
+
+size_t wim_solid_count(const wim_t *w);
+const wim_solid_chunk_t *wim_solid_chunk(const wim_t *w, size_t index);
+size_t wim_solid_find(const wim_t *w, uint64_t offset);
+int wim_solid_decode(const wim_t *w, size_t index, uint8_t *out);
+int wim_solid_read(const wim_t *w, const wim_resource_t *r, uint8_t *out);
+uint32_t wim_home_arm64(const wim_t *w);
+
 wim_t      *wim_open(const char *path);
 void        wim_close(wim_t *w);
 
@@ -64,10 +76,6 @@ int wim_pread(const wim_t *w, void *buf, size_t len, uint64_t off);
  * through the chunk reader + decompressors (resource.c). */
 int wim_read_uncompressed(const wim_t *w, const wim_resource_t *r, uint8_t *out);
 
-/* Read a full resource (uncompressed, or XPRESS/LZX/LZMS chunked) into `out`
- * (must hold orig_size bytes). Dispatches per-chunk to the codecs. Returns 0 on
- * success, -1 on malformed input, -2 if solid (LZMS) and that path isn't wired
- * yet. Implemented in resource.c. */
 int wim_read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out);
 
 /* ---- WIM XML metadata (the rhXmlData resource @ header 0x48) ----

@@ -105,16 +105,7 @@ uint64_t ntfs_add_file(ntfs_writer_t *w, uint64_t parent_ref,
                        uint64_t ctime, uint64_t atime, uint64_t mtime,
                        const void *data, uint64_t size);
 
-/* Like ntfs_add_file but DEFERS the $DATA write: builds the record, allocates a
- * single contiguous non-resident run for `size` bytes, records the run, and
- * returns via *out_byte_off the ABSOLUTE image byte offset where exactly `size`
- * bytes of file content must be written later (the last cluster's slack is left
- * as the image's natural zeros). `size` MUST be large enough to be non-resident
- * (caller passes size>700). No bytes are written to disk by this call, so a
- * worker thread can fill *out_byte_off concurrently via blockio_pwrite while the
- * main thread keeps building metadata. Returns the MFT ref or 0 (out_byte_off=0
- * on failure). Cluster allocation is sequential/deterministic, so the resulting
- * layout is identical to the single-threaded ntfs_add_file path. */
+uint8_t *ntfs_deferred_resident(ntfs_writer_t *w, uint64_t ref, uint64_t size);
 uint64_t ntfs_add_file_deferred(ntfs_writer_t *w, uint64_t parent_ref,
                        const uint16_t *name, int name_chars,
                        const uint16_t *short_name, int short_name_chars,

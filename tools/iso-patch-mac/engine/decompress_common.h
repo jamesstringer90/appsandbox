@@ -58,7 +58,7 @@ static inline unsigned bs_bytes_left(const bitstream_t *bs) {
 
 #define HUFF_ROOT_BITS 10
 #define HUFF_MAX_BITS 16
-#define HUFF_MAX_SYMS 512
+#define HUFF_MAX_SYMS 799
 
 typedef struct {
     uint16_t table[1u << HUFF_ROOT_BITS];
