@@ -17,6 +17,7 @@
 #include "headless_vm.h"
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
 #include "gpu_enum.h"
 #include "cuda_update.h"
 #include "gpu_delivery.h"
@@ -1871,6 +1872,7 @@ done:
                 if (heap_inst) {
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
+                    inst->usb = heap_inst->usb;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
                     asb_file_activate(inst->unique_id,&inst->runtime_id);
@@ -2436,6 +2438,7 @@ done:
                 if (heap_inst) {
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
+                    inst->usb = heap_inst->usb;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
                     asb_file_activate(inst->unique_id,&inst->runtime_id);
@@ -2545,6 +2548,7 @@ ASB_API HRESULT asb_init(void)
         asb_log(L"HCS: Available");
 
     vmms_cert_ensure();
+    usb_device_init();
 
     if (!hcn_init()) {
         asb_log(L"HCN: NOT available");
@@ -2602,6 +2606,7 @@ ASB_API void asb_cleanup(void)
     }
     if (stopped_running_vm) save_vm_list();
 
+    usb_device_cleanup();
     hcs_cleanup();
     hcn_cleanup();
     asb_clipboard_temp_shutdown();
@@ -2635,9 +2640,11 @@ ASB_API void asb_detach(void)
         vm_agent_stop(&VM_AT(i));
         idd_probe_stop(&VM_AT(i));
         hcs_unregister_vm_callback(&VM_AT(i));
+        hcs_release_usb(&VM_AT(i));
         VM_AT(i).handle = NULL;  /* abandon handle - OS will close it */
     }
 
+    usb_device_cleanup();
     asb_clipboard_temp_shutdown();
     g_initialized = FALSE;
 }

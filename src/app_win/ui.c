@@ -16,6 +16,7 @@
 #include "headless.h"
 #include "resource.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
 #include "snapshot.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
@@ -668,18 +669,42 @@ static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
     webview2_post(reply);
 }
 
-static void send_force_stop_check(const VmInstance *vm, BOOL transfers_pending)
+static BOOL usb_storage(AsbVmId id)
 {
+    UsbSelection devices[ASB_USB_PORTS];
+    for (int i = 0; i < asb_vm_count(); ++i) {
+        VmInstance *vm = asb_vm_instance(asb_vm_get(i));
+        if (!vm || !vm->running || (id && vm->unique_id != id)) continue;
+        int count = hcs_get_usb(vm, devices);
+        if (count == -1) return TRUE;
+        for (int j = 0; j < count; ++j)
+            if (devices[j].storage) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL stop_confirmed(const VmInstance *vm, const wchar_t *json, BOOL force)
+{
+    BOOL check = FALSE, transfers_confirmed = FALSE, storage_confirmed = FALSE;
+    json_get_bool(json, L"checkOnly", &check);
+    json_get_bool(json, L"fileTransfersConfirmed", &transfers_confirmed);
+    json_get_bool(json, L"usbStorageConfirmed", &storage_confirmed);
+    BOOL transfers = asb_file_pending(vm->unique_id);
+    BOOL storage = usb_storage(vm->unique_id);
+    if (!check && (!transfers || transfers_confirmed) && (!storage || storage_confirmed)) return TRUE;
     wchar_t reply[256], id[ASB_TEMPLATE_ID_TEXT_SIZE];
     JsonBuilder jb;
     asb_resource_id_format_w(vm->unique_id,vm->is_template,id);
     jb_init(&jb,reply,ARRAYSIZE(reply));
     jb_object_begin(&jb);
-    jb_string(&jb,L"type",L"forceStopCheck");
+    jb_string(&jb,L"type",L"stopCheck");
     jb_string(&jb,L"vmId",id);
-    jb_bool(&jb,L"transfersPending",transfers_pending);
+    jb_bool(&jb,L"force",force);
+    jb_bool(&jb,L"transfersPending",transfers);
+    jb_bool(&jb,L"usbStorage",storage);
     jb_object_end(&jb);
     webview2_post(reply);
+    return FALSE;
 }
 
 /* ---- Display connections ---- */
@@ -1233,17 +1258,23 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
-static BOOL confirm_transfer_shutdown(HWND hwnd, AsbVmId id)
+static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force)
 {
-    if (!asb_file_pending(id)) return TRUE;
-    TASKDIALOG_BUTTON buttons[]={{IDOK,L"Force Stop"},{IDCANCEL,L"Cancel"}};
+    BOOL transfers = asb_file_pending(id), storage = usb_storage(id);
+    if (!transfers && !storage) return TRUE;
+    TASKDIALOG_BUTTON buttons[]={{IDOK,!id ? L"Quit" : force ? L"Force Stop" : L"Shut Down"},{IDCANCEL,L"Cancel"}};
+    wchar_t warning[384] = L"";
+    if (transfers) wcscat_s(warning, ARRAYSIZE(warning), L"Active and queued file transfers will be canceled.");
+    if (transfers && storage) wcscat_s(warning, ARRAYSIZE(warning), L"\n\n");
+    if (storage) wcscat_s(warning, ARRAYSIZE(warning),
+        L"Eject USB storage inside the VM first. Unfinished writes can cause data loss.");
     TASKDIALOGCONFIG tdc={0};
     tdc.cbSize=sizeof(tdc);
     tdc.hwndParent=hwnd;
     tdc.pszWindowTitle=L"App Sandbox";
     tdc.pszMainIcon=TD_WARNING_ICON;
-    tdc.pszMainInstruction=L"File transfers are in progress";
-    tdc.pszContent=L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    tdc.pszMainInstruction=!id ? L"Quit App Sandbox and stop all VMs?" : force ? L"Force stop this VM?" : L"Shut down this VM?";
+    tdc.pszContent=warning;
     tdc.cButtons=ARRAYSIZE(buttons);
     tdc.pButtons=buttons;
     tdc.nDefaultButton=IDCANCEL;
@@ -1363,13 +1394,13 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
         ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
-        DestroyWindow(hwnd);
+        if (confirm_shutdown(hwnd, 0, TRUE)) DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         int vi = vm ? asb_vm_index((AsbVm)vm) : -1;
         if (vi < 0) return;
-        if (!confirm_transfer_shutdown(hwnd,vm->unique_id)) return;
+        if (!confirm_shutdown(hwnd,vm->unique_id,TRUE)) return;
         vm=asb_find_vm_by_id(vm_ids[slot]);
         vi=vm?asb_vm_index((AsbVm)vm):-1;
         if (vi<0) return;
@@ -1381,6 +1412,8 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
         int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
+        if (!vm || !confirm_shutdown(hwnd, vm->unique_id, FALSE)) return;
+        vm = asb_find_vm_by_id(vm_ids[slot]);
         if (!vm) return;
         asb_vm_shutdown((AsbVm)vm);
         send_vm_list();
@@ -1567,30 +1600,16 @@ static void handle_webview2_message(const wchar_t *json)
             asb_vm_start(asb_vm_get(idx), si, bi, bname);
             send_vm_list();
         }
-    } else if (wcscmp(action, L"shutdownVm") == 0) {
+    } else if (wcscmp(action, L"shutdownVm") == 0 || wcscmp(action, L"stopVm") == 0) {
         int idx;
         if (json_vm_index(json, &idx)) {
+            BOOL force = !wcscmp(action, L"stopVm");
+            VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+            if (!vm || !stop_confirmed(vm, json, force)) return;
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_shutdown(asb_vm_get(idx));
-            send_vm_list();
-        }
-    } else if (wcscmp(action, L"stopVm") == 0) {
-        int idx;
-        if (json_vm_index(json, &idx)) {
-            VmInstance *vm=asb_vm_instance(asb_vm_get(idx));
-            BOOL check_only=FALSE,confirmed=FALSE;
-            if (!vm) return;
-            json_get_bool(json,L"checkOnly",&check_only);
-            json_get_bool(json,L"fileTransfersConfirmed",&confirmed);
-            BOOL pending=asb_file_pending(vm->unique_id);
-            if (check_only || (pending && !confirmed)) {
-                send_force_stop_check(vm,pending);
-                return;
-            }
-            safe_destroy_rdp(idx);
-            safe_destroy_idd(idx);
-            asb_vm_stop(asb_vm_get(idx));
+            if (force) asb_vm_stop(asb_vm_get(idx));
+            else asb_vm_shutdown(asb_vm_get(idx));
             send_vm_list();
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {

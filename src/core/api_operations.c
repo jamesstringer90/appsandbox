@@ -12,6 +12,7 @@
 #define DISK "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Ubuntu 26.04 LTS: minimum and default 40 GB. Windows/macOS: minimum and default 64 GB. Omitted or zero uses the default or the larger template disk size.\"}"
 #define GRID_EXPANDED "\"expandedVmId\":{\"type\":\"string\",\"pattern\":\"^(all|vm-[0-9a-f]{16})$\"}"
 #define VM "\"vm_id\":{\"type\":\"string\",\"pattern\":\"^vm-[0-9a-f]{16}$\"}"
+#define USB_DEVICE "\"deviceId\":{\"type\":\"string\",\"pattern\":\"^usb-[0-9a-f]{16}$\"}"
 #define TEMPLATE "\"template_id\":{\"type\":\"string\",\"pattern\":\"^template-[0-9a-f]{16}$\"}"
 #define TRANSFER "\"transfer_id\":{\"type\":\"string\",\"pattern\":\"^ft-[0-9a-f]{16}$\"}"
 #define OP(name,description,method,path,properties,required) \
@@ -74,6 +75,9 @@ const char *asb_api_operations_json(void)
         OP("file_transfer_list","List recent file transfers for the VM, including progress and completion status.","GET","/vm-ids/{vm_id}/files/transfers",VM,"\"vm_id\"") ","
         OP("file_transfer_status","Read transfer state, byte counts, speed, completed files and any error.","GET","/vm-ids/{vm_id}/files/transfers/{transfer_id}",VM "," TRANSFER,"\"vm_id\",\"transfer_id\"") ","
         OP("file_transfer_cancel","Cancel a transfer. Poll status until cancellation completes.","DELETE","/vm-ids/{vm_id}/files/transfers/{transfer_id}",VM "," TRANSFER,"\"vm_id\",\"transfer_id\"") ","
+        OP("usb_status","List available removable USB devices, devices connected to this running VM and its USB capacity. For macOS guests, run the GUI and assign devices to App Sandbox in the macOS accessory menu first. Connected devices report a storage flag. Eject USB storage in the guest before disconnecting it or stopping the VM. Network adapters and hubs are excluded. Device IDs can change on reconnection.","GET","/vm-ids/{vm_id}/usb",VM,"\"vm_id\"") ","
+        OP("usb_connect","Give this running VM exclusive read and write access to the entire host USB device until disconnected or the VM stops. Use only the device explicitly authorized by the user. Pass its current deviceId from usb_status. Guest enumeration is asynchronous.","POST","/vm-ids/{vm_id}/usb",VM "," USB_DEVICE,"\"vm_id\",\"deviceId\"") ","
+        OP("usb_disconnect","Disconnect a USB device from the VM. Eject storage in the VM first. Specify its connected deviceId from usb_status when more than one device is connected. For macOS guests, release the device in the macOS accessory menu to return it to the host.","DELETE","/vm-ids/{vm_id}/usb",VM "," USB_DEVICE,"\"vm_id\"") ","
         OP("microphone_status","Read microphone availability, local consent, host capture and PCM counters. guestCaptureActive reports guest capture stream activity while sharing or injecting audio, or null if unknown. Open the viewer first.","GET","/vm-ids/{vm_id}/microphone",VM,"\"vm_id\"") ","
         OP("microphone_cancel","Cancel queued or playing microphone audio without changing live sharing.","DELETE","/vm-ids/{vm_id}/microphone/inject",VM,"\"vm_id\"") ","
         OP("microphone_inject","Play signed 16-bit little-endian mono 48000 Hz PCM through the guest microphone. Up to 24000 frames per call, 60 seconds total. For multiple chunks pass offsetFrames and final=false until the last chunk. Live capture must be off.","POST","/vm-ids/{vm_id}/microphone/inject",VM ",\"pcmBase64\":{\"type\":\"string\",\"minLength\":4,\"maxLength\":" ASB_STRING(ASB_MIC_CHUNK_BASE64) "},\"offsetFrames\":{\"type\":\"integer\",\"minimum\":0},\"final\":" BOOL,"\"vm_id\",\"pcmBase64\"") ","

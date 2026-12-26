@@ -175,7 +175,7 @@ window.onHostMessage = function(msg) {
             }
             break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
-        case 'forceStopCheck': onForceStopCheck(msg); break;
+        case 'stopCheck': onStopCheck(msg); break;
         case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
         case 'adapters':      populateAdapters(msg); break;
         case 'templates':     populateTemplates(msg.templates); break;
@@ -2455,38 +2455,30 @@ function onStopVm(idx) {
     }
 }
 
-function onForceStopCheck(msg) {
-    var idx = vmIndexById(msg.vmId);
-    var vm = vms[idx];
+async function onStopCheck(msg) {
+    var vm = vms[vmIndexById(msg.vmId)];
     if (!vm || !vm.running || pendingConfirm) return;
-    if (msg.transfersPending || localStorage.getItem('suppress_force_stop_warn') !== '1') {
-        showForceStopModal(idx, !!msg.transfersPending);
-    } else {
+    var required = msg.transfersPending || msg.usbStorage;
+    if (msg.force && !required && localStorage.getItem('suppress_force_stop_warn') === '1') {
         sendCmd('stopVm', { vmId: vm.id });
+        return;
     }
-}
-
-function showForceStopModal(idx, transfersPending) {
-    var vm = vms[idx];
-    if (!vm) return;
-    document.getElementById('modal-title').textContent = 'Force Stop';
-    document.getElementById('modal-message').textContent =
-        (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
-        'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
-        (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
-    document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
-
+    var action = msg.force ? 'Force Stop' : 'Shut Down';
+    var warnings = [];
+    if (msg.transfersPending) warnings.push('Active and queued file transfers will be canceled.');
+    if (msg.usbStorage) warnings.push('Eject USB storage inside the VM first. Unfinished writes can cause data loss.');
+    if (msg.force) warnings.push('Force Stop immediately powers off the VM and can corrupt its data.');
+    var decision = showModal(action + ' "' + vm.name + '"?', warnings.join('\n\n'), action);
     var cb = document.getElementById('modal-dont-show');
-    if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
-
-    document.getElementById('modal-overlay').classList.add('active');
-    pendingConfirm = { resolve: function(confirmed) {
-        if (confirmed) {
-            if (!transfersPending && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
-            sendCmd('stopVm', { vmId: vm.id, fileTransfersConfirmed: transfersPending });
-        }
-        if (cb) cb.parentElement.style.display = 'none';
-    }};
+    if (cb) { cb.checked = false; cb.parentElement.style.display = required ? 'none' : ''; }
+    document.getElementById('modal-cancel-btn').focus();
+    var confirmed = await decision;
+    if (cb) cb.parentElement.style.display = 'none';
+    if (!confirmed) return;
+    if (!required && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
+    sendCmd(msg.force ? 'stopVm' : 'shutdownVm', {
+        vmId: vm.id, fileTransfersConfirmed: msg.transfersPending, usbStorageConfirmed: msg.usbStorage
+    });
 }
 
 /* ---- Delete VM ---- */

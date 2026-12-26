@@ -223,6 +223,9 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};
     case ASB_NOT_IMPLEMENTED:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
+    case ASB_USB_UNAVAILABLE:return (AsbApiOperationError){404,"usb_unavailable","This USB device is no longer available. Refresh usb_status."};
+    case ASB_USB_CAPTURE_FAILED:return (AsbApiOperationError){409,"usb_failed","The host could not claim this USB device. It may be busy or require unsupported USB features."};
+    case ASB_USB_DRIVE_BUSY:return (AsbApiOperationError){409,"usb_busy","Close files on this USB drive before connecting it to the VM."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
     }
 }
@@ -487,6 +490,7 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
     *session_id=0;
+    if (!wcscmp(path,L"usb")) return get?L"usb_status":post?L"usb_connect":del?L"usb_disconnect":NULL;
     if (get && !wcscmp(path,L"microphone")) return L"microphone_status";
     if (!wcscmp(path,L"microphone/inject")) return post?L"microphone_inject":del?L"microphone_cancel":NULL;
     if (post && !wcscmp(path,L"screenshot")) return L"screenshot";

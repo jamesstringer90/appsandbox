@@ -170,6 +170,7 @@
     <ClCompile Include="src\core\asb_events.c" />
     <ClCompile Include="src\core\api_json.c" />
     <ClCompile Include="src\core\input_router.c" />
+    <ClCompile Include="src\core\usb_transfer.c" />
     <ClCompile Include="src\backend_win\headless_transport.c" />
     <ClCompile Include="src\backend_win\headless_input.c" />
     <ClCompile Include="src\backend_win\headless_capture.c" />
@@ -179,6 +180,8 @@
     <ClCompile Include="src\backend_win\asb_core.c" />
     <ClCompile Include="src\backend_win\asb_display.c" />
     <ClCompile Include="src\backend_win\hcs_vm.c" />
+    <ClCompile Include="src\backend_win\usb_controller.c" />
+    <ClCompile Include="src\backend_win\usb_device.c" />
     <ClCompile Include="src\backend_win\hcn_network.c" />
     <ClCompile Include="src\backend_win\gpu_enum.c" />
     <ClCompile Include="src\backend_win\gpu_delivery.c" />
@@ -211,6 +214,9 @@
     <ClInclude Include="src\backend_win\asb_display.h" />
     <ClInclude Include="src\ui.h" />
     <ClInclude Include="src\backend_win\hcs_vm.h" />
+    <ClInclude Include="src\backend_win\usb_controller.h" />
+    <ClInclude Include="src\backend_win\usb_device.h" />
+    <ClInclude Include="src\core\usb_transfer.h" />
     <ClInclude Include="src\backend_win\hcn_network.h" />
     <ClInclude Include="src\backend_win\gpu_enum.h" />
     <ClInclude Include="src\backend_win\gpu_delivery.h" />

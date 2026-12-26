@@ -13,7 +13,7 @@
 #include "asb_vm_id.h"
 #include "asb_template_id.h"
 
-@class VzVm, VzDisplayWindow, VmAgentMac, VmSshProxyMac;
+@class VzVm, VzDisplayWindow, VmAgentMac, VmSshProxyMac, AsbUsbPort;
 
 #define ASB_MAX_VMS 32
 #define ASB_MAC_METAL_GPU_ID @"appsandbox-metal"
@@ -88,6 +88,8 @@ int          asb_mac_vm_count(void);
 AsbVmMac    *asb_mac_vm_get(int index);
 AsbVmMac    *asb_mac_vm_find(const char *name);
 AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
+AsbUsbPort  *asb_mac_vm_usb(AsbVmId vm_id);
+BOOL         asb_mac_usb_storage(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);

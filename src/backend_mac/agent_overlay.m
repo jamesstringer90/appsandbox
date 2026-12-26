@@ -1,6 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "agent_overlay.h"
 #import "asb_core_mac.h"
+#import "usb_device.h"
 #import "vm_audio.h"
 #import "vm_dir.h"
 #import "file_explorer.h"
@@ -308,6 +309,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         inputs.delegate = self;
         share.submenu = inputs;
     }
+    if (asb_mac_vm_usb(self.vmId)) {
+        NSMenuItem *usb = [menu addItemWithTitle:@"USB devices…" action:@selector(chooseUSB:) keyEquivalent:@""];
+        usb.target = self;
+    }
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
     files.target=self;files.enabled=(state & ASB_VIEWER_FILES) != 0;
@@ -368,6 +373,73 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
             }
         });
     }];
+}
+
+- (void)chooseUSB:(id)sender {
+    AsbUsbPort *port = asb_mac_vm_usb(self.vmId);
+    if (!port || self.attachedSheet) return;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(queue, ^{
+        NSDictionary *state = port.status;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+            NSArray *current = state[@"connected"];
+            NSArray *devices = current.count == [state[@"capacity"] unsignedIntegerValue] ? current :
+                [current arrayByAddingObjectsFromArray:state[@"available"]];
+            NSAlert *alert = [NSAlert new];
+            if (!devices.count) {
+                if (![state[@"supported"] boolValue]) {
+                    alert.messageText = @"USB access is unavailable for this VM.";
+                } else {
+                    alert.messageText = @"No supported removable USB devices are available.";
+                    if (port.requiresAccessoryAccess)
+                        alert.informativeText = @"Use the USB accessory menu in the macOS menu bar to assign a device to App Sandbox, then open this list again.";
+                    else
+                        alert.informativeText = @"For USB storage, close open files and unmount the volumes in Disk Utility. Leave the drive plugged in.";
+                }
+                [alert beginSheetModalForWindow:self completionHandler:nil];
+                return;
+            }
+            alert.messageText = [NSString stringWithFormat:@"USB devices for %@", self.vmName];
+            alert.informativeText = port.requiresAccessoryAccess ?
+                @"Connecting gives the VM full read and write access to the entire device. Use the macOS USB accessory menu to assign more devices or return a disconnected device to the host." :
+                @"Connecting gives the VM full read and write access to the entire device. The host loses access until you disconnect it or shut down the VM.";
+            NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 360, 28) pullsDown:NO];
+            for (NSUInteger i = 0; i < devices.count; ++i) {
+                NSString *title = [NSString stringWithFormat:@"%@ %@", i < current.count ? @"Disconnect" : @"Connect", devices[i][@"name"]];
+                [popup.menu addItemWithTitle:title action:nil keyEquivalent:@""];
+            }
+            [popup selectItemAtIndex:0];
+            alert.accessoryView = popup;
+            [alert addButtonWithTitle:@"Cancel"];
+            [alert addButtonWithTitle:@"Apply"];
+            [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
+                if (response != NSAlertSecondButtonReturn || asb_mac_vm_usb(self.vmId) != port) return;
+                NSUInteger index = popup.indexOfSelectedItem;
+                if (index >= devices.count) return;
+                if (index < current.count && [devices[index][@"storage"] boolValue]) {
+                    NSAlert *warning = [NSAlert new];
+                    warning.alertStyle = NSAlertStyleWarning;
+                    warning.messageText = @"Disconnect USB storage?";
+                    warning.informativeText = @"Eject the drive inside the VM first. Unfinished writes can cause data loss.";
+                    [warning addButtonWithTitle:@"Cancel"];
+                    [warning addButtonWithTitle:@"Disconnect"];
+                    if ([warning runModal] != NSAlertSecondButtonReturn || asb_mac_vm_usb(self.vmId) != port) return;
+                }
+                NSString *deviceId = devices[index][@"deviceId"];
+                dispatch_async(queue, ^{
+                    if (![port setDevice:deviceId connected:index >= current.count]) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+                        NSAlert *failure = [NSAlert new];
+                        failure.messageText = @"Could not change the USB connection.";
+                        failure.informativeText = @"The device may be busy, disconnected or unsupported.";
+                        [failure beginSheetModalForWindow:self completionHandler:nil];
+                    });
+                });
+            }];
+        });
+    });
 }
 
 - (void)openFileTransfer:(id)sender {

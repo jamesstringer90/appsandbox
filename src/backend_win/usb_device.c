@@ -1,0 +1,827 @@
+#include "usb_device.h"
+#include <setupapi.h>
+#include <newdev.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <devguid.h>
+#include <winioctl.h>
+#include <shlwapi.h>
+#include <usbioctl.h>
+#include <winusb.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+#pragma comment(lib, "newdev.lib")
+#pragma comment(lib, "winusb.lib")
+
+static const GUID vmredir = { 0x92ec86e3, 0x6f40, 0x4be2, { 0x9f, 0xfc, 0xe3, 0xa0, 0x54, 0x20, 0x73, 0xec } };
+static const DEVPROPKEY redirected = {
+    { 0xa5b0cafe, 0x0c03, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, 3 } }, 2
+};
+static SRWLOCK binding_lock = SRWLOCK_INIT;
+static HostUsbDevice *active;
+static HCMNOTIFICATION arrivals;
+static PTP_WORK recovery;
+
+struct HostUsbDevice {
+    HostUsbDevice *next;
+    UsbSelection selection;
+    HANDLE file;
+    HANDLE changed;
+    volatile LONG removed;
+    UINT32 speed;
+    HCMNOTIFICATION notification;
+    WINUSB_INTERFACE_HANDLE handles[ASB_USB_INTERFACES];
+    WINUSB_INTERFACE_HANDLE primary;
+    UsbIso *streams[ASB_USB_ENDPOINTS];
+    AsbUsbConfig config;
+    BYTE descriptor[18];
+    BYTE *configuration;
+};
+
+static BOOL property(HDEVINFO set, SP_DEVINFO_DATA *node, const DEVPROPKEY *key,
+                     wchar_t *value, DWORD capacity)
+{
+    DEVPROPTYPE type;
+    DWORD size;
+    return SetupDiGetDevicePropertyW(set, node, key, &type, (BYTE *)value,
+        capacity * sizeof(*value), &size, 0) && type == DEVPROP_TYPE_STRING &&
+        size >= sizeof(*value) && !value[size / sizeof(*value) - 1];
+}
+
+static BOOL claimed(HDEVINFO set, SP_DEVINFO_DATA *node)
+{
+    DEVPROPTYPE type;
+    DWORD size;
+    return !SetupDiGetDevicePropertyW(set, node, &redirected, &type, NULL, 0, &size, 0) &&
+           GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+}
+
+static BOOL disk_available(DEVINST node)
+{
+    wchar_t id[MAX_DEVICE_ID_LEN], path[1024];
+    if (CM_Get_Device_IDW(node, id, ARRAYSIZE(id), 0) != CR_SUCCESS ||
+        CM_Get_Device_Interface_ListW((GUID *)&GUID_DEVINTERFACE_DISK, id, path, ARRAYSIZE(path),
+                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || !path[0]) return FALSE;
+    HANDLE disk = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (disk == INVALID_HANDLE_VALUE) return FALSE;
+    STORAGE_DEVICE_NUMBER number;
+    DWORD bytes;
+    BOOL ok = DeviceIoControl(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &number, sizeof(number), &bytes, NULL);
+    CloseHandle(disk);
+    if (!ok) return FALSE;
+
+    wchar_t volume[MAX_PATH];
+    HANDLE find = FindFirstVolumeW(volume, ARRAYSIZE(volume));
+    if (find == INVALID_HANDLE_VALUE) return FALSE;
+    do {
+        volume[wcslen(volume) - 1] = 0;
+        HANDLE file = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE) continue;
+        VOLUME_DISK_EXTENTS extents;
+        BOOL match = DeviceIoControl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0,
+            &extents, sizeof(extents), &bytes, NULL) && extents.NumberOfDiskExtents == 1 &&
+            extents.Extents[0].DiskNumber == number.DeviceNumber;
+        CloseHandle(file);
+        if (!match) continue;
+        file = CreateFileW(volume, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            ok = FALSE;
+            break;
+        }
+        ok = DeviceIoControl(file, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &bytes, NULL);
+        CloseHandle(file);
+        if (!ok) break;
+    } while (FindNextVolumeW(find, volume, ARRAYSIZE(volume)));
+    ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
+    FindVolumeClose(find);
+    return ok;
+}
+
+static BOOL excluded(DEVINST node, HRESULT *storage)
+{
+    GUID cls;
+    DEVPROPTYPE type;
+    ULONG size = sizeof(cls);
+    if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ClassGuid, &type, (BYTE *)&cls, &size, 0) == CR_SUCCESS &&
+        type == DEVPROP_TYPE_GUID) {
+        if (IsEqualGUID(&cls, &GUID_DEVCLASS_NET)) return TRUE;
+        if (storage && SUCCEEDED(*storage) && IsEqualGUID(&cls, &GUID_DEVCLASS_DISKDRIVE))
+            *storage = disk_available(node) ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+    }
+
+    wchar_t ids[1024];
+    size = sizeof(ids);
+    if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_CompatibleIds, &type, (BYTE *)ids, &size, 0) == CR_SUCCESS &&
+        type == DEVPROP_TYPE_STRING_LIST && size >= sizeof(wchar_t) && !ids[size / sizeof(wchar_t) - 1]) {
+        for (const wchar_t *id = ids; id < ids + size / sizeof(wchar_t) && *id; id += wcslen(id) + 1) {
+            unsigned code, sub, protocol;
+            if (!_wcsnicmp(id, L"USB\\MS_COMP_RNDIS", 17)) return TRUE;
+            if (swscanf_s(id, L"USB\\Class_%2x&SubClass_%2x&Prot_%2x", &code, &sub, &protocol) == 3) {
+                if (asb_usb_excluded(code, sub, protocol)) return TRUE;
+                if (code == 8 && storage && *storage == S_FALSE) *storage = S_OK;
+            }
+        }
+    }
+
+    DEVINST child;
+    if (CM_Get_Child(&child, node, 0) == CR_SUCCESS) {
+        do {
+            if (excluded(child, storage)) return TRUE;
+        } while (CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
+    }
+    return FALSE;
+}
+
+static UINT64 arrival_time(DEVINST node)
+{
+    UINT64 value;
+    DEVPROPTYPE type;
+    ULONG size = sizeof(value);
+    return CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_LastArrivalDate, &type,
+        (BYTE *)&value, &size, 0) == CR_SUCCESS && type == DEVPROP_TYPE_FILETIME ? value : 0;
+}
+
+static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selection, HRESULT *storage)
+{
+    DWORD flags = 0;
+    ULONG hubs = 0;
+    wchar_t name[192], description[192];
+    if (!SetupDiGetDeviceInstanceIdW(set, node, selection->id, ARRAYSIZE(selection->id), NULL) ||
+        wcslen(selection->id) <= 22 || _wcsnicmp(selection->id, L"USB\\VID_", 8) ||
+        _wcsnicmp(selection->id + 12, L"&PID_", 5) || selection->id[21] != L'\\' ||
+        claimed(set, node) ||
+        !SetupDiGetDeviceRegistryPropertyW(set, node, SPDRP_CAPABILITIES, NULL, (BYTE *)&flags,
+                                           sizeof(flags), NULL) ||
+        !(flags & CM_DEVCAP_REMOVABLE) ||
+        CM_Get_Device_Interface_List_SizeW(&hubs, (GUID *)&GUID_DEVINTERFACE_USB_HUB, selection->id,
+                                          CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
+        hubs > 1 || excluded(node->DevInst, storage)) return FALSE;
+
+    BOOL named = property(set, node, &DEVPKEY_Device_BusReportedDeviceDesc, name, ARRAYSIZE(name)) ||
+                 property(set, node, &DEVPKEY_Device_FriendlyName, name, ARRAYSIZE(name));
+    if (property(set, node, &DEVPKEY_Device_DeviceDesc, description, ARRAYSIZE(description)) &&
+        (!named || StrStrIW(description, name))) wcscpy_s(name, ARRAYSIZE(name), description);
+    else if (!named) wcscpy_s(name, ARRAYSIZE(name), L"USB device");
+
+    UINT64 arrived = arrival_time(node->DevInst), instance;
+    if (!arrived || FAILED(HashData((BYTE *)selection->id, (DWORD)(wcslen(selection->id) * sizeof(wchar_t)),
+                                    (BYTE *)&instance, sizeof(instance)))) return FALSE;
+    selection->storage = FALSE;
+    swprintf_s(selection->device_id, ARRAYSIZE(selection->device_id), L"usb-%016llx", arrived ^ instance);
+    swprintf_s(selection->name, ARRAYSIZE(selection->name), L"%s (%.4s:%.4s)",
+               name, selection->id + 8, selection->id + 17);
+    return TRUE;
+}
+
+ASB_API UINT usb_device_list(UsbSelection *items, UINT capacity)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return 0;
+    SP_DEVINFO_DATA node = { sizeof(node) };
+    UINT count = 0;
+    for (DWORD i = 0; count < capacity && SetupDiEnumDeviceInfo(set, i, &node); i++)
+        if (supported(set, &node, &items[count], NULL)) count++;
+    SetupDiDestroyDeviceInfoList(set);
+    return count;
+}
+
+static BOOL driver_list(HDEVINFO set, SP_DEVINFO_DATA *node, const wchar_t *inf)
+{
+    SP_DEVINSTALL_PARAMS_W params = { sizeof(params) };
+    size_t length = wcslen(inf);
+    if (length <= 4 || _wcsicmp(inf + length - 4, L".inf") || wcspbrk(inf, L"\\/:") ||
+        !SetupDiGetDeviceInstallParamsW(set, node, &params) ||
+        !GetWindowsDirectoryW(params.DriverPath, ARRAYSIZE(params.DriverPath)) ||
+        wcscat_s(params.DriverPath, ARRAYSIZE(params.DriverPath), L"\\INF\\") ||
+        wcscat_s(params.DriverPath, ARRAYSIZE(params.DriverPath), inf)) return FALSE;
+    params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+    params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
+    return SetupDiSetDeviceInstallParamsW(set, node, &params) &&
+           SetupDiBuildDriverInfoList(set, node, node ? SPDIT_COMPATDRIVER : SPDIT_CLASSDRIVER);
+}
+
+static HRESULT restore(HDEVINFO set, SP_DEVINFO_DATA *node)
+{
+    if (!claimed(set, node)) return S_FALSE;
+    wchar_t inf[MAX_PATH], current[MAX_PATH];
+    SP_DRVINFO_DATA_W driver = { sizeof(driver) };
+    BOOL reboot = FALSE;
+    DWORD flags = DIIDFLAG_NOFINISHINSTALLUI;
+    SP_DRVINFO_DATA_W *original = NULL;
+    BOOL installed = FALSE;
+    if (property(set, node, &redirected, inf, ARRAYSIZE(inf))) {
+        installed = property(set, node, &DEVPKEY_Device_DriverInfPath, current, ARRAYSIZE(current)) &&
+                    !_wcsicmp(inf, current) && (_wcsicmp(inf, L"winusb.inf") ||
+                    (property(set, node, &DEVPKEY_Device_MatchingDeviceId, current, ARRAYSIZE(current)) &&
+                     _wcsicmp(current, L"USB\\MS_COMP_VMREDIR")));
+        if (!inf[0]) flags |= DIIDFLAG_INSTALLNULLDRIVER;
+        else if (!installed && driver_list(set, node, inf) &&
+                 SetupDiEnumDriverInfoW(set, node, SPDIT_COMPATDRIVER, 0, &driver)) original = &driver;
+    }
+    if (!installed && !DiInstallDevice(NULL, set, node, original, flags, &reboot))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (reboot) return HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED);
+    if (!SetupDiSetDevicePropertyW(set, node, &redirected, DEVPROP_TYPE_EMPTY, NULL, 0, 0))
+        return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+}
+
+static HostUsbDevice **binding(const wchar_t *id)
+{
+    HostUsbDevice **link = &active;
+    while (*link && _wcsicmp((*link)->selection.id, id)) link = &(*link)->next;
+    return link;
+}
+
+static void CALLBACK recover(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    UNREFERENCED_PARAMETER(instance);
+    UNREFERENCED_PARAMETER(context);
+    UNREFERENCED_PARAMETER(work);
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return;
+    AcquireSRWLockExclusive(&binding_lock);
+    SP_DEVINFO_DATA node = { sizeof(node) };
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &node); i++) {
+        wchar_t id[MAX_DEVICE_ID_LEN];
+        if (!claimed(set, &node) || !SetupDiGetDeviceInstanceIdW(set, &node, id, ARRAYSIZE(id), NULL)) continue;
+        if (*binding(id)) continue;
+        HRESULT hr = restore(set, &node);
+        if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
+    }
+    ReleaseSRWLockExclusive(&binding_lock);
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+static DWORD CALLBACK arrived(HCMNOTIFICATION registration, void *context, CM_NOTIFY_ACTION action,
+                               PCM_NOTIFY_EVENT_DATA data, DWORD size)
+{
+    UNREFERENCED_PARAMETER(registration);
+    UNREFERENCED_PARAMETER(data);
+    UNREFERENCED_PARAMETER(size);
+    if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL) SubmitThreadpoolWork(context);
+    return ERROR_SUCCESS;
+}
+
+void usb_device_init(void)
+{
+    CM_NOTIFY_FILTER filter = { sizeof(filter) };
+    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+    filter.u.DeviceInterface.ClassGuid = vmredir;
+    recovery = CreateThreadpoolWork(recover, NULL, NULL);
+    if (recovery && CM_Register_Notification(&filter, recovery, arrived, &arrivals) == CR_SUCCESS)
+        SubmitThreadpoolWork(recovery);
+}
+
+void usb_device_cleanup(void)
+{
+    if (arrivals) CM_Unregister_Notification(arrivals);
+    arrivals = NULL;
+    if (recovery) {
+        WaitForThreadpoolWorkCallbacks(recovery, FALSE);
+        CloseThreadpoolWork(recovery);
+        recovery = NULL;
+    }
+}
+
+static BOOL wait_for_arrival(DEVINST node, UINT64 previous, DWORD timeout)
+{
+    ULONGLONG deadline = GetTickCount64() + timeout;
+    do {
+        Sleep(40);
+        UINT64 current = arrival_time(node);
+        if (current && current != previous) return TRUE;
+    } while (GetTickCount64() < deadline);
+    return FALSE;
+}
+
+static HRESULT hub_port(const UsbSelection *selection, const BYTE *descriptor, UINT32 *speed)
+{
+    DEVINST node, hub;
+    wchar_t id[MAX_DEVICE_ID_LEN], path[1024];
+    USB_NODE_CONNECTION_INFORMATION_EX port = { 0 };
+    ULONG size = sizeof(port.ConnectionIndex);
+    if (CM_Locate_DevNodeW(&node, (PWSTR)selection->id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+        CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_ADDRESS, NULL, &port.ConnectionIndex, &size, 0) != CR_SUCCESS ||
+        CM_Get_Parent(&hub, node, 0) != CR_SUCCESS || CM_Get_Device_IDW(hub, id, ARRAYSIZE(id), 0) != CR_SUCCESS ||
+        CM_Get_Device_Interface_ListW((GUID *)&GUID_DEVINTERFACE_USB_HUB, id, path, ARRAYSIZE(path),
+                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || !path[0])
+        return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    DWORD done;
+    BOOL ok = DeviceIoControl(file, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+                              &port, sizeof(port), &port, sizeof(port), &done, NULL);
+    HRESULT hr = ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    wchar_t hardware[22];
+    swprintf_s(hardware, ARRAYSIZE(hardware), L"USB\\VID_%04X&PID_%04X",
+               port.DeviceDescriptor.idVendor, port.DeviceDescriptor.idProduct);
+    if (ok && (done < sizeof(port) || port.ConnectionStatus != DeviceConnected || port.DeviceIsHub ||
+        _wcsnicmp(selection->id, hardware, ARRAYSIZE(hardware) - 1) ||
+        (descriptor && memcmp(&port.DeviceDescriptor, descriptor, sizeof(port.DeviceDescriptor)) != 0)))
+        hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    if (SUCCEEDED(hr) && speed) {
+        *speed = port.Speed == UsbLowSpeed ? 2 : port.Speed == UsbFullSpeed ? 1 :
+                 port.DeviceDescriptor.bcdUSB >= 0x300 ? 4 : 3;
+    } else if (SUCCEEDED(hr)) {
+        UINT64 before = arrival_time(node);
+        USB_CYCLE_PORT_PARAMS cycle = { port.ConnectionIndex };
+        if (!DeviceIoControl(file, IOCTL_USB_HUB_CYCLE_PORT, &cycle, sizeof(cycle),
+                             &cycle, sizeof(cycle), &done, NULL))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        else if (cycle.StatusReturned || !wait_for_arrival(node, before, 3000))
+            hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    }
+    CloseHandle(file);
+    return hr;
+}
+
+static HRESULT redirect(HostUsbDevice *d, BOOL *marked)
+{
+    const UsbSelection *selection = &d->selection;
+    HDEVINFO set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    if (set == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    SP_DEVINFO_DATA node = { sizeof(node) };
+    SP_DRVINFO_DATA_W driver = { sizeof(driver) };
+    UsbSelection current;
+    HRESULT hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    BOOL reboot = FALSE;
+    if (!driver_list(set, NULL, L"winusb.inf")) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto done;
+    }
+
+    for (DWORD i = 0;; i++) {
+        if (!SetupDiEnumDriverInfoW(set, NULL, SPDIT_CLASSDRIVER, i, &driver)) break;
+        union { SP_DRVINFO_DETAIL_DATA_W detail; BYTE bytes[4096]; } info;
+        info.detail.cbSize = sizeof(info.detail);
+        if (!SetupDiGetDriverInfoDetailW(set, NULL, &driver, &info.detail, sizeof(info), NULL)) continue;
+        if (_wcsicmp(info.detail.HardwareID, L"USB\\MS_COMP_VMREDIR")) continue;
+        if (!SetupDiSetSelectedDriverW(set, NULL, &driver) ||
+            !SetupDiOpenDeviceInfoW(set, selection->id, NULL, DIOD_INHERIT_CLASSDRVS, &node) ||
+            !SetupDiGetSelectedDriverW(set, &node, &driver)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        HRESULT storage = S_FALSE;
+        if (!supported(set, &node, &current, &storage) || wcscmp(current.name, selection->name) ||
+            wcscmp(current.device_id, selection->device_id)) {
+            hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+            break;
+        }
+        if (FAILED(storage)) {
+            hr = storage;
+            break;
+        }
+        wchar_t inf[MAX_PATH] = { 0 };
+        if (!property(set, &node, &DEVPKEY_Device_DriverInfPath, inf, ARRAYSIZE(inf)) &&
+            GetLastError() != ERROR_NOT_FOUND) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        ULONG status, problem;
+        if (CM_Get_DevNode_Status(&status, &problem, node.DevInst, 0) != CR_SUCCESS ||
+            problem == CM_PROB_DISABLED) {
+            hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+            break;
+        }
+        if (!SetupDiSetDevicePropertyW(set, &node, &redirected, DEVPROP_TYPE_STRING,
+            (BYTE *)inf, (DWORD)((wcslen(inf) + 1) * sizeof(wchar_t)), 0)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+
+        *marked = TRUE;
+        d->selection.storage = storage == S_OK;
+        if (!DiInstallDevice(NULL, set, &node, &driver, DIIDFLAG_NOFINISHINSTALLUI, &reboot))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        else if (!reboot) hr = S_OK;
+        else hr = !d->selection.storage ? hub_port(selection, NULL, NULL) : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+        break;
+    }
+done:
+    SetupDiDestroyDeviceInfoList(set);
+    return hr;
+}
+
+static void mark_removed(HostUsbDevice *device)
+{
+    InterlockedExchange(&device->removed, TRUE);
+    SetEvent(device->changed);
+}
+
+const UsbSelection *usb_device_selection(const HostUsbDevice *device)
+{
+    return &device->selection;
+}
+
+BOOL usb_device_removed(HostUsbDevice *device)
+{
+    return device && InterlockedCompareExchange(&device->removed, 0, 0);
+}
+
+static DWORD CALLBACK notify(HCMNOTIFICATION registration, void *context, CM_NOTIFY_ACTION action,
+                              PCM_NOTIFY_EVENT_DATA data, DWORD size)
+{
+    UNREFERENCED_PARAMETER(registration);
+    UNREFERENCED_PARAMETER(data);
+    UNREFERENCED_PARAMETER(size);
+    if (action == CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE || action == CM_NOTIFY_ACTION_DEVICEREMOVEPENDING)
+        mark_removed(context);
+    return ERROR_SUCCESS;
+}
+
+static HRESULT open_interfaces(HostUsbDevice *d)
+{
+    wchar_t path[1024];
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (CM_Get_Device_Interface_ListW((GUID *)&vmredir, d->selection.id, path,
+            ARRAYSIZE(path), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && path[0]) {
+            d->file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            if (d->file != INVALID_HANDLE_VALUE) break;
+        }
+        Sleep(40);
+    }
+    if (d->file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    CM_NOTIFY_FILTER filter = { sizeof(filter) };
+    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
+    filter.u.DeviceHandle.hTarget = d->file;
+    if (CM_Register_Notification(&filter, d, notify, &d->notification) != CR_SUCCESS)
+        return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    if (!WinUsb_Initialize(d->file, &d->primary)) return HRESULT_FROM_WIN32(GetLastError());
+    ULONG len;
+    BYTE header[9], descriptor[18];
+    if (!WinUsb_GetDescriptor(d->primary, 1, 0, 0, descriptor, sizeof(descriptor), &len) ||
+        len != sizeof(descriptor) || !descriptor[17] ||
+        !WinUsb_GetDescriptor(d->primary, 2, 0, 0, header, sizeof(header), &len) || len != sizeof(header))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    if (d->descriptor[0] && memcmp(d->descriptor, descriptor, sizeof(descriptor)))
+        return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    memcpy(d->descriptor, descriptor, sizeof(descriptor));
+    HRESULT hr = hub_port(&d->selection, d->descriptor, &d->speed);
+    if (FAILED(hr)) return hr;
+    ULONG length = header[2] | ((ULONG)header[3] << 8);
+    if (length < sizeof(header)) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    d->configuration = malloc(length);
+    if (!d->configuration) return E_OUTOFMEMORY;
+    if (!WinUsb_GetDescriptor(d->primary, 2, 0, 0, d->configuration, length, &len) ||
+        len != length || memcmp(header, d->configuration, sizeof(header)) ||
+        !asb_usb_parse_config(&d->config, d->descriptor, d->configuration, len))
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    for (UINT i = 0; i < header[4]; i++) {
+        WINUSB_INTERFACE_HANDLE handle = d->primary;
+        USB_INTERFACE_DESCRIPTOR iface;
+        if (i && !WinUsb_GetAssociatedInterface(d->primary, (UCHAR)(i - 1), &handle))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (!WinUsb_QueryInterfaceSettings(handle, 0, &iface) || !d->config.interfaces[iface.bInterfaceNumber] ||
+            d->handles[iface.bInterfaceNumber]) {
+            if (i) WinUsb_Free(handle);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        d->handles[iface.bInterfaceNumber] = handle;
+    }
+    return S_OK;
+}
+
+static void close_interfaces(HostUsbDevice *d)
+{
+    if (d->notification) CM_Unregister_Notification(d->notification);
+    for (int i = 0; i < ARRAYSIZE(d->handles); i++)
+        if (d->handles[i] && d->handles[i] != d->primary) WinUsb_Free(d->handles[i]);
+    if (d->primary) WinUsb_Free(d->primary);
+    if (d->file != INVALID_HANDLE_VALUE) CloseHandle(d->file);
+    free(d->configuration);
+    d->configuration = NULL;
+    ZeroMemory(&d->config, sizeof(d->config));
+    d->file = INVALID_HANDLE_VALUE;
+    d->notification = NULL;
+    d->primary = NULL;
+    ZeroMemory(d->handles, sizeof(d->handles));
+}
+
+static BOOL transfer_pipe(HostUsbDevice *d, UCHAR address, BYTE *data, ULONG size, ULONG *bytes, OVERLAPPED *io)
+{
+    WINUSB_INTERFACE_HANDLE target = d->handles[d->config.owner[asb_usb_endpoint(address)]];
+    return (address & 0x80) ? WinUsb_ReadPipe(target, address, data, size, bytes, io)
+                            : WinUsb_WritePipe(target, address, data, size, bytes, io);
+}
+
+static DWORD gip_packet(HostUsbDevice *d, UCHAR address, BYTE *data, ULONG size, DWORD timeout, ULONG *bytes)
+{
+    OVERLAPPED io = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    if (!io.hEvent) return GetLastError();
+    DWORD error = transfer_pipe(d, address, data, size, bytes, &io) ? ERROR_SUCCESS : GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(io.hEvent, timeout) != WAIT_OBJECT_0) CancelIoEx(d->file, &io);
+        error = GetOverlappedResult(d->file, &io, bytes, TRUE) ? ERROR_SUCCESS : GetLastError();
+    }
+    CloseHandle(io.hEvent);
+    return error;
+}
+
+static HRESULT reset_gip(HostUsbDevice *d)
+{
+    DEVINST node;
+    if (CM_Locate_DevNodeW(&node, d->selection.id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    UINT64 before = arrival_time(node);
+    for (UINT i = 0; i < ARRAYSIZE(asb_usb_gip_restart); ++i) {
+        ULONG bytes = 0;
+        DWORD error = gip_packet(d, d->config.gip_out, (PUCHAR)asb_usb_gip_restart[i],
+                                 sizeof(asb_usb_gip_restart[i]), 1000, &bytes);
+        if (error) return HRESULT_FROM_WIN32(error);
+        if (bytes != sizeof(asb_usb_gip_restart[i])) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        ULONGLONG deadline = GetTickCount64() + 500;
+        for (;;) {
+            BYTE reply[64];
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            error = gip_packet(d, d->config.gip_in, reply, sizeof(reply), (DWORD)(deadline - now), &bytes);
+            if (error) break;
+            if (bytes >= 5 && reply[0] == 0x03 && reply[1] == 0x20) break;
+        }
+    }
+    close_interfaces(d);
+    if (!wait_for_arrival(node, before, 6000)) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    InterlockedExchange(&d->removed, FALSE);
+    return S_OK;
+}
+
+static HRESULT handoff(HostUsbDevice *d)
+{
+    if (!d->config.gip_out || usb_device_removed(d)) return S_FALSE;
+    HRESULT hr = reset_gip(d);
+    if (hr != HRESULT_FROM_WIN32(ERROR_TIMEOUT) || d->selection.storage) return hr;
+    hr = hub_port(&d->selection, d->descriptor, NULL);
+    if (FAILED(hr)) return hr;
+    InterlockedExchange(&d->removed, FALSE);
+    hr = open_interfaces(d);
+    if (FAILED(hr)) return hr;
+    if (!d->config.gip_out) return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    return reset_gip(d);
+}
+
+static HRESULT release_device(HostUsbDevice *d, BOOL marked)
+{
+    if (d->file != INVALID_HANDLE_VALUE) close_interfaces(d);
+    HRESULT hr = S_OK;
+    if (marked) {
+        HDEVINFO set = SetupDiCreateDeviceInfoList(NULL, NULL);
+        SP_DEVINFO_DATA node = { sizeof(node) };
+        hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+        if (set != INVALID_HANDLE_VALUE) {
+            if (SetupDiOpenDeviceInfoW(set, d->selection.id, NULL, 0, &node)) hr = restore(set, &node);
+            SetupDiDestroyDeviceInfoList(set);
+        }
+        if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
+    }
+    AcquireSRWLockExclusive(&binding_lock);
+    HostUsbDevice **link = binding(d->selection.id);
+    if (*link == d) *link = d->next;
+    ReleaseSRWLockExclusive(&binding_lock);
+    free(d);
+    return hr;
+}
+
+HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDevice **out, UINT32 *speed)
+{
+    if (!arrivals) return E_NOTIMPL;
+    HostUsbDevice *d = calloc(1, sizeof(*d));
+    if (!d) return E_OUTOFMEMORY;
+    d->file = INVALID_HANDLE_VALUE;
+    d->selection = *selection;
+    d->changed = removed;
+    AcquireSRWLockExclusive(&binding_lock);
+    if (*binding(selection->id)) {
+        ReleaseSRWLockExclusive(&binding_lock);
+        free(d);
+        return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    }
+    d->next = active;
+    active = d;
+    ReleaseSRWLockExclusive(&binding_lock);
+
+    BOOL marked = FALSE;
+    HRESULT hr = redirect(d, &marked);
+    if (SUCCEEDED(hr)) hr = open_interfaces(d);
+    if (SUCCEEDED(hr)) {
+        hr = handoff(d);
+        if (hr == S_OK) hr = open_interfaces(d);
+    }
+    if (FAILED(hr)) {
+        release_device(d, marked);
+        return hr;
+    }
+    d->selection.storage |= d->config.storage;
+    *speed = d->speed;
+    *out = d;
+    return S_OK;
+}
+
+HRESULT usb_device_close(HostUsbDevice *d)
+{
+    if (!d) return S_OK;
+    HRESULT hr = handoff(d);
+    if (FAILED(hr)) ui_log(L"Could not reset the GIP device before returning it to the host (0x%08X).", hr);
+    HRESULT released = release_device(d, TRUE);
+    return FAILED(released) ? released : FAILED(hr) ? hr : S_OK;
+}
+
+static int usb_result(HostUsbDevice *d, DWORD error)
+{
+    switch (error) {
+    case ERROR_SUCCESS: return ASB_USB_COMPLETE;
+    case ERROR_IO_PENDING: return ASB_USB_FORWARD;
+    case ERROR_DEVICE_NOT_CONNECTED:
+    case ERROR_NO_SUCH_DEVICE:
+    case ERROR_INVALID_HANDLE:
+        mark_removed(d);
+        return ASB_USB_DISCONNECTED;
+    case ERROR_GEN_FAILURE:
+    case ERROR_BAD_COMMAND:
+    case ERROR_NOT_SUPPORTED: return ASB_USB_STALL;
+    default: return ASB_USB_ERROR;
+    }
+}
+
+struct UsbIso {
+    HostUsbDevice *device;
+    WINUSB_ISOCH_BUFFER_HANDLE registration;
+    BYTE *buffer;
+    UINT32 endpoint, size, packets;
+    BOOL input, streaming;
+    OVERLAPPED io[USB_ISO_FRAMES];
+    BOOL active[USB_ISO_FRAMES];
+    USBD_ISO_PACKET_DESCRIPTOR results[USB_ISO_FRAMES][USB_ISO_PACKETS];
+};
+
+static int select_interface(void *context, const AsbUsbConfig *config, unsigned index)
+{
+    HostUsbDevice *d = context;
+    UCHAR alternate = config->alternate[index];
+    if (WinUsb_SetCurrentAlternateSetting(d->handles[index], alternate)) return TRUE;
+    if (GetLastError() != ERROR_BUSY) return FALSE;
+    BOOL released = FALSE;
+    for (UINT32 ep = 2; ep < ASB_USB_ENDPOINTS; ++ep) {
+        UsbIso *iso = d->streams[ep];
+        if (!iso || !iso->registration || d->config.owner[ep] == index) continue;
+        HANDLE pending[USB_ISO_FRAMES];
+        DWORD count = 0;
+        for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i)
+            if (iso->active[i]) pending[count++] = iso->io[i].hEvent;
+        if (count && WaitForMultipleObjects(count, pending, TRUE, 100) != WAIT_OBJECT_0) return FALSE;
+        if (!WinUsb_UnregisterIsochBuffer(iso->registration)) return FALSE;
+        iso->registration = NULL;
+        iso->streaming = FALSE;
+        released = TRUE;
+    }
+    return released && WinUsb_SetCurrentAlternateSetting(d->handles[index], alternate);
+}
+
+BOOL usb_device_endpoint(HostUsbDevice *d, UINT32 ep, UINT32 type)
+{
+    return ep > 1 && ep < ASB_USB_ENDPOINTS && d->config.active && type &&
+           d->config.type[ep] == type && d->handles[d->config.owner[ep]];
+}
+
+int usb_device_submit(HostUsbDevice *d, UINT32 ep, AsbUsbSetup setup, BYTE *data, UINT32 length,
+                      OVERLAPPED *io, UINT32 *actual)
+{
+    ULONG bytes = 0;
+    BOOL ok;
+    *actual = 0;
+    if ((length && !data) || length > ASB_USB_MAX_TRANSFER) return ASB_USB_STALL;
+    if (ep == 1) {
+        if (length != setup.length) return ASB_USB_STALL;
+        int result = asb_usb_control(&d->config, setup, data, actual, select_interface, d);
+        if (result != ASB_USB_FORWARD && result != ASB_USB_CLEAR_HALT) return result;
+        WINUSB_INTERFACE_HANDLE target = d->primary;
+        if ((setup.type & 31) == 1) target = d->handles[setup.index & 0xff];
+        if ((setup.type & 31) == 2 && (setup.index & 15))
+            target = d->handles[d->config.owner[asb_usb_endpoint((UCHAR)setup.index)]];
+        if (result == ASB_USB_CLEAR_HALT)
+            return WinUsb_ResetPipe(target, (UCHAR)setup.index) ? ASB_USB_COMPLETE : ASB_USB_STALL;
+        WINUSB_SETUP_PACKET packet = { setup.type, setup.request, setup.value, setup.index, setup.length };
+        ok = WinUsb_ControlTransfer(target, packet, data, length, &bytes, io);
+    } else {
+        if (ep >= ASB_USB_ENDPOINTS || !d->config.active || d->config.type[ep] < 2) return ASB_USB_STALL;
+        if (!(ep & 1)) asb_usb_prepare_output(&d->config, ep, data, length);
+        ok = transfer_pipe(d, asb_usb_address(ep), data, length, &bytes, io);
+    }
+    if (!ok) return usb_result(d, GetLastError());
+    *actual = bytes;
+    return ASB_USB_COMPLETE;
+}
+
+int usb_device_complete(HostUsbDevice *d, OVERLAPPED *io, UINT32 *actual, BOOL cancel)
+{
+    DWORD bytes = 0;
+    if (cancel) CancelIoEx(d->file, io);
+    if (!GetOverlappedResult(d->file, io, &bytes, cancel)) return usb_result(d, GetLastError());
+    *actual = bytes;
+    return ASB_USB_COMPLETE;
+}
+
+void usb_iso_close(UsbIso *iso)
+{
+    if (!iso) return;
+    iso->device->streams[iso->endpoint] = NULL;
+    for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i) {
+        if (iso->active[i]) {
+            UINT32 ignored;
+            usb_device_complete(iso->device, &iso->io[i], &ignored, TRUE);
+        }
+        if (iso->io[i].hEvent) CloseHandle(iso->io[i].hEvent);
+    }
+    if (iso->registration) WinUsb_UnregisterIsochBuffer(iso->registration);
+    if (iso->buffer) VirtualFree(iso->buffer, 0, MEM_RELEASE);
+    free(iso);
+}
+
+static BOOL register_iso(UsbIso *iso)
+{
+    HostUsbDevice *d = iso->device;
+    UCHAR address = asb_usb_address(iso->endpoint);
+    return WinUsb_RegisterIsochBuffer(d->handles[d->config.owner[iso->endpoint]], address,
+                                     iso->buffer, iso->size * USB_ISO_FRAMES, &iso->registration);
+}
+
+UsbIso *usb_iso_open(HostUsbDevice *d, UINT32 ep, UINT32 *packet_size, UINT32 *packets)
+{
+    if (!usb_device_endpoint(d, ep, 1) || d->streams[ep]) return NULL;
+    UCHAR owner = d->config.owner[ep], address = asb_usb_address(ep);
+    WINUSB_INTERFACE_HANDLE target = d->handles[owner];
+    WINUSB_PIPE_INFORMATION_EX pipe;
+    if (!WinUsb_QueryPipeEx(target, d->config.alternate[owner], d->config.pipe[ep], &pipe) ||
+        pipe.PipeId != address || pipe.PipeType != UsbdPipeTypeIsochronous || !pipe.Interval ||
+        !pipe.MaximumBytesPerInterval || pipe.MaximumBytesPerInterval > 49152) return NULL;
+    UsbIso *iso = calloc(1, sizeof(*iso));
+    if (!iso) return NULL;
+    iso->device = d;
+    iso->endpoint = ep;
+    iso->input = ep & 1;
+    iso->packets = d->speed >= 3 && pipe.Interval < 4 ? 8u >> (pipe.Interval - 1) : 1;
+    iso->size = pipe.MaximumBytesPerInterval * iso->packets;
+    ULONG total = iso->size * USB_ISO_FRAMES;
+    iso->buffer = VirtualAlloc(NULL, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!iso->buffer || !register_iso(iso)) {
+        usb_iso_close(iso);
+        return NULL;
+    }
+    d->streams[ep] = iso;
+    *packet_size = pipe.MaximumBytesPerInterval;
+    *packets = iso->packets;
+    return iso;
+}
+
+BYTE *usb_iso_buffer(UsbIso *iso, UINT32 frame)
+{
+    return iso->buffer + frame * iso->size;
+}
+
+HANDLE usb_iso_submit(UsbIso *iso, UINT32 frame, UINT32 length)
+{
+    if (length > iso->size || (!iso->registration && !register_iso(iso))) return NULL;
+    OVERLAPPED *io = &iso->io[frame];
+    HANDLE signal = io->hEvent;
+    if (!signal) signal = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!signal) return NULL;
+    ULONG offset = frame * iso->size;
+    for (;;) {
+        ResetEvent(signal);
+        *io = (OVERLAPPED){ .hEvent = signal };
+        BOOL ok;
+        if (iso->input) {
+            ZeroMemory(iso->results[frame], sizeof(iso->results[frame]));
+            ok = WinUsb_ReadIsochPipeAsap(iso->registration, offset, iso->size, iso->streaming,
+                                          iso->packets, iso->results[frame], io);
+        } else {
+            ok = WinUsb_WriteIsochPipeAsap(iso->registration, offset, length, iso->streaming, io);
+        }
+        int result = ok ? ASB_USB_COMPLETE : usb_result(iso->device, GetLastError());
+        if (ok || result == ASB_USB_FORWARD) {
+            iso->active[frame] = iso->streaming = TRUE;
+            if (ok) SetEvent(signal);
+            return signal;
+        }
+        if (!iso->streaming || result == ASB_USB_DISCONNECTED) return NULL;
+        iso->streaming = FALSE;
+    }
+}
+
+int usb_iso_complete(UsbIso *iso, UINT32 frame, UINT32 *lengths)
+{
+    UINT32 ignored;
+    int result = usb_device_complete(iso->device, &iso->io[frame], &ignored, FALSE);
+    iso->active[frame] = FALSE;
+    if (result != ASB_USB_COMPLETE || !iso->input) return result;
+    for (UINT32 i = 0; i < iso->packets; ++i) {
+        USBD_ISO_PACKET_DESCRIPTOR *p = &iso->results[frame][i];
+        lengths[i] = !p->Status && p->Length <= iso->size / iso->packets ? p->Length : UINT32_MAX;
+    }
+    return ASB_USB_COMPLETE;
+}

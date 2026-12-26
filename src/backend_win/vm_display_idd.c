@@ -48,6 +48,8 @@
 #include "vm_clipboard.h"
 #include "vm_agent.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
+#include <commctrl.h>
 #include "ui.h"
 #include "resource.h"
 #include "gpu_broker.h"
@@ -65,6 +67,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "comctl32.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -113,6 +116,7 @@ static const GUID AUDIO_SERVICE_GUID =
 #define WM_VM_DISPLAY_CLOSED    (WM_APP + 5)
 #define WM_IDD_GRID             (WM_USER + 111)
 #define WM_IDD_OPTION_STATE     (WM_USER + 112)
+#define WM_IDD_USB_RESULT       (WM_USER + 113)
 #define WM_IDD_FRAME_READY      (WM_USER + 100)
 #define WM_IDD_TITLE_CHANGED    (WM_USER + 110)
 #define WM_IDD_FOCUS            (WM_USER + 101)
@@ -245,6 +249,7 @@ struct VmDisplayIdd {
     const wchar_t          *title_mic;
     BOOL                    mic_background, mic_focused;
     HMENU                   mic_menu;
+    BOOL                    usb_changing;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
     ID3D11ShaderResourceView *frame_srv;
@@ -391,10 +396,11 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_USE_HDR        0x1090
 #define IDM_MICROPHONE     0x10A0
 #define IDM_MIC_BACKGROUND 0x10B0
+#define IDM_USB            0x10C0
 #define IDM_MIC_OFF        0x1100
 #define IDM_MIC_FIRST      0x1110
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
-    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE};
+    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,IDM_USB};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -3490,6 +3496,7 @@ static void idd_append_options(HMENU menu,BOOL windowsGuest)
 {
     AppendMenuW(menu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MICROPHONE, L"Share microphone");
+    AppendMenuW(menu, MF_STRING, IDM_USB, L"USB devices...");
     AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
     AppendMenuW(menu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
@@ -3835,6 +3842,9 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
     DWORD sharing=idd_sharing_state(d,asb_mic_status(d->vm_id));
     *enabled=LOWORD(sharing)|8;
     *checked=HIWORD(sharing)&ASB_VIEWER_TOOLBAR;
+    int usb = d->usb_changing ? -1 : hcs_get_usb((VmInstance *)vm, NULL);
+    if (usb >= 0) *enabled |= 1u << 11;
+    if (usb > 0) *checked |= 1u << 11;
     if (!d->in_grid && agent_overlay_is_ready(d->agent_overlay)) *enabled|=128;
     if (d->fullscreen) *checked|=128;
     if (!_wcsicmp(d->os_type,L"Windows")) {
@@ -3886,6 +3896,84 @@ void vm_display_idd_select_option(VmDisplayIdd *display,UINT command,UINT shortc
             PostMessageW(display->hwnd,WM_IDD_VIEWER_OPTIONS,i,1);
             return;
         }
+    }
+}
+
+typedef struct {
+    UINT64 id;
+    GUID runtime;
+    HWND viewer;
+    UsbSelection device;
+    BOOL connect;
+} UsbChange;
+
+static DWORD WINAPI change_usb(void *arg)
+{
+    UsbChange *job = arg;
+    VmInstance *vm = asb_find_vm_by_id(job->id);
+    HRESULT hr = vm ? hcs_set_usb(vm, &job->runtime, job->connect ? &job->device : NULL,
+                                   job->connect ? NULL : job->device.device_id) : E_NOT_VALID_STATE;
+    PostMessageW(job->viewer, WM_IDD_USB_RESULT, (WPARAM)hr, job->connect);
+    free(job);
+    return 0;
+}
+
+static void usb_dialog(VmDisplayIdd *d)
+{
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    UsbSelection items[64 + ASB_USB_PORTS];
+    int connected = hcs_get_usb(vm, items);
+    if (connected < 0) return;
+    UINT count = (UINT)connected;
+    if (count < ASB_USB_PORTS) count += usb_device_list(items + count, ARRAYSIZE(items) - count);
+    if (!count) {
+        MessageBoxW(d->hwnd, L"No supported removable USB devices are available.", L"USB devices", MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t title[400];
+    swprintf_s(title, ARRAYSIZE(title), L"USB devices for %s", d->vm_name);
+    TASKDIALOG_BUTTON options[ARRAYSIZE(items)];
+    wchar_t labels[ARRAYSIZE(items)][280];
+    for (UINT i = 0; i < count; i++) {
+        swprintf_s(labels[i], ARRAYSIZE(labels[i]), L"%s %s",
+                   i < (UINT)connected ? L"Disconnect" : L"Connect", items[i].name);
+        options[i].nButtonID = 100 + i;
+        options[i].pszButtonText = labels[i];
+    }
+    TASKDIALOGCONFIG dialog = { sizeof(dialog) };
+    dialog.hwndParent = d->hwnd;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_USE_COMMAND_LINKS_NO_ICON;
+    dialog.pszWindowTitle = L"USB devices";
+    dialog.pszMainInstruction = title;
+    dialog.pszContent = L"Connecting gives the VM exclusive read and write access to the entire device until you disconnect it or shut down the VM. Eject storage in the VM before disconnecting it.";
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.cButtons = count;
+    dialog.pButtons = options;
+    dialog.nDefaultButton = IDCANCEL;
+    int choice;
+    if (FAILED(TaskDialogIndirect(&dialog, &choice, NULL, NULL)) || choice < 100 || (UINT)(choice - 100) >= count) return;
+    if (choice - 100 < connected && items[choice - 100].storage) {
+        TASKDIALOG_BUTTON disconnect = { IDOK, L"Disconnect" };
+        dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        dialog.pszMainIcon = TD_WARNING_ICON;
+        dialog.pszMainInstruction = L"Disconnect USB storage?";
+        dialog.pszContent = L"Eject the drive inside the VM first. Unfinished writes can cause data loss.";
+        dialog.cButtons = 1;
+        dialog.pButtons = &disconnect;
+        int confirmed = 0;
+        if (FAILED(TaskDialogIndirect(&dialog, &confirmed, NULL, NULL)) || confirmed != IDOK) return;
+    }
+    UsbChange *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->id = d->vm_id;
+    job->runtime = d->runtime_id;
+    job->viewer = d->hwnd;
+    job->connect = choice - 100 >= connected;
+    job->device = items[choice - 100];
+    d->usb_changing = TRUE;
+    if (!QueueUserWorkItem(change_usb, job, WT_EXECUTELONGFUNCTION)) {
+        d->usb_changing = FALSE;
+        free(job);
     }
 }
 
@@ -3950,7 +4038,24 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             idd_update_options(menu,enabled,checked);
         }
         break;
+    case WM_IDD_USB_RESULT:
+        if (d) {
+            d->usb_changing = FALSE;
+            if (FAILED((HRESULT)wp)) {
+                wchar_t message[320];
+                swprintf_s(message, ARRAYSIZE(message), L"Could not %s the USB device (0x%08X).",
+                           lp ? L"connect" : L"release", (HRESULT)wp);
+                MessageBoxW(hwnd, (HRESULT)wp == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ?
+                    L"Close files on this USB drive before connecting it to the VM." : message,
+                    L"USB devices", MB_ICONWARNING);
+            }
+        }
+        return 0;
     case WM_SYSCOMMAND:
+        if (d && (wp & 0xFFF0) == IDM_USB) {
+            if (!d->usb_changing) usb_dialog(d);
+            return 0;
+        }
         if (d && d->in_grid && (wp & 0xFFF0)==SC_CLOSE) {
             PostMessageW(d->main_hwnd,WM_EXIT_VIEWER_GRID,0,0);
             return 0;

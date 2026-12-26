@@ -289,10 +289,10 @@ static NSImage *menuBarLogo(void) {
     switch (item.tag) {
         case VmMenuStart: rc = asb_mac_vm_start(vm_id); break;
         case VmMenuConnect: rc = ui_open_display(vm_id); break;
-        case VmMenuShutdown: rc = asb_mac_vm_stop(vm_id, 0); break;
+        case VmMenuShutdown:
         case VmMenuForceStop:
-            if (!ui_confirm_transfer_shutdown(vm_id)) return;
-            rc = asb_mac_vm_stop(vm_id, 1); break;
+            if (!ui_confirm_shutdown(vm_id, item.tag == VmMenuForceStop)) return;
+            rc = asb_mac_vm_stop(vm_id, item.tag == VmMenuForceStop); break;
     }
     if (rc != BACKEND_OK && rc != BACKEND_ERR_NOT_FOUND && rc != BACKEND_ERR_NOT_RUNNING) {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -376,6 +376,7 @@ static NSImage *menuBarLogo(void) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
+    if (!ui_confirm_shutdown(0, YES)) return NSTerminateCancel;
 
     NSMutableArray<NSString *> *inProgress = [NSMutableArray array];
     NSMutableArray<NSString *> *provisioning = [NSMutableArray array];

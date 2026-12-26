@@ -2,6 +2,7 @@
 #import "vm_dir.h"
 #import "asb_ivshmem_transport.h"
 #import "asb_network_mac.h"
+#import "usb_device.h"
 #import "iso_patch_mac.h"
 #import "host_info.h"
 
@@ -50,6 +51,7 @@ static uint64_t metalPoolBytes(uint64_t dedicated, uint64_t ram, uint32_t *slots
 @property (nonatomic, strong, nullable) NSTask *gpuPayloadTask;
 @property (nonatomic, strong) NSTask *task;          /* set only on the root NSTask path */
 @property (nonatomic, strong) AsbNatPort *networkPort;
+@property (nonatomic, strong, readwrite, nullable) AsbUsbPort *usb;
 @property (nonatomic, assign) int monitorPort;       /* loopback HMP monitor (TCP) */
 @end
 
@@ -218,6 +220,22 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     return error == nil;
 }
 
+static BOOL supportsArguments(NSString *binary, NSArray<NSString *> *arguments, NSString *expected) {
+    NSTask *probe = [[NSTask alloc] init];
+    probe.executableURL = [NSURL fileURLWithPath:binary];
+    probe.arguments = arguments;
+    probe.environment = @{ @"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LANG": @"en_US.UTF-8" };
+    probe.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    NSPipe *output = expected ? [NSPipe pipe] : nil;
+    probe.standardOutput = output ? (id)output : NSFileHandle.fileHandleWithNullDevice;
+    probe.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![probe launchAndReturnError:NULL]) return NO;
+    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
+    [probe waitUntilExit];
+    return probe.terminationReason == NSTaskTerminationReasonExit && probe.terminationStatus == 0 &&
+        (!expected || [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] containsString:expected]);
+}
+
 - (nullable NSString *)matchedGpuLauncherForQemu:(NSString *)qemu {
     NSBundle *bundle = NSBundle.mainBundle;
     NSString *bundledQemu = [bundle.resourcePath stringByAppendingPathComponent:@"qemu/bin/qemu-system-aarch64"];
@@ -225,17 +243,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
     if (![qemu isEqualToString:bundledQemu] ||
         ![[NSFileManager defaultManager] isExecutableFileAtPath:launcher])
         return nil;
-    NSTask *probe = [[NSTask alloc] init];
-    probe.executableURL = [NSURL fileURLWithPath:launcher];
-    probe.arguments = @[@"--probe"];
-    probe.environment = @{ @"PATH": @"/usr/bin:/bin:/usr/sbin:/sbin", @"LANG": @"en_US.UTF-8" };
-    probe.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    probe.standardOutput = NSFileHandle.fileHandleWithNullDevice;
-    probe.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![probe launchAndReturnError:NULL])
-        return nil;
-    [probe waitUntilExit];
-    return probe.terminationReason == NSTaskTerminationReasonExit && probe.terminationStatus == 0 ? launcher : nil;
+    return supportsArguments(launcher, @[@"--probe"], nil) ? launcher : nil;
 }
 
 - (void)startWithCompletion:(void (^)(NSError *_Nullable))completion {
@@ -408,6 +416,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
             done(attachError ?: [self err:@"VM start cancelled"]);
             return;
         }
+        BOOL usbSupported = supportsArguments(qemu, @[@"-device", @"usb-ip,help"], @"usb-ip options:");
         NSMutableArray<NSString *> *launchArgs = [@[
             @"-name", self.name,
             @"-accel", @"hvf", @"-cpu", @"host",
@@ -424,7 +433,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
              * display adapter competes with the VDD for the desktop/primary path (we have no
              * SetDisplayConfig topology code). Dropping it leaves the VDD as the sole adapter, mirroring
              * the Hyper-V case where the desktop lands on the VDD with no topology setup. */
-            @"-device", @"qemu-xhci,id=usb", @"-device", @"usb-kbd", @"-device", @"usb-tablet",
+            @"-device", usbSupported ? @"qemu-xhci,id=usb,p2=15,p3=15" : @"qemu-xhci,id=usb",
+            @"-device", @"usb-kbd", @"-device", @"usb-tablet",
             @"-device", self.linuxGuest ? @"virtio-blk-pci,drive=hdd,bootindex=0"
                 : self.storageController == QemuStorageVirtioScsi
                 ? @"virtio-scsi-pci,id=scsi0,iothread=diskio"
@@ -495,6 +505,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 @"-drive", [NSString stringWithFormat:@"if=none,id=setup,media=cdrom,readonly=on,format=raw,file=%@",
                            [resources stringByReplacingOccurrencesOfString:@"," withString:@",,"]]]];
         }
+        AsbUsbPort *usb = usbSupported ? [[AsbUsbPort alloc] initWithArguments:launchArgs] : nil;
+        self.usb = usb;
         NSString *runWith = [NSString stringWithFormat:@"user=%u:%u,exit-with-parent=on",
             (unsigned)owner, (unsigned)group];
         [launchArgs addObjectsFromArray:@[@"-run-with", runWith]];
@@ -514,6 +526,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
         __block BOOL startupComplete = NO;
         __weak QemuVm *weakSelf = self;
         task.terminationHandler = ^(NSTask *t) {
+            [usb stop];
             [port stop];
             QemuVm *s = weakSelf;
             if (!s) return;
@@ -522,6 +535,7 @@ static uint64_t gpuPoolEpoch(NSString *path) {
                 [s.transport close];
                 s.transport = nil;
                 s.networkPort = nil;
+                s.usb = nil;
                 s.task = nil;
                 s->_exitedCleanly = t.terminationStatus == 0;
                 [s logFmt:@"[%@] QEMU exited (status %d)", s.name, t.terminationStatus];
@@ -546,6 +560,8 @@ static uint64_t gpuPoolEpoch(NSString *path) {
         self.task = task;
         if (![port launchTask:task error:&launchErr]) {
             self.task = nil;
+            [usb stop];
+            self.usb = nil;
             [port stop];
             self.networkPort = nil;
             if (launcher && !self.linuxGuest) {

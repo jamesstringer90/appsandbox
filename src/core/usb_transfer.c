@@ -1,0 +1,147 @@
+#include "usb_transfer.h"
+#include <string.h>
+
+enum { GIP_SET_STATE = 0x05, GIP_STOP = 0x01, GIP_OFF = 0x04, GIP_QUIESCE = 0x05, GIP_RESET = 0x07 };
+
+const uint8_t asb_usb_gip_restart[2][5] = {
+    { GIP_SET_STATE, 0x20, 0x01, 0x01, 0x00 },
+    { GIP_SET_STATE, 0x20, 0x02, 0x01, GIP_RESET }
+};
+
+void asb_usb_prepare_output(const AsbUsbConfig *config, unsigned ep, uint8_t *data, unsigned length)
+{
+    if (config->gip_out && ep == asb_usb_endpoint(config->gip_out) && length == 5 &&
+        data[0] == GIP_SET_STATE && data[1] == 0x20 && data[3] == 1 && (data[4] == GIP_OFF || data[4] == GIP_STOP))
+        data[4] = GIP_QUIESCE;
+}
+
+int asb_usb_excluded(unsigned cls, unsigned subclass, unsigned protocol)
+{
+    return cls == 9 ||
+           (cls == 2 && (subclass == 6 || subclass == 7 || (subclass >= 0x0c && subclass <= 0x0e))) ||
+           (cls == 0xe0 && subclass == 1 && protocol == 3) ||
+           (cls == 0xef && subclass == 4);
+}
+
+static int map_interfaces(AsbUsbConfig *config)
+{
+    const uint8_t *data = config->configuration;
+    unsigned count = 0, pipe = 0;
+    int interface = -1, gip = 0;
+    config->gip_in = config->gip_out = 0;
+    memset(config->interfaces, 0, sizeof(config->interfaces));
+    memset(config->type, 0, sizeof(config->type));
+    for (unsigned pos = 0; pos < config->length;) {
+        const uint8_t *d = data + pos;
+        if (config->length - pos < 2 || d[0] < 2 || d[0] > config->length - pos) return 0;
+        if (d[1] == 4) {
+            if (d[0] < 9 || asb_usb_excluded(d[5], d[6], d[7])) return 0;
+            if (d[5] == 8) config->storage = 1;
+            interface = config->alternate[d[2]] == d[3] ? d[2] : -1;
+            if (interface >= 0) {
+                if (config->interfaces[interface]) return 0;
+                config->interfaces[interface] = 1;
+                gip = interface == 0 && d[4] == 2 && d[5] == 0xff && d[6] == 0x47 && d[7] == 0xd0;
+                count++;
+                pipe = 0;
+            }
+        } else if (d[1] == 5 && interface >= 0) {
+            if (d[0] < 7 || !(d[2] & 15) || (d[2] & 0x70) || !(d[3] & 3)) return 0;
+            unsigned ep = asb_usb_endpoint(d[2]);
+            if (config->type[ep]) return 0;
+            config->type[ep] = d[3] & 3;
+            config->owner[ep] = (uint8_t)interface;
+            config->pipe[ep] = (uint8_t)pipe++;
+            if (gip && config->type[ep] == 3 && d[4] == 64 && d[5] == 0) {
+                if (d[2] & 0x80) config->gip_in = d[2];
+                else config->gip_out = d[2];
+            }
+        }
+        pos += d[0];
+    }
+    if (!config->gip_in) config->gip_out = 0;
+    return count == data[4];
+}
+
+int asb_usb_parse_config(AsbUsbConfig *config, const uint8_t *device, const uint8_t *data, unsigned length)
+{
+    memset(config, 0, sizeof(*config));
+    if (!device || device[0] != 18 || device[1] != 1 || !device[17] ||
+        asb_usb_excluded(device[4], device[5], device[6]) || !data ||
+        length < 9 || data[0] < 9 || data[1] != 2 || length != (data[2] | (unsigned)data[3] << 8) ||
+        !data[4] || !data[5]) return 0;
+    memcpy(config->descriptor, device, sizeof(config->descriptor));
+    config->descriptor[17] = 1;
+    config->configuration = data;
+    config->length = length;
+    config->value = data[5];
+    config->storage = device[4] == 8;
+    return map_interfaces(config);
+}
+
+static int change_setting(AsbUsbConfig *config, unsigned index, unsigned value,
+                          AsbUsbSelect select_interface, void *context)
+{
+    AsbUsbConfig updated = *config;
+    updated.alternate[index] = (uint8_t)value;
+    if (!map_interfaces(&updated) || !updated.interfaces[index] ||
+        !select_interface(context, &updated, index)) return ASB_USB_STALL;
+    *config = updated;
+    return ASB_USB_COMPLETE;
+}
+
+int asb_usb_control(AsbUsbConfig *config, AsbUsbSetup setup, uint8_t *data, unsigned *actual,
+                    AsbUsbSelect select_interface, void *context)
+{
+    *actual = 0;
+    unsigned recipient = setup.type & 31;
+    uint8_t index = (uint8_t)setup.index;
+    if ((setup.length && !data) || (setup.type & 0x60) == 0x60 || recipient > 3) return ASB_USB_STALL;
+    if (recipient == 1 && !config->interfaces[index]) return ASB_USB_STALL;
+    if (recipient == 2 && ((index & 0x70) || ((index & 15) && !config->type[asb_usb_endpoint(index)])))
+        return ASB_USB_STALL;
+    if (setup.type & 0x60) return ASB_USB_FORWARD;
+    switch ((setup.type << 8) | setup.request) {
+    case 0x8006:
+        if (setup.value == 0x100 || setup.value == 0x200) {
+            int device = setup.value == 0x100;
+            unsigned size = device ? 18 : config->length;
+            *actual = setup.length < size ? setup.length : size;
+            if (*actual) memcpy(data, device ? config->descriptor : config->configuration, *actual);
+            return ASB_USB_COMPLETE;
+        }
+        if ((setup.value >> 8) == 2 || ((setup.value >> 8) == 7 && (setup.value & 255)))
+            return ASB_USB_STALL;
+        return ASB_USB_FORWARD;
+    case 0x0005:
+        return !setup.length && !setup.index && setup.value < 128 ? ASB_USB_COMPLETE : ASB_USB_STALL;
+    case 0x0009:
+        if (setup.index || setup.length || (setup.value && setup.value != config->value))
+            return ASB_USB_STALL;
+        for (unsigned i = 0; i < ASB_USB_INTERFACES; ++i) {
+            if (config->alternate[i] && change_setting(config, i, 0, select_interface, context) != ASB_USB_COMPLETE)
+                return ASB_USB_STALL;
+        }
+        config->active = (uint8_t)setup.value;
+        return ASB_USB_COMPLETE;
+    case 0x8008:
+    case 0x810a:
+        if (setup.length != 1 || setup.value || (setup.request == 10 && (!config->active || setup.index > 255)))
+            return ASB_USB_STALL;
+        *data = setup.request == 8 ? config->active : config->alternate[index];
+        *actual = 1;
+        return ASB_USB_COMPLETE;
+    case 0x010b:
+        if (setup.value > 255 || setup.index > 255 || setup.length || !config->active) return ASB_USB_STALL;
+        return change_setting(config, index, setup.value, select_interface, context);
+    case 0x0201:
+        if (setup.value || setup.index > 255 || setup.length || !(index & 15)) return ASB_USB_STALL;
+        return ASB_USB_CLEAR_HALT;
+    case 0x0001:
+    case 0x0003:
+        if (setup.value == 1 && !setup.length) return ASB_USB_COMPLETE;
+        return ASB_USB_STALL;
+    default:
+        return ASB_USB_FORWARD;
+    }
+}

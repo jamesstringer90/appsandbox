@@ -26,6 +26,7 @@
 #import "host_info.h"
 #import "qemu_vm.h"                 /* Windows guest: launch via QEMU+HVF instead of VZ */
 #import "asb_network_mac.h"
+#import "usb_device.h"
 #import "asb_ivshmem_transport.h"  /* Windows guest: channel helpers ride ivshmem, not vsock */
 #import "idd_display.h"            /* Windows guest: host display window over ivshmem ch2+ch3 */
 
@@ -730,6 +731,23 @@ AsbVmMac *asb_mac_vm_find_by_id(AsbVmId vm_id) {
     return idx >= 0 ? &g_vms[idx] : NULL;
 }
 
+static AsbUsbPort *vm_usb_at(int i) {
+    return vm_uses_qemu(i) ? [(QemuVm *)g_qemu_refs[i] usb] : [(VzVm *)g_vz_refs[i] usb];
+}
+
+AsbUsbPort *asb_mac_vm_usb(AsbVmId vm_id) {
+    int i = vm_index_of(vm_id);
+    return i >= 0 && g_vms[i].running && !g_vms[i].shutting_down && !g_vms[i].is_template ? vm_usb_at(i) : nil;
+}
+
+BOOL asb_mac_usb_storage(AsbVmId vm_id) {
+    for (int i = 0; i < asb_mac_vm_count(); ++i) {
+        if (vm_id && g_vms[i].unique_id != vm_id) continue;
+        if ([vm_usb_at(i) hasStorage]) return YES;
+    }
+    return NO;
+}
+
 uint32_t asb_mac_file_execute(const AsbFilesTarget *target,const char *operation,const char *body,uint64_t identity,id *result)
 {
     char *json=NULL;uint32_t error=asb_file_execute_utf8(target,operation,body,identity,&json);
@@ -1152,6 +1170,7 @@ static void handle_vm_state_change(int idx, VZVirtualMachineState state) {
         asb_file_forget(g_vms[idx].unique_id);
         post_list_changed();
     } else if (state == VZVirtualMachineStateStopped) {
+        [vm_usb_at(idx) stop];
         g_vms[idx].shutting_down = NO;
         g_vms[idx].starting = NO;
         g_vms[idx].running = NO;
@@ -2139,6 +2158,7 @@ int asb_mac_vm_start(AsbVmId vm_id) {
     NSError *err = nil;
     VzVm *vm = [VzVm loadVmNamed:nsName
                          halAudio:g_vms[idx].mac_hal_audio
+                              usb:!g_headless && !g_vms[idx].is_template
                             ramMb:g_vms[idx].ram_mb
                          cpuCores:g_vms[idx].cpu_cores
                        macAddress:macAddress

@@ -42,6 +42,10 @@
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
         A5BF00000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000013; };
         A5BF10000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF10000000000000000013; };
+        A5BF20000000000000000001 = {isa = PBXBuildFile; fileRef = A5BF20000000000000000011; };
+        A5BF20000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF20000000000000000012; };
+        A5BF20000000000000000003 = {isa = PBXBuildFile; fileRef = A5BF20000000000000000013; };
+        A5BF20000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF20000000000000000016; };
         A5BF00000000000000000004 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000017; };
         A5BF00000000000000000005 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000018; };
         A5B100000000000000000001   = {isa = PBXBuildFile; fileRef = A5B100000000000000000003  ; };
@@ -275,6 +279,12 @@
         A5BF00000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_contract.c; sourceTree = "<group>"; };
         A5BF00000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = api_operations.c; sourceTree = "<group>"; };
         A5BF10000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = audio_session.c; sourceTree = "<group>"; };
+        A5BF20000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = usb_transfer.c; sourceTree = "<group>"; };
+        A5BF20000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = usb_device.m; sourceTree = "<group>"; };
+        A5BF20000000000000000013 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOUSBHost.framework; path = System/Library/Frameworks/IOUSBHost.framework; sourceTree = SDKROOT; };
+        A5BF20000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = usb_transfer.h; sourceTree = "<group>"; };
+        A5BF20000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = usb_device.h; sourceTree = "<group>"; };
+        A5BF20000000000000000016 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AccessoryAccess.framework; path = System/Library/Frameworks/AccessoryAccess.framework; sourceTree = SDKROOT; };
         A5BF10000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_io.h; sourceTree = "<group>"; };
         A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = audio_session.h; sourceTree = "<group>"; };
         A5BF10000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = viewer_options.h; sourceTree = "<group>"; };
@@ -421,6 +431,8 @@
                 A5B100000000000000000004  ,
 				4013000000000000000000BB /* Metal.framework in Frameworks */,
 				4017000000000000000000BB /* IOKit.framework in Frameworks */,
+                A5BF20000000000000000003,
+                A5BF20000000000000000004,
 				A5B4D0000000000000000015,
 				A5B4D0000000000000000016,
 				4014000000000000000000BB /* Security.framework in Frameworks */,
@@ -605,6 +617,8 @@
                 A5BF00000000000000000012,
                 A5BF00000000000000000013,
                 A5BF10000000000000000013,
+                A5BF20000000000000000011,
+                A5BF20000000000000000014,
                 A5BF10000000000000000016,
                 A5BF10000000000000000014,
                 A5BF10000000000000000015,
@@ -670,6 +684,8 @@
 				1060000000000000000000AA /* asb_ivshmem_transport.m */,
 				1063000000000000000000AA /* qemu_vm.h */,
 				1062000000000000000000AA /* qemu_vm.m */,
+                A5BF20000000000000000012,
+                A5BF20000000000000000015,
 				1065000000000000000000AA /* idd_display.h */,
 				1064000000000000000000AA /* idd_display.m */,
 				ABAD00000000000000000007,
@@ -695,6 +711,8 @@
                 A5B100000000000000000005  ,
 				3004000000000000000000AA /* Metal.framework */,
 				3017000000000000000000BB /* IOKit.framework */,
+                A5BF20000000000000000013,
+                A5BF20000000000000000016,
 				A5B4D0000000000000000005,
 				A5B4D0000000000000000006,
 				3005000000000000000000AA /* Security.framework */,
@@ -1093,6 +1111,8 @@
 				2060000000000000000000BB /* asb_ivshmem_transport.m in Sources */,
 				2061000000000000000000BB /* qemu_vm.m in Sources */,
                 A5BF10000000000000000003,
+                A5BF20000000000000000001,
+                A5BF20000000000000000002,
 				2064000000000000000000BB /* idd_display.m in Sources */,
 				ABAD00000000000000000010,
 				2065000000000000000000BB /* asb_gpu_display.m in Sources */,

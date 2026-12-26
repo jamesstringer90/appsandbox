@@ -1,6 +1,8 @@
 #include <winsock2.h>
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "usb_controller.h"
+#include "usb_device.h"
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
@@ -1517,6 +1519,10 @@ HRESULT hcs_start_vm(VmInstance *instance)
     op = pfnCreateOp(NULL, NULL);
     if (!op) return E_OUTOFMEMORY;
 
+    if (!instance->is_template && pfnModify && !instance->usb) {
+        HRESULT usb = usb_controller_create(instance->handle, &instance->usb);
+        if (FAILED(usb)) ui_log(L"USB controller unavailable (0x%08X).", usb);
+    }
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
 
@@ -1527,13 +1533,57 @@ HRESULT hcs_start_vm(VmInstance *instance)
         cache_runtime_id(instance);
         asb_file_activate(instance->unique_id,&instance->runtime_id);
 
+        if (instance->usb) {
+            static const wchar_t attach[] =
+                L"{\"ResourcePath\":\"VirtualMachine/Devices/FlexibleIov/" ASB_USB_INSTANCE
+                L"\",\"RequestType\":\"Add\",\"Settings\":{\"EmulatorId\":\"" ASB_USB_CLASS
+                L"\",\"HostingModel\":\"External\"}}";
+            op = pfnCreateOp(NULL, NULL);
+            HRESULT usb = op ? hcs_exec_and_wait(pfnModify(instance->handle, op, attach, NULL), op) : E_OUTOFMEMORY;
+            if (FAILED(usb)) {
+                ui_log(L"Could not attach the USB controller (0x%08X).", usb);
+                hcs_release_usb(instance);
+            }
+        }
+
         /* Apply GPU-PV after start (Create → Start → ModifyGpu).
            Skip for template VMs (no GPU during template creation). */
         if (instance->gpu_mode != GPU_NONE && !instance->is_template)
             hcs_apply_gpu(instance);
-    }
+    } else hcs_release_usb(instance);
 
     return hr;
+}
+
+ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items)
+{
+    if (!vm || !TryAcquireSRWLockShared(&vm->usb_lock)) return -1;
+    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items);
+    ReleaseSRWLockShared(&vm->usb_lock);
+    return active;
+}
+
+ASB_API HRESULT hcs_set_usb(VmInstance *vm, const GUID *runtime, const UsbSelection *selection,
+                            const wchar_t *disconnect_id)
+{
+    HRESULT hr = S_OK;
+    AcquireSRWLockExclusive(&vm->usb_lock);
+    if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || !IsEqualGUID(runtime, &vm->runtime_id))
+        hr = E_NOT_VALID_STATE;
+    else if (!vm->usb) hr = E_NOTIMPL;
+    else if (selection) hr = usb_controller_connect(vm->usb, selection);
+    else hr = usb_controller_disconnect(vm->usb, disconnect_id);
+    ReleaseSRWLockExclusive(&vm->usb_lock);
+    return hr;
+}
+
+void hcs_release_usb(VmInstance *vm)
+{
+    AcquireSRWLockExclusive(&vm->usb_lock);
+    UsbController *usb = vm->usb;
+    vm->usb = NULL;
+    ReleaseSRWLockExclusive(&vm->usb_lock);
+    usb_controller_destroy(usb);
 }
 
 /* Hot-detach the network adapter from a running VM so that HCS can
@@ -1666,6 +1716,7 @@ void hcs_close_vm(VmInstance *instance)
     /* Unregister callback before closing handle. Must NOT hold any locks
        during unregister (it waits for pending callbacks). */
     hcs_unregister_vm_callback(instance);
+    hcs_release_usb(instance);
 
     if (g_hcs_dll && pfnClose && instance->handle) {
         HCS_SYSTEM h = instance->handle;

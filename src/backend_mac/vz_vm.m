@@ -1,9 +1,11 @@
 #import "vz_vm.h"
 #import "vm_dir.h"
 #import "vz_network.h"
+#import "usb_device.h"
 
 @interface VzVm () <VZVirtualMachineDelegate>
 @property (nonatomic, strong, readwrite) VZVirtualMachine *machine;
+@property (nonatomic, strong, readwrite, nullable) AsbUsbPort *usb;
 @property (nonatomic, strong, readwrite) NSString *name;
 @end
 
@@ -32,6 +34,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
 @implementation VzVm
 
 - (void)dealloc {
+    [_usb stop];
     if (_machine) {
         [_machine removeObserver:self forKeyPath:@"state"];
     }
@@ -126,6 +129,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
 
 + (VzVm *)loadVmNamed:(NSString *)name
              halAudio:(BOOL)halAudio
+                  usb:(BOOL)usb
                 ramMb:(int)ramMb
              cpuCores:(int)cpuCores
            macAddress:(VZMACAddress *)macAddress
@@ -181,11 +185,18 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.audioDevices = (g_no_audio || halAudio) ? @[] : @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
-    if (![config validateWithError:error]) return nil;
+    if (usb) config.usbControllers = @[[VZXHCIControllerConfiguration new]];
+    if (![config validateWithError:usb ? NULL : error]) {
+        if (!usb) return nil;
+        config.usbControllers = @[];
+        if (![config validateWithError:error]) return nil;
+    }
 
     VzVm *vm = [[VzVm alloc] init];
     vm.name = name;
     vm.machine = [[VZVirtualMachine alloc] initWithConfiguration:config];
+    VZUSBController *controller = vm.machine.usbControllers.firstObject;
+    if (usb && controller) vm.usb = [[AsbUsbPort alloc] initWithController:controller];
     [vm setupObservation];
     return vm;
 }
