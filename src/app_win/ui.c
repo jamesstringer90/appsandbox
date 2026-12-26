@@ -1007,7 +1007,7 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     UINT_PTR token=vm_display_idd_token(display);
     int shortcut=0,toolbar=0;
     if (api_json_int(&json,api_json_field(&json,0,L"shortcut"),&shortcut) && shortcut) {
-        vm_display_idd_select_option(display,0,(UINT)shortcut);
+        vm_display_idd_select_option(display,NULL,0,(UINT)shortcut);
         return;
     }
     api_json_int(&json,api_json_field(&json,0,L"toolbar"),&toolbar);
@@ -1018,10 +1018,11 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     POINT pt={MulDiv(x,bounds.right,width),MulDiv(y,bounds.bottom,height)};
     ClientToScreen(hwnd,&pt);
     int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,NULL);
+    if (choice>0 && token && IsWindow(hwnd) && g_grid_active) {
+        display=viewer_for_vm(identity);
+        if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,menu,(UINT)choice,0);
+    }
     DestroyMenu(menu);
-    if (choice<=0 || !token || !IsWindow(hwnd) || !g_grid_active) return;
-    display=viewer_for_vm(identity);
-    if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,(UINT)choice,0);
 }
 
 static BOOL grid_screen_rect(const ApiJson *json,int item,int width,int height,const RECT *client,RECT *rect)

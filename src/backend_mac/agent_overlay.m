@@ -61,6 +61,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 @implementation AsbViewerWindow {
     AsbVmAudio *_audio;
     BOOL _microphoneInBackground;
+    BOOL _usbChanging;
     NSInteger _fullscreenTransition;
     NSColor *_gridBackground;
     BOOL _gridOpaque;
@@ -310,8 +311,13 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         share.submenu = inputs;
     }
     if (asb_mac_vm_usb(self.vmId)) {
-        NSMenuItem *usb = [menu addItemWithTitle:@"USB devices…" action:@selector(chooseUSB:) keyEquivalent:@""];
-        usb.target = self;
+        NSMenuItem *usb = [menu addItemWithTitle:@"USB devices" action:nil keyEquivalent:@""];
+        usb.tag = 1 << 11;
+        usb.enabled = !_usbChanging && !self.attachedSheet;
+        usb.submenu = [NSMenu new];
+        usb.submenu.identifier = @"usb";
+        usb.submenu.autoenablesItems = NO;
+        usb.submenu.delegate = self;
     }
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
@@ -325,6 +331,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)menuNeedsUpdate:(NSMenu *)inputs {
     [inputs removeAllItems];
+    if ([inputs.identifier isEqualToString:@"usb"]) {
+        [self populateUSBMenu:inputs];
+        return;
+    }
     NSMenuItem *off = [inputs addItemWithTitle:@"Off" action:@selector(shareInput:) keyEquivalent:@""];
     off.target = self;
     off.state = asb_mic_status(self.vmId).authorized ? NSControlStateValueOff : NSControlStateValueOn;
@@ -375,71 +385,75 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     }];
 }
 
-- (void)chooseUSB:(id)sender {
+- (void)populateUSBMenu:(NSMenu *)menu {
     AsbUsbPort *port = asb_mac_vm_usb(self.vmId);
-    if (!port || self.attachedSheet) return;
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    dispatch_async(queue, ^{
-        NSDictionary *state = port.status;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
-            NSArray *current = state[@"connected"];
-            NSArray *devices = current.count == [state[@"capacity"] unsignedIntegerValue] ? current :
-                [current arrayByAddingObjectsFromArray:state[@"available"]];
-            NSAlert *alert = [NSAlert new];
-            if (!devices.count) {
-                if (![state[@"supported"] boolValue]) {
-                    alert.messageText = @"USB access is unavailable for this VM.";
-                } else {
-                    alert.messageText = @"No supported removable USB devices are available.";
-                    if (port.requiresAccessoryAccess)
-                        alert.informativeText = @"Use the USB accessory menu in the macOS menu bar to assign a device to App Sandbox, then open this list again.";
-                    else
-                        alert.informativeText = @"For USB storage, close open files and unmount the volumes in Disk Utility. Leave the drive plugged in.";
-                }
-                [alert beginSheetModalForWindow:self completionHandler:nil];
-                return;
-            }
-            alert.messageText = [NSString stringWithFormat:@"USB devices for %@", self.vmName];
-            alert.informativeText = port.requiresAccessoryAccess ?
-                @"Connecting gives the VM full read and write access to the entire device. Use the macOS USB accessory menu to assign more devices or return a disconnected device to the host." :
-                @"Connecting gives the VM full read and write access to the entire device. The host loses access until you disconnect it or shut down the VM.";
-            NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 360, 28) pullsDown:NO];
-            for (NSUInteger i = 0; i < devices.count; ++i) {
-                NSString *title = [NSString stringWithFormat:@"%@ %@", i < current.count ? @"Disconnect" : @"Connect", devices[i][@"name"]];
-                [popup.menu addItemWithTitle:title action:nil keyEquivalent:@""];
-            }
-            [popup selectItemAtIndex:0];
-            alert.accessoryView = popup;
-            [alert addButtonWithTitle:@"Cancel"];
-            [alert addButtonWithTitle:@"Apply"];
-            [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
-                if (response != NSAlertSecondButtonReturn || asb_mac_vm_usb(self.vmId) != port) return;
-                NSUInteger index = popup.indexOfSelectedItem;
-                if (index >= devices.count) return;
-                if (index < current.count && [devices[index][@"storage"] boolValue]) {
-                    NSAlert *warning = [NSAlert new];
-                    warning.alertStyle = NSAlertStyleWarning;
-                    warning.messageText = @"Disconnect USB storage?";
-                    warning.informativeText = @"Eject the drive inside the VM first. Unfinished writes can cause data loss.";
-                    [warning addButtonWithTitle:@"Cancel"];
-                    [warning addButtonWithTitle:@"Disconnect"];
-                    if ([warning runModal] != NSAlertSecondButtonReturn || asb_mac_vm_usb(self.vmId) != port) return;
-                }
-                NSString *deviceId = devices[index][@"deviceId"];
-                dispatch_async(queue, ^{
-                    if (![port setDevice:deviceId connected:index >= current.count]) return;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (!self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
-                        NSAlert *failure = [NSAlert new];
-                        failure.messageText = @"Could not change the USB connection.";
-                        failure.informativeText = @"The device may be busy, disconnected or unsupported.";
-                        [failure beginSheetModalForWindow:self completionHandler:nil];
-                    });
-                });
-            }];
+    NSDictionary *state = port.status;
+    if (![state[@"supported"] boolValue] || _usbChanging) {
+        [menu addItemWithTitle:@"USB devices are unavailable" action:nil keyEquivalent:@""].enabled = NO;
+        return;
+    }
+    NSArray *connected = state[@"connected"], *available = state[@"available"];
+    BOOL full = connected.count >= [state[@"capacity"] unsignedIntegerValue];
+    for (int connect = 0; connect <= 1; ++connect) {
+        NSArray *devices = connect ? available : connected;
+        if (connect && connected.count) [menu addItem:NSMenuItem.separatorItem];
+        if (connect && (full || !devices.count)) {
+            NSString *message = full ? @"All USB ports are in use" : @"No USB devices available";
+            [menu addItemWithTitle:message action:nil keyEquivalent:@""].enabled = NO;
+            break;
+        }
+        if (!devices.count) continue;
+        NSString *heading = connect ? @"Available" : @"Connected to this VM";
+        [menu addItemWithTitle:heading action:nil keyEquivalent:@""].enabled = NO;
+        for (NSDictionary *device in devices) {
+            NSString *title = [NSString stringWithFormat:@"%@ %@", connect ? @"Connect" : @"Disconnect", device[@"name"]];
+            NSMenuItem *item = [menu addItemWithTitle:title action:@selector(chooseUSB:) keyEquivalent:@""];
+            item.target = self;
+            item.representedObject = @{@"port":port, @"device":device};
+            item.state = connect ? NSControlStateValueOff : NSControlStateValueOn;
+        }
+    }
+    if (full) return;
+    [menu addItem:NSMenuItem.separatorItem];
+    if (available.count)
+        [menu addItemWithTitle:@"Connecting gives this VM exclusive device access." action:nil keyEquivalent:@""].enabled = NO;
+    if (port.requiresAccessoryAccess)
+        [menu addItemWithTitle:@"Assign or return devices in the macOS USB accessory menu." action:nil keyEquivalent:@""].enabled = NO;
+    else if (!available.count)
+        [menu addItemWithTitle:@"For storage, unmount the drive in Disk Utility first." action:nil keyEquivalent:@""].enabled = NO;
+}
+
+- (void)chooseUSB:(NSMenuItem *)item {
+    AsbUsbPort *port = item.representedObject[@"port"];
+    NSDictionary *device = item.representedObject[@"device"];
+    BOOL connect = item.state == NSControlStateValueOff;
+    if (!port || _usbChanging || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+    void (^apply)(void) = ^{
+        if (!self.isVisible || self->_usbChanging || asb_mac_vm_usb(self.vmId) != port) return;
+        self->_usbChanging = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint32_t result = [port setDevice:device[@"deviceId"] connected:connect];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_usbChanging = NO;
+                if (!result || !self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+                NSAlert *failure = [NSAlert new];
+                failure.messageText = @"Could not change the USB connection.";
+                failure.informativeText = @"The device may be busy, disconnected or unsupported.";
+                [failure beginSheetModalForWindow:self completionHandler:nil];
+            });
         });
-    });
+    };
+    if (!connect && [device[@"storage"] boolValue]) {
+        NSAlert *warning = [NSAlert new];
+        warning.alertStyle = NSAlertStyleWarning;
+        warning.messageText = [NSString stringWithFormat:@"Disconnect %@?", device[@"name"]];
+        warning.informativeText = @"Eject the drive inside the VM first. Unfinished writes can cause data loss.";
+        [warning addButtonWithTitle:@"Cancel"];
+        [warning addButtonWithTitle:@"Disconnect"];
+        [warning beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
+            if (response == NSAlertSecondButtonReturn) apply();
+        }];
+    } else apply();
 }
 
 - (void)openFileTransfer:(id)sender {
@@ -521,6 +535,7 @@ static AsbVmMenuPanel *activeVmMenu;
         if (item.isSeparatorItem) height += 9;
         else rows++;
     }
+    width = MIN(width, NSWidth(area));
     CGFloat rowHeight = MIN(28, floor((NSHeight(area) - height) / MAX(1, rows)));
     height += rows * rowHeight;
     CGFloat x = alignRight ? point.x - width : point.x;
@@ -579,6 +594,7 @@ static AsbVmMenuPanel *activeVmMenu;
         button.layer.cornerRadius = 5;
         NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
         style.firstLineHeadIndent = 24;
+        style.lineBreakMode = NSLineBreakByTruncatingMiddle;
         NSColor *color = [item.representedObject isEqual:@"delete"] || [item.representedObject isEqual:@"stop"]
             ? [NSColor colorWithSRGBRed:1 green:0.53 blue:0.53 alpha:1] : NSColor.whiteColor;
         button.attributedTitle = [[NSAttributedString alloc] initWithString:item.title attributes:@{
@@ -728,6 +744,10 @@ static AsbVmMenuPanel *activeVmMenu;
             return;
         }
         if (event.keyCode == kVK_Escape) { [self dismiss]; return; }
+        if (event.keyCode == kVK_RightArrow && _highlight && _items[_highlight.tag].submenu) {
+            [self choose:_highlight];
+            return;
+        }
         AsbVmMenuPanel *menu = _submenu ?: self;
         if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [menu->_highlight performClick:nil]; return; }
         if (event.keyCode == kVK_DownArrow || event.keyCode == kVK_UpArrow || event.keyCode == kVK_Tab) {

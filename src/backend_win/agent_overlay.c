@@ -27,7 +27,7 @@ struct AgentOverlay {
     int state,x,y;
     UINT frame_width,frame_height;
     double dpi;
-    RECT bounds,menu_bounds,exit_bounds,options_bounds;
+    RECT bounds,menu_bounds,exit_bounds,options_bounds,submenu_bounds;
     wchar_t context_json[4096];
     ULONGLONG context_check;
     ULONGLONG pointer_next;
@@ -193,10 +193,11 @@ static void layout_rect(AgentOverlay *s,const wchar_t *json,const wchar_t *xkey,
 static void layout(AgentOverlay *s,const wchar_t *json)
 {
     layout_rect(s,json,L"x",L"y",L"width",L"height",&s->menu_bounds);
-    SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->options_bounds);
+    SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->options_bounds);SetRectEmpty(&s->submenu_bounds);
     if (s->fullscreen) {
         layout_rect(s,json,L"fx",L"fy",L"fw",L"fh",&s->exit_bounds);
         layout_rect(s,json,L"ox",L"oy",L"ow",L"oh",&s->options_bounds);
+        layout_rect(s,json,L"sx",L"sy",L"sw",L"sh",&s->submenu_bounds);
     }
 }
 
@@ -213,10 +214,12 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
         PostMessageW(s->notify,s->fullscreen_message,FALSE,0);
     else if (s->fullscreen && !IsRectEmpty(&s->exit_bounds) && !wcscmp(text,L"viewer_options"))
         PostMessageW(s->notify,s->options_message,(WPARAM)-1,0);
-    else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14)) {
+    else if (s->fullscreen && (!IsRectEmpty(&s->options_bounds) || !IsRectEmpty(&s->submenu_bounds)) &&
+             !wcsncmp(text,L"viewer_option:",14)) {
         wchar_t *end;
         unsigned long option=wcstoul(text+14,&end,10);
-        if (text[14]>=L'0' && text[14]<=L'9' && !*end && option<16)
+        if (text[14]>=L'0' && text[14]<=L'9' && !*end &&
+            (option<16 || (option<=USHRT_MAX && !IsRectEmpty(&s->submenu_bounds))))
             PostMessageW(s->notify,s->options_message,option,0);
     }
     else if (!wcscmp(text,L"take_control") && active(s)) {
@@ -428,10 +431,15 @@ void agent_overlay_resize(AgentOverlay *s)
     if (s) resize(s);
 }
 
+static BOOL on_viewer_controls(AgentOverlay *s,POINT point)
+{
+    return PtInRect(&s->exit_bounds,point) || PtInRect(&s->options_bounds,point) || PtInRect(&s->submenu_bounds,point);
+}
+
 BOOL agent_overlay_hit_test(AgentOverlay *s,POINT point)
 {
     return s && !s->closed && s->ready && ((menu_visible(s) && PtInRect(&s->menu_bounds,point)) ||
-        (s->fullscreen && (PtInRect(&s->exit_bounds,point) || PtInRect(&s->options_bounds,point))));
+        (s->fullscreen && on_viewer_controls(s,point)));
 }
 
 void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked,BOOL windowsGuest)
@@ -441,6 +449,40 @@ void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked,BOOL
     swprintf_s(json,ARRAYSIZE(json),L"{\"type\":\"viewer_options\",\"enabled\":%u,\"checked\":%u,\"windowsGuest\":%s}",
         enabled,checked,windowsGuest?L"true":L"false");
     s->webview->lpVtbl->PostWebMessageAsJson(s->webview,json);
+}
+
+void agent_overlay_submenu(AgentOverlay *s, HMENU menu)
+{
+    if (!agent_overlay_is_ready(s) || !s->fullscreen) return;
+    int count = GetMenuItemCount(menu);
+    if (count < 0) return;
+    wchar_t label[540];
+    size_t capacity = 64 + count * (6 * ARRAYSIZE(label) + 80);
+    wchar_t *json = malloc(capacity * sizeof(*json));
+    if (!json) return;
+    JsonBuilder jb;
+    jb_init(&jb, json, capacity);
+    jb_object_begin(&jb);
+    jb_string(&jb, L"type", L"viewer_submenu");
+    jb_array_begin(&jb, L"items");
+    for (int i = 0; i < count; ++i) {
+        MENUITEMINFOW item = {sizeof(item)};
+        item.fMask = MIIM_STRING | MIIM_STATE | MIIM_ID;
+        item.dwTypeData = label;
+        item.cch = ARRAYSIZE(label);
+        label[0] = 0;
+        if (!GetMenuItemInfoW(menu, i, TRUE, &item)) continue;
+        if (jb.count) jb_append(&jb, L",");
+        jb_object_begin(&jb);
+        jb_string(&jb, L"label", label);
+        if (!(item.fState & MFS_DISABLED) && item.wID) jb_int(&jb, L"command", item.wID);
+        if (item.fState & MFS_CHECKED) jb_bool(&jb, L"checked", TRUE);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+    s->webview->lpVtbl->PostWebMessageAsJson(s->webview, json);
+    free(json);
 }
 
 BOOL agent_overlay_is_ready(AgentOverlay *s)
@@ -455,6 +497,7 @@ void agent_overlay_set_fullscreen(AgentOverlay *s,BOOL enabled)
     s->fullscreen=enabled;s->fullscreen_zone=0;
     SetRectEmpty(&s->exit_bounds);
     SetRectEmpty(&s->options_bounds);
+    SetRectEmpty(&s->submenu_bounds);
     update(s);
 }
 
@@ -464,7 +507,7 @@ static void fullscreen_pointer(AgentOverlay *s,POINT point,BOOL pressed)
     wchar_t json[80];
     if (!s->fullscreen || !s->ready || s->closed) return;
     if (!pressed && GetForegroundWindow()==s->notify) {
-        if (PtInRect(&s->exit_bounds,point) || PtInRect(&s->options_bounds,point)) zone=1;
+        if (on_viewer_controls(s,point)) zone=1;
         else if (point.x>=s->bounds.right*0.35 && point.x<s->bounds.right*0.65 && point.y>=0 && point.y<60*s->dpi)
             zone=point.y<=s->dpi?2:1;
     }

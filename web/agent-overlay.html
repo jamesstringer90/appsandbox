@@ -45,16 +45,33 @@ button { box-sizing:border-box; height:26px; padding:4px 12px; border:1px solid 
 #exit-fullscreen { right:0; }
 #fullscreen-controls svg { position:absolute; inset:0; margin:auto; width:16px; height:16px; display:block; }
 #fullscreen-controls .hovered { background:#444e; border-color:#ffffff70; }
-#viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:350px;
-  max-width:calc(50% - 30px); padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
+.viewer-panel { display:none; position:absolute; width:350px; max-width:calc(100% - 16px);
+  max-height:calc(100% - 60px); overflow-y:auto; color-scheme:dark; scrollbar-width:thin;
+  padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
   border-radius:6px; background:#252525f5; box-shadow:0 3px 12px #0006; color:var(--text); }
-#viewer-menu button { display:block; width:100%; min-height:29px; padding:4px 8px 4px 25px;
+#viewer-menu { left:clamp(8px,50% - 40px,100% - 358px); top:52px; }
+.viewer-panel button { display:block; width:100%; height:auto; min-height:29px; padding:4px 8px 4px 25px;
   position:relative; text-align:left; border:0; background:transparent; }
-#viewer-menu button[hidden] { display:none; }
-#viewer-menu button::before { position:absolute; left:7px; content:''; }
-#viewer-menu button.checked::before { content:'\2713'; }
-#viewer-menu button.hovered { background:#ffffff16; }
-#viewer-menu button:disabled { opacity:0.4; }
+.viewer-panel button[hidden] { display:none; }
+.viewer-panel button::before { position:absolute; left:7px; content:''; }
+.viewer-panel button.checked::before { content:'\2713'; }
+.viewer-panel button.expanded { background:#ffffff0d; }
+.viewer-panel button.hovered { background:#ffffff16; }
+.viewer-panel button:disabled { opacity:0.4; }
+#usb::after { content:'\203a'; position:absolute; right:10px; font-size:18px; line-height:14px; }
+#usb.expanded.opens-left::after { content:'\2039'; }
+#viewer-submenu { width:360px; }
+#submenu-back { font-weight:600; }
+#submenu-back::before { content:'\2039'; font-size:18px; line-height:14px; }
+#submenu-rows hr { margin:5px 6px; border:0; border-top:1px solid #ffffff20; }
+#submenu-rows div { padding:5px 9px; font-size:12px; line-height:16px; color:#bababa; }
+#submenu-rows div:has(+ button) { font-weight:600; color:#ddd; }
+#submenu-rows button { display:flex; align-items:center; gap:12px; min-height:46px; }
+#submenu-rows button.checked::before { color:#88bbff; }
+#submenu-rows .device { flex:1; min-width:0; font-size:13px; font-weight:500; overflow-wrap:anywhere; }
+#submenu-rows small { display:block; font:11px/16px Consolas,monospace; color:#aaa; }
+#submenu-rows .action { color:#93c7ff; }
+#submenu-rows .checked .action { color:#ccc; }
 @media(max-width:340px) { #buttons { flex-direction:column; } #stop { width:100%; } }
 </style></head><body inert>
 <div id="cursor" aria-hidden="true"><svg viewBox="0 0 25 34"><path
@@ -72,9 +89,9 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <button id="viewer-options" tabindex="-1" aria-label="Viewer options"><svg viewBox="0 0 16 16" aria-hidden="true">
 <path d="M3 4H13M3 8H13M3 12H13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
 </svg></button></div>
-<div id="viewer-menu"><button data-option="4" disabled tabindex="-1">Mute audio</button>
+<div id="viewer-menu" class="viewer-panel"><button data-option="4" disabled tabindex="-1">Mute audio</button>
 <button data-option="10" disabled tabindex="-1">Share microphone &rsaquo;</button>
-<button data-option="11" disabled tabindex="-1">USB devices&hellip;</button>
+<button id="usb" data-option="11" disabled tabindex="-1">USB devices</button>
 <button data-option="3" disabled tabindex="-1">Transmit Keyboard Hotkeys</button>
 <button data-option="2" disabled tabindex="-1">Share clipboard</button>
 <button data-option="5" disabled tabindex="-1">File transfer</button>
@@ -84,12 +101,18 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <button data-option="6" disabled tabindex="-1">Use HDR</button>
 <button data-option="0" data-windows disabled tabindex="-1">Send Ctrl+Alt+Del</button>
 <button data-option="9" disabled tabindex="-1">Show Log</button></div>
+<div id="viewer-submenu" class="viewer-panel">
+<button id="submenu-back" tabindex="-1" hidden>USB devices</button><div id="submenu-rows"></div>
+</div>
 <script>
 const cursor=document.getElementById('cursor'), take=document.getElementById('take');
 const menu=document.getElementById('menu'), stop=document.getElementById('stop');
 const glow=document.getElementById('fullscreen-glow'), exit=document.getElementById('exit-fullscreen');
 const controls=document.getElementById('fullscreen-controls'), options=document.getElementById('viewer-options');
 const viewerMenu=document.getElementById('viewer-menu'), viewerItems=Array.from(viewerMenu.querySelectorAll('button'));
+const usb=document.getElementById('usb'), submenu=document.getElementById('viewer-submenu');
+const back=document.getElementById('submenu-back'), rows=document.getElementById('submenu-rows');
+let submenuTimer=0, hover=null;
 let pressed=null, fadeTimer=0;
 let fullscreen=false, exitVisible=false, dwellTimer=0;
 function showExit(visible) {
@@ -99,7 +122,7 @@ function showExit(visible) {
   exitVisible=visible;
   glow.style.display=showGlow;
   controls.style.display=exitVisible?'block':'none';
-  if(!exitVisible) { viewerMenu.style.display='none'; clearInput(); }
+  if(!exitVisible) { closeSubmenu(); viewerMenu.style.display='none'; clearInput(); }
   layout();
 }
 function cancelDwell() { clearTimeout(dwellTimer); dwellTimer=0; }
@@ -129,28 +152,78 @@ function pointerActivity() {
 }
 function clearInput() {
   pressed=null;
-  take.classList.remove('hovered');
-  stop.classList.remove('hovered');
-  exit.classList.remove('hovered');
-  options.classList.remove('hovered');
-  for(const item of viewerItems) item.classList.remove('hovered');
+  clearTimeout(submenuTimer);
+  hover?.classList.remove('hovered');
+  hover=null;
 }
 function contains(element,x,y) {
   const r=element.getBoundingClientRect();
   return x>=r.left && x<r.right && y>=r.top && y<r.bottom;
 }
+function closeSubmenu() {
+  clearTimeout(submenuTimer);
+  submenu.style.display='none';
+  viewerMenu.style.visibility='';
+  usb.classList.remove('expanded');
+}
+function setSubmenu(items) {
+  rows.replaceChildren();
+  for(const item of items) {
+    const row=document.createElement(item.command?'button':item.label?'div':'hr');
+    if(item.command) {
+      row.tabIndex=-1;
+      row.dataset.option=item.command;
+      row.classList.toggle('checked',!!item.checked);
+      const [title,action]=item.label.replaceAll('&&','&').split('\t');
+      const name=document.createElement('span'), verb=document.createElement('span');
+      name.className='device';
+      verb.className='action';
+      verb.textContent=action;
+      const id=title.match(/ \(([0-9A-F]{4}:[0-9A-F]{4})\)$/i);
+      name.textContent=id?title.slice(0,id.index):title;
+      if(id) {
+        const detail=document.createElement('small');
+        detail.textContent=id[1];
+        name.append(detail);
+      }
+      row.append(name,verb);
+    } else row.textContent=item.label;
+    rows.append(row);
+  }
+  submenu.style.display='block';
+  const r=viewerMenu.getBoundingClientRect(), w=submenu.offsetWidth;
+  const right=r.right+w<=innerWidth-8, left=r.left>=w+8;
+  usb.classList.toggle('opens-left',!right && left);
+  back.hidden=right || left;
+  viewerMenu.style.visibility=back.hidden?'':'hidden';
+  submenu.style.left=(right?r.right-1:left?r.left-w+1:Math.max(8,Math.min(r.left,innerWidth-8-w)))+'px';
+  const y=back.hidden?usb.getBoundingClientRect().top-6:r.top;
+  submenu.style.top=Math.max(52,Math.min(y,innerHeight-8-submenu.offsetHeight))+'px';
+  submenu.scrollTop=0;
+  layout();
+}
+function openSubmenu() {
+  if(usb.disabled || viewerMenu.style.display!=='block' || submenu.style.display==='block') return;
+  usb.classList.add('expanded');
+  setSubmenu([{label:'Looking for USB devices…'}]);
+  window.chrome.webview.postMessage('viewer_option:'+usb.dataset.option);
+}
 function activate(button) {
   if(button===options) {
     if(!fullscreen || !exitVisible) return;
     const opening=viewerMenu.style.display!=='block';
+    closeSubmenu();
     viewerMenu.style.display=opening?'block':'none';
+    viewerMenu.scrollTop=0;
     if(opening) window.chrome.webview.postMessage('viewer_options');
     clearInput(); layout(); return;
   }
-  if(viewerItems.includes(button)) {
+  if(button===usb) { openSubmenu(); return; }
+  if(button===back) { closeSubmenu(); clearInput(); layout(); return; }
+  if(viewerItems.includes(button) || rows.contains(button)) {
     if(button.disabled || viewerMenu.style.display!=='block') return;
     window.chrome.webview.postMessage('viewer_option:'+button.dataset.option);
-    viewerMenu.style.display='none'; clearInput(); layout(); return;
+    closeSubmenu(); viewerMenu.style.display='none'; clearInput(); layout(); return;
   }
   if(button===exit) {
     if(!fullscreen || !exitVisible) return;
@@ -172,23 +245,35 @@ function receiveInput(s) {
   }
   if(!['move','down','up','wheel','hwheel'].includes(s.kind)) return;
   const onControls=exitVisible && contains(controls,s.x,s.y);
-  const onOptions=viewerMenu.style.display==='block' && contains(viewerMenu,s.x,s.y);
-  if(!onControls && !onOptions && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
+  const onSubmenu=contains(submenu,s.x,s.y);
+  const onOptions=viewerMenu.style.visibility!=='hidden' && contains(viewerMenu,s.x,s.y);
+  if(!onControls && !onOptions && !onSubmenu && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
+  if(s.kind==='wheel' || s.kind==='hwheel') {
+    const panel=onSubmenu?submenu:onOptions?viewerMenu:menu;
+    if(s.kind==='wheel') panel.scrollTop-=s.delta;
+    else panel.scrollLeft+=s.delta;
+    if(onOptions) { closeSubmenu(); layout(); }
+    clearInput(); return;
+  }
   const target=onControls?(contains(exit,s.x,s.y)?exit:contains(options,s.x,s.y)?options:null):
+    onSubmenu?Array.from(submenu.querySelectorAll('button')).find(item=>contains(item,s.x,s.y)):
     onOptions?viewerItems.find(item=>!item.disabled && contains(item,s.x,s.y)):
     contains(take,s.x,s.y)?take:contains(stop,s.x,s.y)?stop:null;
-  take.classList.toggle('hovered',target===take);
-  stop.classList.toggle('hovered',target===stop);
-  exit.classList.toggle('hovered',target===exit);
-  options.classList.toggle('hovered',target===options);
-  for(const item of viewerItems) item.classList.toggle('hovered',target===item);
+  if(hover!==target) {
+    hover?.classList.remove('hovered');
+    hover=target;
+    hover?.classList.add('hovered');
+    clearTimeout(submenuTimer);
+    if(target===usb && innerWidth>=816) submenuTimer=setTimeout(openSubmenu,180);
+    else if(target && onOptions && submenu.style.display==='block')
+      submenuTimer=setTimeout(()=>{closeSubmenu();layout();},180);
+  }
   if(s.kind==='down' && s.button===0) pressed=target;
   else if(s.kind==='up' && s.button===0) {
     const original=pressed;
     pressed=null;
     if(target && target===original) activate(target);
-  } else if(s.kind==='wheel') menu.scrollTop-=s.delta;
-  else if(s.kind==='hwheel') menu.scrollLeft+=s.delta;
+  }
 }
 for(const type of ['pointerdown','pointerup','pointermove','pointercancel','mousedown','mouseup','mousemove',
   'click','dblclick','auxclick','contextmenu','wheel','touchstart','touchmove','touchend',
@@ -201,26 +286,32 @@ for(const type of ['pointerdown','pointerup','pointermove','pointercancel','mous
 }
 function layout() {
   const m=menu.getBoundingClientRect();
-  const f=controls.getBoundingClientRect(), o=viewerMenu.getBoundingClientRect();
+  const f=controls.getBoundingClientRect(), o=viewerMenu.getBoundingClientRect(), sub=submenu.getBoundingClientRect();
   const c=cursor.getBoundingClientRect(), l=document.getElementById('label').getBoundingClientRect();
   window.chrome.webview.postMessage('layout:'+JSON.stringify({x:Math.round(m.x),y:Math.round(m.y),
     width:Math.round(m.width),height:Math.round(m.height),cursor:cursor.style.display!=='none',
     cx:c.x,cy:c.y,cursorPath:cursor.querySelector('path').getAttribute('d'),
     label:{x:l.x,y:l.y,width:l.width,height:l.height},
     fx:Math.round(f.x),fy:Math.round(f.y),fw:Math.round(f.width),fh:Math.round(f.height),
-    ox:Math.round(o.x),oy:Math.round(o.y),ow:Math.round(o.width),oh:Math.round(o.height),
+    ox:Math.round(o.x),oy:Math.round(o.y),ow:viewerMenu.style.visibility==='hidden'?0:Math.round(o.width),oh:Math.round(o.height),
+    sx:Math.round(sub.x),sy:Math.round(sub.y),sw:Math.round(sub.width),sh:Math.round(sub.height),
     fullscreen,exitVisible}));
 }
 new ResizeObserver(layout).observe(menu);
 window.addEventListener('resize',()=>{cancelDwell();showExit(false);});
 window.chrome.webview.addEventListener('message', e => {
   const s=e.data;
+  if(s.type==='viewer_submenu') {
+    if(submenu.style.display==='block') setSubmenu(s.items);
+    return;
+  }
   if(s.type==='viewer_options') {
     for(const item of viewerItems) {
       const i=Number(item.dataset.option);
       item.hidden=item.hasAttribute('data-windows') && !s.windowsGuest;
       item.disabled=!(s.enabled&(1<<i)); item.classList.toggle('checked',!!(s.checked&(1<<i)));
     }
+    if(usb.disabled && submenu.style.display==='block') closeSubmenu();
     layout();
     return;
   }

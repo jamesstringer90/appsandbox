@@ -17,7 +17,7 @@ typedef struct {
 VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd, const VmDisplayGrid *grid);
 
 HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar);
-void vm_display_idd_select_option(VmDisplayIdd *display, UINT command, UINT shortcut);
+void vm_display_idd_select_option(VmDisplayIdd *display, HMENU menu, UINT command, UINT shortcut);
 void vm_display_idd_set_grid(VmDisplayIdd *display, const VmDisplayGrid *grid);
 void vm_display_idd_request_close(VmDisplayIdd *display);
 BOOL vm_display_idd_wait_closed(VmDisplayIdd *display, DWORD timeout);
