@@ -340,10 +340,10 @@ BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
     if (!asb_file_pending(vm_id)) return YES;
     NSAlert *alert=[[NSAlert alloc] init];
     alert.alertStyle=NSAlertStyleWarning;
-    alert.messageText=@"File transfers are in progress";
-    alert.informativeText=@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Force Stop"];
+    alert.messageText=NSLocalizedString(@"File transfers are in progress", @"");
+    alert.informativeText=NSLocalizedString(@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?", @"");
+    [alert addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
+    [alert addButtonWithTitle:NSLocalizedString(@"Force Stop", @"")];
     return [alert runModal]==NSAlertSecondButtonReturn;
 }
 
