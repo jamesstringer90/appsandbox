@@ -293,27 +293,35 @@ static BOOL driver_list(HDEVINFO set, SP_DEVINFO_DATA *node, const wchar_t *inf)
            SetupDiBuildDriverInfoList(set, node, node ? SPDIT_COMPATDRIVER : SPDIT_CLASSDRIVER);
 }
 
+static BOOL original_driver(HDEVINFO set, SP_DEVINFO_DATA *node, const wchar_t *inf)
+{
+    wchar_t current[MAX_PATH];
+    if (!property(set, node, &DEVPKEY_Device_DriverInfPath, current, ARRAYSIZE(current)))
+        return !*inf && GetLastError() == ERROR_NOT_FOUND;
+    if (_wcsicmp(inf, current)) return FALSE;
+    return _wcsicmp(inf, L"winusb.inf") ||
+           (property(set, node, &DEVPKEY_Device_MatchingDeviceId, current, ARRAYSIZE(current)) &&
+            _wcsicmp(current, L"USB\\MS_COMP_VMREDIR"));
+}
+
 static HRESULT restore(HDEVINFO set, SP_DEVINFO_DATA *node)
 {
-    if (!claimed(set, node)) return S_FALSE;
-    wchar_t inf[MAX_PATH], current[MAX_PATH];
-    SP_DRVINFO_DATA_W driver = { sizeof(driver) };
-    BOOL reboot = FALSE;
-    DWORD flags = DIIDFLAG_NOFINISHINSTALLUI;
-    SP_DRVINFO_DATA_W *original = NULL;
-    BOOL installed = FALSE;
-    if (property(set, node, &redirected, inf, ARRAYSIZE(inf))) {
-        installed = property(set, node, &DEVPKEY_Device_DriverInfPath, current, ARRAYSIZE(current)) &&
-                    !_wcsicmp(inf, current) && (_wcsicmp(inf, L"winusb.inf") ||
-                    (property(set, node, &DEVPKEY_Device_MatchingDeviceId, current, ARRAYSIZE(current)) &&
-                     _wcsicmp(current, L"USB\\MS_COMP_VMREDIR")));
-        if (!inf[0]) flags |= DIIDFLAG_INSTALLNULLDRIVER;
-        else if (!installed && driver_list(set, node, inf) &&
-                 SetupDiEnumDriverInfoW(set, node, SPDIT_COMPATDRIVER, 0, &driver)) original = &driver;
+    wchar_t inf[MAX_PATH];
+    if (!property(set, node, &redirected, inf, ARRAYSIZE(inf)))
+        return GetLastError() == ERROR_NOT_FOUND ? S_FALSE : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    if (!original_driver(set, node, inf)) {
+        SP_DRVINFO_DATA_W driver = { sizeof(driver) };
+        DWORD flags = DIIDFLAG_NOFINISHINSTALLUI;
+        BOOL reboot = FALSE;
+        if (!*inf) flags |= DIIDFLAG_INSTALLNULLDRIVER;
+        else if (!driver_list(set, node, inf) ||
+                 !SetupDiEnumDriverInfoW(set, node, SPDIT_COMPATDRIVER, 0, &driver))
+            return HRESULT_FROM_WIN32(ERROR_NO_COMPAT_DRIVERS);
+        if (!DiInstallDevice(NULL, set, node, *inf ? &driver : NULL, flags, &reboot))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (reboot) return HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED);
+        if (!original_driver(set, node, inf)) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     }
-    if (!installed && !DiInstallDevice(NULL, set, node, original, flags, &reboot))
-        return HRESULT_FROM_WIN32(GetLastError());
-    if (reboot) return HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED);
     if (!SetupDiSetDevicePropertyW(set, node, &redirected, DEVPROP_TYPE_EMPTY, NULL, 0, 0))
         return HRESULT_FROM_WIN32(GetLastError());
     return S_OK;
@@ -350,30 +358,38 @@ static DWORD CALLBACK arrived(HCMNOTIFICATION registration, void *context, CM_NO
                                PCM_NOTIFY_EVENT_DATA data, DWORD size)
 {
     UNREFERENCED_PARAMETER(registration);
-    UNREFERENCED_PARAMETER(data);
     UNREFERENCED_PARAMETER(size);
-    if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL) SubmitThreadpoolWork(context);
+    if (action == CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED &&
+        !_wcsnicmp(data->u.DeviceInstance.InstanceId, L"USB\\VID_", 8))
+        SubmitThreadpoolWork(context);
     return ERROR_SUCCESS;
 }
 
 void usb_device_init(void)
 {
     CM_NOTIFY_FILTER filter = { sizeof(filter) };
-    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
-    filter.u.DeviceInterface.ClassGuid = vmredir;
+    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE;
+    filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES;
     recovery = CreateThreadpoolWork(recover, NULL, NULL);
-    if (recovery && CM_Register_Notification(&filter, recovery, arrived, &arrivals) == CR_SUCCESS)
-        SubmitThreadpoolWork(recovery);
+    if (!recovery) return;
+    if (CM_Register_Notification(&filter, recovery, arrived, &arrivals) != CR_SUCCESS) {
+        arrivals = NULL;
+        ui_log(L"Could not monitor USB device arrivals. USB forwarding is unavailable.");
+    }
+    SubmitThreadpoolWork(recovery);
 }
 
 void usb_device_cleanup(void)
 {
     if (arrivals) CM_Unregister_Notification(arrivals);
     arrivals = NULL;
-    if (recovery) {
-        WaitForThreadpoolWorkCallbacks(recovery, FALSE);
-        CloseThreadpoolWork(recovery);
-        recovery = NULL;
+    AcquireSRWLockExclusive(&binding_lock);
+    PTP_WORK work = recovery;
+    recovery = NULL;
+    ReleaseSRWLockExclusive(&binding_lock);
+    if (work) {
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        CloseThreadpoolWork(work);
     }
 }
 
@@ -675,6 +691,7 @@ static HRESULT release_device(HostUsbDevice *d, BOOL marked)
     AcquireSRWLockExclusive(&binding_lock);
     HostUsbDevice **link = binding(d->selection.id);
     if (*link == d) *link = d->next;
+    if (FAILED(hr) && recovery) SubmitThreadpoolWork(recovery);
     ReleaseSRWLockExclusive(&binding_lock);
     free(d);
     return hr;
