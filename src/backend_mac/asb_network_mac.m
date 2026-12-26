@@ -3,7 +3,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/route.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -16,6 +18,96 @@ static NSError *NetworkError(NSString *operation, NSInteger status) {
 static void NetworkLog(NSString *message) {
     CoreVmEvent event = { .type = CORE_VM_EVENT_LOG, .str_value = message.UTF8String };
     asb_events_emit(&event);
+}
+
+/* Read the host's IPv4 routing table as a sequence of rt_msghdr messages. */
+static NSData *CopyIPv4Routes(void) {
+    int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0 };
+    /* The table can grow between the size query and the read. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        size_t length = 0;
+        if (sysctl(mib, 6, NULL, &length, NULL, 0) != 0) return nil;
+        NSMutableData *routes = [NSMutableData dataWithLength:length + length / 4 + 1024];
+        length = routes.length;
+        if (sysctl(mib, 6, routes.mutableBytes, &length, NULL, 0) == 0) {
+            routes.length = length;
+            return routes;
+        }
+        if (errno != ENOMEM) return nil;
+    }
+    return nil;
+}
+
+/* Routing-message addresses can be truncated; missing bytes are zero. */
+static in_addr_t RouteAddress(const struct sockaddr *address) {
+    struct sockaddr_in value = {0};
+    memcpy(&value, address, MIN((size_t)address->sa_len, sizeof(value)));
+    return ntohl(value.sin_addr.s_addr);
+}
+
+/* A route at least as specific as the guest subnet takes the replies to the
+ * guest away from the vmnet bridge, typically into a VPN. Broader routes lose
+ * to the bridge's own route. Subnet and mask are in host byte order. */
+static BOOL SubnetConflictsWithRoutes(in_addr_t subnet, in_addr_t mask, NSData *routes) {
+    const char *cursor = routes.bytes, *end = cursor + routes.length;
+    while ((size_t)(end - cursor) >= sizeof(struct rt_msghdr)) {
+        const struct rt_msghdr *message = (const struct rt_msghdr *)cursor;
+        if (message->rtm_msglen < sizeof(*message) || message->rtm_msglen > end - cursor) break;
+        const char *next = cursor + message->rtm_msglen;
+        const char *address = (const char *)(message + 1);
+        cursor = next;
+        /* Cloned entries are per-host cache entries of another route. */
+        if (message->rtm_flags & RTF_WASCLONED) continue;
+
+        in_addr_t destination = 0, routeMask = 0;
+        BOOL hasDestination = NO;
+        for (int i = 0; i < RTAX_MAX && address < next; i++) {
+            if (!(message->rtm_addrs & (1 << i))) continue;
+            const struct sockaddr *value = (const struct sockaddr *)address;
+            size_t size = value->sa_len ? (value->sa_len + 3u) & ~3u : 4u;
+            if (size > (size_t)(next - address)) break;
+            if (i == RTAX_DST) {
+                destination = RouteAddress(value);
+                hasDestination = YES;
+            } else if (i == RTAX_NETMASK) {
+                routeMask = RouteAddress(value);
+            }
+            address += size;
+        }
+        if (message->rtm_flags & RTF_HOST) routeMask = INADDR_BROADCAST;
+        if (hasDestination && (routeMask & mask) == mask && (destination & mask) == subnet)
+            return YES;
+    }
+    return NO;
+}
+
+static NSString *SubnetDescription(struct in_addr subnet, struct in_addr mask) {
+    char address[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &subnet, address, sizeof(address));
+    return [NSString stringWithFormat:@"%s/%d", address,
+            __builtin_popcount(ntohl(mask.s_addr))];
+}
+
+/* Create a shared network on the first 192.168.x.0/24 without a host route. */
+CF_RETURNS_RETAINED static vmnet_network_ref CreateNetworkAvoidingRoutes(NSData *routes) {
+    const struct in_addr mask = { .s_addr = htonl(0xffffff00) };
+    int attempts = 0;
+    for (in_addr_t third = 64; third < 255 && attempts < 8; third++) {
+        in_addr_t subnet = 0xc0a80000 | third << 8;
+        if (SubnetConflictsWithRoutes(subnet, ntohl(mask.s_addr), routes)) continue;
+        attempts++;
+        vmnet_return_t status;
+        vmnet_network_configuration_ref config =
+            vmnet_network_configuration_create(VMNET_SHARED_MODE, &status);
+        if (!config) return NULL;
+        const struct in_addr host = { .s_addr = htonl(subnet | 1) };
+        vmnet_network_ref network = NULL;
+        if (vmnet_network_configuration_set_ipv4_subnet(config, &host, &mask) == VMNET_SUCCESS)
+            network = vmnet_network_create(config, &status);
+        CFRelease(config);
+        if (network) return network;
+    }
+    return NULL;
 }
 
 @implementation AsbNatNetwork {
@@ -40,14 +132,28 @@ static AsbNatNetwork *g_network;
             if (error) *error = NetworkError(@"Create shared NAT network", status);
             return nil;
         }
-        AsbNatNetwork *owner = [[self alloc] init];
-        owner->_network = network;
         struct in_addr subnet, mask;
         vmnet_network_get_ipv4_subnet(network, &subnet, &mask);
-        char address[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &subnet, address, sizeof(address));
-        owner->_subnet = [NSString stringWithFormat:@"%s/%d", address,
-                         __builtin_popcount(ntohl(mask.s_addr))];
+        NSData *routes = CopyIPv4Routes();
+        if (SubnetConflictsWithRoutes(ntohl(subnet.s_addr) & ntohl(mask.s_addr),
+                                      ntohl(mask.s_addr), routes)) {
+            NSString *conflict = SubnetDescription(subnet, mask);
+            vmnet_network_ref replacement = CreateNetworkAvoidingRoutes(routes);
+            if (replacement) {
+                CFRelease(network);
+                network = replacement;
+                vmnet_network_get_ipv4_subnet(network, &subnet, &mask);
+                NetworkLog([NSString stringWithFormat:
+                    @"[NAT] %@ overlaps an existing host route; using another subnet", conflict]);
+            } else {
+                NetworkLog([NSString stringWithFormat:
+                    @"[NAT] %@ overlaps an existing host route and no other subnet is available; "
+                     "guests may have no internet access", conflict]);
+            }
+        }
+        AsbNatNetwork *owner = [[self alloc] init];
+        owner->_network = network;
+        owner->_subnet = SubnetDescription(subnet, mask);
         g_network = owner;
         NetworkLog([NSString stringWithFormat:@"[NAT] Shared guest network %@", owner.subnet]);
         return owner;
