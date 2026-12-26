@@ -57,7 +57,19 @@ static BOOL claimed(HDEVINFO set, SP_DEVINFO_DATA *node)
            GetLastError() == ERROR_INSUFFICIENT_BUFFER;
 }
 
-static BOOL disk_available(DEVINST node)
+typedef struct {
+    wchar_t path[MAX_PATH];
+    HANDLE file;
+} UsbVolume;
+
+typedef struct {
+    DWORD *disks;
+    UsbVolume *volumes;
+    UINT disk_count, volume_count;
+    HRESULT status;
+} UsbStorage;
+
+static BOOL add_disk(DEVINST node, UsbStorage *storage)
 {
     wchar_t id[MAX_DEVICE_ID_LEN], path[1024];
     if (CM_Get_Device_IDW(node, id, ARRAYSIZE(id), 0) != CR_SUCCESS ||
@@ -69,37 +81,116 @@ static BOOL disk_available(DEVINST node)
     DWORD bytes;
     BOOL ok = DeviceIoControl(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &number, sizeof(number), &bytes, NULL);
     CloseHandle(disk);
-    if (!ok) return FALSE;
+    if (!ok || bytes < sizeof(number) || number.DeviceType != FILE_DEVICE_DISK) return FALSE;
+    DWORD *disks = realloc(storage->disks, (storage->disk_count + 1) * sizeof(*disks));
+    if (!disks) return FALSE;
+    storage->disks = disks;
+    disks[storage->disk_count++] = number.DeviceNumber;
+    return TRUE;
+}
 
+static HRESULT volume_match(HANDLE file, const UsbStorage *storage)
+{
+    VOLUME_DISK_EXTENTS first, *extents = &first;
+    DWORD bytes;
+    if (!DeviceIoControl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0,
+                         &first, sizeof(first), &bytes, NULL)) {
+        if (GetLastError() != ERROR_MORE_DATA || bytes < sizeof(first.NumberOfDiskExtents)) return E_FAIL;
+        size_t size = offsetof(VOLUME_DISK_EXTENTS, Extents) + sizeof(DISK_EXTENT) * first.NumberOfDiskExtents;
+        if (size <= sizeof(first) || size > MAXDWORD || !(extents = malloc(size))) return E_FAIL;
+        if (!DeviceIoControl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0,
+                             extents, (DWORD)size, &bytes, NULL)) {
+            free(extents);
+            return E_FAIL;
+        }
+    }
+    HRESULT result = E_FAIL;
+    if (bytes >= sizeof(first) && extents->NumberOfDiskExtents &&
+        extents->NumberOfDiskExtents <= (bytes - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT)) {
+        DWORD matched = 0;
+        for (DWORD i = 0; i < extents->NumberOfDiskExtents; i++) {
+            for (UINT j = 0; j < storage->disk_count; j++) {
+                if (extents->Extents[i].DiskNumber == storage->disks[j]) {
+                    matched++;
+                    break;
+                }
+            }
+        }
+        if (!matched) result = S_FALSE;
+        else if (matched == extents->NumberOfDiskExtents) result = S_OK;
+    }
+    if (extents != &first) free(extents);
+    return result;
+}
+
+static BOOL lock_volumes(UsbStorage *storage)
+{
+    if (!storage->disk_count) return FALSE;
+    DWORD bytes;
+    BOOL ok = FALSE;
     wchar_t volume[MAX_PATH];
     HANDLE find = FindFirstVolumeW(volume, ARRAYSIZE(volume));
     if (find == INVALID_HANDLE_VALUE) return FALSE;
     do {
+        if (GetDriveTypeW(volume) == DRIVE_CDROM) continue;
         volume[wcslen(volume) - 1] = 0;
         HANDLE file = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (file == INVALID_HANDLE_VALUE) continue;
-        VOLUME_DISK_EXTENTS extents;
-        BOOL match = DeviceIoControl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0,
-            &extents, sizeof(extents), &bytes, NULL) && extents.NumberOfDiskExtents == 1 &&
-            extents.Extents[0].DiskNumber == number.DeviceNumber;
+        if (file == INVALID_HANDLE_VALUE) goto done;
+        HRESULT match = volume_match(file, storage);
         CloseHandle(file);
-        if (!match) continue;
+        if (FAILED(match)) goto done;
+        if (match == S_FALSE) continue;
+        UsbVolume *volumes = realloc(storage->volumes, (storage->volume_count + 1) * sizeof(*volumes));
+        if (!volumes) goto done;
+        storage->volumes = volumes;
         file = CreateFileW(volume, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, 0, NULL);
-        if (file == INVALID_HANDLE_VALUE) {
-            ok = FALSE;
-            break;
-        }
-        ok = DeviceIoControl(file, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &bytes, NULL);
-        CloseHandle(file);
-        if (!ok) break;
+        if (file == INVALID_HANDLE_VALUE) goto done;
+        UsbVolume *locked = &volumes[storage->volume_count++];
+        locked->file = file;
+        wcscpy_s(locked->path, ARRAYSIZE(locked->path), volume);
+        if (!DeviceIoControl(file, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &bytes, NULL) ||
+            volume_match(file, storage) != S_OK) goto done;
     } while (FindNextVolumeW(find, volume, ARRAYSIZE(volume)));
-    ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
+    ok = GetLastError() == ERROR_NO_MORE_FILES;
+done:
     FindVolumeClose(find);
     return ok;
 }
 
-static BOOL excluded(DEVINST node, HRESULT *storage)
+static BOOL offline_volumes(UsbStorage *storage)
+{
+    DWORD bytes;
+    for (UINT i = 0; i < storage->volume_count; ++i) {
+        UsbVolume *volume = &storage->volumes[i];
+        if (!DeviceIoControl(volume->file, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &bytes, NULL) ||
+            !DeviceIoControl(volume->file, IOCTL_VOLUME_OFFLINE, NULL, 0, NULL, 0, &bytes, NULL)) return FALSE;
+        CloseHandle(volume->file);
+        volume->file = NULL;
+    }
+    return TRUE;
+}
+
+static void release_volumes(UsbStorage *storage, BOOL rollback)
+{
+    for (UINT i = 0; i < storage->volume_count; ++i) {
+        UsbVolume *volume = &storage->volumes[i];
+        if (volume->file) CloseHandle(volume->file);
+        else if (rollback) {
+            DWORD bytes;
+            HANDLE file = CreateFileW(volume->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      NULL, OPEN_EXISTING, 0, NULL);
+            if (file == INVALID_HANDLE_VALUE ||
+                !DeviceIoControl(file, IOCTL_VOLUME_ONLINE, NULL, 0, NULL, 0, &bytes, NULL))
+                ui_log(L"Could not bring the USB volume back online (error %lu).", GetLastError());
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        }
+    }
+    free(storage->volumes);
+    free(storage->disks);
+}
+
+static BOOL excluded(DEVINST node, UsbStorage *storage)
 {
     GUID cls;
     DEVPROPTYPE type;
@@ -107,8 +198,8 @@ static BOOL excluded(DEVINST node, HRESULT *storage)
     if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ClassGuid, &type, (BYTE *)&cls, &size, 0) == CR_SUCCESS &&
         type == DEVPROP_TYPE_GUID) {
         if (IsEqualGUID(&cls, &GUID_DEVCLASS_NET)) return TRUE;
-        if (storage && SUCCEEDED(*storage) && IsEqualGUID(&cls, &GUID_DEVCLASS_DISKDRIVE))
-            *storage = disk_available(node) ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+        if (storage && SUCCEEDED(storage->status) && IsEqualGUID(&cls, &GUID_DEVCLASS_DISKDRIVE))
+            storage->status = add_disk(node, storage) ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
     }
 
     wchar_t ids[1024];
@@ -120,7 +211,7 @@ static BOOL excluded(DEVINST node, HRESULT *storage)
             if (!_wcsnicmp(id, L"USB\\MS_COMP_RNDIS", 17)) return TRUE;
             if (swscanf_s(id, L"USB\\Class_%2x&SubClass_%2x&Prot_%2x", &code, &sub, &protocol) == 3) {
                 if (asb_usb_excluded(code, sub, protocol)) return TRUE;
-                if (code == 8 && storage && *storage == S_FALSE) *storage = S_OK;
+                if (code == 8 && storage && storage->status == S_FALSE) storage->status = S_OK;
             }
         }
     }
@@ -143,7 +234,7 @@ static UINT64 arrival_time(DEVINST node)
         (BYTE *)&value, &size, 0) == CR_SUCCESS && type == DEVPROP_TYPE_FILETIME ? value : 0;
 }
 
-static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selection, HRESULT *storage)
+static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selection, UsbStorage *storage)
 {
     DWORD flags = 0;
     ULONG hubs = 0;
@@ -342,6 +433,7 @@ static HRESULT hub_port(const UsbSelection *selection, const BYTE *descriptor, U
 static HRESULT redirect(HostUsbDevice *d, BOOL *marked)
 {
     const UsbSelection *selection = &d->selection;
+    UsbStorage storage = { .status = S_FALSE };
     HDEVINFO set = SetupDiCreateDeviceInfoList(NULL, NULL);
     if (set == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
     SP_DEVINFO_DATA node = { sizeof(node) };
@@ -366,14 +458,13 @@ static HRESULT redirect(HostUsbDevice *d, BOOL *marked)
             hr = HRESULT_FROM_WIN32(GetLastError());
             break;
         }
-        HRESULT storage = S_FALSE;
         if (!supported(set, &node, &current, &storage) || wcscmp(current.name, selection->name) ||
             wcscmp(current.device_id, selection->device_id)) {
             hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
             break;
         }
-        if (FAILED(storage)) {
-            hr = storage;
+        if (FAILED(storage.status) || (storage.status == S_OK && !lock_volumes(&storage))) {
+            hr = HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
             break;
         }
         wchar_t inf[MAX_PATH] = { 0 };
@@ -395,14 +486,16 @@ static HRESULT redirect(HostUsbDevice *d, BOOL *marked)
         }
 
         *marked = TRUE;
-        d->selection.storage = storage == S_OK;
-        if (!DiInstallDevice(NULL, set, &node, &driver, DIIDFLAG_NOFINISHINSTALLUI, &reboot))
+        d->selection.storage = storage.status == S_OK;
+        if (!offline_volumes(&storage)) hr = HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+        else if (!DiInstallDevice(NULL, set, &node, &driver, DIIDFLAG_NOFINISHINSTALLUI, &reboot))
             hr = HRESULT_FROM_WIN32(GetLastError());
         else if (!reboot) hr = S_OK;
         else hr = !d->selection.storage ? hub_port(selection, NULL, NULL) : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
         break;
     }
 done:
+    release_volumes(&storage, FAILED(hr));
     SetupDiDestroyDeviceInfoList(set);
     return hr;
 }
