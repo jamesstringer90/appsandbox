@@ -90,6 +90,50 @@ const glow=document.getElementById('fullscreen-glow'), exit=document.getElementB
 const controls=document.getElementById('fullscreen-controls'), options=document.getElementById('viewer-options');
 const viewerMenu=document.getElementById('viewer-menu'), viewerItems=Array.from(viewerMenu.querySelectorAll('button'));
 let pressed=null, fadeTimer=0;
+
+/* Localized overlay text; shares the appSandbox.locale preference with the main window. */
+const ASB_OVERLAY_LOCALES_DATA = {"en":{"purpose":"What the agent is doing:","takeControl":"Take control","returnControl":"Return control","stopAgent":"Stop agent","exitFullscreen":"Exit fullscreen","viewerOptions":"Viewer options","muteAudio":"Mute audio","keyboardHotkeys":"Transmit Keyboard Hotkeys","shareClipboard":"Share clipboard","fileTransfer":"File transfer","borderlessFullscreen":"Borderless fullscreen","autoDisableDisplays":"Automatically disable non AppSandbox displays","matchWindow":"Match window size","useHdr":"Use HDR","sendCad":"Send Ctrl+Alt+Del","showLog":"Show Log","unknown":"unknown","control":"$1 has control of the mouse and keyboard.","continue":"$1 wants to continue.","model":"Vendor: $1 · Model: $2"},"zh-CN":{"purpose":"Agent 正在执行：","takeControl":"接管控制","returnControl":"归还控制","stopAgent":"停止 Agent","exitFullscreen":"退出全屏","viewerOptions":"查看器选项","muteAudio":"静音","keyboardHotkeys":"传递键盘快捷键","shareClipboard":"共享剪贴板","fileTransfer":"文件传输","borderlessFullscreen":"无边框全屏","autoDisableDisplays":"自动禁用非 AppSandbox 显示器","matchWindow":"匹配窗口大小","useHdr":"使用 HDR","sendCad":"发送 Ctrl+Alt+Del","showLog":"显示日志","unknown":"未知","control":"$1 正在控制鼠标和键盘。","continue":"$1 想要继续控制。","model":"厂商：$1 · 模型：$2"},"zh-TW":{"purpose":"Agent 正在執行：","takeControl":"接管控制","returnControl":"歸還控制","stopAgent":"停止 Agent","exitFullscreen":"離開全螢幕","viewerOptions":"檢視器選項","muteAudio":"靜音","keyboardHotkeys":"傳遞鍵盤快速鍵","shareClipboard":"分享剪貼簿","fileTransfer":"檔案傳輸","borderlessFullscreen":"無邊框全螢幕","autoDisableDisplays":"自動停用非 AppSandbox 顯示器","matchWindow":"符合視窗大小","useHdr":"使用 HDR","sendCad":"傳送 Ctrl+Alt+Del","showLog":"顯示日誌","unknown":"未知","control":"$1 正在控制滑鼠和鍵盤。","continue":"$1 想要繼續控制。","model":"廠商：$1 · 型號：$2"},"ja":{"purpose":"エージェントの操作内容：","takeControl":"操作を引き継ぐ","returnControl":"操作をエージェントに戻す","stopAgent":"エージェントを停止","exitFullscreen":"全画面表示を終了","viewerOptions":"ビューアーのオプション","muteAudio":"音声をミュート","keyboardHotkeys":"キーボード ホットキーを送信","shareClipboard":"クリップボードを共有","fileTransfer":"ファイル転送","borderlessFullscreen":"ボーダーレス全画面表示","autoDisableDisplays":"App Sandbox 以外のディスプレイを自動的に無効にする","matchWindow":"ウィンドウ サイズに合わせる","useHdr":"HDR を使用","sendCad":"Ctrl+Alt+Del を送信","showLog":"ログを表示","unknown":"不明","control":"$1 がマウスとキーボードを操作しています。","continue":"$1 が続行を求めています。","model":"ベンダー：$1 · モデル：$2"},"ko":{"purpose":"에이전트가 수행 중인 작업:","takeControl":"제어권 가져오기","returnControl":"제어권 반환","stopAgent":"에이전트 중지","exitFullscreen":"전체 화면 종료","viewerOptions":"뷰어 옵션","muteAudio":"오디오 음소거","keyboardHotkeys":"키보드 단축키 전송","shareClipboard":"클립보드 공유","fileTransfer":"파일 전송","borderlessFullscreen":"테두리 없는 전체 화면","autoDisableDisplays":"App Sandbox 이외의 디스플레이 자동 비활성화","matchWindow":"창 크기에 맞추기","useHdr":"HDR 사용","sendCad":"Ctrl+Alt+Del 보내기","showLog":"로그 보기","unknown":"알 수 없음","control":"$1이(가) 마우스와 키보드를 제어하고 있습니다.","continue":"$1이(가) 계속하기를 원합니다.","model":"공급업체: $1 · 모델: $2"},"es":{"purpose":"Qué está haciendo el agente:","takeControl":"Tomar el control","returnControl":"Devolver el control","stopAgent":"Detener agente","exitFullscreen":"Salir de pantalla completa","viewerOptions":"Opciones del visor","muteAudio":"Silenciar audio","keyboardHotkeys":"Transmitir atajos de teclado","shareClipboard":"Compartir portapapeles","fileTransfer":"Transferencia de archivos","borderlessFullscreen":"Pantalla completa sin bordes","autoDisableDisplays":"Deshabilitar automáticamente las pantallas que no sean de AppSandbox","matchWindow":"Ajustar al tamaño de la ventana","useHdr":"Usar HDR","sendCad":"Enviar Ctrl+Alt+Supr","showLog":"Mostrar registro","unknown":"desconocido","control":"$1 tiene el control del ratón y el teclado.","continue":"$1 quiere continuar.","model":"Proveedor: $1 · Modelo: $2"},"fr":{"purpose":"Ce que fait l’agent :","takeControl":"Prendre le contrôle","returnControl":"Rendre le contrôle","stopAgent":"Arrêter l’agent","exitFullscreen":"Quitter le plein écran","viewerOptions":"Options de la vue","muteAudio":"Couper le son","keyboardHotkeys":"Transmettre les raccourcis clavier","shareClipboard":"Partager le presse-papiers","fileTransfer":"Transfert de fichiers","borderlessFullscreen":"Plein écran sans bordure","autoDisableDisplays":"Désactiver automatiquement les écrans autres qu’App Sandbox","matchWindow":"Adapter à la taille de la fenêtre","useHdr":"Utiliser le HDR","sendCad":"Envoyer Ctrl+Alt+Suppr","showLog":"Afficher le journal","unknown":"inconnu","control":"$1 a le contrôle de la souris et du clavier.","continue":"$1 souhaite continuer.","model":"Fournisseur : $1 · Modèle : $2"},"de":{"purpose":"Was der Agent gerade tut:","takeControl":"Steuerung übernehmen","returnControl":"Steuerung zurückgeben","stopAgent":"Agent stoppen","exitFullscreen":"Vollbild beenden","viewerOptions":"Ansichtsoptionen","muteAudio":"Ton stummschalten","keyboardHotkeys":"Tastenkombinationen übertragen","shareClipboard":"Zwischenablage freigeben","fileTransfer":"Dateiübertragung","borderlessFullscreen":"Randloses Vollbild","autoDisableDisplays":"Anzeigen, die nicht zu AppSandbox gehören, automatisch deaktivieren","matchWindow":"An Fenstergröße anpassen","useHdr":"HDR verwenden","sendCad":"Ctrl+Alt+Entf senden","showLog":"Protokoll anzeigen","unknown":"Unbekannt","control":"$1 steuert Maus und Tastatur.","continue":"$1 möchte fortfahren.","model":"Anbieter: $1 · Modell: $2"},"pt-BR":{"purpose":"O que o agente está fazendo:","takeControl":"Assumir o controle","returnControl":"Devolver o controle","stopAgent":"Parar o agente","exitFullscreen":"Sair da tela cheia","viewerOptions":"Opções do visualizador","muteAudio":"Silenciar áudio","keyboardHotkeys":"Transmitir atalhos de teclado","shareClipboard":"Compartilhar área de transferência","fileTransfer":"Transferência de arquivos","borderlessFullscreen":"Tela cheia sem bordas","autoDisableDisplays":"Desativar automaticamente as telas que não sejam do AppSandbox","matchWindow":"Ajustar ao tamanho da janela","useHdr":"Usar HDR","sendCad":"Enviar Ctrl+Alt+Del","showLog":"Mostrar log","unknown":"desconhecido","control":"$1 está no controle do mouse e do teclado.","continue":"$1 quer continuar.","model":"Fornecedor: $1 · Modelo: $2"},"ru":{"purpose":"Что делает агент:","takeControl":"Взять управление","returnControl":"Вернуть управление","stopAgent":"Остановить агента","exitFullscreen":"Выйти из полноэкранного режима","viewerOptions":"Параметры окна просмотра","muteAudio":"Отключить звук","keyboardHotkeys":"Передавать горячие клавиши","shareClipboard":"Совместно использовать буфер обмена","fileTransfer":"Передача файлов","borderlessFullscreen":"Полноэкранный режим без рамки","autoDisableDisplays":"Автоматически отключать дисплеи, не относящиеся к AppSandbox","matchWindow":"Подстроить под размер окна","useHdr":"Использовать HDR","sendCad":"Отправить Ctrl+Alt+Del","showLog":"Показать журнал","unknown":"неизвестно","control":"$1 управляет мышью и клавиатурой.","continue":"$1 хочет продолжить.","model":"Производитель: $1 · Модель: $2"}};
+const ASB_OVERLAY_LOCALES = {};
+for (const [lang, data] of Object.entries(ASB_OVERLAY_LOCALES_DATA)) {
+  const fill = (template, ...args) => template.replace(/\$(\d+)/g, (match, n) => Number(n) <= args.length ? String(args[Number(n) - 1]) : match);
+  ASB_OVERLAY_LOCALES[lang] = Object.assign({}, data, {
+    control: id => fill(data.control, id),
+    continue: id => fill(data.continue, id),
+    model: (vendor, model) => fill(data.model, vendor, model)
+  });
+}
+const ASB_OVERLAY_LOCALE = (() => {
+  const byLower = {};
+  for (const code of Object.keys(ASB_OVERLAY_LOCALES)) byLower[code.toLowerCase()] = code;
+  const norm = value => {
+    if (typeof value !== 'string') return null;
+    const t = value.trim().toLowerCase().replace(/_/g, '-');
+    if (t === 'zh-tw' || t === 'zh-hk' || t === 'zh-mo' || t.startsWith('zh-hant')) return 'zh-TW';
+    if (t === 'zh' || t.startsWith('zh-cn') || t.startsWith('zh-sg') || t.startsWith('zh-hans')) return 'zh-CN';
+    if (byLower[t]) return byLower[t];
+    const base = t.split('-')[0];
+    if (base === 'pt') return byLower['pt-br'] || null;
+    return byLower[base === 'in' ? 'id' : base] || null;
+  };
+  try { const q = norm(new URLSearchParams(location.search).get('lang')); if (q) return q; } catch {}
+  try { const s = norm(localStorage.getItem('appSandbox.locale')); if (s) return s; } catch {}
+  const prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+  for (const tag of prefs) { const n = norm(tag); if (n) return n; }
+  return 'en';
+})();
+const ASB_TEXT = ASB_OVERLAY_LOCALES[ASB_OVERLAY_LOCALE];
+document.documentElement.lang = ASB_OVERLAY_LOCALE;
+(function applyOverlayLocale() {
+  document.getElementById('purpose-label').textContent = ASB_TEXT.purpose;
+  document.getElementById('take').textContent = ASB_TEXT.takeControl;
+  document.getElementById('stop').textContent = ASB_TEXT.stopAgent;
+  document.getElementById('exit-fullscreen').setAttribute('aria-label', ASB_TEXT.exitFullscreen);
+  document.getElementById('viewer-options').setAttribute('aria-label', ASB_TEXT.viewerOptions);
+  const labels = {4: ASB_TEXT.muteAudio, 3: ASB_TEXT.keyboardHotkeys, 2: ASB_TEXT.shareClipboard, 5: ASB_TEXT.fileTransfer,
+    7: ASB_TEXT.borderlessFullscreen, 8: ASB_TEXT.autoDisableDisplays, 1: ASB_TEXT.matchWindow, 6: ASB_TEXT.useHdr,
+    0: ASB_TEXT.sendCad, 9: ASB_TEXT.showLog};
+  for (const item of viewerItems) item.textContent = labels[item.dataset.option];
+})();
 let fullscreen=false, exitVisible=false, dwellTimer=0;
 function showExit(visible) {
   visible=fullscreen && visible;
@@ -239,12 +283,11 @@ window.chrome.webview.addEventListener('message', e => {
     take.classList.remove('hovered'); stop.classList.remove('hovered'); resetAppearance();
   }
   const identity=s.context?.identity?.trim() || 'API';
-  document.getElementById('identity').textContent=s.active?
-    `${identity} has control of the mouse and keyboard.`:`${identity} wants to continue.`;
+  document.getElementById('identity').textContent=s.active?ASB_TEXT.control(identity):ASB_TEXT.continue(identity);
   document.getElementById('label').textContent=identity;
-  document.getElementById('model').textContent=`Vendor: ${s.context?.vendor || 'unknown'} · Model: ${s.context?.model || 'unknown'}`;
+  document.getElementById('model').textContent=ASB_TEXT.model(s.context?.vendor || ASB_TEXT.unknown, s.context?.model || ASB_TEXT.unknown);
   document.getElementById('purpose').textContent=s.context?.purpose || '';
-  take.textContent=s.active?'Take control':'Return control';
+  take.textContent=s.active?ASB_TEXT.takeControl:ASB_TEXT.returnControl;
   take.dataset.command=s.active?'take_control':'return_control';
   requestAnimationFrame(layout);
 });
