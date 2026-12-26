@@ -790,6 +790,10 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"NetAdapter=%s\n", VM_AT(i).net_adapter);
         if (VM_AT(i).mac_address[0])
             fwprintf(f, L"MacAddress=%s\n", VM_AT(i).mac_address);
+        if (VM_AT(i).smbios_uuid[0])
+            fwprintf(f, L"SmbiosUuid=%s\n", VM_AT(i).smbios_uuid);
+        if (VM_AT(i).smbios_serial[0])
+            fwprintf(f, L"SmbiosSerial=%s\n", VM_AT(i).smbios_serial);
         if (VM_AT(i).resources_iso_path[0] != L'\0')
             fwprintf(f, L"ResourcesIso=%s\n", VM_AT(i).resources_iso_path);
         if (VM_AT(i).nat_ip[0] != '\0')
@@ -980,6 +984,10 @@ static void load_vm_list(void)
             wcscpy_s(vm->net_adapter, 256, line + 11);
         else if (wcsncmp(line, L"MacAddress=", 11) == 0)
             wcsncpy_s(vm->mac_address, ARRAYSIZE(vm->mac_address), line + 11, _TRUNCATE);
+        else if (wcsncmp(line, L"SmbiosUuid=", 11) == 0)
+            wcsncpy_s(vm->smbios_uuid, ARRAYSIZE(vm->smbios_uuid), line + 11, _TRUNCATE);
+        else if (wcsncmp(line, L"SmbiosSerial=", 13) == 0)
+            wcsncpy_s(vm->smbios_serial, ARRAYSIZE(vm->smbios_serial), line + 13, _TRUNCATE);
         else if (wcsncmp(line, L"ResourcesIso=", 13) == 0)
             wcscpy_s(vm->resources_iso_path, MAX_PATH, line + 13);
         else if (wcsncmp(line, L"NatIp=", 6) == 0)
@@ -1308,6 +1316,46 @@ static HRESULT ensure_vm_mac_address(VmInstance *vm)
             }
         }
     }
+    LeaveCriticalSection(&g_cs);
+    return hr;
+}
+
+/* Give the VM a fixed hardware identity the first time it is needed (new VM,
+   or an existing VM from before this setting): a random SMBIOS UUID and a
+   serial in Hyper-V's own 4-4-4-4-4-4-2 digit style. Values already in
+   vms.cfg - including ones the user typed in to keep an identity a VM already
+   has - are never changed. Returns S_OK when something was generated (save
+   the VM list), S_FALSE when nothing changed. */
+static HRESULT ensure_vm_smbios_ids(VmInstance *vm)
+{
+    HRESULT hr = S_FALSE;
+    EnterCriticalSection(&g_cs);
+    if (!vm->smbios_uuid[0]) {
+        GUID id;
+        HRESULT g = CoCreateGuid(&id);
+        if (FAILED(g)) { hr = g; goto done; }
+        swprintf_s(vm->smbios_uuid, ARRAYSIZE(vm->smbios_uuid),
+            L"%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            id.Data1, id.Data2, id.Data3, id.Data4[0], id.Data4[1], id.Data4[2],
+            id.Data4[3], id.Data4[4], id.Data4[5], id.Data4[6], id.Data4[7]);
+        hr = S_OK;
+    }
+    if (!vm->smbios_serial[0]) {
+        GUID id[2];
+        const BYTE *b = (const BYTE *)id;
+        wchar_t *p = vm->smbios_serial;
+        int i;
+        HRESULT g = CoCreateGuid(&id[0]);
+        if (SUCCEEDED(g)) g = CoCreateGuid(&id[1]);
+        if (FAILED(g)) { hr = g; goto done; }
+        for (i = 0; i < 26; i++) {
+            if (i && i % 4 == 0) *p++ = L'-';
+            *p++ = (wchar_t)(L'0' + b[i] % 10);
+        }
+        *p = L'\0';
+        hr = S_OK;
+    }
+done:
     LeaveCriticalSection(&g_cs);
     return hr;
 }
@@ -1883,6 +1931,10 @@ done:
         if (inst) {
             inst->building_vhdx = FALSE;
             wcscpy_s(inst->mac_address, ARRAYSIZE(inst->mac_address), args->config.mac_address);
+            if (args->config.smbios_uuid[0])
+                wcscpy_s(inst->smbios_uuid, ARRAYSIZE(inst->smbios_uuid), args->config.smbios_uuid);
+            if (args->config.smbios_serial[0])
+                wcscpy_s(inst->smbios_serial, ARRAYSIZE(inst->smbios_serial), args->config.smbios_serial);
             wcscpy_s(inst->resources_iso_path, MAX_PATH, args->config.resources_iso_path);
 
             if (SUCCEEDED(args->result)) {
@@ -2429,6 +2481,10 @@ done:
         if (inst) {
             inst->building_vhdx = FALSE;
             wcscpy_s(inst->mac_address, ARRAYSIZE(inst->mac_address), args->config.mac_address);
+            if (args->config.smbios_uuid[0])
+                wcscpy_s(inst->smbios_uuid, ARRAYSIZE(inst->smbios_uuid), args->config.smbios_uuid);
+            if (args->config.smbios_serial[0])
+                wcscpy_s(inst->smbios_serial, ARRAYSIZE(inst->smbios_serial), args->config.smbios_serial);
 
             if (SUCCEEDED(args->result)) {
                 VmInstance *heap_inst = args->vm_inst;
@@ -3087,6 +3143,11 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         wcscpy_s(cfg.mac_address, ARRAYSIZE(cfg.mac_address), inst->mac_address);
     }
 
+    hr = ensure_vm_smbios_ids(inst);
+    if (FAILED(hr)) return hr;
+    wcscpy_s(cfg.smbios_uuid, ARRAYSIZE(cfg.smbios_uuid), inst->smbios_uuid);
+    wcscpy_s(cfg.smbios_serial, ARRAYSIZE(cfg.smbios_serial), inst->smbios_serial);
+
     {
         wchar_t parent[MAX_PATH], default_dir[MAX_PATH];
         const wchar_t *error = resolve_disk_directory(cfg.name, config->disk_directory,
@@ -3426,6 +3487,11 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         if (FAILED(hr)) return hr;
         if (hr == S_OK) save_vm_list();
     }
+    {
+        HRESULT hr = ensure_vm_smbios_ids(inst);
+        if (FAILED(hr)) return hr;
+        if (hr == S_OK) save_vm_list();
+    }
 
     /* Switch to snapshot/base branch before booting */
     if (snap_idx >= 0 || snap_idx == -2) {
@@ -3485,6 +3551,8 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
         wcscpy_s(args->config.mac_address, ARRAYSIZE(args->config.mac_address), inst->mac_address);
+        wcscpy_s(args->config.smbios_uuid, ARRAYSIZE(args->config.smbios_uuid), inst->smbios_uuid);
+        wcscpy_s(args->config.smbios_serial, ARRAYSIZE(args->config.smbios_serial), inst->smbios_serial);
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
