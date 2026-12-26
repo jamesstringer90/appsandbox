@@ -60,8 +60,20 @@ v = c.version()
 check("version product == AppSandbox", v.get("product") == "AppSandbox")
 caps = v.get("capabilities", {})
 check("capabilities advertised", isinstance(caps.get("snapshots"), bool) and isinstance(caps.get("templates"), bool), "%s" % caps)
+images = host.get("cachedImages", {})
+check("cached image directory and download dates", isinstance(images.get("directory"), str)
+      and all(isinstance(images.get(os_type), int) for os_type in caps["guestOs"]))
 if caps.get("templates"):
-    check("templates is a list", isinstance(c.templates(), list))
+    templates = c.templates(include_building=True)
+    check("template list separates active builds", all(t["ready"] for t in c.templates())
+          and all(t["ready"] != t["building"] for t in templates))
+    resources = c.list() + templates
+    check("image progress available for VMs and templates", all(
+        {"imageStage", "downloadKbps", "downloadEta", "progress", "vhdxStaging"} <= item.keys()
+        for item in resources))
+    if v.get("hostOs") == "Windows":
+        check("staging ends with disk creation", all(
+            item["building"] or item["vhdxStaging"] is False for item in resources))
 else:
     check("templates route -> 501", c._req("GET", "/templates")[0] == 501)
 
@@ -74,8 +86,6 @@ if IS_MAC:
         ("illegal name chars",        dict(MAC, name="bad name"),                  "letters, digits"),
         ("name all digits",           dict(MAC, name="12345"),                     "only digits"),
         ("name leading hyphen",       dict(MAC, name="-bad"),                      "hyphen"),
-        ("Windows on macOS needs ISO",dict(MAC, name="okname", osType="windows11"),  "ISO"),
-        ("Linux guest on macOS",      dict(MAC, name="okname", osType="ubuntu2604lts"),    "macOS host"),
         ("reserved username",         dict(MAC, name="okname", adminUser="root"),  "reserved"),
         ("username > 63 bytes",       dict(MAC, name="okname", adminUser="a" * 64), "63 UTF-8 bytes"),
         ("username only dots",        dict(MAC, name="okname", adminUser=".."),    "cannot be . or .."),
@@ -96,7 +106,6 @@ else:
         ("illegal name chars",        dict(WIN, name="bad name"),                  "letters, digits"),
         ("name all digits",           dict(WIN, name="12345"),                     "only digits"),
         ("name leading hyphen",       dict(WIN, name="-bad"),                      "hyphen"),
-        ("no image and no template",  dict(osType="windows11", name="okname", adminUser="user", adminPass="p"), "image"),
         ("Linux template (win-only)", dict(LIN, name="oklin", isTemplate=True),    "Windows"),
         ("Linux bad username",        dict(LIN, name="oklin", adminUser="Bad User"), "username"),
         ("Windows reserved username", dict(WIN, name="okwin", adminUser="CON"),    "reserved"),

@@ -6,6 +6,7 @@
 #import "vm_dir.h"               /* AppSandbox support root (sibling of VMs/) for the driver cache */
 #import "asb_network_mac.h"
 #import <Carbon/Carbon.h>
+#include <pwd.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
@@ -142,16 +143,20 @@ static NSString *windows_input_locale_for_source(NSString *sourceID) {
     return nil;
 }
 
+static NSDictionary *desktop_preferences(void) {
+    uid_t uid = VmDir.ownerUID;
+    if (geteuid() != 0 || !uid) return nil;
+    struct passwd *owner = getpwuid(uid);
+    if (!owner || !owner->pw_dir || !owner->pw_dir[0]) return nil;
+    NSURL *preferences = [NSURL fileURLWithPath:
+        [@(owner->pw_dir) stringByAppendingPathComponent:@"Library/Preferences/.GlobalPreferences.plist"]];
+    return [NSDictionary dictionaryWithContentsOfURL:preferences error:nil];
+}
+
 static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity, NSString *sourceID) {
-    NSString *identifier = NSLocale.currentLocale.localeIdentifier;
-    const char *owner = getenv("SUDO_USER");
-    if (getuid() == 0 && owner && *owner) {
-        NSString *home = NSHomeDirectoryForUser(@(owner));
-        NSURL *preferences = home ? [NSURL fileURLWithPath:
-            [home stringByAppendingPathComponent:@"Library/Preferences/.GlobalPreferences.plist"]] : nil;
-        id locale = preferences ? [NSDictionary dictionaryWithContentsOfURL:preferences error:nil][@"AppleLocale"] : nil;
-        if ([locale isKindOfClass:NSString.class] && [locale length]) identifier = locale;
-    }
+    id desktopLocale = getuid() == 0 ? desktop_preferences()[@"AppleLocale"] : nil;
+    NSString *identifier = [desktopLocale isKindOfClass:NSString.class] && [desktopLocale length]
+        ? desktopLocale : NSLocale.currentLocale.localeIdentifier;
     NSDictionary *parts = [NSLocale componentsFromLocaleIdentifier:identifier];
     NSMutableArray<NSString *> *tag = [NSMutableArray array];
     for (NSString *key in @[NSLocaleLanguageCode, NSLocaleScriptCode, NSLocaleCountryCode])
@@ -611,13 +616,25 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
 
     NSMutableArray *args = [@[
         @"build-windows",
-        @"--iso",      isoURL.path ?: @"",
         @"--out",      outDiskURL.path,
         @"--signed-payload-zip", signedPayloadZip,
         @"--prov-dir", provDir,                     /* daemon-generated answer file + scripts (no password on argv) */
         @"--disk-gb",  [NSString stringWithFormat:@"%d", diskGb > 0 ? diskGb : 64],
         @"--test-mode", (testMode ? @"1" : @"0"),   /* honor the create-time choice (mirrors Windows) */
     ] mutableCopy];
+    if (isoURL) [args addObjectsFromArray:@[@"--iso", isoURL.path]];
+    else if (templateMode != 2) {
+        [args addObjectsFromArray:@[@"--cache-dir", [VmDir vmsRootDirectory].URLByDeletingLastPathComponent.path]];
+        NSDictionary *preferences = desktop_preferences();
+        NSArray *languages = preferences[@"AppleLanguages"];
+        if (![languages isKindOfClass:NSArray.class] || !languages.count) {
+            id locale = preferences[@"AppleLocale"];
+            languages = [locale isKindOfClass:NSString.class] && [locale length] ? @[locale] : NSLocale.preferredLanguages;
+        }
+        for (NSString *tag in languages)
+            if ([tag isKindOfClass:NSString.class] && tag.length)
+                [args addObjectsFromArray:@[@"--preferred-language", tag]];
+    }
     if (templateMode == 1) [args addObject:@"--template"];
     if (templateMode == 2) [args addObject:@"--resources-iso"];
 
@@ -641,7 +658,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
             }
             if (progressBlock)
                 progressBlock(ISO_PATCH_PROGRESS_LOG,
-                              [@"Detected ISO language: " stringByAppendingString:step]);
+                              [@"Detected image language: " stringByAppendingString:step]);
             return;
         }
         if (progressBlock) progressBlock(frac, step);
@@ -756,9 +773,10 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
     NSString *cache = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
     NSString *resources = NSBundle.mainBundle.resourcePath;
     NSString *gpu = [resources stringByAppendingPathComponent:@"linux-gpu"];
-    NSMutableArray *arguments = [@[@"build-ubuntu", @"--iso", isoURL.path, @"--out", diskURL.path,
+    NSMutableArray *arguments = [@[@"build-ubuntu", @"--out", diskURL.path,
         @"--stage", manifestPath, @"--cache-dir", cache,
         @"--tag", @ASB_LINUX_CLIENT_TAG_A, @"--disk-gb", @(diskGb).stringValue] mutableCopy];
+    if (isoURL) [arguments addObjectsFromArray:@[@"--iso", isoURL.path]];
     if ([files fileExistsAtPath:[gpu stringByAppendingPathComponent:@"driver/asb_umd12.so"]])
         [arguments addObject:@"--gpu-runtime"];
     [self runWorkerArgs:arguments

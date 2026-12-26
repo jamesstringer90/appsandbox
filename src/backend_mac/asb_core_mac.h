@@ -74,6 +74,8 @@ typedef struct {
     char    ssh_pubkey[512];        /* AppSandbox public-key line to deploy (ed25519) */
     int     install_progress;
     char    install_status[128];
+    int     download_kbps;
+    int     download_eta;
     VzVm            *__unsafe_unretained vz_handle;
     VzDisplayWindow *__unsafe_unretained display;
     VmAgentMac      *__unsafe_unretained agent;
@@ -91,7 +93,8 @@ AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);
-NSArray<NSDictionary *> *asb_mac_templates(void);
+NSDictionary *asb_mac_template_snapshot(const AsbVmMac *vm);
+NSArray<NSDictionary *> *asb_mac_templates(NSMutableArray *building);
 
 NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm_name);
 

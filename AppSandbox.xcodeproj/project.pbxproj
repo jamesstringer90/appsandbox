@@ -37,6 +37,7 @@
         A5B2A000000000000000001B = {isa = PBXBuildFile; fileRef = A5B1C0000000000000000004; };
         A5B2A0000000000000000021 = {isa = PBXBuildFile; fileRef = A5B2A0000000000000000020; };
 
+        A5BF00000000000000000091 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000001 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000006 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000011; };
         A5BF00000000000000000002 = {isa = PBXBuildFile; fileRef = A5BF00000000000000000012; };
@@ -104,6 +105,8 @@
 		20E20000000000000000000D /* ubuntu_archive.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000D /* ubuntu_archive.c */; };
 		20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000F /* prefetch_wsl_deps.c */; };
 		20E20000000000000000000E /* prefetch_repo.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E20000000000000000000E /* prefetch_repo.c */; };
+		20E200000000000000000082 = {isa = PBXBuildFile; fileRef = 10E200000000000000000082; };
+		20E200000000000000000081 = {isa = PBXBuildFile; fileRef = 10E200000000000000000081; };
 		20E200000000000000000002 /* squashfs.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000002 /* squashfs.c */; };
 		20E200000000000000000003 /* log.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000003 /* log.c */; };
 		20E200000000000000000004 /* xz_dec_stream.c in Sources */ = {isa = PBXBuildFile; fileRef = 10E200000000000000000004 /* xz_dec_stream.c */; };
@@ -362,6 +365,8 @@
 		10E20000000000000000000D /* ubuntu_archive.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ubuntu_archive.c; path = "tools/iso-patch/ubuntu_archive.c"; sourceTree = SOURCE_ROOT; };
 		10E20000000000000000000F /* prefetch_wsl_deps.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_wsl_deps.c; path = "tools/iso-patch/prefetch_wsl_deps.c"; sourceTree = SOURCE_ROOT; };
 		10E20000000000000000000E /* prefetch_repo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = prefetch_repo.c; path = "tools/iso-patch/prefetch_repo.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000082 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = windows_media.c; path = "tools/iso-patch/windows_media.c"; sourceTree = SOURCE_ROOT; };
+		10E200000000000000000081 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = image_download.c; path = "tools/iso-patch/image_download.c"; sourceTree = SOURCE_ROOT; };
 		10E200000000000000000002 /* squashfs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = squashfs.c; path = "tools/iso-patch/engine/squashfs.c"; sourceTree = SOURCE_ROOT; };
 		10E200000000000000000003 /* log.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = log.c; path = "tools/iso-patch/engine/log.c"; sourceTree = SOURCE_ROOT; };
 		10E200000000000000000004 /* xz_dec_stream.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = xz_dec_stream.c; path = "tools/iso-patch/engine/xz/xz_dec_stream.c"; sourceTree = SOURCE_ROOT; };
@@ -524,6 +529,8 @@
 				10E20000000000000000000D /* ubuntu_archive.c */,
 				10E20000000000000000000F /* prefetch_wsl_deps.c */,
 				10E20000000000000000000E /* prefetch_repo.c */,
+				10E200000000000000000082,
+				10E200000000000000000081,
 				10E200000000000000000002 /* squashfs.c */,
 				10E200000000000000000003 /* log.c */,
 				10E200000000000000000004 /* xz_dec_stream.c */,
@@ -1121,6 +1128,9 @@
 				20E20000000000000000000D /* ubuntu_archive.c in Sources */,
 				20E20000000000000000000F /* prefetch_wsl_deps.c in Sources */,
 				20E20000000000000000000E /* prefetch_repo.c in Sources */,
+				A5BF00000000000000000091,
+				20E200000000000000000082,
+				20E200000000000000000081,
 				20E200000000000000000002 /* squashfs.c in Sources */,
 				20E200000000000000000003 /* log.c in Sources */,
 				20E200000000000000000004 /* xz_dec_stream.c in Sources */,

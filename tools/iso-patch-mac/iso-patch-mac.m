@@ -34,6 +34,7 @@
 #include "../iso-patch/prefetch_repo.h"
 #include "../iso-patch/prefetch_wsl_deps.h"
 #include "../iso-patch/target_arch.h"
+#include "../iso-patch/windows_media.h"
 #include "../../src/core/linux_deps.h"
 
 /* ---- stdout protocol helpers ---- */
@@ -700,134 +701,64 @@ static int cmd_stage(int argc, char **argv) {
     return 0;
 }
 
-/* ---- NSURLSession download delegate (fetch-ipsw) ---- */
+void image_check_cancelled(void) {
+    if (getppid() == 1) cancel_on_signal(SIGTERM);
+    check_cancelled();
+}
 
-@interface IPSWDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
-@property (nonatomic, copy)   NSString                 *outputPath;
-@property (nonatomic, copy)   NSString                 *sidecarPath;
-@property (nonatomic, copy)   NSURL                    *sourceURL;
-@property (nonatomic, strong) NSURLSession             *session;
-@property (nonatomic, strong) NSURLSessionDownloadTask *currentTask;
-@property (nonatomic, copy)   void (^completionHandler)(NSError *);
-@property (nonatomic, assign) BOOL                      reportedSize;
-@property (nonatomic, assign) int                       lastPct;
+@interface ImageDownloadDelegate : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, assign) ImageTransfer *transfer;
+@property (nonatomic, assign) int result;
+@property (nonatomic, strong) dispatch_semaphore_t done;
 @end
 
-@implementation IPSWDownloadDelegate
-
-/* Sidecar: 8-byte LE URL length, URL bytes, resume-data blob. */
-- (void)persistResumeData:(NSData *)data {
-    if (!data || !self.sidecarPath || !self.sourceURL) return;
-    NSData *urlData = [self.sourceURL.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
-    uint64_t n = (uint64_t)urlData.length;
-    NSMutableData *out = [NSMutableData dataWithCapacity:8 + urlData.length + data.length];
-    [out appendBytes:&n length:sizeof(n)];
-    [out appendData:urlData];
-    [out appendData:data];
-    [out writeToFile:self.sidecarPath atomically:YES];
-}
-
-- (void)clearSidecar {
-    if (self.sidecarPath) {
-        [[NSFileManager defaultManager] removeItemAtPath:self.sidecarPath error:nil];
-    }
-}
-
-+ (NSData *)resumeDataFromSidecarAt:(NSString *)path matchingURL:(NSURL *)url {
-    NSData *raw = [NSData dataWithContentsOfFile:path];
-    if (raw.length < 8) return nil;
-    uint64_t n = 0;
-    [raw getBytes:&n length:sizeof(n)];
-    /* raw.length >= 8 is guaranteed above, so (raw.length - 8) can't underflow;
-     * compare with subtraction rather than 8 + n. */
-    if (n == 0 || n > raw.length - 8) return nil;
-    NSData *urlData = [raw subdataWithRange:NSMakeRange(8, (NSUInteger)n)];
-    NSString *savedURL = [[NSString alloc] initWithData:urlData encoding:NSUTF8StringEncoding];
-    if (![savedURL isEqualToString:url.absoluteString]) return nil;
-    return [raw subdataWithRange:NSMakeRange(8 + (NSUInteger)n,
-                                             raw.length - 8 - (NSUInteger)n)];
-}
-
-- (void)URLSession:(NSURLSession *)session
-      downloadTask:(NSURLSessionDownloadTask *)task
-      didWriteData:(int64_t)bytes
- totalBytesWritten:(int64_t)totalWritten
-totalBytesExpectedToWrite:(int64_t)totalExpected {
-    (void)session; (void)task; (void)bytes;
-    if (totalExpected <= 0) return;
-    if (!self.reportedSize) {
-        self.reportedSize = YES;
-        emit_log([NSString stringWithFormat:@"Restore image size: %.1f GB",
-                  (double)totalExpected / 1073741824.0]);
-    }
-    int pct = (int)(100.0 * (double)totalWritten / (double)totalExpected);
-    if (pct == self.lastPct) return;
-    self.lastPct = pct;
-    emit_progress(pct, [NSString stringWithFormat:@"Downloading (%d%%)", pct]);
-}
-
-- (void)URLSession:(NSURLSession *)session
-      downloadTask:(NSURLSessionDownloadTask *)task
- didResumeAtOffset:(int64_t)fileOffset
-expectedTotalBytes:(int64_t)expectedTotalBytes {
-    (void)session; (void)task;
-    int pct = (expectedTotalBytes > 0)
-        ? (int)(100.0 * (double)fileOffset / (double)expectedTotalBytes)
-        : self.lastPct;
-    self.lastPct = pct;
-    emit_progress(pct, [NSString stringWithFormat:@"Resuming download (%d%%)", pct]);
-}
-
-- (void)URLSession:(NSURLSession *)session
-taskIsWaitingForConnectivity:(NSURLSessionTask *)task {
-    (void)session; (void)task;
-    emit_progress(self.lastPct,
-        [NSString stringWithFormat:@"Waiting for network (%d%%)", self.lastPct]);
-}
-
-- (void)URLSession:(NSURLSession *)session
-      downloadTask:(NSURLSessionDownloadTask *)task
-didFinishDownloadingToURL:(NSURL *)location {
-    (void)session; (void)task;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:self.outputPath error:nil];
-    NSError *err = nil;
-    if (![fm moveItemAtPath:location.path toPath:self.outputPath error:&err]) {
-        if (self.completionHandler) { self.completionHandler(err); self.completionHandler = nil; }
-        return;
-    }
-    [self clearSidecar];
-}
-
+@implementation ImageDownloadDelegate
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
-    (void)session; (void)task;
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(!self.transfer->expected && [request.URL.scheme isEqualToString:@"https"] ? request : nil);
+}
 
-    if (!error) {
-        if (self.completionHandler) { self.completionHandler(nil); self.completionHandler = nil; }
-        return;
-    }
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
+ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    int status = (int)http.statusCode;
+    self.result = image_response(self.transfer, status, http.expectedContentLength,
+                                 [http valueForHTTPHeaderField:@"Content-Range"].UTF8String);
+    completionHandler(self.result ? NSURLSessionResponseCancel : NSURLSessionResponseAllow);
+}
 
-    if (error.code == NSURLErrorCancelled) {
-        if (self.completionHandler) { self.completionHandler(error); self.completionHandler = nil; }
-        return;
-    }
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    if (image_write(self.transfer, data.bytes, data.length)) [task cancel];
+}
 
-    NSData *resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData];
-    if (resumeData) [self persistResumeData:resumeData];
-
-    emit_log([NSString stringWithFormat:@"Download interrupted (%@); reconnecting",
-              error.localizedDescription]);
-    emit_progress(self.lastPct,
-        [NSString stringWithFormat:@"Reconnecting (%d%%)", self.lastPct]);
-
-    NSURLSessionDownloadTask *next = resumeData
-        ? [self.session downloadTaskWithResumeData:resumeData]
-        : [self.session downloadTaskWithURL:self.sourceURL];
-    self.currentTask = next;
-    [next resume];
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (error && !self.result) self.result = 1;
+    dispatch_semaphore_signal(self.done);
 }
 @end
+
+int image_request(const char *url, ImageTransfer *transfer) {
+    ImageDownloadDelegate *delegate = [ImageDownloadDelegate new];
+    delegate.transfer = transfer;
+    delegate.done = dispatch_semaphore_create(0);
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.timeoutIntervalForRequest = 60;
+    cfg.waitsForConnectivity = NO;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@(url)]];
+    [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+    if (transfer->offset)
+        [request setValue:[NSString stringWithFormat:@"bytes=%lld-", transfer->offset] forHTTPHeaderField:@"Range"];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+    [task resume];
+    while (dispatch_semaphore_wait(delegate.done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+        if (__atomic_load_n(&g_cancelled, __ATOMIC_RELAXED)) [task cancel];
+    }
+    [session finishTasksAndInvalidate];
+    check_cancelled();
+    return delegate.result;
+}
 
 /* ---- Install progress observer ---- */
 
@@ -860,83 +791,28 @@ static int cmd_fetch_ipsw(int argc, char **argv) {
     }
     if (!outPath) { emit_error(@"fetch-ipsw: --output required"); return 2; }
 
-    NSString *sidecar = [outPath stringByAppendingPathExtension:@"resume"];
-    __block int exitCode = 0;
-    __block IPSWDownloadDelegate *activeDelegate = nil;
-
-    /* On SIGTERM, persist resume data so a later run can pick up here. */
-    signal(SIGTERM, SIG_IGN);
-    dispatch_source_t sigSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
-                                                       SIGTERM, 0,
-                                                       dispatch_get_main_queue());
-    dispatch_source_set_event_handler(sigSrc, ^{
-        IPSWDownloadDelegate *d = activeDelegate;
-        if (!d.currentTask) {
-            CFRunLoopStop(CFRunLoopGetMain());
-            return;
-        }
-        [d.currentTask cancelByProducingResumeData:^(NSData * _Nullable data) {
-            if (data) [d persistResumeData:data];
-            CFRunLoopStop(CFRunLoopGetMain());
-        }];
-    });
-    dispatch_resume(sigSrc);
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        emit_status(@"Querying Apple for latest restore image");
-        [VZMacOSRestoreImage fetchLatestSupportedWithCompletionHandler:
-            ^(VZMacOSRestoreImage * _Nullable img, NSError * _Nullable err) {
-            if (err || !img) {
-                emit_error(err.localizedDescription ?: @"no supported restore image");
-                exitCode = 3;
-                CFRunLoopStop(CFRunLoopGetMain());
-                return;
-            }
-            emit_log([NSString stringWithFormat:@"Source: %@", img.URL.absoluteString]);
-
-            /* Only reuse the sidecar if Apple hasn't rotated the IPSW URL. */
-            NSData *priorResume = [IPSWDownloadDelegate
-                resumeDataFromSidecarAt:sidecar matchingURL:img.URL];
-            if (priorResume) {
-                emit_log(@"Found prior resume data; attempting to resume");
-            } else if ([[NSFileManager defaultManager] fileExistsAtPath:sidecar]) {
-                [[NSFileManager defaultManager] removeItemAtPath:sidecar error:nil];
-                emit_log(@"Discarded stale resume data (source URL changed)");
-            }
-
-            IPSWDownloadDelegate *del = [[IPSWDownloadDelegate alloc] init];
-            del.outputPath  = outPath;
-            del.sidecarPath = sidecar;
-            del.sourceURL   = img.URL;
-            del.completionHandler = ^(NSError *dlErr) {
-                if (dlErr) {
-                    emit_error(dlErr.localizedDescription);
-                    exitCode = 4;
-                } else {
-                    emit_done(outPath);
-                }
-                CFRunLoopStop(CFRunLoopGetMain());
-            };
-            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-            cfg.timeoutIntervalForRequest  = 0;
-            cfg.timeoutIntervalForResource = 0;
-            cfg.waitsForConnectivity       = YES;
-            NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg
-                                                                  delegate:del
-                                                             delegateQueue:nil];
-            del.session = session;
-
-            NSURLSessionDownloadTask *task = priorResume
-                ? [session downloadTaskWithResumeData:priorResume]
-                : [session downloadTaskWithURL:img.URL];
-            del.currentTask = task;
-            activeDelegate  = del;
-            [task resume];
-        }];
-    });
-
+    __block VZMacOSRestoreImage *image = nil;
+    emit_status(@"Checking image");
+    [VZMacOSRestoreImage fetchLatestSupportedWithCompletionHandler:^(VZMacOSRestoreImage *img, NSError *err) {
+        image = img;
+        if (!img) emit_error(err.localizedDescription ?: @"No supported restore image");
+        CFRunLoopStop(CFRunLoopGetMain());
+    }];
     CFRunLoopRun();
-    return exitCode;
+    if (!image) return 3;
+    NSData *url = [image.URL.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(url.bytes, (CC_LONG)url.length, digest);
+    NSMutableString *identity = [NSMutableString string];
+    for (size_t i = 0; i < sizeof digest; i++) [identity appendFormat:@"%02x", digest[i]];
+    int result = image_download(outPath.fileSystemRepresentation, identity.UTF8String, 0,
+                                image.URL.absoluteString.UTF8String, 0);
+    if (result) {
+        image_download_error(result, "macOS");
+        return 4;
+    }
+    emit_done(outPath);
+    return 0;
 }
 
 /* ---- "install" subcommand ---- */
@@ -1181,14 +1057,90 @@ static int bw_manifest_add(FILE *mf, NSString *src, const char *dest) {
     return 1;
 }
 
-static NSString *bw_sha256_file(NSString *path) {
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    if (!data.length || data.length > UINT32_MAX) return nil;
+int prefetch_sha256_file(const char *path, char *hex) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); return -1; }
+    uint8_t *buf = malloc(1 << 20);
+    if (!buf) { close(fd); return -1; }
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    ssize_t n;
+    off_t total = 0;
+    while ((n = read(fd, buf, 1 << 20)) != 0) {
+        check_cancelled();
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+        total += n;
+    }
+    free(buf);
+    close(fd);
+    if (n || total != st.st_size) return -1;
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
-    for (size_t i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
-    return hex;
+    CC_SHA256_Final(digest, &ctx);
+    for (size_t i = 0; i < sizeof digest; i++) snprintf(hex + 2*i, 3, "%02x", digest[i]);
+    return 0;
+}
+
+static NSString *bw_sha256_file(NSString *path) {
+    char hex[65];
+    return prefetch_sha256_file(path.fileSystemRepresentation, hex) ? nil : @(hex);
+}
+
+static int bw_windows_files(WindowsCatalog *catalog, const char *url, const char *hash, int size, void *context) {
+    NSArray *options = (__bridge NSArray *)context;
+    NSData *expected = [[NSData alloc] initWithBase64EncodedString:@(hash) options:0];
+    if (expected.length != CC_SHA256_DIGEST_LENGTH) return -1;
+    NSString *path = [g_worker_tmp stringByAppendingPathComponent:@"products.cab"];
+    if (run_tool(@"/usr/bin/curl", [options arrayByAddingObjectsFromArray:@[@(size).stringValue, @"-o", path, @(url)]], NULL, NULL)) return -1;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    if (data.length != size || !CC_SHA256(data.bytes, (CC_LONG)size, digest) ||
+        memcmp(expected.bytes, digest, sizeof digest)) return -1;
+    NSString *xml = nil;
+    if (run_tool(@"/usr/bin/tar", @[@"-xOf", path, @"products.xml"], &xml, NULL) || !xml.length) return -1;
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    if (!doc) return -1;
+    for (NSXMLElement *file in [doc nodesForXPath:@"/MCT/Catalogs/Catalog/PublishedMedia/Files/File" error:nil]) {
+        if (windows_catalog_add(catalog, [file elementsForName:@"Edition"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"Architecture"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"LanguageCode"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"FileName"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"FilePath"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"Sha256"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"Size"].firstObject.stringValue.UTF8String)) return -1;
+    }
+    return 0;
+}
+
+static void bw_windows_catalog(NSArray<NSString *> *languages, WindowsMedia *media) {
+    NSString *cert = [g_worker_tmp stringByAppendingPathComponent:@"update.crt"];
+    NSArray *options = @[@"-q", @"-fsS", @"--globoff", @"--max-time", @"30", @"--max-filesize"];
+    if (run_tool(@"/usr/bin/curl", [options arrayByAddingObjectsFromArray:@[@"16384", @"-o", cert,
+        @WINDOWS_ROOT_URL]], NULL, NULL) ||
+        ![bw_sha256_file(cert) isEqualToString:@WINDOWS_ROOT_HASH]) return;
+    NSData *der = [NSData dataWithContentsOfFile:cert];
+    NSString *pem = [NSString stringWithFormat:@"-----BEGIN CERTIFICATE-----\n%@\n-----END CERTIFICATE-----\n",
+        [der base64EncodedStringWithOptions:NSDataBase64Encoding64CharacterLineLength]];
+    if (![pem writeToFile:cert atomically:YES encoding:NSASCIIStringEncoding error:nil]) return;
+    NSString *body = @WINDOWS_UPDATE_BODY;
+    NSString *response = nil;
+    if (run_tool(@"/usr/bin/curl", [options arrayByAddingObjectsFromArray:@[@"4194304", @"--cacert", cert,
+        @"-H", @"Content-Type: application/json", @"-H", @"Accept: application/json", @"--data", body,
+        @WINDOWS_UPDATE_URL]],
+        &response, NULL) || !response.length) return;
+    WindowsCatalog catalog = {0};
+    if (!windows_catalog_read(&catalog, response.UTF8String, (__bridge void *)options, bw_windows_files)) {
+        const WindowsMedia *selected = NULL;
+        for (NSString *language in languages) {
+            selected = windows_catalog_match(&catalog, language.UTF8String);
+            if (selected) break;
+        }
+        if (!selected) selected = windows_catalog_match(&catalog, "en-US");
+        if (selected && !selected->ambiguous) *media = *selected;
+    }
+    free(catalog.items);
 }
 
 /* ---- ISO mount lifecycle ---- */
@@ -1260,7 +1212,7 @@ static void cleanup_worker(void) {
     if (g_ubuntu_disk_pending) unlink(g_ubuntu_disk_pending.fileSystemRepresentation);
 }
 
-static BOOL extract_ubuntu_iso(NSString *iso) {
+static BOOL extract_ubuntu_iso(NSString *iso, NSString *cache) {
     char temp[PATH_MAX];
     int length = snprintf(temp, sizeof(temp), "%s/asb-ubuntu-XXXXXX",
                           NSTemporaryDirectory().fileSystemRepresentation);
@@ -1269,6 +1221,16 @@ static BOOL extract_ubuntu_iso(NSString *iso) {
         return NO;
     }
     g_worker_tmp = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:temp length:strlen(temp)];
+    if (!iso.length) {
+        char path[PATH_MAX];
+        emit_progress(0, @"Checking image");
+        int result = ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path);
+        if (result) {
+            image_download_error(result, "Ubuntu Desktop");
+            return NO;
+        }
+        iso = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
+    }
     NSString *release = @"dists/" @UBUNTU_CODENAME @"/Release";
     NSString *indexes = @"dists/" @UBUNTU_CODENAME @"/main/binary-*/Packages*";
     NSArray *args = @[@"-xf", iso, @"-C", g_worker_tmp, @"--no-same-owner", @"--no-same-permissions",
@@ -1372,17 +1334,6 @@ int prefetch_http_attempt(const char *url, const char *path, char *reason, size_
     }
 }
 
-static int hash_ubuntu_package(const char *path, char *hex) {
-    @autoreleasepool {
-        NSData *data = [NSData dataWithContentsOfFile:@(path) options:NSDataReadingMappedIfSafe error:nil];
-        if (!data.length || data.length > UINT32_MAX) return -1;
-        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-        for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-        return 0;
-    }
-}
-
 static int download_ubuntu_source(const char *url, const char *path) {
     char source[320];
     int length = snprintf(source, sizeof(source), "https://" UBUNTU_SOURCE_HOST "%s", url);
@@ -1431,9 +1382,9 @@ static int cmd_build_ubuntu(int argc, char **argv) {
             if (*argv[i] < '1' || *argv[i] > '9' || *end || diskGb < 40 || diskGb > INT_MAX) return 64;
         } else return 64;
     }
-    if (!iso.length || !output.length || !cache.length || !manifest.length ||
+    if (!output.length || !cache.length || !manifest.length ||
         !ubuntu_archive_valid_tag(tag.UTF8String)) {
-        emit_error(@"build-ubuntu requires --iso, --out, --stage, --cache-dir and --tag");
+        emit_error(@"build-ubuntu requires --out, --stage, --cache-dir and --tag");
         return 64;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -1445,7 +1396,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
         emit_error(@"Ubuntu staging manifest must provide a valid admin user and a SHA-512 password hash");
         return 1;
     }
-    if (!extract_ubuntu_iso(iso)) return 1;
+    if (!extract_ubuntu_iso(iso, cache)) return 1;
 
     ubuntu_media_t media;
     const char *error;
@@ -1482,7 +1433,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
         emit_status(@"Preparing Ubuntu GPU userspace packages");
         if (ubuntu_archive_mkdir(runtime.fileSystemRepresentation) != 0 ||
             ubuntu_prefetch_mesa(client.fileSystemRepresentation, ASB_LINUX_MESA_TAG_A,
-                g_worker_tmp.fileSystemRepresentation, 0, prefetch_http_download, hash_ubuntu_package) != 0 ||
+                g_worker_tmp.fileSystemRepresentation, 0, prefetch_http_download, prefetch_sha256_file) != 0 ||
             ubuntu_prefetch_wsl_deps(runtime.fileSystemRepresentation, g_worker_tmp.fileSystemRepresentation,
                 ubuntu_mac_tar, prefetch_http_download) != 0) {
             sqfs_close(media.rootfs);
@@ -1496,7 +1447,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     if (![fm createDirectoryAtPath:apt withIntermediateDirectories:NO attributes:nil error:nil] ||
         ubuntu_prefetch_build_deps(UBUNTU_CODENAME, media.kernel_version, apt.fileSystemRepresentation,
             NULL, g_worker_tmp.fileSystemRepresentation, &media, UBUNTU_BOOT_QEMU,
-            prefetch_http_download, hash_ubuntu_package) != 0) {
+            prefetch_http_download, prefetch_sha256_file) != 0) {
         sqfs_close(media.rootfs);
         emit_error(@"Could not prepare the Ubuntu guest build packages");
         return 1;
@@ -1679,15 +1630,17 @@ static int cmd_stage_windows_gpu(NSString *zip, NSString *directory) {
 }
 
 static int cmd_build_windows(int argc, char **argv) {
-    NSString *iso = nil, *out = nil, *sshMsi = nil, *signedZip = nil, *netkvmZip = nil, *vioscsiZip = nil;
+    NSString *cache = nil, *iso = nil, *out = nil, *sshMsi = nil, *signedZip = nil, *netkvmZip = nil, *vioscsiZip = nil;
     NSString *vmName = @"WIN11-VM", *user = @"user", *pass = @"test123";
     NSString *provDir = nil;   /* host-generated unattend.xml/setup.cmd/SetupComplete.cmd (password encoded host-side) */
+    NSMutableArray<NSString *> *preferredLanguages = [NSMutableArray array];
     NSString *lang = @"";   /* empty => auto-detect from the install.wim XML (else en-US) */
-    BOOL isTemplate = NO, resourcesOnly = NO;
+    BOOL isTemplate = NO, resourcesOnly = NO, explicitIndex = NO;
     int diskGb = 64, imageIdx = 1, testMode = 1;   /* testMode optional (mirrors Windows disk builder) */
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--template") == 0) isTemplate = YES;
         else if (strcmp(argv[i], "--resources-iso") == 0) resourcesOnly = YES;
+        else if (strcmp(argv[i], "--cache-dir") == 0 && i+1 < argc) cache = @(argv[++i]);
         else if (strcmp(argv[i], "--iso") == 0 && i+1 < argc) iso = @(argv[++i]);
         else if (strcmp(argv[i], "--out") == 0 && i+1 < argc) out = @(argv[++i]);
         else if (strcmp(argv[i], "--signed-payload-zip") == 0 && i+1 < argc) signedZip = @(argv[++i]);
@@ -1699,25 +1652,26 @@ static int cmd_build_windows(int argc, char **argv) {
         else if (strcmp(argv[i], "--pass") == 0 && i+1 < argc) pass = @(argv[++i]);
         else if (strcmp(argv[i], "--prov-dir") == 0 && i+1 < argc) provDir = @(argv[++i]);
         else if (strcmp(argv[i], "--lang") == 0 && i+1 < argc) lang = @(argv[++i]);
+        else if (strcmp(argv[i], "--preferred-language") == 0 && i+1 < argc) [preferredLanguages addObject:@(argv[++i])];
         else if (strcmp(argv[i], "--disk-gb") == 0 && i+1 < argc) diskGb = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--image-index") == 0 && i+1 < argc) imageIdx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--image-index") == 0 && i+1 < argc) { imageIdx = atoi(argv[++i]); explicitIndex = YES; }
         else if (strcmp(argv[i], "--test-mode") == 0 && i+1 < argc) testMode = atoi(argv[++i]);
     }
-    if ((!resourcesOnly && !iso) || !out || !signedZip || (resourcesOnly && !provDir)) {
-        emit_error(@"build-windows: --iso, --out and --signed-payload-zip are required");
+    if ((!resourcesOnly && !iso.length && !cache.length) || !out || !signedZip || (resourcesOnly && !provDir)) {
+        emit_error(@"build-windows: --iso or --cache-dir, --out and --signed-payload-zip are required");
         return 2;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
 
     /* 1) temp staging dir for the generated answer file + scripts */
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"asb-winbuild-%d", getpid()]];
-    g_worker_tmp = tmp;
-    [fm removeItemAtPath:tmp error:nil];
-    NSError *mkErr = nil;
-    if (![fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:&mkErr]) {
-        emit_error([NSString stringWithFormat:@"mkdir staging: %@", mkErr.localizedDescription]); return 3;
+    char staging[PATH_MAX];
+    int length = snprintf(staging, sizeof staging, "%s/asb-winbuild-XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+    if (length < 0 || (size_t)length >= sizeof staging || !mkdtemp(staging)) {
+        emit_error(@"Cannot create Windows staging directory");
+        return 3;
     }
+    NSString *tmp = [fm stringWithFileSystemRepresentation:staging length:strlen(staging)];
+    g_worker_tmp = tmp;
 
     /* The base guest payload comes from the downloaded, signed release zip. Extract the whole zip
      * into this per-build temp (its own tmp, so concurrent creates
@@ -1728,7 +1682,14 @@ static int cmd_build_windows(int argc, char **argv) {
      * the exit code is not a reliable signal -- the probe file decides. binDir holds the signed EXEs;
      * drvDir holds the signed drivers (VDD/VAD/SHM) + devcon. */
     NSString *signedDir = [tmp stringByAppendingPathComponent:@"signed"];
-    (void)run_tool(@"/usr/bin/unzip", @[@"-o", @"-q", signedZip, @"-d", signedDir], NULL, NULL);
+    BOOL automatic = !resourcesOnly && !iso.length;
+    if (automatic && lang.length && !preferredLanguages.count) [preferredLanguages addObject:lang];
+    __block WindowsMedia windowsFile = {0};
+    if (automatic) emit_progress(0, @"Checking image");
+    dispatch_apply(automatic ? 2 : 1, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        if (i) bw_windows_catalog(preferredLanguages.count ? preferredLanguages : NSLocale.preferredLanguages, &windowsFile);
+        else (void)run_tool(@"/usr/bin/unzip", @[@"-o", @"-q", signedZip, @"-d", signedDir], NULL, NULL);
+    });
     NSString *binDir = [signedDir stringByAppendingPathComponent:@"resources"];
     NSString *drvDir = [signedDir stringByAppendingPathComponent:@"drivers"];
     NSString *devconPath = [drvDir stringByAppendingPathComponent:@"devcon.exe"];
@@ -1774,37 +1735,70 @@ static int cmd_build_windows(int argc, char **argv) {
         }
     }
 
-    /* Mount the ISO + locate install.wim FIRST so the OS language can be read from the
-     * WIM before the answer file is generated; the mount stays live for the build below. */
     NSString *wim = nil;
     if (!resourcesOnly) {
-    emit_progress(2, @"Mounting ISO");
-    NSString *err = nil;
-    if (!bw_mount_iso(iso, &g_iso_mount, &err)) {
-        [fm removeItemAtPath:tmp error:nil];
-        emit_error(err); return 4;
-    }
-    wim = [g_iso_mount.mountPt stringByAppendingPathComponent:@"sources/install.wim"];
-    emit_log([NSString stringWithFormat:@"install.wim: %@", wim]);
-
-    /* OS language: unless an explicit --lang was given (lang non-empty), auto-detect the
-     * install image's default UI language from the WIM XML (<IMAGE INDEX=n><WINDOWS>
-     * <LANGUAGES><DEFAULT>), reading the same index we apply. Falls back to en-US. The tag
-     * flows unchanged into the shared asb_provision_unattend() below. */
-    if (lang.length == 0) {
-        wim_t *lw = wim_open(wim.fileSystemRepresentation);
-        if (lw) {
-            char lbuf[32];
-            if (wim_image_default_language(lw, (uint32_t)imageIdx, lbuf, sizeof lbuf) == 0 &&
-                ((lbuf[0] >= 'A' && lbuf[0] <= 'Z') || (lbuf[0] >= 'a' && lbuf[0] <= 'z'))) {  /* BCP-47 starts with a letter */
-                lang = @(lbuf);
-                emit_lang(@(lbuf));   /* daemon surfaces this as "Detected ISO language: <tag>" in the create log */
+        if (!iso.length) {
+            char path[PATH_MAX];
+            int result = windows_fetch_esd(&windowsFile, cache.fileSystemRepresentation, path);
+            if (result) {
+                image_download_error(result, "Windows 11 Home");
+                return 4;
             }
-            wim_close(lw);
+            iso = [fm stringWithFileSystemRepresentation:path length:strlen(path)];
+            emit_log([NSString stringWithFormat:@"Microsoft Windows 11 Home %s %s", WINDOWS_ARCH, windowsFile.language]);
+            explicitIndex = NO;
         }
-        if (lang.length == 0) { lang = @"en-US"; emit_log(@"ISO language not detected; using en-US"); }
-    }
-
+        BOOL esd = [iso.pathExtension.lowercaseString isEqualToString:@"esd"];
+        if (esd) {
+            wim = iso;
+        } else {
+            emit_progress(2, @"Mounting ISO");
+            NSString *err = nil;
+            if (!bw_mount_iso(iso, &g_iso_mount, &err)) {
+                emit_error(err);
+                return 4;
+            }
+            wim = [g_iso_mount.mountPt stringByAppendingPathComponent:@"sources/install.wim"];
+            emit_log([NSString stringWithFormat:@"install.wim: %@", wim]);
+        }
+        wim_t *source = wim_open(wim.fileSystemRepresentation);
+        if (!source) {
+            emit_error(@"Could not open the Windows installation image");
+            return 4;
+        }
+        if (esd && explicitIndex && (imageIdx < 1 || (uint32_t)imageIdx > wim_image_count(source))) {
+            wim_close(source);
+            emit_error(@"Invalid ESD image index");
+            return 4;
+        }
+        if (esd && !explicitIndex) {
+            imageIdx = (int)wim_home_arm64(source);
+            if (!imageIdx) {
+                wim_close(source);
+                emit_error(@"Could not find Windows 11 Home ARM64 in the ESD");
+                return 4;
+            }
+            emit_log([NSString stringWithFormat:@"Windows 11 Home ARM64, ESD image %d", imageIdx]);
+        }
+        if (automatic || !lang.length) {
+            char lbuf[32];
+            NSString *detected = nil;
+            if (!wim_image_default_language(source, (uint32_t)imageIdx, lbuf, sizeof lbuf) &&
+                ((lbuf[0] >= 'A' && lbuf[0] <= 'Z') || (lbuf[0] >= 'a' && lbuf[0] <= 'z')))
+                detected = @(lbuf);
+            NSString *expected = @(windowsFile.language);
+            if (automatic && ![detected.lowercaseString isEqualToString:expected.lowercaseString]) {
+                wim_close(source);
+                emit_error(@"The Windows image language does not match Microsoft's catalog");
+                return 4;
+            }
+            if (!lang.length) {
+                lang = detected ?: @"en-US";
+                if (detected) emit_lang(lang);
+                else emit_log(@"Image language not detected; using en-US");
+            }
+        }
+        wim_close(source);
     }
 
     /* Provisioning files. In the daemon flow they are generated IN-PROCESS by the host (the password
@@ -1832,7 +1826,7 @@ static int cmd_build_windows(int argc, char **argv) {
             }
         }
     } else {
-        emit_progress(3, @"Generating answer file + setup scripts");
+        bw_progress(3, "Generating answer file + setup scripts");
         /* Generate the provisioning files via the SHARED generator (same source the Windows backend
          * uses -- no mac/pc fork). testMode is the caller's choice (mirrors the Windows disk builder,
          * which passes config.test_mode): when on it bakes `bcdedit /set testsigning on` so the
@@ -1953,9 +1947,6 @@ static int cmd_build_windows(int argc, char **argv) {
         return 0;
     }
 
-    /* build the disk (apply WIM image -> NTFS -> stage our files -> ESP + BCD); the ISO is
-     * already mounted + install.wim located above (for language detection). Use LOG (not
-     * STATUS) so the apply monitor's percentage isn't reset to the indeterminate sentinel. */
     emit_log(@"Building Windows disk");
     int rc = win_disk_build(wim.fileSystemRepresentation,
                             out.fileSystemRepresentation,
@@ -1995,16 +1986,16 @@ static void print_usage(void) {
         "      Mount the VM disk image, apply TSV manifest, unmount.\n"
         "      Must run through the elevated AppSandbox core.\n"
         "\n"
-        "  build-ubuntu --iso <path> --out <disk.img> --stage <manifest>\n"
+        "  build-ubuntu [--iso <path>] --out <disk.img> --stage <manifest>\n"
         "               --cache-dir <dir> --tag <tag> [--disk-gb <n>]\n"
         "\n"
-        "  build-windows --iso <path> --out <disk.img> --signed-payload-zip <zip> [--netkvm-zip <zip>]\n"
-        "                [--devcon <devcon.exe>] [--ssh-msi <OpenSSH .msi>] [--vm-name <n>]\n"
+        "  build-windows (--iso <iso-or-esd> | --cache-dir <dir>) --out <disk.img> --signed-payload-zip <zip> [--netkvm-zip <zip>]\n"
+        "                [--preferred-language <bcp47> ...] [--ssh-msi <OpenSSH .msi>] [--vm-name <n>]\n"
         "                [--user <u>] [--pass <p>] [--prov-dir <dir>] [--lang <bcp47>] [--disk-gb <n>] [--image-index <n>]\n"
         "      --prov-dir supplies host-generated unattend.xml/setup.cmd/SetupComplete.cmd (password\n"
         "      encoded host-side); without it they are generated here from --user/--pass/--vm-name.\n"
-        "      From-scratch Windows VM disk: mount the ISO, apply install.wim with our\n"
-        "      own NTFS writer, and stage the answer file + agent + test-signed drivers.\n"
+        "      Use a local ISO or ESD, or fetch Windows 11 Home with --cache-dir.\n"
+        "      Repeat --preferred-language in preference order for automatic downloads.\n"
         "\n"
         "  stage-windows-gpu <cached-release.zip> <private-output-directory>\n"
         "      Stage the verified Windows GPU files for one VM run.\n"
@@ -2023,7 +2014,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         const char *cmd = argv[1];
-        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "build-windows") == 0 ||
+        if (strcmp(cmd, "stage") == 0 || strcmp(cmd, "fetch-ipsw") == 0 || strcmp(cmd, "build-windows") == 0 ||
             strcmp(cmd, "grow-disk") == 0 || strcmp(cmd, "stage-windows-gpu") == 0 ||
             strcmp(cmd, "build-ubuntu") == 0) {
             atexit(cleanup_worker);

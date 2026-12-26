@@ -39,6 +39,7 @@
 
 #ifdef _WIN32
 #include "iso_patch_log.h"
+#include "image_download.h"
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #define PREFETCH_LITERAL(s) L##s
@@ -163,33 +164,6 @@ static int xz_decompress_file_to_file(const sqfs_path_char *src,
  * WinHTTP wrapper: download URL -> file
  * ==================================================================== */
 
-static int parse_url(const wchar_t *url,
-                     wchar_t *host_out, size_t host_cap,
-                     INTERNET_PORT *port_out,
-                     wchar_t *path_out, size_t path_cap)
-{
-    const wchar_t *p = url;
-    if (_wcsnicmp(p, L"https://", 8) != 0) return -1;
-    p += 8; *port_out = 443;
-
-    const wchar_t *slash = wcschr(p, L'/');
-    size_t host_len = slash ? (size_t)(slash - p) : wcslen(p);
-    if (host_len >= host_cap) return -1;
-    memcpy(host_out, p, host_len * sizeof(wchar_t));
-    host_out[host_len] = 0;
-
-    /* explicit :port? */
-    wchar_t *colon = wcschr(host_out, L':');
-    if (colon) { *colon = 0; *port_out = (INTERNET_PORT)_wtoi(colon + 1); }
-
-    if (slash) {
-        wcsncpy_s(path_out, path_cap, slash, _TRUNCATE);
-    } else {
-        wcscpy_s(path_out, path_cap, L"/");
-    }
-    return 0;
-}
-
 static int winhttp_failure(wchar_t *reason, size_t capacity, const wchar_t *operation)
 {
     DWORD error = GetLastError();
@@ -203,12 +177,16 @@ static int winhttp_failure(wchar_t *reason, size_t capacity, const wchar_t *oper
 
 /* HTTP GET <url> -> file. Returns 0 on success. Uses a persistent
  * connection per-call (simple; for one-shot fetches this is fine). */
-static int prefetch_http_attempt(const wchar_t *url, const wchar_t *out_path,
-                                 wchar_t *reason, size_t capacity)
+static int winhttp_download(const wchar_t *url, const wchar_t *out_path, ImageTransfer *transfer,
+                            wchar_t *reason, size_t capacity)
 {
-    wchar_t host[256], path[2048];
-    INTERNET_PORT port = 443;
-    if (parse_url(url, host, ARRAYSIZE(host), &port, path, ARRAYSIZE(path)) != 0) {
+    wchar_t host[256], header[128] = {0};
+    URL_COMPONENTS parts = {sizeof(parts)};
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = ARRAYSIZE(host);
+    parts.dwUrlPathLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url, 0, 0, &parts) ||
+        (parts.nScheme != INTERNET_SCHEME_HTTPS && !(transfer && parts.nScheme == INTERNET_SCHEME_HTTP))) {
         wcscpy_s(reason, capacity, L"bad URL");
         return -1;
     }
@@ -220,22 +198,29 @@ static int prefetch_http_attempt(const wchar_t *url, const wchar_t *out_path,
     if (!hSession) return winhttp_failure(reason, capacity, L"WinHttpOpen");
 
     int rc = -1;
-    HINTERNET hConn = WinHttpConnect(hSession, host, port, 0);
+    if (transfer) WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
+    HINTERNET hConn = WinHttpConnect(hSession, host, parts.nPort, 0);
     if (!hConn) {
         rc = winhttp_failure(reason, capacity, L"WinHttpConnect");
         goto cleanup_sess;
     }
 
-    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL,
+    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", parts.lpszUrlPath, NULL,
                                         WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        WINHTTP_FLAG_SECURE);
+                                        parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) {
         rc = winhttp_failure(reason, capacity, L"WinHttpOpenRequest");
         goto cleanup_conn;
     }
 
-    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    if (transfer) {
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) goto cleanup_req;
+        if (transfer->offset)
+            swprintf_s(header, ARRAYSIZE(header), L"Range: bytes=%lld-\r\n", transfer->offset);
+    }
+    if (!WinHttpSendRequest(hReq, header, (DWORD)wcslen(header),
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
         rc = winhttp_failure(reason, capacity, L"WinHttpSendRequest");
         goto cleanup_req;
@@ -253,37 +238,42 @@ static int prefetch_http_attempt(const wchar_t *url, const wchar_t *out_path,
         rc = winhttp_failure(reason, capacity, L"WinHttpQueryHeaders");
         goto cleanup_req;
     }
-    if (status != 200) {
-        swprintf_s(reason, capacity, L"HTTP %lu", status);
-        rc = status ? (int)status : -1;
-        goto cleanup_req;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    if (transfer) {
+        char range[128] = {0};
+        DWORD bytes = sizeof(header);
+        int64_t length = WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, NULL, header, &bytes, NULL)
+            ? _wtoi64(header) : 0;
+        bytes = sizeof(header);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE, NULL, header, &bytes, NULL))
+            WideCharToMultiByte(CP_UTF8, 0, header, -1, range, sizeof range, NULL, NULL);
+        int status_code = image_response(transfer, (int)status, length, range);
+        if (status_code) { rc = status_code; goto cleanup_req; }
+    } else {
+        if (status != 200) {
+            swprintf_s(reason, capacity, L"HTTP %lu", status);
+            rc = status ? (int)status : -1;
+            goto cleanup_req;
+        }
+        hFile = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            _snwprintf_s(reason, capacity, _TRUNCATE, L"CreateFileW failed: %lu for %s", GetLastError(), out_path);
+            goto cleanup_req;
+        }
     }
 
-    HANDLE hFile = CreateFileW(out_path, GENERIC_WRITE, 0, NULL,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        _snwprintf_s(reason, capacity, _TRUNCATE, L"CreateFileW failed: %lu for %s", GetLastError(), out_path);
-        goto cleanup_req;
-    }
-
-    BYTE buf[16384];
+    BYTE buf[65536];
     BOOL received = FALSE;
     for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail)) {
-            rc = winhttp_failure(reason, capacity, L"WinHttpQueryDataAvailable");
-            goto cleanup_file;
-        }
-        if (avail == 0) break;
-        DWORD n = avail > sizeof(buf) ? sizeof(buf) : avail;
-        DWORD read = 0;
-        if (!WinHttpReadData(hReq, buf, n, &read)) {
+        DWORD read, wrote;
+        if (!WinHttpReadData(hReq, buf, sizeof(buf), &read)) {
             rc = winhttp_failure(reason, capacity, L"WinHttpReadData");
             goto cleanup_file;
         }
-        if (read == 0) break;
-        DWORD wrote = 0;
-        if (!WriteFile(hFile, buf, read, &wrote, NULL) || wrote != read) {
+        if (!read) break;
+        if (transfer) {
+            if (image_write(transfer, buf, read)) goto cleanup_file;
+        } else if (!WriteFile(hFile, buf, read, &wrote, NULL) || wrote != read) {
             swprintf_s(reason, capacity, L"WriteFile failed: %lu", GetLastError());
             goto cleanup_file;
         }
@@ -297,14 +287,25 @@ static int prefetch_http_attempt(const wchar_t *url, const wchar_t *out_path,
     rc = 0;
 
 cleanup_file:
-    CloseHandle(hFile);
-    if (rc != 0) DeleteFileW(out_path);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(hFile);
+        if (rc != 0) DeleteFileW(out_path);
+    }
 cleanup_req:  WinHttpCloseHandle(hReq);
 cleanup_conn: WinHttpCloseHandle(hConn);
 cleanup_sess: WinHttpCloseHandle(hSession);
     return rc;
 }
 
+int image_request(const char *url, ImageTransfer *transfer)
+{
+    wchar_t wide[2048], reason[256];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, wide, ARRAYSIZE(wide))) return -1;
+    int result = winhttp_download(wide, NULL, transfer, reason, ARRAYSIZE(reason));
+    return result == PREFETCH_TRANSIENT ? 1 : result;
+}
+
+#define prefetch_http_attempt(url, path, reason, cap) winhttp_download(url, path, NULL, reason, cap)
 #define prefetch_log log_msg
 #define prefetch_error log_err
 #else

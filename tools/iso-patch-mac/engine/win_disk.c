@@ -13,7 +13,7 @@
 #include "bcd_patch.h"
 #include "wim.h"
 #include "wimimg.h"
-#include "sha1.h"
+#include <CommonCrypto/CommonDigest.h>
 #include "win_disk.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,9 +72,23 @@ static void hl_put(uint64_t gid, uint64_t ref){
  * decompress+write is the entire cost of the build, so this scales with cores.
  * Cluster allocation stays sequential => the output image is layout-identical to
  * the single-threaded path. */
+typedef struct {
+    CC_SHA1_CTX ctx;
+    uint64_t next;
+} solid_hash_t;
+
+typedef struct solid_write {
+    const wim_resource_t *res;
+    uint64_t off, ref;
+    uint8_t *memory;
+    solid_hash_t *split;
+    struct solid_write *next;
+} solid_write_t;
+
 typedef struct { const wim_resource_t *res; uint64_t off; uint64_t size; } work_item_t;
 static struct {
     work_item_t      *q;
+    solid_write_t   **solid;
     size_t            cap, head, count;   /* ring buffer */
     int               done;               /* producer finished submitting */
     int               nthreads;
@@ -82,11 +96,64 @@ static struct {
     blockio_t        *io;
     pthread_t        *threads;
     pthread_mutex_t   mtx;
-    pthread_cond_t    not_empty, not_full;
+    pthread_cond_t    not_empty, not_full, hash_ready;
 } P;
+
+static int solid_write_chunk(size_t index, uint8_t *buf){
+    const wim_solid_chunk_t *chunk = wim_solid_chunk(W, index);
+    if (!chunk || wim_solid_decode(W, index, buf)) return -1;
+    uint64_t written = 0;
+    for (solid_write_t *item = P.solid[index]; item; item = item->next) {
+        const wim_resource_t *r = item->res;
+        uint64_t start = r->offset > chunk->start ? r->offset : chunk->start;
+        uint64_t end = r->offset + r->orig_size;
+        if (end > chunk->start + chunk->size) end = chunk->start + chunk->size;
+        size_t len = end - start;
+        const uint8_t *src = buf + (start - chunk->start);
+        if (item->split) {
+            solid_hash_t *hash = item->split;
+            pthread_mutex_lock(&P.mtx);
+            while (!P.err && hash->next != start) pthread_cond_wait(&P.hash_ready, &P.mtx);
+            int failed = P.err != 0;
+            pthread_mutex_unlock(&P.mtx);
+            if (failed) return -1;
+            CC_SHA1_Update(&hash->ctx, src, (CC_LONG)len);
+            if (end == r->offset + r->orig_size) {
+                uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+                CC_SHA1_Final(digest, &hash->ctx);
+                if (memcmp(digest, r->hash, sizeof digest)) return -1;
+            } else {
+                pthread_mutex_lock(&P.mtx);
+                hash->next = end;
+                pthread_cond_broadcast(&P.hash_ready);
+                pthread_mutex_unlock(&P.mtx);
+            }
+        } else {
+            uint8_t digest[20];
+            CC_SHA1(src, (CC_LONG)len, digest);
+            if (memcmp(digest, r->hash, sizeof digest)) return -1;
+        }
+        if (item->memory) {
+            memcpy(item->memory + (start - r->offset), src, len);
+            continue;
+        }
+        if (item->off) {
+            if (blockio_pwrite(P.io, item->off + (start - r->offset), src, len)) return -1;
+        } else {
+            uint8_t *dst = ntfs_deferred_resident(NW, item->ref, r->orig_size);
+            if (!dst) return -1;
+            memcpy(dst + (start - r->offset), src, len);
+        }
+        written += len;
+    }
+    __atomic_fetch_add(&g_written, written, __ATOMIC_RELAXED);
+    return 0;
+}
 
 static void *worker_main(void *arg){
     (void)arg;
+    uint8_t *block = NULL;
+    size_t capacity = 0;
     for(;;){
         pthread_mutex_lock(&P.mtx);
         while(P.count==0 && !P.done) pthread_cond_wait(&P.not_empty,&P.mtx);
@@ -97,27 +164,53 @@ static void *worker_main(void *arg){
         pthread_mutex_unlock(&P.mtx);
 
         int fail = 0;
-        uint8_t *buf = malloc(it.size ? (size_t)it.size : 1);
-        if(!buf) fail = 1;
-        else {
-            if(wim_read_resource(W, it.res, buf) != 0) fail = 1;
+        if (!it.res) {
+            if (capacity < it.size) {
+                free(block);
+                block = malloc(it.size);
+                capacity = block ? it.size : 0;
+            }
+            if (!block || solid_write_chunk(it.off, block)) {
+                printf("Failed to extract ESD chunk %llu\n", (unsigned long long)it.off);
+                fail = 1;
+            }
+        } else {
+            uint8_t *buf = malloc(it.size ? (size_t)it.size : 1);
+            if(!buf || wim_read_resource(W, it.res, buf) != 0) fail = 1;
             else if(blockio_pwrite(P.io, it.off, buf, (size_t)it.size) != 0) fail = 1;
-            else __atomic_fetch_add(&g_written, it.size, __ATOMIC_RELAXED);  /* apply progress */
+            else __atomic_fetch_add(&g_written, it.size, __ATOMIC_RELAXED);
+            free(buf);
         }
-        free(buf);
-        if(fail){ pthread_mutex_lock(&P.mtx); P.err++; pthread_mutex_unlock(&P.mtx); }
+        if(fail){
+            pthread_mutex_lock(&P.mtx);
+            P.err++;
+            pthread_cond_broadcast(&P.hash_ready);
+            pthread_mutex_unlock(&P.mtx);
+        }
     }
+    free(block);
     return NULL;
 }
 
-static void pool_start(blockio_t *io, int nthreads){
+static int pool_start(blockio_t *io, int nthreads){
+    size_t chunks = wim_solid_count(W);
+    P.solid = chunks ? calloc(chunks, sizeof *P.solid) : NULL;
+    if (chunks && !P.solid) return -1;
     P.cap = 4096; P.q = malloc(P.cap * sizeof *P.q);
     P.head = P.count = 0; P.done = 0; P.err = 0; P.io = io; P.nthreads = nthreads;
     pthread_mutex_init(&P.mtx, NULL);
     pthread_cond_init(&P.not_empty, NULL);
     pthread_cond_init(&P.not_full, NULL);
+    pthread_cond_init(&P.hash_ready, NULL);
     P.threads = malloc((size_t)nthreads * sizeof(pthread_t));
-    for(int i=0;i<nthreads;i++) pthread_create(&P.threads[i], NULL, worker_main, NULL);
+    if (!P.threads || !P.q) return -1;
+    for(int i=0;i<nthreads;i++) {
+        if (pthread_create(&P.threads[i], NULL, worker_main, NULL)) {
+            P.nthreads = i;
+            break;
+        }
+    }
+    return P.nthreads ? 0 : -1;
 }
 
 static void pool_submit(const wim_resource_t *res, uint64_t off, uint64_t size){
@@ -130,11 +223,53 @@ static void pool_submit(const wim_resource_t *res, uint64_t off, uint64_t size){
     pthread_mutex_unlock(&P.mtx);
 }
 
+static int queue_file(const wim_resource_t *res, uint64_t off, uint64_t ref, uint8_t *memory){
+    if (!(res->flags & WIM_RESHDR_SOLID)) {
+        pool_submit(res, off, res->orig_size);
+        return 0;
+    }
+    if (!res->orig_size) return -1;
+    uint64_t end = res->offset + res->orig_size;
+    size_t first = wim_solid_find(W, res->offset), last = wim_solid_find(W, end - 1);
+    if (last >= wim_solid_count(W)) return -1;
+    solid_write_t *items = calloc(last - first + 1, sizeof *items);
+    if (!items) return -1;
+    solid_hash_t *split = NULL;
+    if (first != last) {
+        split = malloc(sizeof *split);
+        if (!split) { free(items); return -1; }
+        CC_SHA1_Init(&split->ctx);
+        split->next = res->offset;
+    }
+    for (size_t i = first; i <= last; i++) {
+        solid_write_t *item = &items[i-first];
+        *item = (solid_write_t){res, off, ref, memory, split, P.solid[i]};
+        P.solid[i] = item;
+    }
+    return 0;
+}
+
 /* Signal completion, join workers, return the worker error count, free state. */
 static unsigned long pool_finish(void){
+    size_t count = wim_solid_count(W);
+    for (size_t i = 0; i < count; i++)
+        if (P.solid[i]) pool_submit(NULL, i, wim_solid_chunk(W, i)->size);
     pthread_mutex_lock(&P.mtx); P.done = 1; pthread_cond_broadcast(&P.not_empty); pthread_mutex_unlock(&P.mtx);
     for(int i=0;i<P.nthreads;i++) pthread_join(P.threads[i], NULL);
     unsigned long e = P.err;
+    for (size_t i = count; i--;) {
+        const wim_solid_chunk_t *chunk = wim_solid_chunk(W, i);
+        while (P.solid[i]) {
+            solid_write_t *item = P.solid[i];
+            P.solid[i] = item->next;
+            if (item->res->offset >= chunk->start) {
+                free(item->split);
+                free(item);
+            }
+        }
+    }
+    pthread_cond_destroy(&P.hash_ready);
+    free(P.solid);
     free(P.q); free(P.threads);
     pthread_mutex_destroy(&P.mtx); pthread_cond_destroy(&P.not_empty); pthread_cond_destroy(&P.not_full);
     return e;
@@ -376,11 +511,11 @@ static void apply(uint64_t parent_ref, uint64_t children_off, int depth, const c
                  * + run now and hand the decompress+write to the worker pool.
                  * Small files (<=700B, resident-candidate): do inline — cheap,
                  * and resident data must live in the MFT record itself. */
-                if(res->orig_size > 700){
+                if(res->orig_size > 700 || (res->flags & WIM_RESHDR_SOLID)){
                     uint64_t doff=0;
                     uint64_t ref=ntfs_add_file_deferred(NW,parent_ref,nm,nc,snp,snc,d.attributes,sid,
                         d.creation_time,d.last_access_time,d.last_write_time,res->orig_size,&doff);
-                    if(ref){ pool_submit(res,doff,res->orig_size); g_files++; g_bytes+=res->orig_size;
+                    if(ref && !queue_file(res,doff,ref,NULL)){ g_files++; g_bytes+=res->orig_size;
                              if(gid && !hl_get(gid)) hl_put(gid,ref); }
                     else g_err++;
                 } else {
@@ -410,17 +545,26 @@ static int wim_resolve(const char*path, wim_dentry_t*out){
         if(!found) return 0; have=1; ch=cur.subdir_offset; }
     if(!have)return 0; *out=cur; return 1;
 }
-static uint8_t* wim_read_path(const char*path, uint64_t*len){
+static uint8_t* wim_read_path(const char*path, uint64_t*len, int defer){
     wim_dentry_t d; if(!wim_resolve(path,&d)) return NULL;
     const wim_resource_t*res=wim_lookup_by_hash(W,d.hash); if(!res) return NULL;
-    uint8_t*buf=malloc((size_t)res->orig_size); if(wim_read_resource(W,res,buf)!=0){free(buf);return NULL;}
+    uint8_t*buf=malloc((size_t)res->orig_size);
+    if(!buf) return NULL;
+    int rc = defer && (res->flags & WIM_RESHDR_SOLID)
+        ? queue_file(res, 0, 0, buf) : wim_read_resource(W, res, buf);
+    if(rc){free(buf);return NULL;}
     *len=res->orig_size; return buf;
 }
-/* pick the boot locale: prefer en-US, else first \Windows\Boot\EFI\<dir> with bootmgfw.efi.mui */
-static int detect_locale(char*out,int cap){
+static int detect_locale(uint32_t idx,char*out,int cap){
     char probe[128];
-    snprintf(probe,sizeof probe,"\\Windows\\Boot\\EFI\\en-US\\bootmgfw.efi.mui");
-    wim_dentry_t d; if(wim_resolve(probe,&d)){ snprintf(out,cap,"en-US"); return 1; }
+    wim_dentry_t d;
+    if (!wim_image_default_language(W,idx,out,cap) && out[0] &&
+        strspn(out,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")==strlen(out)) {
+        snprintf(probe,sizeof probe,"\\Windows\\Boot\\EFI\\%s\\bootmgfw.efi.mui",out);
+        if (wim_resolve(probe,&d)) return 1;
+    }
+    snprintf(out,cap,"en-US");
+    if(wim_resolve("\\Windows\\Boot\\EFI\\en-US\\bootmgfw.efi.mui",&d)) return 1;
     wim_dentry_t efi; if(!wim_resolve("\\Windows\\Boot\\EFI",&efi)) return 0;
     uint64_t o=efi.subdir_offset;
     for(;;){ wim_dentry_t c; int r=wim_dentry_at(IMG,o,&c); if(r<=0)break;
@@ -606,7 +750,7 @@ int win_disk_build(const char *wimp, const char *imgp, uint32_t idx, uint64_t gi
             driver_index++;
         }
         uint64_t len=0;
-        uint8_t *system=wim_read_path("\\Windows\\System32\\config\\SYSTEM",&len);
+        uint8_t *system=wim_read_path("\\Windows\\System32\\config\\SYSTEM",&len,0);
         int result=system ? windows_boot_vioscsi(system,(size_t)len,published_inf,
                                                &g_boot_system,&g_boot_system_len) : -1;
         free(system);
@@ -661,7 +805,18 @@ int win_disk_build(const char *wimp, const char *imgp, uint32_t idx, uint64_t gi
     int nthreads=0; { const char*e=getenv("NTFS_THREADS"); if(e) nthreads=atoi(e);
         if(nthreads<=0){ long n=sysconf(_SC_NPROCESSORS_ONLN); nthreads=(n>0)?(int)n:4; }
         if(nthreads>64) nthreads=64; }
-    pool_start(io, nthreads);
+    if (wim_solid_count(W)) {
+        long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+        int limit = pages > 0 && page_size > 0 ? (int)(((uint64_t)pages * page_size) >> 30) : 8;
+        if (nthreads > limit) nthreads = limit > 0 ? limit : 1;
+    }
+    if (pool_start(io, nthreads)) return 1;
+    uint64_t bm_len,mui_len,tpl_len;
+    uint8_t*bootmgfw=wim_read_path("\\Windows\\Boot\\EFI\\bootmgfw.efi",&bm_len,1);
+    char locale[32]="en-US"; detect_locale(idx,locale,sizeof locale);
+    char muipath[160]; snprintf(muipath,sizeof muipath,"\\Windows\\Boot\\EFI\\%s\\bootmgfw.efi.mui",locale);
+    uint8_t*mui=wim_read_path(muipath,&mui_len,1);
+    uint8_t*tpl=wim_read_path("\\Windows\\System32\\config\\BCD-Template",&tpl_len,1);
     printf("applying image %u to NTFS ... (root sec_id from WIM, %d extract threads)\n",idx,nthreads);
     /* Apply-progress denominator: the EXACT bytes apply() will write, from a metadata-only
      * pre-walk (pw_walk) that mirrors apply's hard-link dedup -- so the 4..80 bar reaches 80
@@ -684,6 +839,11 @@ int win_disk_build(const char *wimp, const char *imgp, uint32_t idx, uint64_t gi
     printf("PHASE apply+extract (parallel) = %.1fs\n", T_apply1 - T_apply0);
     g_err += perr;
     if(perr) printf("WARNING: %lu file(s) failed to extract in worker threads\n",perr);
+    if(perr || !bootmgfw || !tpl) {
+        printf("Windows image or boot file extraction failed\n");
+        blockio_close(io);
+        return 1;
+    }
     printf("applied: %lu dirs, %lu files, %lu hardlinks, %lu reparse, %lu err, %.2f GiB\n",g_dirs,g_files,g_links,g_reparse,g_err,g_bytes/1073741824.0);
 
     /* Stage our own files (answer file, agent + channel EXEs, test-signed drivers, setup scripts)
@@ -723,15 +883,6 @@ int win_disk_build(const char *wimp, const char *imgp, uint32_t idx, uint64_t gi
     fat32_mkdir(F,"/EFI/Boot");
     fat32_mkdir(F,"/EFI/Microsoft/Boot");
 
-    /* 4) boot files from install.wim (per-ISO) */
-    uint64_t bm_len,mui_len,tpl_len;
-    uint8_t*bootmgfw=wim_read_path("\\Windows\\Boot\\EFI\\bootmgfw.efi",&bm_len);
-    if(!bootmgfw){ printf("bootmgfw.efi not found in image\n"); return 1; }
-    char locale[32]="en-US"; detect_locale(locale,sizeof locale);
-    char muipath[160]; snprintf(muipath,sizeof muipath,"\\Windows\\Boot\\EFI\\%s\\bootmgfw.efi.mui",locale);
-    uint8_t*mui=wim_read_path(muipath,&mui_len);
-    uint8_t*tpl=wim_read_path("\\Windows\\System32\\config\\BCD-Template",&tpl_len);
-    if(!tpl){ printf("BCD-Template not found\n"); return 1; }
     printf("boot files: bootmgfw.efi=%llu  mui(%s)=%llu  BCD-Template=%llu\n",
         (unsigned long long)bm_len,locale,(unsigned long long)(mui?mui_len:0),(unsigned long long)tpl_len);
 
@@ -746,7 +897,7 @@ int win_disk_build(const char *wimp, const char *imgp, uint32_t idx, uint64_t gi
     /* 6) patched BCD */
     bcd_guids_t g; memcpy(g.disk_guid,L.disk_guid,16); memcpy(g.esp_part_guid,L.esp_part_guid,16); memcpy(g.win_part_guid,L.win_part_guid,16);
     uint8_t*bcd; size_t bcd_len;
-    if(bcd_build(tpl,(size_t)tpl_len,&g,&bcd,&bcd_len)!=0){ printf("bcd_build fail\n"); return 1; }
+    if(bcd_build(tpl,(size_t)tpl_len,&g,mui ? locale : NULL,&bcd,&bcd_len)!=0){ printf("bcd_build fail\n"); return 1; }
     eerr |= fat32_addfile(F,"/EFI/Microsoft/Boot/BCD",bcd,bcd_len);
     printf("BCD built (%zu bytes) + ESP populated.\n",bcd_len);
     if(eerr){ printf("ESP boot-file write FAILED\n"); return 1; }

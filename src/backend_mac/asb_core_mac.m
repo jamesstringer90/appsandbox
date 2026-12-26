@@ -1261,11 +1261,13 @@ static void update_install_progress(int idx, double frac, NSString *stage) {
     if (pct > 100) pct = 100;
     g_vms[idx].install_progress = pct;
     if (stage) {
-        strlcpy(g_vms[idx].install_status, [stage UTF8String], sizeof(g_vms[idx].install_status));
+        AsbVmMac *vm = &g_vms[idx];
+        const char *step = asb_image_progress_step(stage.UTF8String, &vm->download_kbps, &vm->download_eta);
+        strlcpy(vm->install_status, step, sizeof(vm->install_status));
     }
     post_event(CORE_VM_EVENT_PROGRESS, g_vms[idx].unique_id, pct, NULL);
     if (stage) {
-        post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[idx].unique_id, pct, [stage UTF8String]);
+        post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[idx].unique_id, pct, g_vms[idx].install_status);
     }
     post_list_changed();
 }
@@ -1313,17 +1315,55 @@ static void autostart_after_install(AsbVmId vm_id, NSURL *diskURL) {
     });
 }
 
+static void remove_vm_record(int idx) {
+    stop_agent_for(idx);
+    g_vz_refs[idx] = nil;
+    g_display_refs[idx] = nil;
+
+    for (int i = idx; i < g_vm_count - 1; i++) {
+        g_vms[i] = g_vms[i + 1];
+        g_vz_refs[i] = g_vz_refs[i + 1];
+        g_display_refs[i] = g_display_refs[i + 1];
+        g_agent_refs[i] = g_agent_refs[i + 1];
+        g_ssh_proxy_refs[i] = g_ssh_proxy_refs[i + 1];
+        g_clipboard_refs[i] = g_clipboard_refs[i + 1];
+        g_qemu_refs[i] = g_qemu_refs[i + 1];
+        g_transport_refs[i] = g_transport_refs[i + 1];
+    }
+    g_vm_count--;
+    memset(&g_vms[g_vm_count], 0, sizeof(AsbVmMac));
+    g_vz_refs[g_vm_count] = nil;
+    g_display_refs[g_vm_count] = nil;
+    g_agent_refs[g_vm_count] = nil;
+    g_ssh_proxy_refs[g_vm_count] = nil;
+    g_clipboard_refs[g_vm_count] = nil;
+    g_qemu_refs[g_vm_count] = nil;
+    g_transport_refs[g_vm_count] = nil;
+
+    save_vm_list();
+}
+
 static void finish_install(int idx, NSError *error) {
     if (idx < 0 || idx >= g_vm_count) return;
     AsbVmId vm_id = g_vms[idx].unique_id;
     if (error) {
+        BOOL download = asb_api_image_stage(asb_mac_vm_is_building(&g_vms[idx]), g_vms[idx].install_status)[0] != 0;
         g_vms[idx].template_source = 0;
         g_vms[idx].install_progress = -1;
         g_vms[idx].install_status[0] = '\0';
         post_log("[%s] Install failed: %s", g_vms[idx].name,
                  error.localizedDescription.UTF8String);
-        post_alert(g_vms[idx].unique_id, "Install failed: %s",
-                   error.localizedDescription.UTF8String);
+        post_alert(vm_id, "Install failed: %s", error.localizedDescription.UTF8String);
+        if (download) {
+            NSString *name = @(g_vms[idx].name);
+            NSURL *state = vm_state_url(&g_vms[idx]);
+            if (state) {
+                unlink(state.fileSystemRepresentation);
+                if (g_vms[idx].disk_directory[0]) rmdir([VmDir diskDirectoryForVm:name].fileSystemRepresentation);
+                rmdir(state.URLByDeletingLastPathComponent.fileSystemRepresentation);
+            }
+            remove_vm_record(idx);
+        }
         post_list_changed();
         return;
     }
@@ -1461,7 +1501,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
             if (sshEnabled && !sshMsi)
                 post_log("[%s] OpenSSH MSI download failed; VM will build without SSH server.", g_vms[i].name);
 
-            post_log("[%s] Building Windows disk from ISO (%d GB) ...", g_vms[i].name, diskGb);
+            post_log("[%s] Building Windows disk (%d GB) ...", g_vms[i].name, diskGb);
             post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[i].unique_id, 0, "Building Windows disk");
             post_list_changed();
 
@@ -1495,13 +1535,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
                 memset(g_vms[j].admin_pass, 0, sizeof(g_vms[j].admin_pass));
                 g_vms[j].template_source = 0;
                 if (err) {
-                    post_log("[%s] Windows disk build failed: %s",
-                             g_vms[j].name, err.localizedDescription.UTF8String);
-                    post_alert(g_vms[j].unique_id, "Windows disk build failed: %s",
-                               err.localizedDescription.UTF8String);
-                    g_vms[j].install_progress = -1;
-                    g_vms[j].install_status[0] = '\0';
-                    post_list_changed();
+                    finish_install(j, err);
                     return;
                 }
                 post_log("[%s] Windows disk built; booting to finish install in the guest.", g_vms[j].name);
@@ -1890,14 +1924,6 @@ int asb_mac_vm_create(const char *name, const char *os_type,
             return BACKEND_ERR_INVALID_ARG;
         }
     }
-    if (isWindows && !source && imagePath.length == 0) {
-        post_alert(0, "A Windows ISO must be selected to create a Windows VM");
-        return BACKEND_ERR_INVALID_ARG;
-    }
-    if (isLinux && !imagePath.length) {
-        post_alert(0, "An Ubuntu ISO must be selected to create an Ubuntu VM");
-        return BACKEND_ERR_INVALID_ARG;
-    }
     int idx = g_vm_count;
     AsbVmMac *vm = &g_vms[idx];
     memset(vm, 0, sizeof(*vm));
@@ -1970,18 +1996,15 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     if (isLinux) {
         run_on_main(^{
             int i = vm_index_of(vm_id);
-            if (i >= 0) start_ubuntu_build_flow(i, [NSURL fileURLWithPath:imagePath], password);
+            if (i >= 0) start_ubuntu_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil, password);
         });
         return BACKEND_OK;
     }
 
-    /* ---- Windows guest: from-scratch create from a Microsoft ISO. The user
-       picks a .iso; we apply install.wim with our own NTFS writer + stage the
-       agent/drivers, then boot via QEMU (always testMode). No IPSW, no DISM. ---- */
     if (vm->os_type[0] && strcasecmp(vm->os_type, "Windows") == 0) {
         run_on_main(^{
             int i = vm_index_of(vm_id);
-            if (i >= 0) start_windows_build_flow(i, [NSURL fileURLWithPath:imagePath]);
+            if (i >= 0) start_windows_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil);
         });
         return BACKEND_OK;
     }
@@ -1996,7 +2019,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     }
 
     NSURL *cachedIpsw = [[[VmDir vmsRootDirectory] URLByDeletingLastPathComponent]
-                            URLByAppendingPathComponent:@"restore-macos27.ipsw"];
+                            URLByAppendingPathComponent:ASB_RESTORE_IMAGE_NAME];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:cachedIpsw.path]) {
         post_log("Using cached restore image: %s", cachedIpsw.path.UTF8String);
@@ -2528,31 +2551,7 @@ static int delete_instance(AsbVmId vm_id,BOOL template_resource) {
         return BACKEND_ERR_FAILED;
     }
 
-    stop_agent_for(idx);
-    g_vz_refs[idx] = nil;
-    g_display_refs[idx] = nil;
-
-    for (int i = idx; i < g_vm_count - 1; i++) {
-        g_vms[i] = g_vms[i + 1];
-        g_vz_refs[i] = g_vz_refs[i + 1];
-        g_display_refs[i] = g_display_refs[i + 1];
-        g_agent_refs[i] = g_agent_refs[i + 1];
-        g_ssh_proxy_refs[i] = g_ssh_proxy_refs[i + 1];
-        g_clipboard_refs[i] = g_clipboard_refs[i + 1];
-        g_qemu_refs[i] = g_qemu_refs[i + 1];
-        g_transport_refs[i] = g_transport_refs[i + 1];
-    }
-    g_vm_count--;
-    memset(&g_vms[g_vm_count], 0, sizeof(AsbVmMac));
-    g_vz_refs[g_vm_count] = nil;
-    g_display_refs[g_vm_count] = nil;
-    g_agent_refs[g_vm_count] = nil;
-    g_ssh_proxy_refs[g_vm_count] = nil;
-    g_clipboard_refs[g_vm_count] = nil;
-    g_qemu_refs[g_vm_count] = nil;
-    g_transport_refs[g_vm_count] = nil;
-
-    save_vm_list();
+    remove_vm_record(idx);
     post_log("[%s] VM deleted", name);
     post_list_changed();
     return BACKEND_OK;
@@ -2776,6 +2775,9 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"vhdxProgress":    @(vm->install_progress < 0 ? 0 : vm->install_progress),
         @"installComplete": @(vm->install_complete),
         @"installStatus":   [NSString stringWithUTF8String:vm->install_status],
+        @"imageStage":      @(asb_api_image_stage(asb_mac_vm_is_building(vm), vm->install_status)),
+        @"downloadKbps":    @(vm->download_kbps),
+        @"downloadEta":     @(vm->download_eta),
         @"sshEnabled":      @(vm->ssh_enabled),
         @"sshPort":         @(vm->ssh_port),
         @"sshState":        @((vm->ssh_key_deployed && vm->ssh_state == 2) ? 4 : vm->ssh_state),
@@ -2789,18 +2791,30 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
     };
 }
 
-NSArray<NSDictionary *> *asb_mac_templates(void) {
+NSDictionary *asb_mac_template_snapshot(const AsbVmMac *vm) {
+    const AsbApiGuestOs *guest = asb_api_guest_os_utf8(vm->os_type);
+    char identity[ASB_TEMPLATE_ID_TEXT_SIZE];
+    asb_template_id_format(vm->unique_id, identity);
+    BOOL ready = vm->template_ready;
+    BOOL building = asb_mac_vm_is_building(vm);
+    return @{
+        @"id": @(identity), @"name": @(vm->name),
+        @"osType": guest ? [[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding] : @(vm->os_type),
+        @"osName": guest ? [[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding] : @(vm->os_type),
+        @"hddGb": @(vm->hdd_gb), @"ready": @(ready), @"state": ready ? @"ready" : @"building",
+        @"building": @((BOOL)!ready), @"progress": @(ready ? 100 : MAX(0, vm->install_progress)),
+        @"imageStage": @(asb_api_image_stage(building, vm->install_status)),
+        @"downloadKbps": @(vm->download_kbps), @"downloadEta": @(vm->download_eta),
+        @"vhdxStaging": @((BOOL)(building && strstr(vm->install_status, "Staging") != NULL))
+    };
+}
+
+NSArray<NSDictionary *> *asb_mac_templates(NSMutableArray *building) {
     NSMutableArray *templates = [NSMutableArray array];
     for (int i = 0; i < g_vm_count; ++i) {
         AsbVmMac *vm = &g_vms[i];
-        if (!vm->template_ready) continue;
-        const AsbApiGuestOs *guest=asb_api_guest_os_utf8(vm->os_type);
-        char identity[ASB_TEMPLATE_ID_TEXT_SIZE];
-        asb_template_id_format(vm->unique_id, identity);
-        [templates addObject:@{ @"id": @(identity), @"name": @(vm->name),
-                                @"osType": guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
-                                @"osName": guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type), @"hddGb": @(vm->hdd_gb),
-                                @"ready":@YES,@"state":@"ready",@"building":@NO,@"progress":@100 }];
+        if (!vm->is_template || (!vm->template_ready && !building)) continue;
+        [(vm->template_ready ? templates : building) addObject:asb_mac_template_snapshot(vm)];
     }
     return templates;
 }

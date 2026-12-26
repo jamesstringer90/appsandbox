@@ -237,11 +237,12 @@ static void send_disk_space(const wchar_t *json, BOOL query)
 
     /* Preserve the requested path in the reply even when it exceeds MAX_PATH
        and is therefore rejected by the filesystem query. */
-    if (input_len > (((size_t)-1) / sizeof(wchar_t) - 128) / 2) return;
+    const size_t extra = 256 + MAX_PATH * 2;
+    if (input_len > (((size_t)-1) / sizeof(wchar_t) - extra) / 2) return;
     path = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                (input_len + 1) * sizeof(wchar_t));
     response = (wchar_t *)HeapAlloc(GetProcessHeap(), 0,
-                                   (input_len * 2 + 128) * sizeof(wchar_t));
+                                   (input_len * 2 + extra) * sizeof(wchar_t));
     if (!path || !response) {
         if (path) HeapFree(GetProcessHeap(), 0, path);
         if (response) HeapFree(GetProcessHeap(), 0, response);
@@ -250,12 +251,13 @@ static void send_disk_space(const wchar_t *json, BOOL query)
     if (json_get_string(json, L"path", path, input_len + 1) && query)
         free_gb = query_disk_free_gb(path);
     json_get_int(json, L"requestId", &request_id);
-    jb_init(&jb, response, input_len * 2 + 128);
+    jb_init(&jb, response, input_len * 2 + extra);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"diskSpace");
     jb_string(&jb, L"path", path);
     jb_int(&jb, L"requestId", request_id);
     jb_int(&jb, L"freeGb", free_gb);
+    if (query) asb_api_append_cached_images(&jb);
     jb_object_end(&jb);
     /* WebView2 is apartment-bound; deliver the response on the UI thread. */
     if (!PostMessageW(g_hwnd_main, WM_DISK_SPACE, 0, (LPARAM)response))
@@ -383,6 +385,9 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"buildingVhdx", v->building_vhdx);
     jb_bool(jb, L"vhdxStaging", v->vhdx_staging);
     jb_int(jb, L"vhdxProgress", v->vhdx_progress);
+    jb_string(jb, L"imageStage", asb_api_image_stage(v->building_vhdx, v->vhdx_step));
+    jb_int(jb, L"downloadKbps", v->download_kbps);
+    jb_int(jb, L"downloadEta", v->download_eta);
     jb_bool(jb, L"installComplete", v->install_complete);
     jb_bool(jb, L"sshEnabled", v->ssh_enabled);
     jb_int(jb, L"sshPort", (int)v->ssh_port);
@@ -1277,6 +1282,18 @@ static void tray_add_monitor(void *context, HMONITOR monitor, const MONITORINFOE
         grid->monitors[grid->count++] = monitor;
 }
 
+static BOOL confirm_download_exit(HWND hwnd)
+{
+    for (int i=0; i<asb_vm_count(); i++) {
+        VmInstance *vm = asb_vm_instance(asb_vm_get(i));
+        if (!vm || !vm->building_vhdx || wcsncmp(vm->vhdx_step, L"Download", 8)) continue;
+        return MessageBoxW(hwnd,L"An OS image download is in progress. Quitting interrupts VM creation. "
+            L"AppSandbox can resume the download when you recreate the VM if the same image is available.\n\nQuit anyway?",
+            L"AppSandbox",MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    }
+    return TRUE;
+}
+
 static void tray_show_menu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -1363,7 +1380,7 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
         ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
-        DestroyWindow(hwnd);
+        if (confirm_download_exit(hwnd)) DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
         int slot = cmd - TRAY_CMD_STOP_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
@@ -1776,7 +1793,7 @@ static void handle_webview2_message(const wchar_t *json)
         ZeroMemory(&ofn, sizeof(ofn));
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+        ofn.lpstrFilter = L"Image Files (*.iso, *.esd)\0*.iso;*.esd\0All Files\0*.*\0";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -2352,7 +2369,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             webview2_post(L"{\"type\":\"gridClosed\"}");
             return 0;
         }
-        DestroyWindow(hwnd);
+        if (confirm_download_exit(hwnd)) DestroyWindow(hwnd);
         return 0;
     }
 
