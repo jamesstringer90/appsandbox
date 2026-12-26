@@ -31,6 +31,8 @@
 #define TRB_ERROR 5
 #define NO_SLOTS 9
 #define SLOT_DISABLED 11
+#define RING_UNDERRUN 14
+#define RING_OVERRUN 15
 #define PARAMETER_ERROR 17
 #define CONTEXT_STATE_ERROR 19
 #define CHAIN (1u << 4)
@@ -875,6 +877,7 @@ static void iso_transfers(Slot *s, UINT32 index)
         }
     }
     BOOL input = index & 1;
+    BOOL scheduled = q->queued != 0;
     SetThreadpoolWait(ep->wait, NULL, NULL);
     while (q->queued) {
         IsoFrame *frame = &q->frames[q->head];
@@ -948,7 +951,7 @@ static void iso_transfers(Slot *s, UINT32 index)
         HANDLE signal = q->frames[q->head].signal;
         if (signal) SetThreadpoolWait(ep->wait, signal, NULL);
         else ring(s, index);
-    }
+    } else if (scheduled) transfer_event(s, index, 0, 0, input ? RING_OVERRUN : RING_UNDERRUN, FALSE);
 }
 
 static void transfers(Slot *s, UINT32 index)
