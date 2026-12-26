@@ -38,10 +38,14 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "Refusing to overwrite changes in the QEMU source tree" >&2
   exit 1
 fi
-git rev-parse --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1 || git fetch --depth 1 "$FORK" "refs/tags/$TAG:refs/tags/$TAG"
-[ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$REVISION" ] || { echo "QEMU source tag differs from the pinned revision" >&2; exit 1; }
+if [ -n "$TAG" ]; then
+  git rev-parse --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1 || git fetch --depth 1 "$FORK" "refs/tags/$TAG:refs/tags/$TAG"
+  [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$REVISION" ] || { echo "QEMU source tag differs from the pinned revision" >&2; exit 1; }
+else
+  git cat-file -e "$REVISION^{commit}" 2>/dev/null || git fetch --depth 1 "$FORK" "$REVISION"
+fi
 if [ "$(git rev-parse HEAD 2>/dev/null || true)" != "$REVISION" ]; then
-  git switch --detach "refs/tags/$TAG"
+  git switch --detach "$REVISION"
 fi
 
 # Minimal configure: raw hypervisor + vmnet NAT + ivshmem only. No GUI/display
