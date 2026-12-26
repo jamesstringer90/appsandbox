@@ -23,7 +23,7 @@ let diskDirectoryBeforeEdit = null;
 let rowCache = {};
 let vmContextTarget = null;
 
-const netNames = ['None', 'NAT', 'External', 'Internal'];
+const netNames = [t('None'), t('NAT'), t('External'), t('Internal')];
 const metalGpuId = 'appsandbox-metal';
 let createGpuAutomatic = true;
 
@@ -70,9 +70,9 @@ function selectedOsType() {
 }
 
 var installMedia = {
-    windows11: { name: 'Windows 11 Home from Microsoft', extensions: /\.(iso|esd)$/i },
-    ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', extensions: /\.iso$/i },
-    macos27: { name: 'macOS 27 from Apple' }
+    windows11: { name: t('Windows 11 Home from Microsoft'), extensions: /\.(iso|esd)$/i },
+    ubuntu2604lts: { name: t('Ubuntu 26.04 LTS from Canonical'), extensions: /\.iso$/i },
+    macos27: { name: t('macOS 27 from Apple') }
 };
 
 function installSource() {
@@ -82,8 +82,8 @@ function installSource() {
 function updateDownloadChoice() {
     var osType = selectedOsType();
     var cached = cachedImages[osType];
-    document.getElementById('download-choice').textContent = cached ? 'Use cached image' : 'Download automatically';
-    let info = (cached ? '' : 'Downloads ') + installMedia[osType].name;
+    document.getElementById('download-choice').textContent = cached ? t('Use cached image') : t('Download automatically');
+    let info = (cached ? '' : t('Downloads ')) + installMedia[osType].name;
     if (cached && cachedImages.directory) {
         info += ' · Downloaded ' + new Date(cached * 1000).toLocaleDateString() + '\n' + cachedImages.directory;
     }
@@ -101,7 +101,7 @@ function applyInstallSource() {
     document.getElementById('btn-create-template').hidden = fromTemplate || selectedOsType() === 'ubuntu2604lts';
     if (!fromTemplate) selectedTemplate = null;
     document.getElementById('template-dropdown-selected').textContent = selectedTemplate
-        ? templateLabel(selectedTemplate) : 'Choose a template';
+        ? templateLabel(selectedTemplate) : t('Choose a template');
     closeTemplateDropdown();
     updateDiskMinimum();
     updateMacCreateGpu();
@@ -165,7 +165,7 @@ window.onHostMessage = function(msg) {
             scheduleLayout();
             const button = document.getElementById('grid-fullscreen');
             button.hidden = hostBridge.isMac && msg.fullscreen;
-            button.title = msg.fullscreen ? 'Exit fullscreen' : 'Enter fullscreen';
+            button.title = msg.fullscreen ? t('Exit fullscreen') : t('Enter fullscreen');
             button.setAttribute('aria-label', button.title);
             button.querySelector('use').setAttribute('href', msg.fullscreen ? '#i-shrink' : '#i-expand');
             break;
@@ -203,7 +203,7 @@ window.onHostMessage = function(msg) {
                 pendingVmEdit = null;
             } else if (msg.error) {
                 if (pendingConfirm) appendLog(msg.error);
-                else showModal('Error', msg.error, 'OK');
+                else showModal(t('Error'), msg.error, t('OK'));
             }
             break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
@@ -215,7 +215,7 @@ window.onHostMessage = function(msg) {
             break;
         case 'alert':
             if (pendingConfirm) appendLog(msg.message);
-            else showModal('Error', msg.message, 'OK');
+            else showModal(t('Error'), msg.message, t('OK'));
             break;
         case 'prereqRequired': onPrereqRequired(); break;
         case 'prereqReboot':   onPrereqReboot(); break;
@@ -276,7 +276,7 @@ function renderMcpGuide() {
     var url = document.getElementById('mcp-url').value;
     var path = document.getElementById('mcp-file').value;
     var steps = document.getElementById('mcp-steps');
-    var shell = hostBridge.isMac ? 'Terminal' : 'PowerShell';
+    var shell = hostBridge.isMac ? t('Terminal') : t('PowerShell');
     var terminal = client === 'codex' || client === 'claude' || client === 'copilot';
     steps.replaceChildren();
     document.getElementById('mcp-copy-status').textContent = '';
@@ -296,7 +296,7 @@ function renderMcpGuide() {
             field.setAttribute('aria-label', label);
             field.onclick = () => field.select();
             var button = document.createElement('button');
-            button.textContent = 'Copy ' + label;
+            button.textContent = t('Copy ') + label;
             button.onclick = () => copyMcpField(field.id, button);
             line.append(field, button);
             item.appendChild(line);
@@ -305,14 +305,14 @@ function renderMcpGuide() {
     }
 
     if (client === 'desktop') {
-        step('In ChatGPT desktop, go to Settings → MCP servers → Add server. Choose Streamable HTTP, name the server appsandbox and paste the URL above.');
+        step(t('In ChatGPT desktop, go to Settings → MCP servers → Add server. Choose Streamable HTTP, name the server appsandbox and paste the URL above.'));
         step('Add an HTTP header named Authorization. Enter Bearer followed by a space and the token value from the connection file below. If your app lacks custom headers, use the Codex CLI guide instead.');
-        step('Save and select Restart. Type /mcp in the composer to check the connection. ChatGPT web cannot connect directly to this local address.');
+        step(t('Save and select Restart. Type /mcp in the composer to check the connection. ChatGPT web cannot connect directly to this local address.'));
     } else if (client === 'codex') {
-        step('In ' + shell + ', register the server once for your Codex user account.',
+        step('In ' + shell + t(', register the server once for your Codex user account.'),
             'codex mcp add appsandbox --url ' + url + ' --bearer-token-env-var APPSANDBOX_TOKEN');
     } else if (client === 'claude') {
-        step('In ' + shell + ', open your project folder and run this once. Keep the single quotes so Claude Code reads the token when it starts.',
+        step('In ' + shell + t(', open your project folder and run this once. Keep the single quotes so Claude Code reads the token when it starts.'),
             'claude mcp add --transport http appsandbox ' + url + " --header 'Authorization: Bearer ${APPSANDBOX_TOKEN}'");
     } else if (client === 'copilot') {
         step('Open ~/.copilot/mcp-config.json in VS Code, or create it in your home folder. If you set COPILOT_HOME, use that folder instead. Merge the appsandbox entry into any existing mcpServers section.',
@@ -320,8 +320,8 @@ function renderMcpGuide() {
                 type: 'http', url, headers: {Authorization: 'Bearer ${APPSANDBOX_TOKEN}'}, tools: ['*']
             }}}, null, 2), 'config');
     } else {
-        step('Add an MCP server called appsandbox. Choose Streamable HTTP and paste the server URL above.');
-        step('Open the connection file below. Set the Authorization header to Bearer followed by a space and the token value without quotes.');
+        step(t('Add an MCP server called appsandbox. Choose Streamable HTTP and paste the server URL above.'));
+        step(t('Open the connection file below. Set the Authorization header to Bearer followed by a space and the token value without quotes.'));
         step('Save the server and enable its tools in a new chat. Cloud connectors, including ChatGPT web and Claude remote connectors, cannot reach this local address directly.');
     }
 
@@ -330,14 +330,14 @@ function renderMcpGuide() {
         var command = hostBridge.isMac
             ? 'APPSANDBOX_TOKEN="$(/usr/bin/plutil -extract token raw -o - \'' + path.replaceAll("'", "'\\''") + '\')" ' + launch
             : "$env:APPSANDBOX_TOKEN = (Get-Content -Raw -LiteralPath '" + path.replaceAll("'", "''") + "' | ConvertFrom-Json).token\n" + launch;
-        step((client === 'copilot' ? 'Quit VS Code completely. In ' + shell + ', open your project folder and run this' : 'Run this in ' + shell) +
-            ' to load the current token and launch the client.', command);
-        step(client === 'copilot' ? 'Open a local Copilot session. Run Chat: Open Customizations and enable appsandbox under MCP Servers.'
-            : 'Type /mcp in the client and check that appsandbox is connected.');
+        step((client === 'copilot' ? t('Quit VS Code completely. In ') + shell + t(', open your project folder and run this') : t('Run this in ') + shell) +
+            t(' to load the current token and launch the client.'), command);
+        step(client === 'copilot' ? t('Open a local Copilot session. Run Chat: Open Customizations and enable appsandbox under MCP Servers.')
+            : t('Type /mcp in the client and check that appsandbox is connected.'));
     }
-    document.getElementById('mcp-renew').textContent = 'App Sandbox generates a new token each time it starts. ' +
-        (terminal ? 'Rerun the launch command to refresh it.' : 'Update the header after each restart.') +
-        ' If the port changes, update the server URL too.';
+    document.getElementById('mcp-renew').textContent = t('App Sandbox generates a new token each time it starts. ') +
+        (terminal ? t('Rerun the launch command to refresh it.') : t('Update the header after each restart.')) +
+        t(' If the port changes, update the server URL too.');
     steps.closest('.modal-form-body').scrollTop = 0;
 }
 
@@ -359,12 +359,12 @@ async function copyMcpField(id, button) {
     result.textContent = '';
     try {
         await navigator.clipboard.writeText(field.value);
-        if (button.closest('.active')) result.textContent = 'Copied to clipboard';
+        if (button.closest('.active')) result.textContent = t('Copied to clipboard');
     } catch {
         if (!button.closest('.active')) return;
         field.focus();
         field.select();
-        result.textContent = hostBridge.isMac ? 'Press ⌘C to copy' : 'Press Ctrl+C to copy';
+        result.textContent = hostBridge.isMac ? t('Press ⌘C to copy') : t('Press Ctrl+C to copy');
     }
 }
 
@@ -375,11 +375,11 @@ function updateHostInfo(info) {
         var url = info.mcpOnline ? info.mcpEndpoint || '' : '';
         var address = document.getElementById('mcp-url');
         if (mcp.hidden || address.value !== url) {
-            mcp.querySelector('.mcp-label').textContent = url ? 'MCP online' : 'MCP offline';
+            mcp.querySelector('.mcp-label').textContent = url ? t('MCP online') : t('MCP offline');
             mcp.querySelector('.mcp-address').textContent = url ? new URL(url).host : '';
             mcp.classList.toggle('online', !!url);
             mcp.disabled = !url;
-            mcp.title = url ? 'Connection details for ' + url : 'The local MCP server is unavailable';
+            mcp.title = url ? t('Connection details for ') + url : t('The local MCP server is unavailable');
             mcp.hidden = false;
             address.value = url;
             document.getElementById('mcp-file').value = info.mcpDiscoveryPath || '';
@@ -401,9 +401,9 @@ function updateHostInfo(info) {
         diskDirectory.value = info.defaultDiskDirectory;
     var el;
     el = document.getElementById('host-cpu');
-    if (el) el.textContent = 'Host: ' + info.hostCores + ' cores | VMs using: ' + info.vmCores;
+    if (el) el.textContent = t('Host: ') + info.hostCores + t(' cores | VMs using: ') + info.vmCores;
     el = document.getElementById('host-ram');
-    if (el) el.textContent = 'Host: ' + info.hostRamMb + ' MB | VMs using: ' + info.vmRamMb + ' MB';
+    if (el) el.textContent = t('Host: ') + info.hostRamMb + t(' MB | VMs using: ') + info.vmRamMb + ' MB';
     document.getElementById('edit-host-cpu').textContent = document.getElementById('host-cpu').textContent;
     document.getElementById('edit-host-ram').textContent = document.getElementById('host-ram').textContent;
     if (previousDefault !== info.defaultDiskDirectory) refreshDiskSpaceInfo();
@@ -471,7 +471,7 @@ function setMetalMemoryVisibility(prefix, visible) {
         var defaultGb = choice.defaultMemoryMb / 1024;
         var minimumGb = choice.minMemoryMb / 1024;
         document.getElementById(prefix + 'gpu-memory-hint').textContent = defaultGb === minimumGb
-            ? 'Default and minimum: ' + defaultGb + ' GB'
+            ? t('Default and minimum: ') + defaultGb + ' GB'
             : 'Default: ' + defaultGb + ' GB | Minimum: ' + minimumGb + ' GB';
     } else {
         input.removeAttribute('max');
@@ -489,7 +489,7 @@ function updateMacCreateGpu() {
     document.getElementById('template-gpu-hint').hidden = !isWindows || installSource() === 'template';
     select.options[0].hidden = isWindows;
     select.options[0].disabled = isWindows;
-    select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
+    select.options[1].textContent = isWindows ? t('Software (WARP)') : isLinux ? t('Software') : t('Default GPU');
     var metal = select.querySelector('option[value="gpu:' + metalGpuId + '"]');
     if (metal) metal.disabled = metal.hidden = !(isWindows || isLinux);
     if (createGpuAutomatic) {
@@ -510,8 +510,8 @@ function metalMemoryValue(prefix) {
 function metalMemoryError(prefix) {
     var input = document.getElementById(prefix + 'gpu-memory-size');
     if (input.validity.rangeUnderflow)
-        return 'Dedicated GPU memory must be at least ' + (Number(input.min) / 1024) + ' GB.';
-    return input.value && input.validity.valid ? null : 'Choose a whole number of MiB within the supported limit.';
+        return t('Dedicated GPU memory must be at least ') + (Number(input.min) / 1024) + ' GB.';
+    return input.value && input.validity.valid ? null : t('Choose a whole number of MiB within the supported limit.');
 }
 
 document.getElementById('gpu-mode').addEventListener('change', function() {
@@ -527,14 +527,14 @@ function selectedDiskDirectory() {
 function updateDiskSpaceInfo() {
     if (!lastHostInfo) return;
     var path = selectedDiskDirectory();
-    var free = 'Checking...';
-    if (!path || validateDiskDirectory(path)) free = 'Unavailable';
+    var free = t('Checking...');
+    if (!path || validateDiskDirectory(path)) free = t('Unavailable');
     else if (diskSpaceInfo && diskSpaceInfo.path === path)
-        free = diskSpaceInfo.freeGb >= 0 ? diskSpaceInfo.freeGb + ' GB' : 'Unavailable';
+        free = diskSpaceInfo.freeGb >= 0 ? diskSpaceInfo.freeGb + ' GB' : t('Unavailable');
     document.getElementById('host-hdd').textContent =
-        'Free: ' + free + ' | VMs allocated: ' + lastHostInfo.vmHddGb + ' GB';
-    document.getElementById('disk-location-space').textContent = 'Free: ' + free;
-    document.getElementById('btn-disk-location').title = 'HDD Location: ' + path;
+        t('Free: ') + free + t(' | VMs allocated: ') + lastHostInfo.vmHddGb + ' GB';
+    document.getElementById('disk-location-space').textContent = t('Free: ') + free;
+    document.getElementById('btn-disk-location').title = t('HDD Location: ') + path;
 }
 
 function refreshDiskSpaceInfo(keepPrevious) {
@@ -611,32 +611,32 @@ function populateTemplates(templates) {
     var list = document.getElementById('template-dropdown-list');
     list.innerHTML = '';
     var selected = null;
-    currentTemplates.forEach(function(t) {
-        if (t.osType !== osType) return;
-        if (selectedTemplate && (selectedTemplate.id ? t.id === selectedTemplate.id : t.name === selectedTemplate.name))
-            selected = t;
+    currentTemplates.forEach(function(tpl) {
+        if (tpl.osType !== osType) return;
+        if (selectedTemplate && (selectedTemplate.id ? tpl.id === selectedTemplate.id : tpl.name === selectedTemplate.name))
+            selected = tpl;
         var item = document.createElement('div');
         item.className = 'template-dropdown-item';
 
         var nameSpan = document.createElement('button');
         nameSpan.className = 'tpl-name';
-        nameSpan.textContent = templateLabel(t);
+        nameSpan.textContent = templateLabel(tpl);
         item.appendChild(nameSpan);
 
         var delBtn = document.createElement('button');
         delBtn.className = 'tpl-delete';
         delBtn.appendChild(vmIcon('delete'));
-        delBtn.title = 'Delete template';
-        delBtn.setAttribute('aria-label', 'Delete template ' + t.name);
+        delBtn.title = t('Delete template');
+        delBtn.setAttribute('aria-label', t('Delete template ') + tpl.name);
         delBtn.addEventListener('click', function(e) {
             e.stopPropagation();
             closeTemplateDropdown();
-            onDeleteTemplate(t.name, t.id);
+            onDeleteTemplate(tpl.name, tpl.id);
         });
         item.appendChild(delBtn);
 
         item.addEventListener('click', function() {
-            selectedTemplate = t;
+            selectedTemplate = tpl;
             applyInstallSource();
         });
         list.appendChild(item);
@@ -675,9 +675,9 @@ document.addEventListener('click', function(e) {
 
 function onDeleteTemplate(name, id) {
     showModal(
-        'Confirm Delete',
+        t('Confirm Delete'),
         'Are you sure you want to delete template "' + name + '"?\n\nThis will permanently delete the template disk image.',
-        'Delete'
+        t('Delete')
     ).then(function(confirmed) {
         if (confirmed) {
             sendCmd('deleteTemplate', { name: name, templateId: id });
@@ -704,12 +704,12 @@ function validateDiskDirectory(path) {
     if (!path) return null;  /* Empty uses the host's default. */
     if (/[\x00-\x1f\x7f]/.test(path)) return 'Disk folder cannot contain control characters.';
     if (hostBridge.isMac) {
-        if (path[0] !== '/') return 'Disk folder must be an absolute path.';
+        if (path[0] !== '/') return t('Disk folder must be an absolute path.');
     } else {
         if (!/^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(path))
-            return 'Disk folder must be an absolute path.';
+            return t('Disk folder must be an absolute path.');
         if (/["<>|?*]/.test(path) || /:/.test(path.slice(2)))
-            return 'Disk folder contains invalid characters.';
+            return t('Disk folder contains invalid characters.');
     }
     return null;
 }
@@ -771,7 +771,7 @@ function imagePathError() {
     if (installSource() !== 'file') return null;
     var media = installMedia[selectedOsType()];
     var path = document.getElementById('image-path').value.trim();
-    return media.extensions?.test(path) ? null : 'Choose an ISO file.';
+    return media.extensions?.test(path) ? null : t('Choose an ISO file.');
 }
 
 function createValidationError(isTemplate) {
@@ -781,21 +781,21 @@ function createValidationError(isTemplate) {
         if (memoryError) return memoryError;
     }
     if (isTemplate && osType !== 'windows11' && osType !== 'macos27')
-        return 'Templates require a Windows or macOS guest.';
+        return t('Templates require a Windows or macOS guest.');
     if (installSource() === 'template' && (isTemplate || !selectedTemplate))
-        return 'Choose a template.';
+        return t('Choose a template.');
     var error = imagePathError() || validateVmName(document.getElementById('vm-name').value.trim()) ||
         validateDiskDirectory(document.getElementById('disk-directory').value.trim()) ||
         validateUsername(document.getElementById('admin-user').value.trim(), isTemplate) ||
         validatePassword(document.getElementById('admin-pass').value);
     if (error) return error;
     if (document.getElementById('admin-pass').value !== document.getElementById('admin-confirm').value)
-        return 'Passwords do not match.';
+        return t('Passwords do not match.');
 
     var numericFields = [
-        ['hdd-size', 'Disk size must be a whole number of at least ' + document.getElementById('hdd-size').min + ' GB.'],
-        ['ram-size', 'RAM must be an even number of at least 4096 MB.'],
-        ['cpu-cores', 'CPU cores must be a whole number of at least 1.']
+        ['hdd-size', t('Disk size must be a whole number of at least ') + document.getElementById('hdd-size').min + ' GB.'],
+        ['ram-size', t('RAM must be an even number of at least 4096 MB.')],
+        ['cpu-cores', t('CPU cores must be a whole number of at least 1.')]
     ];
     for (var i = 0; i < numericFields.length; i++) {
         var input = document.getElementById(numericFields[i][0]);
@@ -804,8 +804,8 @@ function createValidationError(isTemplate) {
 
     var path = selectedDiskDirectory();
     var diskKnown = diskSpaceInfo && diskSpaceInfo.path === path;
-    if (diskKnown && diskSpaceInfo.freeGb < 0) return 'Disk folder is unavailable.';
-    if (diskSpacePending && !diskKnown) return 'Checking disk folder...';
+    if (diskKnown && diskSpaceInfo.freeGb < 0) return t('Disk folder is unavailable.');
+    if (diskSpacePending && !diskKnown) return t('Checking disk folder...');
 
     return null;
 }
@@ -934,25 +934,25 @@ function onSshToggle() {
 }
 
 function validateVmName(name) {
-    if (!name) return 'VM name is required.';
+    if (!name) return t('VM name is required.');
     var osType = selectedOsType();
     if (osType === 'macos27') {
         if (name.length > 63) return 'VM name cannot exceed 63 characters (macOS LocalHostName limit).';
     } else if (osType === 'ubuntu2604lts') {
         if (name.length > 63) return 'VM name cannot exceed 63 characters (Ubuntu hostname limit).';
-        if (/[A-Z]/.test(name)) return 'Ubuntu hostname must be lowercase.';
+        if (/[A-Z]/.test(name)) return t('Ubuntu hostname must be lowercase.');
     } else { /* Windows */
         if (name.length > 15) return 'VM name cannot exceed 15 characters (NetBIOS limit).';
     }
-    if (/[^a-zA-Z0-9-]/.test(name)) return 'VM name can only contain letters, digits, and hyphens.';
-    if (/^\d+$/.test(name)) return 'VM name cannot be only digits.';
-    if (name.startsWith('-') || name.endsWith('-')) return 'VM name cannot start or end with a hyphen.';
+    if (/[^a-zA-Z0-9-]/.test(name)) return t('VM name can only contain letters, digits, and hyphens.');
+    if (/^\d+$/.test(name)) return t('VM name cannot be only digits.');
+    if (name.startsWith('-') || name.endsWith('-')) return t('VM name cannot start or end with a hyphen.');
     var lower = name.toLowerCase();
     for (var i = 0; i < vms.length; i++) {
-        if (vms[i].name.toLowerCase() === lower) return 'A VM with this name already exists.';
+        if (vms[i].name.toLowerCase() === lower) return t('A VM with this name already exists.');
     }
     for (var j = 0; j < currentTemplates.length; j++) {
-        if (currentTemplates[j].name.toLowerCase() === lower) return 'A template with this name already exists.';
+        if (currentTemplates[j].name.toLowerCase() === lower) return t('A template with this name already exists.');
     }
     return null;
 }
@@ -960,16 +960,16 @@ function validateVmName(name) {
 /* Username validation. Per-guest-OS rules keyed off osType. Each branch
    is explicit so it's clear which OS's account rules apply. */
 function validateUsername(name, isTemplate) {
-    if (name === undefined) return 'Username is required.';
-    if (typeof name !== 'string') return 'Username must be a string.';
+    if (name === undefined) return t('Username is required.');
+    if (typeof name !== 'string') return t('Username must be a string.');
     name = name.trim();
-    if (!name) return 'Username is required.';
-    if (name.indexOf('\u0000') >= 0) return 'Username cannot contain NUL characters.';
+    if (!name) return t('Username is required.');
+    if (name.indexOf('\u0000') >= 0) return t('Username cannot contain NUL characters.');
     var bytes;
     try {
         bytes = unescape(encodeURIComponent(name)).length;
     } catch (e) {
-        return 'Username contains invalid Unicode.';
+        return t('Username contains invalid Unicode.');
     }
     var osType = selectedOsType();
     if (osType === 'ubuntu2604lts') {
@@ -988,26 +988,26 @@ function validateUsername(name, isTemplate) {
             'lpadmin maas messagebus mythtv netdev powerdev radvd render saned sbuild scanner sgx slocate ssh ' +
             'sshd ssl-cert sslwrap statd syslog telnetd tftpd'
         ).split(' ');
-        if (linuxReserved.indexOf(name) >= 0) return 'Username is a reserved name.';
+        if (linuxReserved.indexOf(name) >= 0) return t('Username is a reserved name.');
         return null;
     }
     if (osType === 'macos27') {
         if (bytes > 63) return 'Username is too long (max 63 UTF-8 bytes in AppSandbox).';
         if (/\s/.test(name)) return 'Username cannot contain spaces (macOS short account name).';
-        if (/[\x00-\x1f\x7f\ufffe\uffff/\\:]/.test(name)) return 'Username contains invalid characters.';
+        if (/[\x00-\x1f\x7f\ufffe\uffff/\\:]/.test(name)) return t('Username contains invalid characters.');
         if (name === '.' || name === '..') return 'Username cannot be . or .. (macOS short account name).';
         if (['root', 'daemon', 'nobody', 'guest', 'shared'].indexOf(name.toLowerCase()) >= 0)
-            return 'Username is a reserved name.';
+            return t('Username is a reserved name.');
         return null;
     }
-    if (name.length > 20) return 'Username cannot exceed 20 characters.';
-    if (/[\x00-\x1f\ufffe\uffff"\\/\[\]:;|=,+*?<>%@]/.test(name)) return 'Username contains invalid characters.';
-    if (/^[.\s]+$/.test(name)) return 'Username cannot be only dots or spaces.';
-    if (name.endsWith('.')) return 'Username cannot end with a period.';
+    if (name.length > 20) return t('Username cannot exceed 20 characters.');
+    if (/[\x00-\x1f\ufffe\uffff"\\/\[\]:;|=,+*?<>%@]/.test(name)) return t('Username contains invalid characters.');
+    if (/^[.\s]+$/.test(name)) return t('Username cannot be only dots or spaces.');
+    if (name.endsWith('.')) return t('Username cannot end with a period.');
     var reserved = ['NONE','CON','PRN','AUX','NUL',
         'COM1','COM2','COM3','COM4','COM5','COM6','COM7','COM8','COM9',
         'LPT1','LPT2','LPT3','LPT4','LPT5','LPT6','LPT7','LPT8','LPT9'];
-    if (reserved.indexOf(name.toUpperCase()) >= 0) return 'Username is a reserved name.';
+    if (reserved.indexOf(name.toUpperCase()) >= 0) return t('Username is a reserved name.');
     if (!isTemplate &&
         name.toLowerCase() === document.getElementById('vm-name').value.trim().toLowerCase())
         return 'Username cannot match the VM name (Windows computer name).';
@@ -1015,19 +1015,19 @@ function validateUsername(name, isTemplate) {
 }
 
 function validatePassword(pass) {
-    if (!pass) return 'Password is required.';
-    if (pass.indexOf('\u0000') >= 0) return 'Password cannot contain NUL characters.';
+    if (!pass) return t('Password is required.');
+    if (pass.indexOf('\u0000') >= 0) return t('Password cannot contain NUL characters.');
     var bytes;
     try {
         bytes = unescape(encodeURIComponent(pass)).length;
     } catch (e) {
-        return 'Password contains invalid Unicode.';
+        return t('Password contains invalid Unicode.');
     }
     var osType = selectedOsType();
     if (osType === 'ubuntu2604lts') {
         if (Array.from(pass).length < 6)
             return 'Password must be at least 6 characters (Ubuntu minimum).';
-        if (bytes > 255) return 'Password is too long (max 255 bytes).';
+        if (bytes > 255) return t('Password is too long (max 255 bytes).');
     } else if (osType === 'macos27') {
         if (Array.from(pass).length < 4)
             return 'Password must be at least 4 characters (macOS minimum).';
@@ -1210,7 +1210,7 @@ document.addEventListener('keydown', function(e) {
 });
 
 function downloadDetails(vm) {
-    if (!vm.downloadKbps) return 'Estimating download speed and time remaining…';
+    if (!vm.downloadKbps) return t('Estimating download speed and time remaining…');
     const seconds = vm.downloadEta;
     const minutes = Math.floor(seconds / 60);
     const eta = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' :
@@ -1225,41 +1225,41 @@ function updateStatusCell(td, vm) {
 
     if (vm.starting) {
         needsSpinner = true;
-        label = 'Starting';
+        label = t('Starting');
         className = 'status-building';
     } else if (vm.buildingVhdx) {
         needsSpinner = true;
         const percent = ' (' + (vm.vhdxProgress || 0) + '%)';
-        if (vm.imageStage === 'downloading') label = 'Downloading' + percent;
-        else if (vm.imageStage === 'queued') label = 'Waiting for download';
-        else if (vm.imageStage === 'reconnecting') label = 'Reconnecting…';
-        else if (vm.imageStage === 'checking') label = 'Checking image…';
-        else if (vm.imageStage === 'verifying') label = 'Verifying image…';
-        else label = vm.vhdxStaging ? 'Staging files…' :
-            (vm.isTemplate ? 'Building Template' : 'Building Disk') + percent;
+        if (vm.imageStage === 'downloading') label = t('Downloading') + percent;
+        else if (vm.imageStage === 'queued') label = t('Waiting for download');
+        else if (vm.imageStage === 'reconnecting') label = t('Reconnecting…');
+        else if (vm.imageStage === 'checking') label = t('Checking image…');
+        else if (vm.imageStage === 'verifying') label = t('Verifying image…');
+        else label = vm.vhdxStaging ? t('Staging files…') :
+            (vm.isTemplate ? t('Building Template') : t('Building Disk')) + percent;
         className = 'status-building';
     } else if (vm.running && vm.shuttingDown) {
         className = 'status-shutting-down';
-        label = 'Shutting Down';
+        label = t('Shutting Down');
     } else if (vm.running && vm.isTemplate) {
         needsSpinner = true;
-        label = 'Building Template ';
+        label = t('Building Template ');
         className = 'status-building';
     } else if (vm.running && !vm.installComplete && !vm.isTemplate) {
         needsSpinner = true;
-        label = 'Installing ' + (vm.osName || 'guest');
+        label = t('Installing ') + (vm.osName || 'guest');
         className = 'status-building';
     } else if (gridMode && vm.running && !vm.displayOpen) {
         needsSpinner = true;
-        label = !vm.agentOnline ? 'Booting ' + (vm.osName || 'guest') :
-            !vm.displayReady && vm.osType !== 'macos27' ? 'Initializing display' : 'Connecting display';
+        label = !vm.agentOnline ? t('Booting ') + (vm.osName || 'guest') :
+            !vm.displayReady && vm.osType !== 'macos27' ? t('Initializing display') : t('Connecting display');
         className = 'status-building';
     } else if (vm.running) {
         className = 'status-running';
-        label = 'Running';
+        label = t('Running');
     } else {
         className = 'status-stopped';
-        label = 'Stopped';
+        label = t('Stopped');
     }
 
     const statusClass = 'vm-status ' + className;
@@ -1310,7 +1310,7 @@ function vmAction(action, label, enabled, handler, title) {
 }
 
 function updateSpecs(entry, vm) {
-    var gpu = vm.gpuName || (vm.gpuMode === 1 ? 'Default GPU' : 'None');
+    var gpu = vm.gpuName || (vm.gpuMode === 1 ? t('Default GPU') : t('None'));
     entry.dataset.os = vm.osType;
     entry.querySelector('.os-mark').replaceChildren(vmIcon(vm.osType));
     var specs = entry.querySelector('.resources');
@@ -1324,18 +1324,18 @@ function updateSpecs(entry, vm) {
         specs.appendChild(item);
     }
     spec('system', vm.osName || vm.osType);
-    spec('cpu', vm.cpuCores + (vm.cpuCores === 1 ? ' core' : ' cores'), 'Virtual CPU cores');
-    spec('memory', vm.ramMb % 1024 ? vm.ramMb + ' MB' : vm.ramMb / 1024 + ' GB', vm.ramMb + ' MB of memory');
-    spec('disk', vm.hddGb + ' GB', 'Virtual disk size');
-    spec('gpu', gpu, 'GPU: ' + gpu);
-    spec('network', netNames[vm.networkMode] || 'None', 'Network mode');
+    spec('cpu', vm.cpuCores + (vm.cpuCores === 1 ? ' core' : ' cores'), t('Virtual CPU cores'));
+    spec('memory', vm.ramMb % 1024 ? vm.ramMb + ' MB' : vm.ramMb / 1024 + ' GB', vm.ramMb + t(' MB of memory'));
+    spec('disk', vm.hddGb + ' GB', t('Virtual disk size'));
+    spec('gpu', gpu, t('GPU: ') + gpu);
+    spec('network', netNames[vm.networkMode] || t('None'), t('Network mode'));
 }
 
 const viewerShortcuts = [
-    ['mic', 'Microphone', 1 << 10],
-    ['speaker', 'Audio', 1 << 4],
-    ['clipboard', 'Clipboard', 1 << 2],
-    ['files', 'File transfer', 1 << 5]
+    ['mic', t('Microphone'), 1 << 10],
+    ['speaker', t('Audio'), 1 << 4],
+    ['clipboard', t('Clipboard'), 1 << 2],
+    ['files', t('File transfer'), 1 << 5]
 ];
 const micFlags = {enabled: 1 << 11, active: 1 << 12, idle: 1 << 13, inUse: 1 << 14};
 
@@ -1350,20 +1350,20 @@ function updateGridOptions(entry) {
             const state = checked & micFlags.inUse ? 'active' : checked & micFlags.idle ? 'idle' :
                 checked & micFlags.active ? 'unknown' : 'off';
             button.dataset.capture = state;
-            label = state === 'active' ? 'Microphone shared — guest capture active' :
-                state === 'idle' ? 'Microphone shared — guest capture idle' :
-                state === 'unknown' ? 'Microphone shared — guest capture status unavailable' :
-                checked & micFlags.enabled ? 'Microphone paused' : on ? 'Microphone muted' : 'Share microphone';
+            label = state === 'active' ? t('Microphone shared — guest capture active') :
+                state === 'idle' ? t('Microphone shared — guest capture idle') :
+                state === 'unknown' ? t('Microphone shared — guest capture status unavailable') :
+                checked & micFlags.enabled ? t('Microphone paused') : on ? t('Microphone muted') : t('Share microphone');
         } else if (icon === 'speaker') {
             if (on) icon = 'speaker-off';
-            label = on ? 'Unmute audio' : 'Mute audio';
+            label = on ? t('Unmute audio') : t('Mute audio');
             button.setAttribute('aria-pressed', String(on));
         } else if (icon === 'clipboard') {
             if (on) icon = 'clipboard-on';
-            label = on ? 'Stop sharing clipboard' : 'Share clipboard';
+            label = on ? t('Stop sharing clipboard') : t('Share clipboard');
             button.classList.toggle('on', on);
             button.setAttribute('aria-pressed', String(on));
-        } else label = 'File transfer';
+        } else label = t('File transfer');
         if (button.disabled) label = button.dataset.menuLabel + ' unavailable';
         button.title = label;
         button.setAttribute('aria-label', label);
@@ -1378,15 +1378,15 @@ function updateRow(entry, vm, snapshotLabel) {
     name.textContent = vm.name;
     name.parentElement.tabIndex = gridMode ? -1 : 0;
     var move = entry.querySelector('.grid-move');
-    move.title = vm.name + ' — Drag to swap, or click two titles';
-    move.setAttribute('aria-label', 'Swap ' + vm.name + ' with another viewer');
+    move.title = vm.name + t(' — Drag to swap, or click two titles');
+    move.setAttribute('aria-label', t('Swap ') + vm.name + t(' with another viewer'));
     if (!gridMode) {
         updateSpecs(entry, vm);
         var agent = entry.querySelector('.agent-dot');
         agent.hidden = vm.isTemplate;
         agent.classList.toggle('online', !!vm.running && !!vm.agentOnline);
-        agent.title = (vm.running ? (vm.agentOnline ? 'Agent connected' : 'Agent disconnected') : 'Agent offline') +
-            ' — ' + (vm.agentVersion || 'Unknown version');
+        agent.title = (vm.running ? (vm.agentOnline ? t('Agent connected') : t('Agent disconnected')) : t('Agent offline')) +
+            ' — ' + (vm.agentVersion || t('Unknown version'));
         agent.setAttribute('aria-label', agent.title);
         entry.querySelector('.agent-version').textContent = vm.running && vm.agentOnline ? vm.agentVersion || '' : '';
     }
@@ -1395,9 +1395,9 @@ function updateRow(entry, vm, snapshotLabel) {
     var actions = entry.querySelector('.vm-actions');
     var focused = actions.contains(document.activeElement) && document.activeElement.dataset.vmAction;
     var primary = vm.running
-        ? vmAction('connect-idd', 'Connect', hasViewer(vm) && !busy, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, 'Open the VM display')
-        : vmAction('start', 'Start', canStartVm(vm), function() { onStartVm(vmIndexById(vm.id)); }, 'Start the VM');
-    primary.append(vm.running ? 'Open' : 'Start');
+        ? vmAction('connect-idd', t('Connect'), hasViewer(vm) && !busy, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, t('Open the VM display'))
+        : vmAction('start', t('Start'), canStartVm(vm), function() { onStartVm(vmIndexById(vm.id)); }, t('Start the VM'));
+    primary.append(vm.running ? t('Open') : t('Start'));
     actions.replaceChildren(primary);
     if (!gridMode || !vm.displayOpen) entry.gridOptions = null;
     if (gridMode && hasViewer(vm)) {
@@ -1411,30 +1411,30 @@ function updateRow(entry, vm, snapshotLabel) {
             updateGridOptions(entry);
         }
         var zoom = vm.id === expandedVm;
-        actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? 'Show all viewers' : 'Enlarge viewer', true, function() {
+        actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? t('Show all viewers') : t('Enlarge viewer'), true, function() {
             expandedVm = expandedVm === vm.id ? null : vm.id;
             renderMachines();
         }));
     }
     if (vm.sshEnabled) {
         var sshReady = vm.running && !busy && (vm.sshState === 2 || vm.sshState === 4);
-        var title = vm.sshState === 1 ? 'Installing OpenSSH in the guest…' :
-            vm.sshState === 3 ? 'SSH install failed' : !sshReady ? 'SSH unavailable' :
-            'Open SSH terminal on localhost:' + vm.sshPort + (vm.sshState === 4 ? ' (key deployed)' : '');
+        var title = vm.sshState === 1 ? t('Installing OpenSSH in the guest…') :
+            vm.sshState === 3 ? t('SSH install failed') : !sshReady ? t('SSH unavailable') :
+            t('Open SSH terminal on localhost:') + vm.sshPort + (vm.sshState === 4 ? ' (key deployed)' : '');
         actions.appendChild(vmAction('ssh', 'SSH', sshReady, function() { sendCmd('sshConnect', {vmId: vm.id}); }, title));
     }
     actions.append(
-        vmAction('shutdown', 'Shutdown', vm.running && !busy, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, 'Shut down gracefully'),
-        vmAction('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', vm.running && !busy, function() { onStopVm(vmIndexById(vm.id)); }, 'Force stop immediately')
+        vmAction('shutdown', t('Shutdown'), vm.running && !busy, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, t('Shut down gracefully')),
+        vmAction('stop', vm.isTemplate ? t('Cancel Template Build') : t('Force Stop'), vm.running && !busy, function() { onStopVm(vmIndexById(vm.id)); }, t('Force stop immediately'))
     );
     if (gridMode && hasViewer(vm)) {
-        const options = vmAction('window-options', 'Window Options', vm.displayOpen, () => showWindowOptions(options, vm.id));
+        const options = vmAction('window-options', t('Window Options'), vm.displayOpen, () => showWindowOptions(options, vm.id));
         options.setAttribute('aria-haspopup', 'menu');
         actions.appendChild(options);
     }
     actions.append(
-        vmAction('edit', 'Edit', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, 'Edit settings when stopped'),
-        vmAction('delete', 'Delete', !busy, function() { onDeleteVm(vmIndexById(vm.id)); }, 'Delete sandbox and disks')
+        vmAction('edit', t('Edit'), canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, t('Edit settings when stopped')),
+        vmAction('delete', t('Delete'), !busy, function() { onDeleteVm(vmIndexById(vm.id)); }, t('Delete sandbox and disks'))
     );
     if (focused) actions.querySelector('.' + focused)?.focus({preventScroll: true});
 }
@@ -1509,12 +1509,12 @@ let startingSelection = false;
 function updateGridSubmit() {
     const count = gridChoices.querySelectorAll(':checked').length;
     gridSubmit.disabled = !count || startingSelection;
-    gridSubmit.textContent = count ? 'Start ' + count + (count === 1 ? ' VM' : ' VMs') : 'Start';
+    gridSubmit.textContent = count ? t('Start ') + count + (count === 1 ? t(' VM') : t(' VMs')) : t('Start');
 }
 
 function renderGridPicker(available, running) {
     gridStart.disabled = !available.length || startingSelection;
-    gridStart.title = available.length ? 'Choose VMs to start' : 'No stopped VMs';
+    gridStart.title = available.length ? t('Choose VMs to start') : t('No stopped VMs');
     if (!gridMode || !available.length) gridPicker.classList.remove('dropdown');
     const dropdown = gridPicker.classList.contains('dropdown');
     gridPicker.hidden = !gridMode || !available.length || (!!running && !dropdown);
@@ -1622,7 +1622,7 @@ function renderMachines() {
                 '<div class="vm-state"><span class="agent-dot" role="img"></span><span class="vm-status"></span>' +
                 '<span class="agent-version" aria-hidden="true"></span></div>' +
                 '<div class="resources"></div>' +
-                '<div class="snap-cell"></div><div class="vm-actions"></div><div class="viewer"><progress max="100" aria-label="Disk progress" hidden></progress></div>';
+                '<div class="snap-cell"></div><div class="vm-actions"></div><div class="viewer"><progress max="100" aria-label="' + t('Disk progress') + '" hidden></progress></div>';
             entry.querySelector('.resources').id = 'specs-' + vm.id;
             entry.querySelector('.vm-info').setAttribute('aria-describedby', 'specs-' + vm.id);
             var move = document.createElement('button');
@@ -1659,8 +1659,8 @@ function renderMachines() {
     });
     var empty = document.getElementById('empty-library');
     empty.hidden = gridMode ? members.length > 0 || !gridPicker.hidden : vms.length > 0;
-    empty.querySelector('h2').textContent = gridMode ? 'No running VMs' : 'No sandboxes yet';
-    empty.querySelector('button').textContent = gridMode ? 'Exit Swarm Manager' : 'Create your first sandbox';
+    empty.querySelector('h2').textContent = gridMode ? t('No running VMs') : t('No sandboxes yet');
+    empty.querySelector('button').textContent = gridMode ? t('Exit Swarm Manager') : t('Create your first sandbox');
     empty.querySelector('button').onclick = gridMode ? () => setGrid(false) : openCreateModal;
     if (gridMode) {
         if (layoutFrame) cancelAnimationFrame(layoutFrame);
@@ -1676,8 +1676,8 @@ let lastLayout = '';
 const mainLayouts = ['left', 'right', 'top', 'bottom'];
 const layoutPicker = document.getElementById('pane-layout');
 const layoutNames = {
-    auto: 'Auto', grid: 'Grid', columns: 'Columns', stack: 'Stacked rows',
-    left: 'Main left', right: 'Main right', top: 'Main top', bottom: 'Main bottom'
+    auto: t('Auto'), grid: t('Grid'), columns: t('Columns'), stack: t('Stacked rows'),
+    left: t('Main left'), right: t('Main right'), top: t('Main top'), bottom: t('Main bottom')
 };
 let paneLayout = 'auto';
 const paneShare = document.getElementById('pane-share');
@@ -1708,7 +1708,7 @@ function clearSwap() {
     if (drag && drag.button.hasPointerCapture(drag.pointer)) drag.button.releasePointerCapture(drag.pointer);
     if (drag?.moving) {
         drag.button.closest('.vm-entry')?.classList.remove('dragging');
-        document.getElementById('swap-hint').textContent = 'Choose another VM title to swap';
+        document.getElementById('swap-hint').textContent = t('Choose another VM title to swap');
         scheduleLayout();
     }
     setSwapSource(null);
@@ -1771,7 +1771,7 @@ grid.addEventListener('pointermove', function(event) {
         gridDrag.moving = true;
         setSwapSource(source);
         if (vms[vmIndexById(swapSource)]?.displayOpen) source.classList.add('dragging');
-        document.getElementById('swap-hint').textContent = 'Drop on a viewer to swap';
+        document.getElementById('swap-hint').textContent = t('Drop on a viewer to swap');
         scheduleLayout();
     }
     var target = dropPane(event);
@@ -1847,7 +1847,7 @@ function showGridMonitors(monitors) {
     gridMonitors.replaceChildren(...monitors.map((monitor, index) => {
         const button = document.createElement('button');
         const number = monitor.id.match(/DISPLAY([0-9]+)$/)?.[1] || index + 1;
-        const display = 'Display ' + number;
+        const display = t('Display ') + number;
         button.textContent = monitor.name === monitor.id ? display : monitor.name;
         if (monitors.length > 1 && button.textContent !== display) {
             const label = document.createElement('span');
@@ -1916,7 +1916,7 @@ function setGrid(enabled, notify = true) {
     document.getElementById('vm-section').classList.toggle('workspace', enabled);
     gridLaunch.hidePopover();
     gridView.popoverTargetElement = enabled ? null : gridLaunch;
-    gridView.querySelector('span').textContent = enabled ? 'Exit Swarm Manager' : 'Swarm Manager';
+    gridView.querySelector('span').textContent = enabled ? t('Exit Swarm Manager') : t('Swarm Manager');
     if (!enabled && notify) hostBridge.send('viewerGrid', {active: false});
     lastLayout = '';
     renderMachines();
@@ -2145,7 +2145,7 @@ function showWindowOptions(button, id) {
     for (const item of button.parentElement.querySelectorAll('[data-shortcut]'))
         if (item.offsetWidth) toolbar |= Number(item.dataset.shortcut);
     sendCmd('vmContextMenu', {
-        vmId: id, items: [{action: 'window-options', label: 'Window Options'}],
+        vmId: id, items: [{action: 'window-options', label: t('Window Options')}],
         shortcut: Number(button.dataset.shortcut || 0), toolbar,
         x: Math.round(hostBridge.isMac && !button.dataset.shortcut ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
         width: innerWidth, height: innerHeight
@@ -2224,7 +2224,7 @@ function openEditVmModal(idx) {
         gpuEditable: !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts',
         previousFocus: rowCache[vm.id].querySelector('.edit')
     };
-    document.getElementById('edit-vm-title').textContent = 'Edit ' + vm.name;
+    document.getElementById('edit-vm-title').textContent = t('Edit ') + vm.name;
     document.getElementById('edit-ram-size').value = vm.ramMb;
     document.getElementById('edit-ram-size').min = 4096;
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
@@ -2235,7 +2235,7 @@ function openEditVmModal(idx) {
     if (hostBridge.isMac) {
         var gpuSelect = document.getElementById('edit-gpu-mode');
         gpuSelect.options[0].hidden = gpuSelect.options[0].disabled = true;
-        gpuSelect.options[1].textContent = vm.osType === 'windows11' ? 'Software (WARP)' : 'Software';
+        gpuSelect.options[1].textContent = vm.osType === 'windows11' ? t('Software (WARP)') : t('Software');
     }
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-gpu-memory-size').value = vm.gpuMemoryMb || '';
@@ -2283,13 +2283,13 @@ function editVmValues() {
 
 function editVmValidationError(values) {
     if (!Number.isInteger(values.cpuCores) || values.cpuCores < 1 || values.cpuCores > 2147483647)
-        return 'CPU cores must be a whole number of at least 1.';
+        return t('CPU cores must be a whole number of at least 1.');
     var minRam = 4096;
     if (values.ramMb !== editVmState.initial.ramMb &&
         (!Number.isInteger(values.ramMb) || values.ramMb < minRam || values.ramMb > 2147483647))
-        return 'RAM must be a whole number of at least ' + minRam + ' MB.';
+        return t('RAM must be a whole number of at least ') + minRam + ' MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
-        return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+        return t('Disk size must be a whole number of at least ') + editVmState.initial.hddGb + ' GB.';
     if (values.gpuMemoryMb !== undefined) return metalMemoryError('edit-') || '';
     return '';
 }
@@ -2298,7 +2298,7 @@ function updateEditVmModal() {
     if (!editVmState) return;
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
-    document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
+    document.getElementById("edit-vm-title").textContent = t("Edit ") + vm.name;
     setMetalMemoryVisibility('edit-', hostBridge.isMac && editVmState.gpuEditable && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
     var values = editVmValues();
     var conflict = false;
@@ -2338,12 +2338,12 @@ function updateEditVmModal() {
     document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
         el.disabled = !!disabled;
     });
-    var diskError = vm.hasSnapshots ? 'Disk growth requires a VM without snapshots or branches.' : vm.diskResizeAgentError;
+    var diskError = vm.hasSnapshots ? t('Disk growth requires a VM without snapshots or branches.') : vm.diskResizeAgentError;
     disk.disabled = disabled || !!diskError;
     disk.parentElement.title = diskError || '';
     var values = editVmValues();
-    var error = disabled ? 'Only fully installed, stopped VMs can be edited.' :
-        conflict ? 'These settings changed in another interface. Reopen this editor to review the latest values.' : editVmValidationError(values);
+    var error = disabled ? t('Only fully installed, stopped VMs can be edited.') :
+        conflict ? t('These settings changed in another interface. Reopen this editor to review the latest values.') : editVmValidationError(values);
     document.getElementById('edit-vm-warn').textContent = error;
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }
@@ -2353,7 +2353,7 @@ function submitVmEdit(vmId, edit, awaitResult) {
         sendCmd('editVm', Object.assign({ vmId: vmId }, edit));
         return;
     }
-    if (vmIndexById(vmId) < 0) return Promise.resolve('The VM is no longer available.');
+    if (vmIndexById(vmId) < 0) return Promise.resolve(t('The VM is no longer available.'));
     return new Promise(function(resolve) {
         var requestId = ++vmEditRequestId;
         pendingVmEdit = { requestId: requestId, resolve: resolve };
@@ -2393,17 +2393,17 @@ async function saveEditVm() {
 
     if (values.hddGb > vm.hddGb) {
         var result = await showModal(
-            'Increase Disk Size?',
-            'Increasing the disk to ' + values.hddGb + ' GB is permanent. You cannot reduce its size afterward.',
-            'Increase Disk Size',
+            t('Increase Disk Size?'),
+            t('Increasing the disk to ') + values.hddGb + t(' GB is permanent. You cannot reduce its size afterward.'),
+            t('Increase Disk Size'),
             {
-                cancelText: 'Cancel Disk Size Increase', confirmClass: 'primary',
-                progressText: 'Increasing disk size…',
+                cancelText: t('Cancel Disk Size Increase'), confirmClass: 'primary',
+                progressText: t('Increasing disk size…'),
                 action: function() { return submitVmEdit(draft.id, { field: 'hddGb', value: values.hddGb }); }
             }
         );
         if (typeof result === 'string') {
-            showModal('Error', result, 'OK');
+            showModal(t('Error'), result, t('OK'));
             return;
         }
         if (editVmState !== draft) return;
@@ -2417,7 +2417,7 @@ async function saveEditVm() {
         for (const edit of edits) {
             var saved = await submitVmEdit(draft.id, edit, true);
             if (typeof saved === 'string') {
-                showModal('Error', saved, 'OK');
+                showModal(t('Error'), saved, t('OK'));
                 return;
             }
             if (editVmState !== draft) return;
@@ -2459,7 +2459,7 @@ function onStopVm(idx) {
     if (!vm) return;
     if (vm.isTemplate) {
         showModal(
-            'Cancel Template Build',
+            t('Cancel Template Build'),
             'Stopping a template build will delete the incomplete template "' + vm.name + '".\n\nAre you sure?',
             'Stop & Delete'
         ).then(function(confirmed) {
@@ -2486,12 +2486,12 @@ function onForceStopCheck(msg) {
 function showForceStopModal(idx, transfersPending) {
     var vm = vms[idx];
     if (!vm) return;
-    document.getElementById('modal-title').textContent = 'Force Stop';
+    document.getElementById('modal-title').textContent = t('Force Stop');
     document.getElementById('modal-message').textContent =
         (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
         'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
         (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
-    document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
+    document.getElementById('modal-confirm-btn').textContent = t('Force Stop');
 
     var cb = document.getElementById('modal-dont-show');
     if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
@@ -2513,9 +2513,9 @@ function onDeleteVm(idx) {
     if (!vm) return;
     if (vm.isTemplate) { onStopVm(idx); return; }
     showModal(
-        'Confirm Delete',
+        t('Confirm Delete'),
         'Are you sure you want to delete VM "' + vm.name + '"?\n\nThis will permanently delete all disk data and snapshots.',
-        'Delete'
+        t('Delete')
     ).then(function(confirmed) {
         if (confirmed) {
             sendCmd('deleteVm', { vmId: vm.id });
@@ -2556,10 +2556,10 @@ function snapshotRowValue(vm, value) {
 
 function snapshotPath(vm, value) {
     var p = snapshotSelection(vm, value);
-    var path = 'Base';
+    var path = t('Base');
     if (p.snapshot) path += ' \u2192 ' + p.snapshot.name;
     if (p.branch) path += ' \u2192 ' + (p.branch.name || 'branch ' + (p.branchIndex + 1));
-    if (value !== 'current' && p.branchIndex < 0) path += ' [new branch]';
+    if (value !== 'current' && p.branchIndex < 0) path += t(' [new branch]');
     return path;
 }
 
@@ -2567,7 +2567,7 @@ function makeSnapshotButton(id, label) {
     var button = document.createElement('button');
     button.className = 'snap-open';
     button.dataset.vmAction = 'snapshots';
-    button.dataset.menuLabel = 'Snapshots';
+    button.dataset.menuLabel = t('Snapshots');
     button.textContent = label;
     button.title = 'Snapshots — ' + button.textContent;
     button.setAttribute('aria-haspopup', 'dialog');
@@ -2628,13 +2628,13 @@ function renderSnapshotModal() {
     var p = snapshotSelection(vm, value);
     var currentRow = snapshotModal.currentRow;
     var selectedRow = snapshotRowValue(vm, value);
-    document.getElementById('snapshot-current').textContent = 'Current: ' + snapshotModal.currentPath;
+    document.getElementById('snapshot-current').textContent = t('Current: ') + snapshotModal.currentPath;
     document.getElementById('snapshot-help').textContent = disabled
-        ? 'Stop the VM to select a different disk or manage snapshots.'
-        : !vm.hasSnapshots ? 'No snapshots. This VM uses its original disk.'
-        : value === 'current' ? 'The next start resumes the current disk. A frozen disk will start in a new branch.'
-        : p.branch ? 'The next start resumes this branch.'
-        : 'The next start creates a new branch from this disk.';
+        ? t('Stop the VM to select a different disk or manage snapshots.')
+        : !vm.hasSnapshots ? t('No snapshots. This VM uses its original disk.')
+        : value === 'current' ? t('The next start resumes the current disk. A frozen disk will start in a new branch.')
+        : p.branch ? t('The next start resumes this branch.')
+        : t('The next start creates a new branch from this disk.');
 
     function addChoice(parent, val, name, meta) {
         var item = document.createElement('li');
@@ -2652,7 +2652,7 @@ function renderSnapshotModal() {
         };
         var text = document.createElement('span');
         text.className = 'snapshot-name';
-        text.textContent = name + (currentRow === val ? ' (current)' : '') +
+        text.textContent = name + (currentRow === val ? t(' (current)') : '') +
             (snapshotModal.selectedValue === val ? ' (selected)' : '');
         choice.appendChild(text);
         if (meta) {
@@ -2672,14 +2672,14 @@ function renderSnapshotModal() {
             addChoice(parent, prefix + b, branch.name || 'branch ' + (b + 1), meta);
         });
     }
-    var base = addChoice(list, 'base', 'Base', vm.hasSnapshots ? 'New branch on start' : 'Original disk');
+    var base = addChoice(list, 'base', t('Base'), vm.hasSnapshots ? t('New branch on start') : t('Original disk'));
     if (vm.hasSnapshots) {
         var children = document.createElement('ul');
         base.appendChild(children);
         addBranches(children, vm.baseBranches || [], 'base-');
         (vm.snapshots || []).forEach(function(snap, i) {
             var item = addChoice(children, String(i), snap.name,
-                (snap.date ? 'Created ' + snap.date + ' · ' : '') + 'New branch on start');
+                (snap.date ? 'Created ' + snap.date + ' · ' : '') + t('New branch on start'));
             var branches = document.createElement('ul');
             item.appendChild(branches);
             addBranches(branches, snap.branches || [], i + '-');
@@ -2709,7 +2709,7 @@ function snapshotActionIndex(context) {
     var vm = vms[idx];
     if (!vm || vm.running || vm.buildingVhdx) return -1;
     if (context.tree !== snapshotTreeSignature(vm)) {
-        document.getElementById('snapshot-warn').textContent = 'Snapshots changed. Select the disk again.';
+        document.getElementById('snapshot-warn').textContent = t('Snapshots changed. Select the disk again.');
         return -1;
     }
     return idx;
@@ -2718,9 +2718,9 @@ function snapshotActionIndex(context) {
 function takeSnapshot() {
     var context = snapshotActionContext();
     if (!context) return;
-    showModal('New Snapshot', 'Create a new snapshot of the base disk. Snapshots are frozen points in time that you can create independent branches from.', 'Create', {
+    showModal(t('New Snapshot'), t('Create a new snapshot of the base disk. Snapshots are frozen points in time that you can create independent branches from.'), t('Create'), {
         confirmClass: 'primary',
-        input: { label: 'Snapshot name:', value: 'Snapshot ' + ((context.vm.snapshots || []).length + 1) }
+        input: { label: t('Snapshot name:'), value: t('Snapshot ') + ((context.vm.snapshots || []).length + 1) }
     }).then(function(result) {
         if (result === false) return;
         var idx = snapshotActionIndex(context);
@@ -2734,9 +2734,9 @@ function renameSnapshot() {
     var p = snapshotSelection(context.vm, context.value);
     var target = p.branch || p.snapshot;
     if (!target) return;
-    showModal('Rename', 'Enter a new name:', 'Rename', {
+    showModal(t('Rename'), t('Enter a new name:'), t('Rename'), {
         confirmClass: 'primary',
-        input: { label: 'Name:', value: target.name || '' }
+        input: { label: t('Name:'), value: target.name || '' }
     }).then(function(result) {
         if (result === false || result === target.name) return;
         var idx = snapshotActionIndex(context);
@@ -2753,9 +2753,9 @@ function deleteSnapshot() {
     var p = snapshotSelection(context.vm, context.value);
     var target = p.branch || p.snapshot;
     if (!target) return;
-    showModal(p.branch ? 'Delete Branch' : 'Delete Snapshot',
+    showModal(p.branch ? t('Delete Branch') : t('Delete Snapshot'),
         p.branch ? 'Delete branch "' + (target.name || '') + '"? Its parent disk will be kept.'
-            : 'Delete snapshot "' + target.name + '" and all its branches?', 'Delete'
+            : 'Delete snapshot "' + target.name + '" and all its branches?', t('Delete')
     ).then(function(confirmed) {
         if (!confirmed) return;
         var idx = snapshotActionIndex(context);
@@ -2777,19 +2777,19 @@ function onStartVm(idx) {
     var p = parseSnapValue(selectedSnap.get(id) || 'current');
     if ((p.snapIndex >= 0 || p.snapIndex === -2) && p.branchIndex < 0) {
         var tree = snapshotTreeSignature(vm);
-        var parentName = p.snapIndex === -2 ? 'Base' : vm.snapshots[p.snapIndex].name;
+        var parentName = p.snapIndex === -2 ? t('Base') : vm.snapshots[p.snapIndex].name;
         var now = new Date();
         var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
         var defaultName = now.getFullYear() + '-' + pad(now.getMonth()+1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
-        return showModal(startingSelection ? 'New Branch for ' + vm.name : 'New Branch', 'A new branch will be created from ' + parentName + '. Branches are independent working copies \u2014 changes in one branch don\u2019t affect others or modify the base snapshot.', 'Boot', {
-            confirmClass: 'primary', input: { label: 'Branch name:', value: defaultName }
+        return showModal(startingSelection ? t('New Branch for ') + vm.name : t('New Branch'), t('A new branch will be created from ') + parentName + '. Branches are independent working copies \u2014 changes in one branch don\u2019t affect others or modify the base snapshot.', t('Boot'), {
+            confirmClass: 'primary', input: { label: t('Branch name:'), value: defaultName }
         }).then(function(result) {
             if (result === false) return;
             var currentIdx = vmIndexById(id);
             var current = vms[currentIdx];
             if (!canStartVm(current)) return;
             if (tree !== snapshotTreeSignature(current)) {
-                return showModal('Snapshots Changed', 'Select the disk again before starting the VM.', 'OK', { confirmClass: 'primary' });
+                return showModal(t('Snapshots Changed'), t('Select the disk again before starting the VM.'), t('OK'), { confirmClass: 'primary' });
             }
             selectedSnap.delete(id);
             sendCmd('startVm', { vmId: current.id, snapIndex: p.snapIndex, branchIndex: p.branchIndex, branchName: result });
@@ -2803,7 +2803,7 @@ function onStartVm(idx) {
 
 function onPrereqRequired() {
     document.getElementById('prereq-message').innerHTML =
-        'App Sandbox requires the <strong>Virtual Machine Platform</strong> Windows feature to create and run VMs. This feature is not currently enabled.';
+        t('App Sandbox requires the <strong>Virtual Machine Platform</strong> Windows feature to create and run VMs. This feature is not currently enabled.');
     document.getElementById('prereq-buttons').innerHTML =
         '<button onclick="document.getElementById(\'prereq-overlay\').classList.remove(\'active\')">Cancel</button>' +
         '<button class="primary" onclick="enableFeature()">Enable</button>';
@@ -2864,9 +2864,9 @@ function showModal(title, message, confirmText, opts) {
     var previousFocus = document.activeElement;
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-message').textContent = message;
-    document.getElementById('modal-cancel-btn').textContent = (opts && opts.cancelText) || 'Cancel';
+    document.getElementById('modal-cancel-btn').textContent = (opts && opts.cancelText) || t('Cancel');
     var confirmBtn = document.getElementById('modal-confirm-btn');
-    confirmBtn.textContent = confirmText || 'Confirm';
+    confirmBtn.textContent = confirmText || t('Confirm');
     confirmBtn.className = (opts && opts.confirmClass) || 'danger';
     var cb = document.getElementById('modal-dont-show');
     if (cb) cb.parentElement.style.display = 'none';
@@ -2915,7 +2915,7 @@ async function modalResolve(result) {
     document.getElementById('modal-overlay').classList.remove('active');
     progress.hidden = true;
     cancelBtn.disabled = false;
-    cancelBtn.textContent = 'Cancel';
+    cancelBtn.textContent = t('Cancel');
     confirmBtn.disabled = false;
     if (pendingConfirm) {
         if (pendingConfirm.previousFocus && pendingConfirm.previousFocus.isConnected) {

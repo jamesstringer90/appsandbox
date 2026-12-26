@@ -1,0 +1,45 @@
+/* App Sandbox — Simplified Chinese (zh-Hans) */
+
+"Show AppSandbox" = "显示 AppSandbox";
+"Headless API" = "无界面 API";
+"Quit AppSandbox" = "退出 AppSandbox";
+"Launch Swarm Manager" = "启动集群管理器";
+"Windowed" = "窗口模式";
+"Full Screen on " = "全屏显示于 ";
+" (Display %lu)" = "（显示器 %lu）";
+"No sandboxes" = "暂无沙盒";
+"Sandboxes" = "沙盒";
+
+"Building" = "生成中";
+"Starting" = "启动中";
+"Stopped" = "已停止";
+"Shutting down" = "正在关机";
+"Installing" = "安装中";
+"Booting" = "正在引导";
+"Running" = "运行中";
+
+"Start" = "启动";
+"Connect" = "连接";
+"Shutdown" = "关机";
+"Force Stop" = "强制停止";
+"Cancel" = "取消";
+"Quit" = "退出";
+"Keep AppSandbox Open" = "保持 AppSandbox 打开";
+
+"The VM action could not complete." = "虚拟机操作未能完成。";
+"Check the local API or headless.log for the VM's current state." = "请查看本地 API 或 headless.log 了解虚拟机当前状态。";
+"Open AppSandbox to check the VM's current state." = "请打开 AppSandbox 查看虚拟机当前状态。";
+
+"File transfers are in progress" = "文件传输正在进行";
+"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?" = "强制停止将取消进行中和排队中的文件传输。确定要强制停止此虚拟机吗？";
+
+"Quit during macOS setup?" = "要在 macOS 安装过程中退出吗？";
+"Account setup has not finished for %@. Keep AppSandbox open until setup completes. If you quit now, these unfinished VMs will need to be recreated." = "以下虚拟机的账户设置尚未完成：%@。请保持 AppSandbox 打开直至设置完成。如果现在退出，这些未完成的虚拟机将需要重新创建。";
+
+"Quit during an OS image download?" = "要在系统镜像下载过程中退出吗？";
+"Quit while creating a VM?" = "要在创建虚拟机时退出吗？";
+"Quit while creating VMs?" = "要在创建虚拟机时退出吗？";
+"VM is" = "台虚拟机";
+"VMs are" = "台虚拟机";
+"The following %@ still being created: %@.\n\nQuitting will interrupt creation. You can delete unfinished VMs after reopening AppSandbox." = "以下%@仍在创建中：%@。\n\n退出将中断创建。重新打开 AppSandbox 后可删除未完成的虚拟机。";
+"Quitting will interrupt creation of %@. When you recreate the VM, AppSandbox can resume the download if the same image is available." = "退出将中断 %@ 的创建。重新创建虚拟机时，如果相同镜像仍可用，AppSandbox 可以续传下载。";
