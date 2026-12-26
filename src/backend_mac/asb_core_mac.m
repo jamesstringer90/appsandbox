@@ -743,8 +743,7 @@ AsbUsbPort *asb_mac_vm_usb(AsbVmId vm_id) {
 BOOL asb_mac_usb_storage(AsbVmId vm_id) {
     for (int i = 0; i < asb_mac_vm_count(); ++i) {
         if (vm_id && g_vms[i].unique_id != vm_id) continue;
-        for (NSDictionary *device in vm_usb_at(i).connectedDevices)
-            if ([device[@"storage"] boolValue]) return YES;
+        if (vm_usb_at(i).hasStorage) return YES;
     }
     return NO;
 }

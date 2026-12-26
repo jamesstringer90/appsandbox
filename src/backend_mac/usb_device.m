@@ -221,6 +221,7 @@ static NSArray *availableDevices(BOOL assigned) {
 }
 
 @interface AsbUsbPort () <VZUSBControllerDelegate>
+@property (atomic) BOOL attachingStorage;
 - (void)storageChanged;
 @end
 
@@ -345,6 +346,15 @@ static NSArray *availableDevices(BOOL assigned) {
     }
 }
 
+- (BOOL)hasStorage {
+    @synchronized (self) {
+        if (self.attachingStorage) return YES;
+        for (AsbUsbConnection *port in _connections)
+            if (port->_storage.key.token) return YES;
+    }
+    return NO;
+}
+
 - (NSArray<NSDictionary *> *)connectedDevices {
     NSMutableArray *current = [NSMutableArray array];
     @synchronized (self) {
@@ -418,6 +428,7 @@ static NSArray *availableDevices(BOOL assigned) {
         }
         if (connected) {
             result = [selected connect:deviceId];
+            self.attachingStorage = NO;
             if (result) return;
         } else if (selected->_storage.key.token) {
             UsbStorageState state;
@@ -714,6 +725,7 @@ static int selectInterface(void *context, const AsbUsbConfig *config, unsigned i
 
     uint16_t vendor = [property(node, @"idVendor") unsignedShortValue];
     uint16_t product = [property(node, @"idProduct") unsignedShortValue];
+    self.owner.attachingStorage = isStorage;
     uint32_t result = isStorage && !self.owner.storageOnline ? ASB_USB_AGENT_REQUIRED :
         _path ? [self connectSocket:node speed:speed] : ASB_OK;
     IOObjectRelease(node);

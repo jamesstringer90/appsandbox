@@ -11,6 +11,7 @@ FOUNDATION_EXPORT NSNotificationName const AsbUsbStorageChanged;
 - (nullable instancetype)initWithArguments:(NSMutableArray<NSString *> *)arguments;
 - (instancetype)initWithController:(VZUSBController *)controller;
 - (NSDictionary *)status;
+- (BOOL)hasStorage;
 - (NSArray<NSDictionary *> *)connectedDevices;
 - (uint32_t)setDevice:(nullable NSString *)deviceId connected:(BOOL)connected force:(BOOL)force;
 - (nullable NSString *)storageCommand:(char *)watch now:(uint64_t)now;
