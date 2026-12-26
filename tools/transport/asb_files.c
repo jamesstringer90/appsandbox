@@ -18,7 +18,9 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #endif
 #endif
 
@@ -579,7 +581,10 @@ static FILE *open_file(const char *path,const FileStage *stage,uint64_t *size)
     int fd=open_path_at(stage?stage->root:-1,path,(stage?O_WRONLY|O_CREAT|O_EXCL:O_RDONLY)|O_NONBLOCK,0600);
     if (fd<0) return NULL;
     struct stat st;
-    if (fstat(fd,&st) || !S_ISREG(st.st_mode)) { close(fd);errno=EACCES;return NULL; }
+    if (fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+        (stage && (st.st_uid!=stage->identity.st_uid || (st.st_mode&0022)))) {
+        close(fd);errno=EACCES;return NULL;
+    }
     if (size) *size=(uint64_t)st.st_size;
     FILE *f=fdopen(fd,stage?"wb":"rb");if (!f) close(fd);return f;
 }
@@ -599,12 +604,16 @@ static uint32_t publish(const FileStage *stage,const char *name)
     }
     return error;
 }
-static void remove_stage(FileStage *stage)
+static void unlink_stage(const FileStage *stage)
 {
     struct stat current;
-    if (asb_fs_remove_contents(stage->root) && !fstatat(stage->parent,stage->name,&current,AT_SYMLINK_NOFOLLOW) &&
+    if (!fstatat(stage->parent,stage->name,&current,AT_SYMLINK_NOFOLLOW) &&
         current.st_dev==stage->identity.st_dev && current.st_ino==stage->identity.st_ino)
         unlinkat(stage->parent,stage->name,AT_REMOVEDIR);
+}
+static void remove_stage(FileStage *stage)
+{
+    if (asb_fs_remove_contents(stage->root)) unlink_stage(stage);
     close(stage->root);close(stage->parent);
 }
 static uint32_t stage_directory(const char *parent,FileStage *stage)
@@ -624,9 +633,18 @@ static uint32_t stage_directory(const char *parent,FileStage *stage)
         if (fstatat(stage->parent,stage->name,&created,AT_SYMLINK_NOFOLLOW)) { error=io_error();break; }
         stage->root=openat(stage->parent,stage->name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
         if (stage->root<0) { error=io_error();break; }
-        if (!fstat(stage->root,&stage->identity) && stage->identity.st_dev==created.st_dev &&
-            stage->identity.st_ino==created.st_ino && (stage->identity.st_mode&0777)==0700) return 0;
-        close(stage->root);error=ASB_FILES_DATA;break;
+        if (fstat(stage->root,&stage->identity) || stage->identity.st_dev!=created.st_dev ||
+            stage->identity.st_ino!=created.st_ino) {
+            close(stage->root);error=ASB_FILES_DATA;break;
+        }
+        if ((stage->identity.st_mode&0777)==0700) return 0;
+#ifdef __linux__
+        struct statfs fs;
+        if (stage->identity.st_uid==geteuid() && (stage->identity.st_mode&0722)==0700 &&
+            !fstatfs(stage->root,&fs) && (fs.f_type==EXFAT_SUPER_MAGIC || fs.f_type==MSDOS_SUPER_MAGIC)) return 0;
+#endif
+        unlink_stage(stage);
+        close(stage->root);error=ASB_FILES_DENIED;break;
     }
     close(stage->parent);return error;
 }
