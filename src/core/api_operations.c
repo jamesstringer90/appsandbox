@@ -6,7 +6,7 @@
 #define ASB_STRING(x) ASB_STRING_VALUE(x)
 #define BOOL "{\"type\":\"boolean\"}"
 #define OS_TYPE "{\"type\":\"string\",\"description\":\"windows11, ubuntu2604lts, or macos27. These identify Windows 11, Ubuntu 26.04 LTS, and macOS 27. Other Linux distributions and versions are unsupported.\"}"
-#define IMAGE "{\"type\":\"string\",\"description\":\"Host path to a Windows or Ubuntu installer ISO. Omit for macos27: AppSandbox automatically downloads and caches the macOS restore image. Omit when using a template.\"}"
+#define IMAGE "{\"type\":\"string\",\"description\":\"Host path to a Windows ISO or ESD, or an Ubuntu ISO. Omit to download Windows 11 Home for the host architecture and preferred language (fallback en-US), Ubuntu 26.04 LTS Desktop, or a macOS restore image on Mac. Omit when using a template.\"}"
 #define NET_ADAPTER "{\"type\":\"string\",\"description\":\"Windows External networking adapter name or the netAdapter value of an existing switch from host_status. Use an empty string for automatic adapter selection.\"}"
 #define RAM "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Even MB, at least 4096. Omitted or zero uses half host RAM, capped at 12288 MB with a 4096 MB floor. Explicit allocations may exceed the default cap.\"}"
 #define DISK "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Ubuntu 26.04 LTS: minimum and default 40 GB. Windows/macOS: minimum and default 64 GB. Omitted or zero uses the default or the larger template disk size.\"}"
@@ -18,6 +18,7 @@
 #define OP(name,description,method,path,properties,required) \
     "{\"name\":\"" name "\",\"description\":\"" description "\",\"method\":\"" method "\",\"path\":\"" path "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" properties "},\"required\":[" required "],\"additionalProperties\":false}}"
 #define GPU_MEMORY "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Dedicated GPU memory in MiB for App Sandbox Metal GPU on a Windows VM on macOS. The minimum and default are 2 GB (2048 MiB); 0 selects the default.\"}"
+#define PROGRESS " During creation, imageStage identifies image activity, progress is a percentage, downloadKbps is kilobits per second and downloadEta is seconds remaining."
 #define CONFIG "\"name\":" STR ",\"osType\":" OS_TYPE ",\"imagePath\":" IMAGE ",\"diskDirectory\":" STR ",\"templateName\":" STR ",\"templateId\":" STR ",\"ramMb\":" RAM ",\"hddGb\":" DISK ",\"cpuCores\":" INT ",\"gpuMode\":" INT ",\"gpuId\":" STR ",\"gpuMemoryMb\":" GPU_MEMORY ",\"networkMode\":" INT ",\"netAdapter\":" NET_ADAPTER ",\"adminUser\":" STR ",\"adminPass\":" STR ",\"testMode\":" BOOL ",\"sshEnabled\":" BOOL ",\"sshDeployKey\":" BOOL ",\"isTemplate\":" BOOL
 #define EDIT "\"ramMb\":{\"type\":\"integer\",\"minimum\":4096,\"description\":\"Even MB, at least 4096.\"},\"cpuCores\":" INT ",\"hddGb\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Grow the virtual disk of a stopped VM.\"},\"gpuMode\":" INT ",\"gpuId\":" STR ",\"gpuMemoryMb\":" GPU_MEMORY ",\"networkMode\":" INT ",\"netAdapter\":" NET_ADAPTER
 #define PAD_ACTION ",\"gamepad\""
@@ -31,7 +32,7 @@ const char *asb_api_operations_json(void)
 {
     return "{\"operations\":["
         OP("api_version","Read API version and platform capabilities.","GET","/version","","") ","
-        OP("host_status","Read host capacity, available resources, and external network choices on Windows.","GET","/host","","") ","
+        OP("host_status","Read host capacity, available resources, cachedImages (directory and download times by guest OS in Unix seconds, zero if absent), and external network choices on Windows.","GET","/host","","") ","
         OP("host_monitors","List host monitors for Swarm Manager by id, name, primary flag and desktop bounds (x right, y down, relative to primary). gridFullscreen identifies the active Swarm Manager monitor. Requires the desktop app.","GET","/host/monitors","","") ","
         OP("grid_open","Open Swarm Manager in a window with all running viewers. This also exits fullscreen. Verify asynchronously with grid_status.","POST","/host/grid/window","","") ","
         OP("grid_fullscreen","Show Swarm Manager fullscreen on a monitor by id from host_monitors. Omit expandedVmId or pass all to show all running VMs. Pass a running VM id to show only that VM. Placement is asynchronous. Check host_monitors and grid_status.","POST","/host/grid","\"monitorId\":" STR "," GRID_EXPANDED,"\"monitorId\"") ","
@@ -42,16 +43,16 @@ const char *asb_api_operations_json(void)
             "\"order\":{\"type\":\"array\",\"uniqueItems\":true,\"maxItems\":" ASB_STRING(ASB_GRID_MAX_PANES) ",\"items\":{\"type\":\"string\",\"pattern\":\"^vm-[0-9a-f]{16}$\"}},"
             GRID_EXPANDED ",\"reset\":" BOOL,"") ","
         OP("grid_close","Close Swarm Manager and return to List without stopping any VM.","DELETE","/host/grid","","") ","
-        OP("vm_list","List VMs and their persistent VM IDs.","GET","/vms","","") ","
-        OP("vm_status","Read a VM by its persistent VM ID.","GET","/vm-ids/{vm_id}",VM,"\"vm_id\"") ","
+        OP("vm_list","List VMs and their persistent VM IDs." PROGRESS,"GET","/vms","","") ","
+        OP("vm_status","Read a VM by its persistent VM ID." PROGRESS,"GET","/vm-ids/{vm_id}",VM,"\"vm_id\"") ","
         OP("vm_create","Create a VM; validation and asynchronous provisioning are owned by the API.","POST","/vms",CONFIG,"\"name\",\"osType\"") ","
         OP("vm_edit","Edit a stopped, fully installed VM.","PUT","/vm-ids/{vm_id}",VM "," EDIT,"\"vm_id\"") ","
         OP("vm_start","Start a VM. Set openDisplay to false to skip the standalone viewer. When open, Swarm Manager shows every running VM. Snapshot and branch options require the host capability.","POST","/vm-ids/{vm_id}/start",VM ",\"snapIndex\":" INT ",\"branchIndex\":" INT ",\"branchName\":" STR ",\"openDisplay\":" BOOL,"\"vm_id\"") ","
         OP("vm_shutdown","Request graceful VM shutdown.","POST","/vm-ids/{vm_id}/shutdown",VM,"\"vm_id\"") ","
         OP("vm_stop","Force-stop a VM.","POST","/vm-ids/{vm_id}/stop",VM,"\"vm_id\"") ","
         OP("vm_delete","Delete a VM. Template IDs and template resources are rejected.","POST","/vm-ids/{vm_id}/delete",VM,"\"vm_id\"") ","
-        OP("template_list","List completed templates and their persistent template IDs.","GET","/templates","","") ","
-        OP("template_status","Read a template or template build by template ID.","GET","/template-ids/{template_id}",TEMPLATE,"\"template_id\"") ","
+        OP("template_list","List ready templates in templates and active builds in buildingTemplates, with persistent template IDs." PROGRESS,"GET","/templates","","") ","
+        OP("template_status","Read a template or template build by template ID." PROGRESS,"GET","/template-ids/{template_id}",TEMPLATE,"\"template_id\"") ","
         OP("template_create","Create a template, using template-specific resource identity.","POST","/templates",CONFIG,"\"name\",\"osType\"") ","
         OP("template_delete","Delete a template or cancel its build. Ordinary VMs are rejected.","DELETE","/template-ids/{template_id}",TEMPLATE,"\"template_id\"") ","
         OP("display_status","Read viewer readiness, fullscreen, the saved display watcher setting and guest HDR state. hdrEnabled and automaticallyDisableExtraDisplays are null until the guest reports support.","GET","/vm-ids/{vm_id}/display",VM,"\"vm_id\"") ","

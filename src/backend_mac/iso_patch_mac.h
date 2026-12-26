@@ -18,7 +18,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 
 + (NSString *)currentKeyboardSourceID;
 
-+ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
++ (void)buildUbuntuDiskWithISO:(nullable NSURL *)isoURL
                        outDisk:(NSURL *)diskURL
                         vmName:(NSString *)name
                      adminUser:(NSString *)user

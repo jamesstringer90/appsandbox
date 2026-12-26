@@ -267,7 +267,11 @@ class Client:
 
     # ---- host / templates / ssh / snapshots ----
     def host(self):              return self._query("GET", "/host")
-    def templates(self):         return self._query("GET", "/templates").get("templates", [])
+    def templates(self, *, include_building=False):
+        data = self._query("GET", "/templates")
+        ready = data.get("templates", [])
+        return ready + data.get("buildingTemplates", []) if include_building else ready
+
     def _template_path(self,name=None,*,template_id=None):
         if template_id is not None:
             if name is not None: raise ValueError('Specify either name or template_id, not both')

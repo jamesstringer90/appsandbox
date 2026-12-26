@@ -272,7 +272,7 @@ static uint32_t find_object_by_type(hive_t *h, uint32_t objects, uint32_t type,
     return NIL;
 }
 
-int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g, uint8_t **out, size_t *out_len){
+int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g, const char *locale, uint8_t **out, size_t *out_len){
     if (tpl_len < 0x1000 || memcmp(tpl,"regf",4)) return -1;
     hive_t hv; hv.cap = tpl_len + 0x4000; hv.b = malloc(hv.cap); if(!hv.b) return -1; memcpy(hv.b,tpl,tpl_len);
     hv.len = tpl_len; hv.abump = 0; hv.aend = 0;
@@ -302,8 +302,6 @@ int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g, uint8_t 
     strip_template_elems(h, bm_elems);
     strip_template_elems(h, ld_elems);
 
-    /* {bootmgr}: device -> ESP, default(23000003)=loader, displayorder(24000001)=[loader].
-     * Keeps the template's 12000004(desc)/12000005(locale)/14000006(inherit->global). */
     device_blob(blob, g->esp_part_guid, g->disk_guid);
     set_element(h, bm_elems, "11000001", 3, blob, 88);
     l = str_utf16(loader_guid, buf, 0); set_element(h, bm_elems, "23000003", 1, buf, l);
@@ -355,9 +353,15 @@ int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g, uint8_t 
      *     \boot.wim) that a real bcdboot store never carries.
      * Win11 ARM64 ships no memtest.efi, so (correctly) NO {memdiag} object. */
     uint32_t resume = find_object_by_type(h, objects, 0x10200004, NULL, NULL);
+    uint32_t rs_elems = resume != NIL ? find_subkey(h, resume, "Elements") : NIL;
+    if (locale && *locale && strlen(locale) < sizeof(buf)/2) {
+        l = str_utf16(locale,buf,0);
+        set_element(h,bm_elems,"12000005",1,buf,l);
+        set_element(h,ld_elems,"12000005",1,buf,l);
+        if (rs_elems != NIL) set_element(h,rs_elems,"12000005",1,buf,l);
+    }
     if (resume != NIL){
         char resume_guid[64]; nk_name(h, resume, resume_guid, sizeof resume_guid);  /* "{...}" */
-        uint32_t rs_elems = find_subkey(h, resume, "Elements");
         if (rs_elems != NIL){
             strip_template_elems(h, rs_elems);
             device_blob(blob, g->win_part_guid, g->disk_guid);

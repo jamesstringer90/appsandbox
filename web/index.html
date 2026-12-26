@@ -87,6 +87,7 @@
             <span class="win-only">Snapshot</span>
         </div>
         <div id="vm-grid"></div>
+        <div id="download-stats" role="tooltip"></div>
         <div id="grid-picker" hidden>
             <form class="grid-panel" aria-labelledby="grid-picker-title">
                 <h2 id="grid-picker-title">Start VMs</h2>
@@ -167,11 +168,32 @@
     <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="create-title">
         <h3 id="create-title">New Sandbox</h3>
         <div class="modal-form-body">
-            <div id="os-type" role="radiogroup" aria-label="Operating system" onchange="applyOsTypeUI()">
+            <div id="os-type" class="create-choices" role="radiogroup" aria-label="Operating system" onchange="applyOsTypeUI()">
                 <label><input type="radio" name="os" value="windows11" checked><svg aria-hidden="true"><use href="#i-windows11"/></svg>Windows 11</label>
                 <label><input type="radio" name="os" value="ubuntu2604lts"><svg aria-hidden="true"><use href="#i-ubuntu2604lts"/></svg>Ubuntu 26.04 LTS</label>
                 <label><input type="radio" name="os" value="macos27"><svg aria-hidden="true"><use href="#i-macos27"/></svg>macOS 27</label>
             </div>
+            <div class="create-line">
+                <div class="create-field">
+                    <div id="install-source" class="create-choices" role="radiogroup" aria-label="Installation source" onchange="applyInstallSource()">
+                        <label><input type="radio" name="source" value="auto" checked><svg aria-hidden="true"><use href="#i-network"/></svg><span id="download-choice">Download automatically</span></label>
+                        <label><input type="radio" name="source" value="file"><svg aria-hidden="true"><use href="#i-files"/></svg>Choose ISO</label>
+                        <label><input type="radio" name="source" value="template"><svg aria-hidden="true"><use href="#i-branch"/></svg>Create from template</label>
+                    </div>
+                    <span class="host-info" id="download-info"></span>
+                    <div class="image-row" hidden>
+                        <input type="text" id="image-path" placeholder="Path to ISO" aria-label="Installation image path" aria-describedby="image-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
+                        <button id="btn-browse" onclick="sendCmd('browseImage')">Browse…</button>
+                    </div>
+                    <span class="field-warn" id="image-warn" aria-live="polite"></span>
+                    <div class="template-dropdown" id="template-dropdown" hidden>
+                        <button class="template-dropdown-selected" id="template-dropdown-selected" aria-expanded="false" aria-controls="template-dropdown-list">Choose a template</button>
+                        <div class="template-dropdown-list" id="template-dropdown-list"></div>
+                    </div>
+                    <span class="host-info" id="no-templates" hidden>No templates for this OS yet. Choose a download or local image, then select Build Template.</span>
+                </div>
+            </div>
+
             <div class="create-line">
                 <div class="create-field">
                     <label for="vm-name">Sandbox name</label>
@@ -179,33 +201,6 @@
                     <span class="field-warn" id="vm-name-warn" aria-live="polite"></span>
                 </div>
             </div>
-            <div class="create-line">
-                <div class="create-field install-image">
-                    <label for="image-path">Installation image</label>
-                    <div class="image-row">
-                        <span id="macos-image-source" style="display:none">Automatic download</span>
-                        <input type="text" id="image-path" class="needs-iso" placeholder="Path to ISO" autocorrect="off" autocapitalize="off" spellcheck="false">
-                        <button id="btn-browse" class="needs-iso" onclick="sendCmd('browseImage')">Browse…</button>
-                    </div>
-                </div>
-                <span class="templates-supported source-or">or</span>
-                <div class="create-field templates-supported">
-                    <label for="template-dropdown-selected">Template</label>
-                    <div class="template-dropdown" id="template-dropdown">
-                        <button class="template-dropdown-selected" id="template-dropdown-selected" aria-expanded="false" aria-controls="template-dropdown-list">(None)</button>
-                        <div class="template-dropdown-list" id="template-dropdown-list"></div>
-                        <input type="hidden" id="template-select" value="">
-                    </div>
-                </div>
-            </div>
-            <label class="needs-linux-version">Distribution:</label>
-            <div class="form-row needs-linux-version">
-                <select id="linux-version">
-                    <option value="ubuntu-26.04" selected>Ubuntu 26.04 LTS</option>
-                </select>
-                <span class="host-info">Downloaded on first create (~600 MB), cached on the host</span>
-            </div>
-
             <h4>Hardware</h4>
             <div class="create-line">
                 <div class="create-field">
@@ -287,7 +282,7 @@
         </div>
         <div class="modal-buttons">
             <button onclick="closeCreateModal()">Cancel</button>
-            <button id="btn-create-template" class="templates-supported" disabled onclick="onCreateTemplate()">Build Template</button>
+            <button id="btn-create-template" disabled onclick="onCreateTemplate()">Build Template</button>
             <button id="btn-create" class="primary" disabled onclick="onCreateVm()">Create Sandbox</button>
         </div>
     </div>

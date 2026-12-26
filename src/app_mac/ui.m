@@ -161,7 +161,7 @@ static void sendVmListChanged(void) {
         @"vms": jsVms,
         @"hostInfo": buildHostInfoDict(),
     });
-    ui_post_message(@{ @"type": @"templates", @"templates": asb_mac_templates() });
+    ui_post_message(@{ @"type": @"templates", @"templates": asb_mac_templates(nil) });
 }
 
 static void sendFullState(void) {
@@ -174,7 +174,7 @@ static void sendFullState(void) {
         @"hostInfo": buildHostInfoDict(),
         @"adapters": @[],
         @"defaultAdapter": @0,
-        @"templates": asb_mac_templates(),
+        @"templates": asb_mac_templates(nil),
     });
 }
 
@@ -435,11 +435,11 @@ static void handleBrowseImage(NSDictionary *msg) {
         panel.allowsMultipleSelection = NO;
         NSMutableArray<UTType *> *types = [NSMutableArray array];
         UTType *iso  = [UTType typeWithFilenameExtension:@"iso"];
-        UTType *ipsw = [UTType typeWithFilenameExtension:@"ipsw"];
+        UTType *esd = [UTType typeWithFilenameExtension:@"esd"];
+        if (esd)  [types addObject:esd];
         if (iso)  [types addObject:iso];
-        if (ipsw) [types addObject:ipsw];
         panel.allowedContentTypes = types;
-        panel.message = @"Select a Windows ISO (.iso) or macOS restore image (.ipsw)";
+        panel.message = @"Select an ISO or Windows ESD";
         [panel beginWithCompletionHandler:^(NSModalResponse result) {
             NSString *path = @"";
             if (result == NSModalResponseOK && panel.URL) path = panel.URL.path;
@@ -475,6 +475,7 @@ static void handleGetDiskSpace(NSDictionary *msg) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int freeGb = validPath ? [HostInfo freeGbForDirectory:path] : -1;
         ui_post_message(@{ @"type": @"diskSpace", @"path": path,
+                    @"cachedImages": [HostInfo cachedImages],
                     @"requestId": requestId, @"freeGb": @(freeGb) });
     });
 }

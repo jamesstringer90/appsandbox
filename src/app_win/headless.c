@@ -31,6 +31,7 @@
 #include "api_json.h"
 #include "audio_session.h"
 #include "usb_device.h"
+#include "../../tools/iso-patch/image_cache.h"
 #include "api_operations.h"
 #include "api_contract.h"
 #include "mcp_server.h"
@@ -274,6 +275,14 @@ static const char *derive_state(VmInstance *v)
     return "online";
 }
 
+static int append_build_json(char *out, int cap, int pos, const VmInstance *v)
+{
+    return pos + sprintf_s(out + pos, cap - pos,
+        ",\"imageStage\":\"%ls\",\"progress\":%d,\"downloadKbps\":%d,\"downloadEta\":%d,\"vhdxStaging\":%s",
+        v ? asb_api_image_stage(v->building_vhdx, v->vhdx_step) : L"", v ? v->vhdx_progress : 100,
+        v ? v->download_kbps : 0, v ? v->download_eta : 0, v && v->building_vhdx && v->vhdx_staging ? "true" : "false");
+}
+
 /* Cheap per-VM status object (no disk I/O -- snapshot tree is a separate route). */
 static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
@@ -291,15 +300,15 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     asb_vm_disk_directory((AsbVm)v, disk_directory, MAX_PATH);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskDirectory\":");
     pos = append_wstr(out, cap, pos, disk_directory);
+    pos = append_build_json(out, cap, pos, v);
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
-        "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
+        "\"building\":%s,\"sshState\":%d,\"sshPort\":%lu,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
         "\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
         v->install_complete ? "true" : "false", v->building_vhdx ? "true" : "false",
-        v->vhdx_progress,
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
@@ -328,9 +337,10 @@ static int append_template_json(char *out,int cap,int pos,AsbTemplateId id)
     pos=append_wstr(out,cap,pos,asb_api_guest_os_type(index>=0?asb_template_os_type(index):builder->os_type));
     pos+=sprintf_s(out+pos,cap-pos,",\"osName\":");
     pos=append_wstr(out,cap,pos,asb_api_guest_os_name(index>=0?asb_template_os_type(index):builder->os_type));
-    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s,\"progress\":%d}",
+    pos=append_build_json(out,cap,pos,builder);
+    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s}",
         index>=0?asb_template_hdd_gb(index):builder->hdd_gb,index>=0?"true":"false",
-        index>=0?"ready":"building",index>=0?"false":"true",index>=0?100:builder->vhdx_progress);
+        index>=0?"ready":"building",index>=0?"false":"true");
     return pos;
 }
 
@@ -380,7 +390,43 @@ void asb_api_append_network_choices(JsonBuilder *json)
     jb_array_end(json);
 }
 
-static int build_host_info(char *buf, int cap)
+static CachedImages cached_images(wchar_t *directory)
+{
+    CachedImages images = {0};
+    wchar_t pattern[MAX_PATH + 2];
+    WIN32_FIND_DATAW file;
+    if (image_cache_path(directory)) { directory[0] = 0; return images; }
+    swprintf_s(pattern, ARRAYSIZE(pattern), L"%s\\*", directory);
+    HANDLE search = FindFirstFileW(pattern, &file);
+    if (search == INVALID_HANDLE_VALUE) return images;
+    do {
+        if ((file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !(file.nFileSizeHigh || file.nFileSizeLow)) continue;
+        char name[MAX_PATH];
+        if (WideCharToMultiByte(CP_UTF8, 0, file.cFileName, -1, name, sizeof(name), NULL, NULL)) {
+            ULARGE_INTEGER modified;
+            modified.LowPart = file.ftLastWriteTime.dwLowDateTime;
+            modified.HighPart = file.ftLastWriteTime.dwHighDateTime;
+            image_cache_entry(&images, name, (int64_t)(modified.QuadPart / 10000000) - 11644473600LL);
+        }
+    } while (FindNextFileW(search, &file));
+    FindClose(search);
+    return images;
+}
+
+void asb_api_append_cached_images(JsonBuilder *json)
+{
+    wchar_t directory[MAX_PATH], dates[96];
+    CachedImages images = cached_images(directory);
+    jb_append(json, L",\"cachedImages\":");
+    jb_object_begin(json);
+    jb_string(json, L"directory", directory);
+    swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld", images.windows, images.ubuntu);
+    jb_append(json, dates);
+    jb_object_end(json);
+}
+
+static int build_host_info(char *buf, int cap, const wchar_t *images_json)
 {
     MEMORYSTATUSEX ms; ULARGE_INTEGER freeB;
     const GpuList *gpus = asb_gpu_list();
@@ -421,6 +467,8 @@ static int build_host_info(char *buf, int cap)
     JsonBuilder json;
     jb_init(&json, choices, ARRAYSIZE(choices));
     json.count = 1;
+    if (images_json) jb_append(&json, images_json);
+    else asb_api_append_cached_images(&json);
     asb_api_append_network_choices(&json);
     int bytes = WideCharToMultiByte(CP_UTF8, 0, choices, -1, buf + pos, cap - pos - 1, NULL, NULL);
     if (bytes) pos += bytes - 1;
@@ -438,6 +486,7 @@ typedef struct {
     PHTTP_REQUEST request;
     wchar_t body[65536];
     BOOL valid_body;
+    wchar_t cached_images[MAX_PATH * 2 + 128];
     USHORT status;
     char reason[64];
     char *response;
@@ -1379,7 +1428,7 @@ static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
 }
 
 static const char *validate_create(const wchar_t *name, const wchar_t *os,
-                                   const wchar_t *tpl, const wchar_t *img,
+                                   const wchar_t *tpl,
                                    BOOL is_template, int ram_mb, int hdd_gb,
                                    int cpu_cores, int gpu_mode, int net_mode)
 {
@@ -1414,8 +1463,6 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
         if (tn && _wcsicmp(tn, name) == 0) return "A template with this name already exists.";
     }
 
-    /* image-or-template required; template constraints */
-    if (!from_template && (!img || !img[0])) return "An image (ISO) or template is required.";
     if (is_template && from_template)        return "Cannot create a template from another template.";
     if (is_template && !is_win)              return "Templates are only supported for Windows.";
 
@@ -1652,7 +1699,7 @@ static int handle_request(PHTTP_REQUEST req)
     }
 
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/host") == 0) {
-        build_host_info(buf, sizeof(buf));
+        build_host_info(buf, sizeof(buf), g_gui_call ? g_gui_call->cached_images : NULL);
         send_json(req->RequestId, 200, "OK", buf);
         return 0;
     }
@@ -1664,6 +1711,14 @@ static int handle_request(PHTTP_REQUEST req)
         for (i = 0; i < count; i++) {
             if (i) pos += sprintf_s(buf + pos, sizeof(buf) - pos, ",");
             pos=append_template_json(buf,sizeof(buf),pos,asb_template_id(i));
+        }
+        pos += sprintf_s(buf + pos, sizeof(buf) - pos, "],\"buildingTemplates\":[");
+        int emitted = 0;
+        for (i = 0; i < asb_vm_count(); i++) {
+            VmInstance *v = asb_vm_instance(asb_vm_get(i));
+            if (!v || !v->is_template) continue;
+            if (emitted++) pos += sprintf_s(buf + pos, sizeof(buf) - pos, ",");
+            pos = append_template_json(buf, sizeof(buf), pos, v->unique_id);
         }
         sprintf_s(buf + pos, sizeof(buf) - pos, "]}");
         send_json(req->RequestId, 200, "OK", buf);
@@ -1836,7 +1891,7 @@ static int handle_request(PHTTP_REQUEST req)
                 }
             }
             {
-                const char *verr = validate_create(name, os, tpl, img,
+                const char *verr = validate_create(name, os, tpl,
                     cfg.is_template, (int)cfg.ram_mb, (int)cfg.hdd_gb, (int)cfg.cpu_cores,
                     cfg.gpu_mode, cfg.network_mode);
                 if (verr) {
@@ -2615,6 +2670,11 @@ static DWORD WINAPI api_thread(LPVOID unused)
                 stop=handle_request(req);
                 g_request_body=NULL;
                 continue;
+            }
+            if (req->Verb == HttpVerbGET && path && !wcscmp(path, L"/v1/host")) {
+                JsonBuilder images;
+                jb_init(&images, call.cached_images, ARRAYSIZE(call.cached_images));
+                asb_api_append_cached_images(&images);
             }
             call.done = CreateEventW(NULL, TRUE, FALSE, NULL);
             if (!call.done) break;

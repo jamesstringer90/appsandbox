@@ -119,6 +119,8 @@ typedef struct {
     volatile LONG agent_version;
     volatile LONG legacy_disk_resize_supported;
     BOOL        state_save_pending;
+    int         download_kbps;
+    int         download_eta;
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.

@@ -6,14 +6,16 @@ Both repositories use `usb-passthrough`. The Windows x64 host has run with real 
 
 | Repository | Starting point for this handoff |
 | --- | --- |
-| [App Sandbox](https://github.com/jamesstringer90/appsandbox/tree/usb-passthrough) | `a6918c1` includes the source pin. Compare with `main` at `390a286`. The full builds and HCS tests cover the Windows sources from `1144329`, unchanged by the pin commits. |
+| [App Sandbox](https://github.com/jamesstringer90/appsandbox/tree/usb-passthrough) | Includes `main` through `4e9a556` and the QEMU source pin from `a6918c1`. |
 | [asb-qemu](https://github.com/jamesstringer90/asb-qemu/tree/usb-passthrough) | `e0f7e49c5f50e6f61230c411736166cbe7f503f6` builds the new USB device only on Darwin hosts. The fork changes start after `e7ce983`. Edit QEMU in this repository. |
 | [Source pin](vendor/qemu-ivshmem/source-version.json) | The full revision fixes the source for this branch. The empty tag uses the pinned commit. Tagged builds retain the tag check. |
 | [Staged runtime](vendor/qemu-ivshmem/dist/VERSIONS.txt) | Still `e7ce983`. The binary, version record and notices describe that build. No Mac binary, release or tag was produced for this handoff. |
 
 ## Integration with main
 
-The USB work branched from `390a286`. A merge preview against `origin/main` at `4e9a556` found two conflicts introduced by the installation image download changes. In [Windows API routing](src/app_win/headless.c), keep the USB and image cache includes. In [the Windows tray exit handler](src/app_win/ui.c), preserve both download cancellation and the file transfer and USB storage warnings. Check the combined exit flow for duplicate prompts. Retest automatic downloads, local media, templates and shutdown after integrating. The test results below apply to the USB branch before that merge.
+The merge includes automatic Windows and Ubuntu image downloads. [Windows API routing](src/app_win/headless.c) supports both the image cache and USB operations. The [Windows quit dialog](src/app_win/ui.c) combines active downloads, file transfers and attached USB storage in one confirmation. A single VM shutdown checks only that VM's transfers and storage.
+
+After the merge, both Windows architectures passed full rebuilds. On x64, existing Windows and Ubuntu guests passed simultaneous USB assignment, isolation and safe storage ejection. The image cache and progress API checks passed. The invalid GPU mode test still expects `gpuMode` in the HTTP 400 message and gets `Invalid GPU mode.` Verify automatic downloads and the combined quit dialog interactively. Earlier provisioning results below predate the merge.
 
 ## Build on Apple silicon
 

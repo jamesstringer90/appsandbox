@@ -1,6 +1,7 @@
 /* wim.c -- WIM/ESD header + offset(lookup)-table parser. See wim.h. */
 
 #include "wim.h"
+#include "lzms.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,16 @@ typedef struct {
     wim_block_t blocks[WIM_READ_SLOTS];
 } wim_cache_set_t;
 
+typedef struct {
+    pthread_mutex_t lock;
+    size_t index;
+    uint8_t *data;
+} solid_cache_t;
+
 struct wim {
+    wim_solid_chunk_t *chunks;
+    size_t nchunks;
+    solid_cache_t *solid;
     uint64_t        size;
     wim_cache_set_t *cache;
     size_t         *index;
@@ -55,6 +65,16 @@ static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); 
 static uint32_t le32(const uint8_t *p) { return (uint32_t)(p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24)); }
 static uint64_t le64(const uint8_t *p) { uint64_t v=0; for(int i=0;i<8;i++) v|=(uint64_t)p[i]<<(8*i); return v; }
 
+static int read_at(const wim_t *w, uint8_t *dst, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(w->fd, dst + done, len - done, (off_t)(off + done));
+        if (r > 0) done += (size_t)r;
+        else if (r == 0 || errno != EINTR) return -1;
+    }
+    return 0;
+}
+
 static int read_block(const wim_t *w, wim_block_t *block, uint64_t off) {
     if (!block->data) {
         block->data = malloc(WIM_READ_SIZE);
@@ -62,18 +82,14 @@ static int read_block(const wim_t *w, wim_block_t *block, uint64_t off) {
     }
     block->used = 0;
     size_t len = w->size - off < WIM_READ_SIZE ? (size_t)(w->size - off) : WIM_READ_SIZE;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t r = pread(w->fd, block->data + done, len - done, (off_t)(off + done));
-        if (r > 0) done += (size_t)r;
-        else if (r == 0 || errno != EINTR) return -1;
-    }
+    if (read_at(w, block->data, len, off)) return -1;
     block->offset = off;
     return 0;
 }
 
 int wim_pread(const wim_t *w, void *buf, size_t len, uint64_t off) {
     if (off > w->size || len > w->size - off) return -1;
+    if (len >= WIM_READ_SIZE) return read_at(w, buf, len, off);
     uint8_t *dst = buf;
     while (len) {
         wim_cache_set_t *cache = &w->cache[(off / WIM_READ_SIZE) % WIM_READ_SETS];
@@ -145,6 +161,121 @@ static void load_xml(wim_t *w) {
     w->xml_len   = o;
 }
 
+static int add_solid_container(wim_t *w, const wim_resource_t *r, uint64_t *total) {
+    uint8_t hdr[16];
+    if (r->offset > w->size || r->size_in_wim > w->size - r->offset ||
+        r->size_in_wim < sizeof hdr || wim_pread(w, hdr, sizeof hdr, r->offset)) return -1;
+    uint64_t left = le64(hdr);
+    uint32_t size = le32(hdr + 8);
+    if (!left || left > UINT64_MAX - *total || !size || (size & (size-1)) ||
+        size > (64u << 20) || le32(hdr + 12) != WIM_COMP_LZMS) return -1;
+    uint64_t count = 1 + (left - 1) / size;
+    if (count > (r->size_in_wim - 16) / 4 || count > (1u << 20) - w->nchunks) return -1;
+    wim_solid_chunk_t *chunks = realloc(w->chunks, (w->nchunks + count) * sizeof *chunks);
+    if (!chunks) return -1;
+    w->chunks = chunks;
+    uint64_t pos = 16 + 4 * count;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t entry[4];
+        if (wim_pread(w, entry, 4, r->offset + 16 + 4*i)) return -1;
+        uint32_t stored = le32(entry), bytes = left < size ? (uint32_t)left : size;
+        if (!stored || stored > bytes || stored > r->size_in_wim - pos) return -1;
+        chunks[w->nchunks++] = (wim_solid_chunk_t){*total, r->offset + pos, bytes, stored};
+        pos += stored;
+        *total += bytes;
+        left -= bytes;
+    }
+    return pos == r->size_in_wim ? 0 : -1;
+}
+
+static int index_solid(wim_t *w) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < w->nres;) {
+        if (!(w->res[i].flags & WIM_RESHDR_SOLID)) { i++; continue; }
+        uint64_t base = total;
+        size_t first = i;
+        while (i < w->nres && (w->res[i].flags & WIM_RESHDR_SOLID)) {
+            wim_resource_t *r = &w->res[i++];
+            if (r->orig_size == (1ull << 32)) {
+                if (memcmp(r->hash, (uint8_t[20]){0}, 20)) return -1;
+                if (add_solid_container(w, r, &total)) return -1;
+            } else if (r->orig_size) return -1;
+        }
+        if (base == total) return -1;
+        for (size_t j = first; j < i; j++) {
+            wim_resource_t *r = &w->res[j];
+            if (r->orig_size) continue;
+            if (r->offset > total - base || r->size_in_wim > total - base - r->offset) return -1;
+            r->offset += base;
+            r->orig_size = r->size_in_wim;
+        }
+    }
+    if (w->nchunks) {
+        solid_cache_t *cache = calloc(1, sizeof *cache);
+        if (!cache || pthread_mutex_init(&cache->lock, NULL)) { free(cache); return -1; }
+        cache->index = SIZE_MAX;
+        w->solid = cache;
+    }
+    return 0;
+}
+
+size_t wim_solid_count(const wim_t *w) { return w->nchunks; }
+
+const wim_solid_chunk_t *wim_solid_chunk(const wim_t *w, size_t index) {
+    return index < w->nchunks ? &w->chunks[index] : NULL;
+}
+
+size_t wim_solid_find(const wim_t *w, uint64_t offset) {
+    size_t lo = 0, hi = w->nchunks;
+    while (lo < hi) {
+        size_t mid = lo + (hi-lo)/2;
+        const wim_solid_chunk_t *c = &w->chunks[mid];
+        if (offset >= c->start + c->size) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+int wim_solid_decode(const wim_t *w, size_t index, uint8_t *out) {
+    const wim_solid_chunk_t *c = wim_solid_chunk(w, index);
+    if (!c) return -1;
+    if (c->stored == c->size) return wim_pread(w, out, c->size, c->file_offset);
+    uint8_t *src = malloc(c->stored);
+    if (!src) return -1;
+    int rc = wim_pread(w, src, c->stored, c->file_offset);
+    if (!rc) rc = lzms_decompress(src, c->stored, out, c->size);
+    free(src);
+    return rc;
+}
+
+int wim_solid_read(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
+    solid_cache_t *cache = w->solid;
+    if (!cache) return -1;
+    size_t index = wim_solid_find(w, r->offset);
+    uint64_t done = 0;
+    pthread_mutex_lock(&cache->lock);
+    while (done < r->orig_size) {
+        const wim_solid_chunk_t *c = wim_solid_chunk(w, index);
+        if (!c) break;
+        if (index != cache->index) {
+            cache->index = SIZE_MAX;
+            uint8_t *data = realloc(cache->data, c->size);
+            if (!data) break;
+            cache->data = data;
+            if (wim_solid_decode(w, index, data)) break;
+            cache->index = index;
+        }
+        size_t within = r->offset + done - c->start;
+        size_t n = c->size - within;
+        if (n > r->orig_size - done) n = r->orig_size - done;
+        memcpy(out + done, cache->data + within, n);
+        done += n;
+        index++;
+    }
+    pthread_mutex_unlock(&cache->lock);
+    return done == r->orig_size ? 0 : -1;
+}
+
 wim_t *wim_open(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
@@ -214,6 +345,7 @@ wim_t *wim_open(const char *path) {
     }
     w->nres = n;
     free(tbl);
+    if (index_solid(w)) goto fail;
     load_xml(w);          /* best-effort; xml_ascii stays NULL on failure */
     return w;
 fail:
@@ -223,6 +355,12 @@ fail:
 
 void wim_close(wim_t *w) {
     if (!w) return;
+    if (w->solid) {
+        pthread_mutex_destroy(&w->solid->lock);
+        free(w->solid->data);
+        free(w->solid);
+    }
+    free(w->chunks);
     if (w->fd >= 0) close(w->fd);
     if (w->cache) {
         for (unsigned i = 0; i < WIM_READ_SETS; i++) {
@@ -257,7 +395,7 @@ const wim_resource_t *wim_metadata_resource(const wim_t *w, uint32_t image_index
 }
 
 int wim_read_uncompressed(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
-    if (r->flags & WIM_RESHDR_COMPRESSED) return -1;     /* needs the chunk reader */
+    if (r->flags & (WIM_RESHDR_COMPRESSED | WIM_RESHDR_SOLID)) return -1;
     if (r->size_in_wim != r->orig_size) return -1;        /* uncompressed: stored == orig */
     return wim_pread(w, out, (size_t)r->orig_size, r->offset);
 }
@@ -297,6 +435,21 @@ static int xml_tag_value(const char *blk, const char *end,
     if (n >= cap) n = cap - 1;
     memcpy(out, a, n);
     out[n] = 0;
+    return 0;
+}
+
+uint32_t wim_home_arm64(const wim_t *w) {
+    if (!w || !w->xml_ascii || w->image_count > w->nres || w->image_count > 1024) return 0;
+    for (uint32_t i = 1; i <= w->image_count; i++) {
+        const char *end, *blk = xml_image_block(w->xml_ascii, i, &end);
+        char edition[64], arch[16], build[16], name[128];
+        if (blk && !xml_tag_value(blk, end, "<EDITIONID>", "</EDITIONID>", edition, sizeof edition) &&
+            !xml_tag_value(blk, end, "<ARCH>", "</ARCH>", arch, sizeof arch) &&
+            !xml_tag_value(blk, end, "<NAME>", "</NAME>", name, sizeof name) &&
+            !xml_tag_value(blk, end, "<BUILD>", "</BUILD>", build, sizeof build) &&
+            !strcmp(edition, "Core") && !strcmp(arch, "12") && !strncmp(name, "Windows 11 ", 11) &&
+            strspn(build, "0123456789") == strlen(build) && strtoul(build, NULL, 10) >= 22000) return i;
+    }
     return 0;
 }
 
