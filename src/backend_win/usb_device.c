@@ -907,6 +907,8 @@ HANDLE usb_iso_submit(UsbIso *iso, UINT32 frame, UINT32 length)
     if (!signal) signal = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!signal) return NULL;
     ULONG offset = frame * iso->size;
+    BOOL continuous = iso->input || iso->packets == 1 || length == iso->size;
+    if (!continuous) iso->streaming = FALSE;
     for (;;) {
         ResetEvent(signal);
         *io = (OVERLAPPED){ .hEvent = signal };
@@ -920,7 +922,8 @@ HANDLE usb_iso_submit(UsbIso *iso, UINT32 frame, UINT32 length)
         }
         int result = ok ? ASB_USB_COMPLETE : usb_result(iso->device, GetLastError());
         if (ok || result == ASB_USB_FORWARD) {
-            iso->active[frame] = iso->streaming = TRUE;
+            iso->active[frame] = TRUE;
+            iso->streaming = continuous;
             if (ok) SetEvent(signal);
             return signal;
         }

@@ -79,6 +79,7 @@ typedef struct {
     UsbIso *stream;
     UINT64 next;
     UINT32 size, packets, head, queued;
+    UINT32 consumed, lengths[USB_ISO_PACKETS];
     IsoFrame frames[USB_ISO_FRAMES];
 } IsoQueue;
 
@@ -574,7 +575,7 @@ static UINT32 endpoint_command(Slot *s, const Trb *cmd)
     case 15: {
         if (state != 1) return CONTEXT_STATE_ERROR;
         Transfer *active = ep->pending || ep->offset ? &ep->td : NULL;
-        if (ep->iso && ep->iso->queued)
+        if (ep->iso && ep->iso->queued && !ep->iso->consumed)
             active = &ep->iso->frames[ep->iso->head].packets[0];
         UINT32 residue = active ? active->blocks[0].trb.status & 0x1ffff : 0;
         UINT64 address = active ? active->blocks[0].address : 0;
@@ -873,27 +874,49 @@ static void iso_transfers(Slot *s, UINT32 index)
             return;
         }
     }
+    BOOL input = index & 1;
     SetThreadpoolWait(ep->wait, NULL, NULL);
     while (q->queued) {
         IsoFrame *frame = &q->frames[q->head];
-        if (frame->signal && WaitForSingleObject(frame->signal, 0) != WAIT_OBJECT_0) break;
-        UINT32 lengths[USB_ISO_PACKETS] = { 0 };
-        int result = frame->signal ? usb_iso_complete(q->stream, q->head, lengths) : ASB_USB_ERROR;
+        int result = ASB_USB_COMPLETE;
+        if (!q->consumed) {
+            if (frame->signal && WaitForSingleObject(frame->signal, 0) != WAIT_OBJECT_0) break;
+            result = frame->signal ? usb_iso_complete(q->stream, q->head, q->lengths) : ASB_USB_ERROR;
+        }
+        BOOL received = input && result == ASB_USB_COMPLETE;
+        UINT32 count = received ? q->packets : frame->count;
         BYTE *buffer = usb_iso_buffer(q->stream, q->head);
-        for (UINT32 i = 0; i < frame->count; i++) {
+        for (; q->consumed < count; q->consumed++) {
+            UINT32 i = q->consumed;
             Transfer *td = &frame->packets[i];
-            UINT32 actual = td->input ? lengths[i] : td->length;
+            if (i >= frame->count) {
+                int ready = read_transfer(s, index, q->next, td, NULL);
+                if (!ready) return;
+                q->next = td->next;
+                if (ready < 0 || td->length > q->size || TRB_TYPE(td->blocks[0].trb) == 8) {
+                    int status = ready > 0 && !td->length ? ASB_USB_COMPLETE : ASB_USB_ERROR;
+                    report_transfer(s, index, td, NULL, status, 0);
+                    ring(s, index);
+                    return;
+                }
+            }
+            UINT32 actual = received ? q->lengths[i] : td->length;
             if (TRB_TYPE(td->blocks[0].trb) == 8)
                 report_transfer(s, index, td, NULL, ASB_USB_COMPLETE, 0);
             else if (actual == UINT32_MAX)
                 report_transfer(s, index, td, NULL, ASB_USB_ERROR, 0);
             else report_transfer(s, index, td, buffer + i * q->size, result, actual);
         }
-        q->head = (q->head + 1) % USB_ISO_FRAMES;
+        q->consumed = 0;
         q->queued--;
+        q->head = (q->head + 1) % USB_ISO_FRAMES;
     }
     while (q->queued < USB_ISO_FRAMES) {
         UINT32 pos = (q->head + q->queued) % USB_ISO_FRAMES;
+        if (input && q->queued) {
+            IsoFrame *last = &q->frames[(pos + USB_ISO_FRAMES - 1) % USB_ISO_FRAMES];
+            if (last->signal && last->count < q->packets) break;
+        }
         IsoFrame *frame = &q->frames[pos];
         BYTE *buffer = usb_iso_buffer(q->stream, pos);
         UINT32 length = 0;
@@ -1006,7 +1029,7 @@ static void service_slot(Slot *s)
             ep->pending = FALSE;
             ready = report_transfer(s, i, &ep->td, ep->data, result, actual);
         }
-        if (ep->iso && ep->iso->queued) {
+        if (ep->iso && ep->iso->queued && !ep->iso->consumed) {
             HANDLE signal = ep->iso->frames[ep->iso->head].signal;
             if (!signal || WaitForSingleObject(signal, 0) == WAIT_OBJECT_0) ready = TRUE;
         }
