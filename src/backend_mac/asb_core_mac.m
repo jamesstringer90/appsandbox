@@ -1261,11 +1261,13 @@ static void update_install_progress(int idx, double frac, NSString *stage) {
     if (pct > 100) pct = 100;
     g_vms[idx].install_progress = pct;
     if (stage) {
-        strlcpy(g_vms[idx].install_status, [stage UTF8String], sizeof(g_vms[idx].install_status));
+        AsbVmMac *vm = &g_vms[idx];
+        const char *step = asb_image_progress_step(stage.UTF8String, &vm->download_kbps, &vm->download_eta);
+        strlcpy(vm->install_status, step, sizeof(vm->install_status));
     }
     post_event(CORE_VM_EVENT_PROGRESS, g_vms[idx].unique_id, pct, NULL);
     if (stage) {
-        post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[idx].unique_id, pct, [stage UTF8String]);
+        post_event(CORE_VM_EVENT_INSTALL_STATUS, g_vms[idx].unique_id, pct, g_vms[idx].install_status);
     }
     post_list_changed();
 }
@@ -2774,6 +2776,8 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"installComplete": @(vm->install_complete),
         @"installStatus":   [NSString stringWithUTF8String:vm->install_status],
         @"imageStage":      @(asb_api_image_stage(asb_mac_vm_is_building(vm), vm->install_status)),
+        @"downloadKbps":    @(vm->download_kbps),
+        @"downloadEta":     @(vm->download_eta),
         @"sshEnabled":      @(vm->ssh_enabled),
         @"sshPort":         @(vm->ssh_port),
         @"sshState":        @((vm->ssh_key_deployed && vm->ssh_state == 2) ? 4 : vm->ssh_state),

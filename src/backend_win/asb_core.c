@@ -1555,7 +1555,8 @@ static void iso_patch_progress(AsbVmId id, const char *progress)
     if (vm) {
         vm->vhdx_progress = percent;
         vm->vhdx_staging = staging;
-        if (!step || !MultiByteToWideChar(CP_UTF8, 0, step + 1, -1, vm->vhdx_step, ARRAYSIZE(vm->vhdx_step)))
+        step = asb_image_progress_step(step ? step + 1 : "", &vm->download_kbps, &vm->download_eta);
+        if (!MultiByteToWideChar(CP_UTF8, 0, step, -1, vm->vhdx_step, ARRAYSIZE(vm->vhdx_step)))
             vm->vhdx_step[0] = 0;
     }
     LeaveCriticalSection(&g_cs);

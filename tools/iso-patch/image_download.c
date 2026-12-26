@@ -35,6 +35,7 @@ void image_check_cancelled(void)
 #define image_sleep(ms) Sleep(ms)
 #define image_replace(src, dst) (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 #else
+#include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
 #define image_close close
@@ -46,6 +47,17 @@ void image_check_cancelled(void)
 #define image_sleep(ms) usleep((ms)*1000)
 #define image_replace rename
 #endif
+
+static uint64_t image_now_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
 
 static void progress(int percent, const char *step)
 {
@@ -109,6 +121,9 @@ int image_response(ImageTransfer *t, int status, int64_t length, const char *ran
     if (length <= 0) length = t->expected;
     if (length <= 0 || length > (128LL << 30) || (t->expected && t->expected != length)) return -1;
     t->total = length;
+    t->sample_ms = image_now_ms();
+    t->sample_offset = t->offset;
+    t->bytes_per_second = 0;
     t->percent = t->offset ? -1 : 0;
     return 0;
 }
@@ -123,8 +138,23 @@ int image_write(ImageTransfer *t, const void *buffer, size_t size)
     }
     t->offset += size;
     int percent = (int)(100 * t->offset / t->total);
-    if (t->percent != percent) {
-        progress(percent, "Downloading image");
+    uint64_t now = image_now_ms();
+    uint64_t elapsed = now - t->sample_ms;
+    if (elapsed >= 1000) {
+        double rate = (double)(t->offset - t->sample_offset) * 1000 / (double)elapsed;
+        t->bytes_per_second = t->bytes_per_second ? (3 * t->bytes_per_second + rate) / 4 : rate;
+        t->sample_ms = now;
+        t->sample_offset = t->offset;
+    }
+    if (t->percent != percent || elapsed >= 1000) {
+        char step[80] = "Downloading image";
+        if (t->bytes_per_second > 0) {
+            double seconds = (double)(t->total - t->offset) / t->bytes_per_second;
+            double kbps = t->bytes_per_second * 8 / 1000;
+            snprintf(step, sizeof step, "Downloading image:%.0f:%.0f",
+                     kbps < 1 ? 1 : kbps, seconds > INT_MAX ? INT_MAX : seconds);
+        }
+        progress(percent, step);
         t->percent = percent;
     }
     return 0;

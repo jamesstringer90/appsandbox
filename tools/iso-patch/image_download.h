@@ -12,6 +12,9 @@ typedef char image_path_char;
 typedef struct {
     FILE *file;
     int64_t offset, total, expected;
+    int64_t sample_offset;
+    uint64_t sample_ms;
+    double bytes_per_second;
     int percent, failed;
 } ImageTransfer;
 

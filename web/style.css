@@ -555,6 +555,24 @@ tr.selected td { background: #1a3a5a; }
     margin: 0;
     padding: 10px;
 }
+#download-stats, .resources {
+    position: fixed;
+    z-index: 3;
+    top: var(--spec-top);
+    background: #282a30;
+    border: 1px solid #ffffff24;
+    border-radius: 7px;
+    box-shadow: 0 4px 14px #0005;
+}
+#download-stats {
+    padding: 6px 10px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    visibility: hidden;
+    pointer-events: none;
+}
+#download-stats.revealed, .resources.revealed { visibility: visible; transition: visibility 0s 280ms; }
+.vm-status[data-download] { pointer-events: auto; }
 @container rows (width < 980px) {
     .vm-columns .detail-only { display: none; }
     .vm-columns, .vm-entry {
@@ -564,10 +582,7 @@ tr.selected td { background: #1a3a5a; }
     .vm-state { grid-column: 3; font-size: 11px; gap: 5px; }
     .vm-info { display: block; border-radius: 3px; }
     .resources {
-        position: fixed;
-        z-index: 3;
         left: var(--gutter);
-        top: var(--spec-top);
         display: flex;
         align-items: center;
         gap: 14px;
@@ -575,14 +590,9 @@ tr.selected td { background: #1a3a5a; }
         padding: 8px 12px;
         font-size: 11px;
         line-height: 16px;
-        background: #282a30;
-        border: 1px solid #ffffff24;
-        border-radius: 7px;
-        box-shadow: 0 4px 14px #0005;
         visibility: hidden;
         pointer-events: none;
     }
-    .resources.revealed { visibility: visible; transition: visibility 0s 280ms; }
     .vm-info:focus-visible ~ .resources.revealed { transition: none; }
     .resources .vm-system { font-weight: 600; color: var(--text); }
     #vm-section .resources svg {

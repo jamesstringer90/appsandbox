@@ -412,6 +412,8 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"vhdxStaging", v->vhdx_staging);
     jb_int(jb, L"vhdxProgress", v->vhdx_progress);
     jb_string(jb, L"imageStage", asb_api_image_stage(v->building_vhdx, v->vhdx_step));
+    jb_int(jb, L"downloadKbps", v->download_kbps);
+    jb_int(jb, L"downloadEta", v->download_eta);
     jb_bool(jb, L"installComplete", v->install_complete);
     jb_bool(jb, L"sshEnabled", v->ssh_enabled);
     jb_int(jb, L"sshPort", (int)v->ssh_port);

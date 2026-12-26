@@ -1,6 +1,7 @@
 #pragma once
 #include "api_json.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include "input_router.h"
 
@@ -118,6 +119,19 @@ static inline const wchar_t *asb_api_guest_os_name(const wchar_t *os_type)
 {
     const AsbApiGuestOs *guest=asb_api_guest_os(os_type);
     return guest?guest->name:os_type;
+}
+
+static inline const char *asb_image_progress_step(const char *step, int *kbps, int *eta)
+{
+    int rate, seconds;
+#ifdef _WIN32
+    int fields = sscanf_s(step, "Downloading image:%d:%d", &rate, &seconds);
+#else
+    int fields = sscanf(step, "Downloading image:%d:%d", &rate, &seconds);
+#endif
+    *kbps = fields == 2 ? rate : 0;
+    *eta = fields == 2 ? seconds : 0;
+    return fields == 2 ? "Downloading image" : step;
 }
 
 #ifdef _WIN32

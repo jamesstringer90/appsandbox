@@ -1206,6 +1206,15 @@ document.addEventListener('keydown', function(e) {
     }
 });
 
+function downloadDetails(vm) {
+    if (!vm.downloadKbps) return 'Estimating download speed and time remaining…';
+    const seconds = vm.downloadEta;
+    const minutes = Math.floor(seconds / 60);
+    const eta = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' :
+        minutes ? minutes + 'm ' + seconds % 60 + 's' : seconds ? seconds + 's' : '<1s';
+    return (vm.downloadKbps / 1000).toFixed(vm.downloadKbps < 100 ? 3 : 1) + ' Mbps · ETA ' + eta;
+}
+
 function updateStatusCell(td, vm) {
     var needsSpinner = false;
     var label = '';
@@ -1251,9 +1260,18 @@ function updateStatusCell(td, vm) {
     }
 
     const statusClass = 'vm-status ' + className;
-    if (td.title === label && td.className === statusClass) return;
+    const downloading = vm.buildingVhdx && vm.imageStage === 'downloading';
+    if (downloading) {
+        td.dataset.download = downloadDetails(vm);
+        if (td === downloadTrigger) downloadStats.textContent = td.dataset.download;
+    } else if (td.dataset.download) {
+        if (td === downloadTrigger) hideSpecs();
+        delete td.dataset.download;
+    }
+    const title = downloading ? '' : label;
+    if (td.title === title && td.firstChild?.nodeValue === label && td.className === statusClass) return;
     td.className = statusClass;
-    td.title = label;
+    td.title = title;
     if (needsSpinner && td.lastElementChild) {
         td.firstChild.nodeValue = label;
         return;
@@ -1419,25 +1437,34 @@ function updateRow(entry, vm, snapshotLabel) {
 }
 
 const grid = document.getElementById('vm-grid');
+const downloadStats = document.getElementById('download-stats');
+let downloadTrigger = null;
 let visibleSpecs = null;
 
 function hideSpecs() {
+    downloadTrigger = null;
     visibleSpecs?.classList.remove('revealed');
     visibleSpecs = null;
 }
 
 function revealSpecs(event) {
-    if (gridMode) return;
-    const trigger = event.target.closest('.vm-info, .os-mark');
-    if (!trigger) return;
+    const trigger = event.target.closest('.vm-info, .os-mark, .vm-status[data-download]');
+    if (!trigger || (gridMode && !trigger.dataset.download)) return;
     const entry = trigger.closest('.vm-entry');
-    const name = entry.querySelector('h2');
-    const specs = entry.querySelector('.resources');
+    const specs = trigger.dataset.download ? downloadStats : entry.querySelector('.resources');
+    if (specs === downloadStats) specs.textContent = trigger.dataset.download;
     const height = specs.offsetHeight;
-    name.title = !height && name.scrollWidth > name.clientWidth ? name.textContent : '';
-    if (!height) return;
+    if (!height) {
+        const name = entry.querySelector('h2');
+        name.title = name.scrollWidth > name.clientWidth ? name.textContent : '';
+        return;
+    }
     hideSpecs();
-    const row = entry.getBoundingClientRect();
+    const row = (specs === downloadStats ? trigger : entry).getBoundingClientRect();
+    if (specs === downloadStats) {
+        downloadTrigger = trigger;
+        specs.style.left = Math.max(4, Math.min(row.left, innerWidth - specs.offsetWidth - 4)) + 'px';
+    }
     const top = row.bottom + height <= innerHeight ? row.bottom : row.top - height;
     specs.style.setProperty('--spec-top', Math.max(0, top) + 'px');
     specs.classList.add('revealed');
@@ -1569,7 +1596,7 @@ function renderMachines() {
     var ids = new Set(vms.map(function(vm) { return vm.id; }));
     Object.keys(rowCache).forEach(function(id) {
         if (ids.has(id)) return;
-        if (visibleSpecs?.parentElement === rowCache[id]) hideSpecs();
+        if (visibleSpecs?.parentElement === rowCache[id] || rowCache[id].contains(downloadTrigger)) hideSpecs();
         rowCache[id].remove();
         delete rowCache[id];
         if (selectedVm === id) selectedVm = null;

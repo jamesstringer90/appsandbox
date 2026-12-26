@@ -74,6 +74,8 @@ typedef struct {
     char    ssh_pubkey[512];        /* AppSandbox public-key line to deploy (ed25519) */
     int     install_progress;
     char    install_status[128];
+    int     download_kbps;
+    int     download_eta;
     VzVm            *__unsafe_unretained vz_handle;
     VzDisplayWindow *__unsafe_unretained display;
     VmAgentMac      *__unsafe_unretained agent;
