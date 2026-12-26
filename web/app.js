@@ -1326,6 +1326,7 @@ function updateSpecs(entry, vm) {
 const viewerShortcuts = [
     ['mic', 'Microphone', 1 << 10],
     ['speaker', 'Audio', 1 << 4],
+    ['usb', 'USB devices', 1 << 15],
     ['clipboard', 'Clipboard', 1 << 2],
     ['files', 'File transfer', 1 << 5]
 ];
@@ -1350,6 +1351,9 @@ function updateGridOptions(entry) {
             if (on) icon = 'speaker-off';
             label = on ? 'Unmute audio' : 'Mute audio';
             button.setAttribute('aria-pressed', String(on));
+        } else if (icon === 'usb') {
+            label = on ? 'USB devices connected to this VM' : 'USB devices';
+            button.classList.toggle('on', on);
         } else if (icon === 'clipboard') {
             if (on) icon = 'clipboard-on';
             label = on ? 'Stop sharing clipboard' : 'Share clipboard';
@@ -1397,7 +1401,7 @@ function updateRow(entry, vm, snapshotLabel) {
             for (const [action, label, bit] of viewerShortcuts) {
                 const button = vmAction(action, label, false, () => showWindowOptions(button, vm.id));
                 button.dataset.shortcut = bit;
-                if (action === 'mic') button.setAttribute('aria-haspopup', 'menu');
+                if (action === 'mic' || action === 'usb') button.setAttribute('aria-haspopup', 'menu');
                 actions.appendChild(button);
             }
             updateGridOptions(entry);

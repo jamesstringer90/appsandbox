@@ -854,14 +854,17 @@ tr.selected td { background: #1a3a5a; }
     margin-top: 38px;
     accent-color: var(--accent);
 }
-@container (max-width: 390px) {
+@container (max-width: 414px) {
     .workspace .vm-status, .workspace .vm-actions .stop, .workspace .vm-actions .ssh { display: none; }
 }
-@container (max-width: 290px) {
+@container (max-width: 314px) {
     .workspace .vm-actions .shutdown { display: none; }
 }
-@container (max-width: 245px) {
+@container (max-width: 269px) {
     .workspace .vm-actions .files, .workspace .vm-actions .clipboard { display: none; }
+}
+@container (max-width: 209px) {
+    .workspace .vm-actions .usb { display: none; }
 }
 @container (max-width: 185px) {
     .workspace .vm-actions .speaker { display: none; }
