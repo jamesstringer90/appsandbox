@@ -5,7 +5,6 @@
 #import <Virtualization/Virtualization.h>
 
 #include <sys/stat.h>
-#include <sys/file.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/xattr.h>
@@ -1103,8 +1102,10 @@ static int bw_windows_files(WindowsCatalog *catalog, const char *url, const char
     if (run_tool(@"/usr/bin/tar", @[@"-xOf", path, @"products.xml"], &xml, NULL) || !xml.length) return -1;
     NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
     if (!doc) return -1;
-    for (NSXMLElement *file in [doc nodesForXPath:@WINDOWS_FILES error:nil]) {
-        if (windows_catalog_add(catalog, [file elementsForName:@"LanguageCode"].firstObject.stringValue.UTF8String,
+    for (NSXMLElement *file in [doc nodesForXPath:@"/MCT/Catalogs/Catalog/PublishedMedia/Files/File" error:nil]) {
+        if (windows_catalog_add(catalog, [file elementsForName:@"Edition"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"Architecture"].firstObject.stringValue.UTF8String,
+                                [file elementsForName:@"LanguageCode"].firstObject.stringValue.UTF8String,
                                 [file elementsForName:@"FileName"].firstObject.stringValue.UTF8String,
                                 [file elementsForName:@"FilePath"].firstObject.stringValue.UTF8String,
                                 [file elementsForName:@"Sha256"].firstObject.stringValue.UTF8String,
@@ -1131,33 +1132,15 @@ static void bw_windows_catalog(NSArray<NSString *> *languages, WindowsMedia *med
         &response, NULL) || !response.length) return;
     WindowsCatalog catalog = {0};
     if (!windows_catalog_read(&catalog, response.UTF8String, (__bridge void *)options, bw_windows_files)) {
-        NSMutableArray *available = [NSMutableArray arrayWithObject:@"en-US"];
-        for (size_t i = 0; i < catalog.count; i++) {
-            NSString *code = @(catalog.items[i].language);
-            if (![code isEqualToString:@"en-us"]) [available addObject:[NSLocale canonicalLanguageIdentifierFromString:code]];
+        const WindowsMedia *selected = NULL;
+        for (NSString *language in languages) {
+            selected = windows_catalog_match(&catalog, language.UTF8String);
+            if (selected) break;
         }
-        NSString *selected = [NSBundle preferredLocalizationsFromArray:available forPreferences:languages].firstObject;
-        emit_log([NSString stringWithFormat:@"Windows language for %@: %@", languages.firstObject, selected]);
-        for (size_t i = 0; i < catalog.count; i++)
-            if (!catalog.items[i].ambiguous && [selected.lowercaseString isEqualToString:@(catalog.items[i].language)])
-                *media = catalog.items[i];
+        if (!selected) selected = windows_catalog_match(&catalog, "en-US");
+        if (selected && !selected->ambiguous) *media = *selected;
     }
     free(catalog.items);
-}
-
-static NSString *bw_fetch_windows(NSString *cache, const WindowsMedia *file) {
-    if (!file->size) {
-        emit_error(@"Could not verify Microsoft's Windows 11 catalog. Choose a local ISO or ESD to continue.");
-        return nil;
-    }
-    emit_log([NSString stringWithFormat:@"Microsoft Windows 11 Home ARM64: %@ (%.2f GB)", @(file->url).lastPathComponent, file->size / 1e9]);
-    NSString *dst = [cache stringByAppendingPathComponent:[@(file->hash) stringByAppendingPathExtension:@"esd"]];
-    int result = image_download(dst.fileSystemRepresentation, file->hash, file->size, file->url, 1);
-    if (result) {
-        image_download_error(result, "Windows 11 Home");
-        return nil;
-    }
-    return dst;
 }
 
 /* ---- ISO mount lifecycle ---- */
@@ -1755,8 +1738,14 @@ static int cmd_build_windows(int argc, char **argv) {
     NSString *wim = nil;
     if (!resourcesOnly) {
         if (!iso.length) {
-            iso = bw_fetch_windows(cache, &windowsFile);
-            if (!iso) return 4;
+            char path[PATH_MAX];
+            int result = windows_fetch_esd(&windowsFile, cache.fileSystemRepresentation, path);
+            if (result) {
+                image_download_error(result, "Windows 11 Home");
+                return 4;
+            }
+            iso = [fm stringWithFileSystemRepresentation:path length:strlen(path)];
+            emit_log([NSString stringWithFormat:@"Microsoft Windows 11 Home %s %s", WINDOWS_ARCH, windowsFile.language]);
             explicitIndex = NO;
         }
         BOOL esd = [iso.pathExtension.lowercaseString isEqualToString:@"esd"];

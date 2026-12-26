@@ -706,6 +706,31 @@ static int stage_files(const wchar_t *manifest_path, const wchar_t *mount_root)
     return count;
 }
 
+static int dism_image_info(const wchar_t *path, int index, char *info, int capacity)
+{
+    wchar_t cmd[1024], system[MAX_PATH], option[32] = {0};
+    if (!GetSystemDirectoryW(system, MAX_PATH)) return -1;
+    if (index) swprintf_s(option, ARRAYSIZE(option), L" /Index:%d", index);
+    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\\dism.exe\" /English /Get-WimInfo /WimFile:\"%s\"%s", system, path, option);
+    return run_command_capture(cmd, info, capacity);
+}
+
+static int windows_home_index(const wchar_t *path, char *info, int capacity)
+{
+    char listing[32768], *context = NULL;
+    if (dism_image_info(path, 0, listing, sizeof listing)) return 0;
+    int index = 0;
+    for (char *line = strtok_s(listing, "\r\n", &context); line; line = strtok_s(NULL, "\r\n", &context)) {
+        if (!strncmp(line, "Index : ", 8)) index = atoi(line + 8);
+        if (index < 1 || strncmp(line, "Name : Windows 11 ", sizeof "Name : Windows 11 " - 1)) continue;
+        if (dism_image_info(path, index, info, capacity)) return 0;
+        const char *edition = strstr(info, "Edition : Core");
+        if (edition && strchr("\r\n", edition[sizeof "Edition : Core" - 1]) &&
+            strstr(info, IP_IS_ARM64 ? "Architecture : arm64" : "Architecture : x64")) return index;
+    }
+    return 0;
+}
+
 static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
                        const wchar_t *manifest_path, const wchar_t *output_path_arg)
 {
@@ -735,10 +760,13 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
     /* WIM/ESD path found on ISO */
     wchar_t wim_path[MAX_PATH];
 
-    char expected_language[32] = {0};
+    WindowsMedia media = {0};
     wchar_t boot_language[32] = {0};
     if (!iso_path_arg[0]) {
-        int download = output_path_arg ? windows_fetch_esd(iso_path, MAX_PATH, expected_language) : -1;
+        wchar_t cache[MAX_PATH];
+        log_progress(0, L"Checking image");
+        int download = !output_path_arg || image_cache_dir(cache) || windows_host_media(&media)
+            ? -1 : windows_fetch_esd(&media, cache, iso_path);
         if (download) {
             image_download_error(download, "Windows 11 Home");
             return 1;
@@ -761,23 +789,7 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
 
     BOOL esd = !_wcsicmp(PathFindExtensionW(iso_path), L".esd");
     if (esd) {
-        wchar_t command[1024], system[MAX_PATH];
-        char listing[32768];
-        wcscpy_s(wim_path,MAX_PATH,iso_path);
-        GetSystemDirectoryW(system,MAX_PATH);
-        swprintf_s(command,ARRAYSIZE(command),L"\"%s\\dism.exe\" /English /Get-WimInfo /WimFile:\"%s\"",system,wim_path);
-        if (run_command_capture(command,listing,sizeof(listing))) {
-            log_err(L"Could not inspect the Windows ESD");
-            return 1;
-        }
-        int index = 0;
-        image_index = 0;
-        char *context = NULL;
-        for (char *line=strtok_s(listing,"\r\n",&context); line; line=strtok_s(NULL,"\r\n",&context)) {
-            if (!strncmp(line,"Index : ",8)) index=atoi(line+8);
-            if (!strcmp(line,"Name : Windows 11 Home")) { image_index=index; break; }
-        }
-        if (!image_index) { log_err(L"Windows 11 Home was not found in the ESD"); return 1; }
+        wcscpy_s(wim_path, MAX_PATH, iso_path);
         log_progress(0,L"Building disk");
         goto inspect_image;
     }
@@ -869,20 +881,16 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
 
 inspect_image:
     {
-        wchar_t dism_cmd[1024];
         char dism_output[8192];
-        wchar_t sys_dir[MAX_PATH];
         const char *detected_lang = "en-US";  /* fallback */
-        GetSystemDirectoryW(sys_dir, MAX_PATH);
-        swprintf_s(dism_cmd, 1024,
-            L"%s\\dism.exe /English /Get-WimInfo /WimFile:\"%s\" /Index:%d",
-            sys_dir, wim_path, image_index);
-        if (run_command_capture(dism_cmd, dism_output, sizeof(dism_output)) == 0) {
-            if (esd && (!strstr(dism_output,"Edition : Core\r") ||
-                !strstr(dism_output,IP_IS_ARM64 ? "Architecture : arm64" : "Architecture : x64"))) {
-                log_err(L"Unsupported Windows edition or architecture");
+        if (esd) {
+            image_index = windows_home_index(wim_path, dism_output, sizeof dism_output);
+            if (!image_index) {
+                log_err(L"Could not find Windows 11 Home for this architecture in the ESD");
                 goto cleanup;
             }
+        }
+        if (esd || !dism_image_info(wim_path, image_index, dism_output, sizeof dism_output)) {
             char *p = strstr(dism_output, "(Default)");
             if (p) {
                 /* Walk backwards to find the language tag */
@@ -901,8 +909,7 @@ inspect_image:
                 }
             }
         }
-        else if (esd) { log_err(L"Could not read Windows image metadata"); goto cleanup; }
-        if (expected_language[0] && _stricmp(expected_language,detected_lang)) {
+        if (media.language[0] && _stricmp(media.language, detected_lang)) {
             log_err(L"Windows image language does not match the catalog");
             goto cleanup;
         }

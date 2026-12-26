@@ -12,7 +12,6 @@
 #else
 #define WINDOWS_ARCH "x64"
 #endif
-#define WINDOWS_FILES "/MCT/Catalogs/Catalog/PublishedMedia/Files/File[Edition='Core' and Architecture='" WINDOWS_ARCH "']"
 
 typedef struct {
     char language[32], hash[65], url[2048];
@@ -26,10 +25,13 @@ typedef struct {
     size_t count;
 } WindowsCatalog;
 
-int windows_catalog_add(WindowsCatalog *catalog, const char *language, const char *filename,
+int windows_catalog_add(WindowsCatalog *catalog, const char *edition, const char *arch,
+                        const char *language, const char *filename,
                         const char *url, const char *hash, const char *size);
 int windows_catalog_read(WindowsCatalog *catalog, const char *json, void *context,
                          int (*read_cab)(WindowsCatalog *, const char *, const char *, int, void *));
+const WindowsMedia *windows_catalog_match(const WindowsCatalog *catalog, const char *language);
+int windows_fetch_esd(const WindowsMedia *media, const sqfs_path_char *cache, sqfs_path_char *path);
 #ifdef _WIN32
-int windows_fetch_esd(wchar_t *path, size_t capacity, char *language);
+int windows_host_media(WindowsMedia *media);
 #endif

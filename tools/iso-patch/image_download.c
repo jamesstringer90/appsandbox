@@ -66,7 +66,7 @@ static void progress(int percent, const char *step)
     if (fflush(stdout) || ferror(stdout)) exit(1);
 }
 
-static int lock_image(const image_path_char *path)
+static int lock_image(const sqfs_path_char *path)
 {
     int waiting = 0;
 #ifndef _WIN32
@@ -160,7 +160,7 @@ int image_write(ImageTransfer *t, const void *buffer, size_t size)
     return 0;
 }
 
-int image_download(const image_path_char *dst, const char *identity, int64_t size,
+int image_download(const sqfs_path_char *dst, const char *identity, int64_t size,
                    const char *url, int verify)
 {
     if (!identity || strlen(identity) != 64 || strspn(identity, "0123456789abcdef") != 64) return -1;
