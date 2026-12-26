@@ -67,9 +67,13 @@ if caps.get("templates"):
     templates = c.templates(include_building=True)
     check("template list separates active builds", all(t["ready"] for t in c.templates())
           and all(t["ready"] != t["building"] for t in templates))
+    resources = c.list() + templates
     check("image progress available for VMs and templates", all(
         {"imageStage", "downloadKbps", "downloadEta", "progress", "vhdxStaging"} <= item.keys()
-        for item in c.list() + templates))
+        for item in resources))
+    if v.get("hostOs") == "Windows":
+        check("staging ends with disk creation", all(
+            item["building"] or item["vhdxStaging"] is False for item in resources))
 else:
     check("templates route -> 501", c._req("GET", "/templates")[0] == 501)
 

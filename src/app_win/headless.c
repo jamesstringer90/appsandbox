@@ -279,7 +279,7 @@ static int append_build_json(char *out, int cap, int pos, const VmInstance *v)
     return pos + sprintf_s(out + pos, cap - pos,
         ",\"imageStage\":\"%ls\",\"progress\":%d,\"downloadKbps\":%d,\"downloadEta\":%d,\"vhdxStaging\":%s",
         v ? asb_api_image_stage(v->building_vhdx, v->vhdx_step) : L"", v ? v->vhdx_progress : 100,
-        v ? v->download_kbps : 0, v ? v->download_eta : 0, v && v->vhdx_staging ? "true" : "false");
+        v ? v->download_kbps : 0, v ? v->download_eta : 0, v && v->building_vhdx && v->vhdx_staging ? "true" : "false");
 }
 
 /* Cheap per-VM status object (no disk I/O -- snapshot tree is a separate route). */
