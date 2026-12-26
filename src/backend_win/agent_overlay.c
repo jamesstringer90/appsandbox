@@ -451,6 +451,11 @@ void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked,BOOL
     s->webview->lpVtbl->PostWebMessageAsJson(s->webview,json);
 }
 
+BOOL agent_overlay_submenu_open(AgentOverlay *s)
+{
+    return agent_overlay_is_ready(s) && s->fullscreen && !IsRectEmpty(&s->submenu_bounds);
+}
+
 void agent_overlay_submenu(AgentOverlay *s, HMENU menu)
 {
     if (!agent_overlay_is_ready(s) || !s->fullscreen) return;
@@ -475,7 +480,10 @@ void agent_overlay_submenu(AgentOverlay *s, HMENU menu)
         if (jb.count) jb_append(&jb, L",");
         jb_object_begin(&jb);
         jb_string(&jb, L"label", label);
-        if (!(item.fState & MFS_DISABLED) && item.wID) jb_int(&jb, L"command", item.wID);
+        if (item.wID) {
+            jb_int(&jb, L"command", item.wID);
+            if (item.fState & MFS_DISABLED) jb_bool(&jb, L"disabled", TRUE);
+        }
         if (item.fState & MFS_CHECKED) jb_bool(&jb, L"checked", TRUE);
         jb_object_end(&jb);
     }

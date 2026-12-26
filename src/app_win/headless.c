@@ -1015,6 +1015,10 @@ static void usb_json(ApiJsonBuffer *json,const UsbSelection *device,BOOL connect
         api_json_text(json,"{\"deviceId\":");api_json_quote(json,id);
         api_json_text(json,",\"name\":");api_json_quote(json,name);
         if (connected) api_json_text(json,device->storage?",\"storage\":true":",\"storage\":false");
+        if (connected && device->storage) {
+            api_json_text(json,",\"storageState\":");
+            api_json_quote(json,asb_usb_storage_state(device->state));
+        }
         api_json_text(json,"}");
     }
     free(id);free(name);
@@ -1024,7 +1028,7 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
 {
     VmInstance *vm=asb_find_vm_by_id(target->id);
     UsbSelection devices[64];
-    if (!vm || !IsEqualGUID(&target->runtime,&vm->runtime_id)) { fail(result,ERROR_NOT_READY,0);return; }
+    if (!vm || !IsEqualGUID(&target->runtime,&vm->runtime_id)) { fail(result,ASB_USB_NOT_READY,0);return; }
     HRESULT hr=S_OK;
     BOOL attach=!wcscmp(operation,L"usb_connect");
     wchar_t id[21]={0};
@@ -1042,15 +1046,23 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
             fail(result,ASB_USB_UNAVAILABLE,0);
             return;
         }
-        hr=hcs_set_usb(vm,&target->runtime,&devices[i],NULL);
-    } else if (!wcscmp(operation,L"usb_disconnect")) hr=hcs_set_usb(vm,&target->runtime,NULL,*id?id:NULL);
+        hr=hcs_set_usb(vm,&target->runtime,&devices[i],NULL,FALSE);
+    } else if (!wcscmp(operation,L"usb_disconnect")) {
+        int force=0,flag=api_json_field(args,0,L"force");
+        if (flag!=-1 && !api_json_bool(args,flag,&force)) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
+        hr=hcs_set_usb(vm,&target->runtime,NULL,*id?id:NULL,force);
+    }
     if (FAILED(hr)) {
         if (hr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) {
             fail(result,ASB_USB_UNAVAILABLE,0);return;
         }
         if (hr==E_INVALIDARG) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
         if (hr==HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE)) { fail(result,ASB_USB_DRIVE_BUSY,0);return; }
-        if (hr==HRESULT_FROM_WIN32(ERROR_BUSY)) { fail(result,ERROR_BUSY,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE)) { fail(result,ASB_USB_AGENT_REQUIRED,0);return; }
+        if (!attach && hr==HRESULT_FROM_WIN32(ERROR_UNABLE_TO_UNLOAD_MEDIA)) { fail(result,ASB_USB_MANUAL_EJECT,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_BUSY) || hr==HRESULT_FROM_WIN32(ERROR_NOT_READY) || hr==E_NOT_VALID_STATE) {
+            fail(result,ASB_USB_NOT_READY,0);return;
+        }
         if (hr==E_NOTIMPL) { fail(result,ASB_NOT_IMPLEMENTED,0);return; }
         char message[180];
         sprintf_s(message,sizeof(message),"The host could not %s the USB device (0x%08X).",
@@ -1065,7 +1077,7 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
         if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
         return;
     }
-    if (connected<0) { fail(result,ERROR_BUSY,0);return; }
+    if (connected<0) { fail(result,ASB_USB_NOT_READY,0);return; }
     ApiJsonBuffer json={0};
     char status[80];
     sprintf_s(status,sizeof(status),"{\"supported\":true,\"capacity\":%u,\"connected\":[",ASB_USB_PORTS);

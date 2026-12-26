@@ -1,4 +1,5 @@
 #import "vm_agent_mac.h"
+#import "usb_device.h"
 #include "agent_version.h"
 #include "../core/protocol.h"
 #include "../../tools/transport/asb_files.h"
@@ -128,7 +129,7 @@
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        char buf[512];
+        char buf[512], watch[USB_WATCH_SIZE] = {0};
         int n = [self recvLine:fd into:buf size:sizeof(buf)];
         if (n <= 0 || strcmp(buf, "hello") != 0) {
             [self closeSocket];
@@ -191,6 +192,9 @@
                 [self deliverResponse:resp];
                 continue;
             }
+
+            NSString *storage = [self.usb storageCommand:watch now:[self nowMs]];
+            if (storage && [self sendLine:fd string:storage] <= 0) break;
 
             /* Wait for next line with short timeout to allow cmd pickup. */
             fd_set rfds;
@@ -451,6 +455,14 @@
 }
 
 - (void)processAsyncMessage:(const char *)line {
+    if (!strcmp(line, USB_EJECT_CAPABILITY)) {
+        self.usb.storageOnline = YES;
+        return;
+    }
+    if (!strncmp(line, USB_REPORT, sizeof(USB_REPORT) - 1)) {
+        [self.usb storageReport:line];
+        return;
+    }
     if (strncmp(line, "agent_version:", sizeof("agent_version:") - 1) == 0) {
         uint32_t version = asb_agent_version_parse(line + sizeof("agent_version:") - 1);
         VmAgentVersionChange cb = self.onVersionChange;
@@ -623,6 +635,7 @@
 }
 
 - (void)setOnlineOnMain:(BOOL)online {
+    if (!online) self.usb.storageOnline = NO;
     if (!online) self.displayMonitorState = -1;
     if (!online) self.displayHdrState = -1;
     if (!online) self.sasSupported = NO;

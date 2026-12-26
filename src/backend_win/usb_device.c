@@ -274,7 +274,9 @@ static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selecti
     UINT64 arrived = arrival_time(node->DevInst), instance;
     if (!arrived || FAILED(HashData((BYTE *)selection->id, (DWORD)(wcslen(selection->id) * sizeof(wchar_t)),
                                     (BYTE *)&instance, sizeof(instance)))) return FALSE;
-    selection->storage = FALSE;
+    selection->storage = disk != 0;
+    selection->key = (UsbStorageKey){0};
+    selection->state = USB_STORAGE_CONNECTED;
     swprintf_s(selection->device_id, ARRAYSIZE(selection->device_id), L"usb-%016llx", arrived ^ instance);
     swprintf_s(selection->name, ARRAYSIZE(selection->name), L"%s (%.4s:%.4s)",
                name, selection->id + 8, selection->id + 17);
@@ -349,6 +351,27 @@ static HostUsbDevice **binding(const wchar_t *id)
     return link;
 }
 
+static BOOL reserve_binding(HostUsbDevice *d)
+{
+    AcquireSRWLockExclusive(&binding_lock);
+    BOOL available = !*binding(d->selection.id);
+    if (available) {
+        d->next = active;
+        active = d;
+    }
+    ReleaseSRWLockExclusive(&binding_lock);
+    return available;
+}
+
+static void release_binding(HostUsbDevice *d, BOOL retry)
+{
+    AcquireSRWLockExclusive(&binding_lock);
+    HostUsbDevice **link = binding(d->selection.id);
+    if (*link == d) *link = d->next;
+    if (retry && recovery) SubmitThreadpoolWork(recovery);
+    ReleaseSRWLockExclusive(&binding_lock);
+}
+
 static void CALLBACK recover(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
 {
     UNREFERENCED_PARAMETER(instance);
@@ -356,16 +379,16 @@ static void CALLBACK recover(PTP_CALLBACK_INSTANCE instance, void *context, PTP_
     UNREFERENCED_PARAMETER(work);
     HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
     if (set == INVALID_HANDLE_VALUE) return;
-    AcquireSRWLockExclusive(&binding_lock);
+    HostUsbDevice pending = {0};
     SP_DEVINFO_DATA node = { sizeof(node) };
     for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &node); i++) {
-        wchar_t id[MAX_DEVICE_ID_LEN];
-        if (!claimed(set, &node) || !SetupDiGetDeviceInstanceIdW(set, &node, id, ARRAYSIZE(id), NULL)) continue;
-        if (*binding(id)) continue;
+        if (!claimed(set, &node) ||
+            !SetupDiGetDeviceInstanceIdW(set, &node, pending.selection.id, ARRAYSIZE(pending.selection.id), NULL) ||
+            !reserve_binding(&pending)) continue;
         HRESULT hr = restore(set, &node);
+        release_binding(&pending, FALSE);
         if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
     }
-    ReleaseSRWLockExclusive(&binding_lock);
     SetupDiDestroyDeviceInfoList(set);
 }
 
@@ -703,11 +726,7 @@ static HRESULT release_device(HostUsbDevice *d, BOOL marked)
         }
         if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
     }
-    AcquireSRWLockExclusive(&binding_lock);
-    HostUsbDevice **link = binding(d->selection.id);
-    if (*link == d) *link = d->next;
-    if (FAILED(hr) && recovery) SubmitThreadpoolWork(recovery);
-    ReleaseSRWLockExclusive(&binding_lock);
+    release_binding(d, FAILED(hr));
     free(d);
     return hr;
 }
@@ -720,15 +739,10 @@ HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDe
     d->file = INVALID_HANDLE_VALUE;
     d->selection = *selection;
     d->changed = removed;
-    AcquireSRWLockExclusive(&binding_lock);
-    if (*binding(selection->id)) {
-        ReleaseSRWLockExclusive(&binding_lock);
+    if (!reserve_binding(d)) {
         free(d);
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
-    d->next = active;
-    active = d;
-    ReleaseSRWLockExclusive(&binding_lock);
 
     BOOL marked = FALSE;
     HRESULT hr = redirect(d, &marked);
@@ -742,6 +756,15 @@ HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDe
         return hr;
     }
     d->selection.storage |= d->config.storage;
+    if (d->selection.storage) {
+        static LONG serial;
+        const BYTE *descriptor = d->config.descriptor;
+        d->selection.key = (UsbStorageKey){
+            (UINT32)InterlockedIncrement(&serial),
+            (UINT16)(descriptor[8] | descriptor[9] << 8),
+            (UINT16)(descriptor[10] | descriptor[11] << 8)
+        };
+    }
     *speed = d->speed;
     *out = d;
     return S_OK;

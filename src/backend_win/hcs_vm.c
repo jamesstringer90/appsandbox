@@ -1558,22 +1558,28 @@ HRESULT hcs_start_vm(VmInstance *instance)
 ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items)
 {
     if (!vm || !TryAcquireSRWLockShared(&vm->usb_lock)) return -1;
-    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items);
+    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items, vm->usb_eject_supported);
     ReleaseSRWLockShared(&vm->usb_lock);
     return active;
 }
 
 ASB_API HRESULT hcs_set_usb(VmInstance *vm, const GUID *runtime, const UsbSelection *selection,
-                            const wchar_t *disconnect_id)
+                            const wchar_t *disconnect_id, BOOL force)
 {
-    HRESULT hr = S_OK;
-    AcquireSRWLockExclusive(&vm->usb_lock);
+    HRESULT hr;
+    LONG change = selection && selection->storage ? HCS_USB_ATTACHING_STORAGE : HCS_USB_CHANGING;
+    if (!TryAcquireSRWLockShared(&vm->usb_lock)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || !IsEqualGUID(runtime, &vm->runtime_id))
         hr = E_NOT_VALID_STATE;
     else if (!vm->usb) hr = E_NOTIMPL;
-    else if (selection) hr = usb_controller_connect(vm->usb, selection);
-    else hr = usb_controller_disconnect(vm->usb, disconnect_id);
-    ReleaseSRWLockExclusive(&vm->usb_lock);
+    else if (InterlockedCompareExchange(&vm->usb_change, change, HCS_USB_IDLE) != HCS_USB_IDLE)
+        hr = HRESULT_FROM_WIN32(ERROR_BUSY);
+    else {
+        hr = selection ? usb_controller_connect(vm->usb, selection, vm->usb_eject_supported) :
+                         usb_controller_disconnect(vm->usb, disconnect_id, vm->usb_eject_supported, force);
+        InterlockedExchange(&vm->usb_change, HCS_USB_IDLE);
+    }
+    ReleaseSRWLockShared(&vm->usb_lock);
     return hr;
 }
 

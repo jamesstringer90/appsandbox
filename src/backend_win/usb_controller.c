@@ -86,16 +86,24 @@ typedef struct {
 } IsoQueue;
 
 typedef struct {
+    OVERLAPPED io;
+    BYTE data[1];
+} TransferBuffer;
+
+typedef struct {
+    TransferBuffer *buffer;
+    IsoQueue *iso;
+    BOOL pending;
+} EndpointIo;
+
+typedef struct {
     UINT64 cursor;
     GuestMapping ring;
-    OVERLAPPED io;
+    EndpointIo io;
     HANDLE doorbell;
     PTP_WAIT wait;
-    BOOL pending;
     UINT32 capacity, offset;
-    BYTE *data;
     Transfer td;
-    IsoQueue *iso;
 } Endpoint;
 
 typedef struct {
@@ -117,6 +125,8 @@ typedef struct {
     HostUsbDevice *physical;
     ULONGLONG configuring_until;
     UINT32 speed;
+    AsbUsbStorage storage;
+    UsbSelection returning;
 } Port;
 
 typedef struct {
@@ -153,12 +163,13 @@ struct UsbController {
     PFN_HdvDestroyGuestMemoryAperture unmap;
     HDV_HOST host;
     HDV_DEVICE device;
-    SRWLOCK lock;
+    SRWLOCK lock, connections;
     CONDITION_VARIABLE configured;
     UINT32 pci[64], msix[4], pending;
     UINT64 frequency;
     Xhci hc;
     HANDLE worker, ready, events[3];
+    PTP_WORK removed;
     Port ports[ASB_USB_PORTS];
     Slot *slots[ASB_USB_PORTS + 1];
 };
@@ -227,6 +238,29 @@ static void CALLBACK completed(PTP_CALLBACK_INSTANCE instance, void *context, PT
     SetEvent(c->events[WORK]);
 }
 
+static void cancel_io(HostUsbDevice *device, EndpointIo *io)
+{
+    if (io->iso) {
+        usb_iso_close(io->iso->stream);
+        for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i)
+            for (UINT32 j = 0; j < USB_ISO_PACKETS; ++j) free(io->iso->frames[i].packets[j].blocks);
+        free(io->iso);
+        io->iso = NULL;
+    }
+    if (io->pending) {
+        UINT32 ignored;
+        usb_device_complete(device, &io->buffer->io, &ignored, TRUE);
+        io->pending = FALSE;
+        ResetEvent(io->buffer->io.hEvent);
+    }
+}
+
+static void free_buffer(TransferBuffer *buffer)
+{
+    if (buffer && buffer->io.hEvent) CloseHandle(buffer->io.hEvent);
+    free(buffer);
+}
+
 static void cancel(Slot *s, UINT32 index)
 {
     Endpoint *ep = &s->ep[index];
@@ -238,19 +272,7 @@ static void cancel(Slot *s, UINT32 index)
         CloseHandle(ep->doorbell);
         ep->doorbell = NULL;
     }
-    if (ep->iso) {
-        usb_iso_close(ep->iso->stream);
-        for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i)
-            for (UINT32 j = 0; j < USB_ISO_PACKETS; ++j) free(ep->iso->frames[i].packets[j].blocks);
-        free(ep->iso);
-        ep->iso = NULL;
-    }
-    if (ep->pending) {
-        UINT32 ignored;
-        usb_device_complete(s->port->physical, &ep->io, &ignored, TRUE);
-        ep->pending = FALSE;
-        ResetEvent(ep->io.hEvent);
-    }
+    cancel_io(s->port ? s->port->physical : NULL, &ep->io);
     ep->offset = 0;
     s->doors &= ~(1u << index);
 }
@@ -266,10 +288,9 @@ static void disable_slot(UsbController *c, UINT32 id)
             WaitForThreadpoolWaitCallbacks(ep->wait, TRUE);
             CloseThreadpoolWait(ep->wait);
         }
-        if (ep->io.hEvent) CloseHandle(ep->io.hEvent);
+        free_buffer(ep->io.buffer);
         unmap_guest(c, &ep->ring);
         free(ep->td.blocks);
-        free(ep->data);
     }
     unmap_guest(c, &s->output_page);
     free(s);
@@ -576,9 +597,9 @@ static UINT32 endpoint_command(Slot *s, const Trb *cmd)
         break;
     case 15: {
         if (state != 1) return CONTEXT_STATE_ERROR;
-        Transfer *active = ep->pending || ep->offset ? &ep->td : NULL;
-        if (ep->iso && ep->iso->queued && !ep->iso->consumed)
-            active = &ep->iso->frames[ep->iso->head].packets[0];
+        Transfer *active = ep->io.pending || ep->offset ? &ep->td : NULL;
+        if (ep->io.iso && ep->io.iso->queued && !ep->io.iso->consumed)
+            active = &ep->io.iso->frames[ep->io.iso->head].packets[0];
         UINT32 residue = active ? active->blocks[0].trb.status & 0x1ffff : 0;
         UINT64 address = active ? active->blocks[0].address : 0;
         cancel(s, index);
@@ -715,7 +736,7 @@ static BOOL report_transfer(Slot *s, UINT32 index, const Transfer *td, BYTE *dat
     ep->offset = 0;
     if (result != ASB_USB_COMPLETE || offset > td->length || actual > td->length - offset ||
         actual > ASB_USB_MAX_TRANSFER) {
-        if (ep->iso) {
+        if (ep->io.iso) {
             ep->cursor = td->next;
             sync_context(s, index);
             transfer_event(s, index, td->blocks[0].address, td->length,
@@ -825,33 +846,36 @@ static BOOL start_transfer(Slot *s, UINT32 index)
         if (td->length > ASB_USB_MAX_TRANSFER && !usb_device_endpoint(s->port->physical, index, 2)) goto invalid;
     }
     UINT32 length = min(td->length - ep->offset, ASB_USB_MAX_TRANSFER);
-    if (length > ep->capacity) {
-        BYTE *bigger = realloc(ep->data, length);
+    TransferBuffer *buffer = ep->io.buffer;
+    if (!buffer || length > ep->capacity) {
+        BOOL fresh = !buffer;
+        TransferBuffer *bigger = realloc(buffer, sizeof(*bigger) + length);
         if (!bigger) goto invalid;
-        ep->data = bigger;
+        if (fresh) bigger->io.hEvent = NULL;
+        buffer = ep->io.buffer = bigger;
         ep->capacity = length;
     }
-    if (!td->input && !copy_payload(s, td, ep->data, ep->offset, length)) goto invalid;
+    if (!td->input && !copy_payload(s, td, buffer->data, ep->offset, length)) goto invalid;
 
     UINT32 actual;
-    HANDLE signal = ep->io.hEvent;
+    HANDLE signal = buffer->io.hEvent;
     if (!signal) {
         signal = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!signal) goto invalid;
     }
-    ep->io = (OVERLAPPED){ .hEvent = signal };
+    buffer->io = (OVERLAPPED){ .hEvent = signal };
     ResetEvent(signal);
-    int result = usb_device_submit(s->port->physical, index, setup, ep->data, length, &ep->io, &actual);
+    int result = usb_device_submit(s->port->physical, index, setup, buffer->data, length, &buffer->io, &actual);
     if (index != 1 && s->port->configuring_until && (result == ASB_USB_COMPLETE || result == ASB_USB_FORWARD)) {
         s->port->configuring_until = 0;
         WakeAllConditionVariable(&s->controller->configured);
     }
     if (result == ASB_USB_FORWARD) {
-        ep->pending = TRUE;
+        ep->io.pending = TRUE;
         SetThreadpoolWait(ep->wait, signal, NULL);
         return FALSE;
     }
-    return report_transfer(s, index, td, ep->data, result, actual);
+    return report_transfer(s, index, td, buffer->data, result, actual);
 invalid:
     transfer_error(s, index, td, TRB_ERROR);
     return FALSE;
@@ -860,9 +884,9 @@ invalid:
 static void iso_transfers(Slot *s, UINT32 index)
 {
     Endpoint *ep = &s->ep[index];
-    IsoQueue *q = ep->iso;
+    IsoQueue *q = ep->io.iso;
     if (!q) {
-        q = ep->iso = calloc(1, sizeof(*q));
+        q = ep->io.iso = calloc(1, sizeof(*q));
         if (!q) {
             s->controller->hc.status |= ERROR_HOST;
             return;
@@ -958,7 +982,7 @@ static void transfers(Slot *s, UINT32 index)
 {
     Endpoint *ep = &s->ep[index];
     UINT32 state = s->context[index][0] & 7;
-    if (!ep->cursor || ep->pending || (state != 1 && state != 3)) return;
+    if (!ep->cursor || ep->io.pending || (state != 1 && state != 3)) return;
     UINT32 type = (s->context[index][1] >> 3) & 3;
     if (!s->port || !(s->controller->hc.port[port_number(s->controller, s->port)] & 2) ||
         (index != 1 && !usb_device_endpoint(s->port->physical, index, type))) {
@@ -996,17 +1020,29 @@ static void transfers(Slot *s, UINT32 index)
     ring(s, index);
 }
 
-static HostUsbDevice *disconnect_port(UsbController *c, Port *port)
+static HostUsbDevice *disconnect_port(UsbController *c, Port *port, EndpointIo *retired)
 {
     HostUsbDevice *device = port->physical;
     for (UINT32 id = 1; id <= ASB_USB_PORTS; ++id) {
         Slot *s = c->slots[id];
         if (!s || s->port != port) continue;
-        for (UINT32 i = 1; i < ASB_USB_ENDPOINTS; ++i) cancel(s, i);
+        for (UINT32 i = 1; i < ASB_USB_ENDPOINTS; ++i) {
+            retired[i] = s->ep[i].io;
+            s->ep[i].io = (EndpointIo){0};
+            s->ep[i].capacity = 0;
+            cancel(s, i);
+        }
         s->port = NULL;
     }
     UINT32 index = port_number(c, port);
+    AcquireSRWLockExclusive(&c->connections);
+    UsbStorageState state = port->storage.state;
     ZeroMemory(port, sizeof(*port));
+    if (usb_device_selection(device)->storage) {
+        port->returning = *usb_device_selection(device);
+        port->returning.state = state == USB_STORAGE_EJECTED ? state : USB_STORAGE_RELEASING;
+    }
+    ReleaseSRWLockExclusive(&c->connections);
     WakeAllConditionVariable(&c->configured);
     c->hc.port[index] = POWER | RX_DETECT;
     port_change(c, index, CONNECT_CHANGE);
@@ -1014,6 +1050,15 @@ static HostUsbDevice *disconnect_port(UsbController *c, Port *port)
         if (c->ports[i].physical) return device;
     unmap_payload(c);
     return device;
+}
+
+static HRESULT close_port(HostUsbDevice *device, EndpointIo *retired)
+{
+    for (UINT32 i = 1; i < ASB_USB_ENDPOINTS; ++i) {
+        cancel_io(device, &retired[i]);
+        free_buffer(retired[i].buffer);
+    }
+    return usb_device_close(device);
 }
 
 static void service_slot(Slot *s)
@@ -1024,25 +1069,56 @@ static void service_slot(Slot *s)
     for (UINT32 i = 1; i < ASB_USB_ENDPOINTS; i++) {
         Endpoint *ep = &s->ep[i];
         BOOL ready = (doors & (1u << i)) != 0;
-        BOOL finished = s->port && ep->pending && HasOverlappedIoCompleted(&ep->io);
+        BOOL finished = s->port && ep->io.pending && HasOverlappedIoCompleted(&ep->io.buffer->io);
         if (finished) {
             UINT32 actual = 0;
             SetThreadpoolWait(ep->wait, NULL, NULL);
-            int result = usb_device_complete(s->port->physical, &ep->io, &actual, FALSE);
-            ep->pending = FALSE;
-            ready = report_transfer(s, i, &ep->td, ep->data, result, actual);
+            int result = usb_device_complete(s->port->physical, &ep->io.buffer->io, &actual, FALSE);
+            ep->io.pending = FALSE;
+            ready = report_transfer(s, i, &ep->td, ep->io.buffer->data, result, actual);
         }
-        if (ep->iso && ep->iso->queued && !ep->iso->consumed) {
-            HANDLE signal = ep->iso->frames[ep->iso->head].signal;
+        if (ep->io.iso && ep->io.iso->queued && !ep->io.iso->consumed) {
+            HANDLE signal = ep->io.iso->frames[ep->io.iso->head].signal;
             if (!signal || WaitForSingleObject(signal, 0) == WAIT_OBJECT_0) ready = TRUE;
         }
-        if (ep->doorbell && !ep->pending && WaitForSingleObject(ep->doorbell, 0) == WAIT_OBJECT_0) {
+        if (ep->doorbell && !ep->io.pending && WaitForSingleObject(ep->doorbell, 0) == WAIT_OBJECT_0) {
             ResetEvent(ep->doorbell);
             ready = TRUE;
         }
         if (ready && (s->controller->hc.command & RUN)) transfers(s, i);
-        if ((finished || ready) && ep->doorbell && !ep->pending)
+        if ((finished || ready) && ep->doorbell && !ep->io.pending)
             SetThreadpoolWait(ep->wait, ep->doorbell, NULL);
+    }
+}
+
+static void CALLBACK return_devices(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    UNREFERENCED_PARAMETER(instance);
+    UNREFERENCED_PARAMETER(work);
+    UsbController *c = context;
+    Port *selected = NULL;
+    EndpointIo retired[ASB_USB_ENDPOINTS] = {0};
+    AcquireSRWLockExclusive(&c->lock);
+    AcquireSRWLockShared(&c->connections);
+    for (UINT i = 0; i < ASB_USB_PORTS; ++i) {
+        Port *port = &c->ports[i];
+        if (!asb_usb_returning(port->storage.state) && !usb_device_removed(port->physical)) continue;
+        if (selected) {
+            SetEvent(c->events[DEVICE_REMOVED]);
+            break;
+        }
+        selected = port;
+    }
+    ReleaseSRWLockShared(&c->connections);
+    HostUsbDevice *device = selected ? disconnect_port(c, selected, retired) : NULL;
+    ReleaseSRWLockExclusive(&c->lock);
+    if (!device) return;
+    BOOL storage = usb_device_selection(device)->storage;
+    close_port(device, retired);
+    if (storage) {
+        AcquireSRWLockExclusive(&c->connections);
+        selected->returning.storage = FALSE;
+        ReleaseSRWLockExclusive(&c->connections);
     }
 }
 
@@ -1054,14 +1130,7 @@ static DWORD WINAPI worker(void *context)
         if (ready == WAIT_OBJECT_0 || ready >= ARRAYSIZE(c->events)) break;
         AcquireSRWLockExclusive(&c->lock);
         if (ready == DEVICE_REMOVED) {
-            for (UINT32 i = 0; i < ASB_USB_PORTS; i++) {
-                Port *port = &c->ports[i];
-                if (!usb_device_removed(port->physical)) continue;
-                HostUsbDevice *device = disconnect_port(c, port);
-                ReleaseSRWLockExclusive(&c->lock);
-                usb_device_close(device);
-                AcquireSRWLockExclusive(&c->lock);
-            }
+            SubmitThreadpoolWork(c->removed);
         } else {
             if (c->hc.commands_pending) {
                 c->hc.commands_pending = FALSE;
@@ -1075,66 +1144,123 @@ static DWORD WINAPI worker(void *context)
     return 0;
 }
 
-UINT usb_controller_current(UsbController *c, UsbSelection *items)
+static UINT storage_drives(UsbController *c, AsbUsbStorage **drives)
 {
     UINT count = 0;
-    AcquireSRWLockShared(&c->lock);
-    for (UINT i = 0; i < ASB_USB_PORTS; i++) {
-        if (!c->ports[i].physical) continue;
-        if (items) items[count] = *usb_device_selection(c->ports[i].physical);
-        count++;
-    }
-    ReleaseSRWLockShared(&c->lock);
+    for (UINT i = 0; i < ASB_USB_PORTS; ++i)
+        if (c->ports[i].storage.key.token) drives[count++] = &c->ports[i].storage;
     return count;
 }
 
-HRESULT usb_controller_disconnect(UsbController *c, const wchar_t *device_id)
+BOOL usb_controller_agent(UsbController *c, char *watch, char *command,
+                          char reports[][USB_REPORT_SIZE], UINT *pending)
 {
-    Port *port = NULL;
-    AcquireSRWLockExclusive(&c->lock);
+    if (!TryAcquireSRWLockExclusive(&c->connections)) return FALSE;
+    AsbUsbStorage *drives[ASB_USB_PORTS];
+    UINT count = storage_drives(c, drives);
+    for (UINT i = 0; i < *pending; ++i) {
+        AsbUsbStorage *drive = asb_usb_report(drives, count, reports[i]);
+        if (drive && drive->state == USB_STORAGE_EJECTED) SetEvent(c->events[DEVICE_REMOVED]);
+    }
+    *pending = 0;
+    BOOL send = asb_usb_command(drives, count, watch, command, GetTickCount64()) > 0;
+    ReleaseSRWLockExclusive(&c->connections);
+    return send;
+}
+
+UINT usb_controller_current(UsbController *c, UsbSelection *items, BOOL supported)
+{
+    UINT count = 0;
+    AcquireSRWLockShared(&c->connections);
+    AsbUsbStorage *drives[ASB_USB_PORTS];
+    UINT storage = items ? storage_drives(c, drives) : 0;
     for (UINT i = 0; i < ASB_USB_PORTS; i++) {
-        if (!c->ports[i].physical || (device_id && wcscmp(device_id, usb_device_selection(c->ports[i].physical)->device_id))) continue;
+        Port *port = &c->ports[i];
+        if (!port->physical && !port->returning.storage) continue;
+        if (items) {
+            items[count] = port->physical ? *usb_device_selection(port->physical) : port->returning;
+            if (port->storage.key.token)
+                items[count].state = asb_usb_state(drives, storage, &port->storage, supported);
+        }
+        count++;
+    }
+    ReleaseSRWLockShared(&c->connections);
+    return count;
+}
+
+HRESULT usb_controller_disconnect(UsbController *c, const wchar_t *device_id, BOOL supported, BOOL force)
+{
+    if (force && !device_id) return E_INVALIDARG;
+    Port *port = NULL;
+    AcquireSRWLockExclusive(&c->connections);
+    for (UINT i = 0; i < ASB_USB_PORTS; i++) {
+        Port *p = &c->ports[i];
+        const UsbSelection *item = p->physical ? usb_device_selection(p->physical) : p->returning.storage ? &p->returning : NULL;
+        if (!item || (device_id && wcscmp(device_id, item->device_id))) continue;
         if (port) {
-            ReleaseSRWLockExclusive(&c->lock);
+            ReleaseSRWLockExclusive(&c->connections);
             return E_INVALIDARG;
         }
-        port = &c->ports[i];
+        port = p;
     }
-    while (port && port->configuring_until) {
+    if (port && (port->storage.key.token || port->returning.storage)) {
+        AsbUsbStorage *drives[ASB_USB_PORTS];
+        UINT count = storage_drives(c, drives);
+        UsbStorageState state = port->returning.storage ? port->returning.state :
+            asb_usb_request(drives, count, &port->storage, supported, force);
+        if (asb_usb_returning(state) && port->physical) SetEvent(c->events[DEVICE_REMOVED]);
+        ReleaseSRWLockExclusive(&c->connections);
+        if (state == USB_STORAGE_OFFLINE) return HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE);
+        if (state == USB_STORAGE_MANUAL) return HRESULT_FROM_WIN32(ERROR_UNABLE_TO_UNLOAD_MEDIA);
+        return S_OK;
+    }
+    ReleaseSRWLockExclusive(&c->connections);
+    if (!port) return device_id ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND) : S_OK;
+    AcquireSRWLockExclusive(&c->lock);
+    while (port->configuring_until) {
         ULONGLONG now = GetTickCount64();
         if (now >= port->configuring_until || !SleepConditionVariableSRW(&c->configured, &c->lock,
             (DWORD)(port->configuring_until - now), 0)) break;
     }
-    HostUsbDevice *device = port && port->physical ? disconnect_port(c, port) : NULL;
+    EndpointIo retired[ASB_USB_ENDPOINTS] = {0};
+    HostUsbDevice *device = port->physical ? disconnect_port(c, port, retired) : NULL;
     ReleaseSRWLockExclusive(&c->lock);
     if (!device && device_id) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-    return usb_device_close(device);
+    return close_port(device, retired);
 }
 
-HRESULT usb_controller_connect(UsbController *c, const UsbSelection *selection)
+HRESULT usb_controller_connect(UsbController *c, const UsbSelection *selection, BOOL supported)
 {
+    if (!supported && selection->storage) return HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE);
     if (WaitForSingleObject(c->ready, 8000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     Port *port = NULL;
-    AcquireSRWLockShared(&c->lock);
+    AcquireSRWLockShared(&c->connections);
     for (UINT i = 0; i < ASB_USB_PORTS; i++) {
-        if (!c->ports[i].physical) {
+        if (!c->ports[i].physical && !c->ports[i].returning.storage) {
             port = &c->ports[i];
             break;
         }
     }
-    ReleaseSRWLockShared(&c->lock);
+    ReleaseSRWLockShared(&c->connections);
     if (!port) return HRESULT_FROM_WIN32(ERROR_BUSY);
     HostUsbDevice *device = NULL;
     UINT32 speed;
     HRESULT hr = usb_device_open(selection, c->events[DEVICE_REMOVED], &device, &speed);
     if (FAILED(hr)) return hr;
+    if (!supported && usb_device_selection(device)->storage) {
+        usb_device_close(device);
+        return HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE);
+    }
     AcquireSRWLockExclusive(&c->lock);
     if (usb_device_removed(device) || !(c->hc.command & RUN)) {
         ReleaseSRWLockExclusive(&c->lock);
         usb_device_close(device);
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
+    AcquireSRWLockExclusive(&c->connections);
     port->physical = device;
+    port->storage.key = usb_device_selection(device)->key;
+    ReleaseSRWLockExclusive(&c->connections);
     port->configuring_until = GetTickCount64() + 1000;
     port->speed = speed;
     UINT32 index = port_number(c, port);
@@ -1442,6 +1568,10 @@ HRESULT usb_controller_create(void *system, UsbController **out)
         if (!c->events[i]) hr = HRESULT_FROM_WIN32(GetLastError());
     }
     if (SUCCEEDED(hr)) {
+        c->removed = CreateThreadpoolWork(return_devices, c, NULL);
+        if (!c->removed) hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (SUCCEEDED(hr)) {
         c->worker = CreateThread(NULL, 0, worker, c, 0, NULL);
         if (!c->worker) hr = HRESULT_FROM_WIN32(GetLastError());
     }
@@ -1460,6 +1590,10 @@ void usb_controller_destroy(UsbController *c)
         SetEvent(c->events[STOP_WORKER]);
         WaitForSingleObject(c->worker, INFINITE);
         CloseHandle(c->worker);
+    }
+    if (c->removed) {
+        WaitForThreadpoolWorkCallbacks(c->removed, FALSE);
+        CloseThreadpoolWork(c->removed);
     }
     AcquireSRWLockExclusive(&c->lock);
     reset(c);

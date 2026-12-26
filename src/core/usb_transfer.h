@@ -1,11 +1,40 @@
 #pragma once
 
-#include <stdint.h>
+#include "protocol.h"
 
 #define ASB_USB_ENDPOINTS 32
 #define ASB_USB_INTERFACES 256
-#define ASB_USB_PORTS 12u
 #define ASB_USB_MAX_TRANSFER (1024u * 1024u)
+
+typedef struct {
+    UsbStorageKey key;
+    UsbStorageState state;
+    uint64_t deadline;
+} AsbUsbStorage;
+
+static inline const char *asb_usb_storage_state(UsbStorageState state)
+{
+    switch (state) {
+    case USB_STORAGE_EJECTING: return "ejecting";
+    case USB_STORAGE_BUSY: return "busy";
+    case USB_STORAGE_EJECTED: return "ejected";
+    case USB_STORAGE_RELEASING: return "releasing";
+    case USB_STORAGE_MANUAL: return "manual";
+    case USB_STORAGE_OFFLINE: return "offline";
+    case USB_STORAGE_FAILED: return "failed";
+    default: return "connected";
+    }
+}
+
+UsbStorageState asb_usb_state(AsbUsbStorage **drives, unsigned count, AsbUsbStorage *drive, int supported);
+static inline int asb_usb_returning(UsbStorageState state)
+{
+    return state == USB_STORAGE_EJECTED || state == USB_STORAGE_RELEASING;
+}
+
+UsbStorageState asb_usb_request(AsbUsbStorage **drives, unsigned count, AsbUsbStorage *drive, int supported, int force);
+int asb_usb_command(AsbUsbStorage **drives, unsigned count, char *watch, char *command, uint64_t now);
+AsbUsbStorage *asb_usb_report(AsbUsbStorage **drives, unsigned count, const char *line);
 
 typedef struct {
     uint8_t type, request;

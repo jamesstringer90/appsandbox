@@ -876,7 +876,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         if (strcmp(operation,"usb_status")) {
             if (!port) return ASB_NOT_IMPLEMENTED;
             BOOL attach=!strcmp(operation,"usb_connect");
-            uint32_t error=[port setDevice:body[@"deviceId"] connected:attach];
+            uint32_t error=[port setDevice:body[@"deviceId"] connected:attach force:[body[@"force"] boolValue]];
+            if (error==ASB_BUSY || error==ASB_NOT_READY) return ASB_USB_NOT_READY;
             if (error) return error;
         }
         *result=port.status ?: @{@"supported":@NO,@"capacity":@0,@"connected":@[],@"available":@[]};

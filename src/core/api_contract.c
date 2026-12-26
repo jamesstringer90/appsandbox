@@ -226,6 +226,9 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case ASB_USB_UNAVAILABLE:return (AsbApiOperationError){404,"usb_unavailable","This USB device is no longer available. Refresh usb_status."};
     case ASB_USB_CAPTURE_FAILED:return (AsbApiOperationError){409,"usb_failed","The host could not claim this USB device. It may be busy or require unsupported USB features."};
     case ASB_USB_DRIVE_BUSY:return (AsbApiOperationError){409,"usb_busy","Close files on this USB drive before connecting it to the VM."};
+    case ASB_USB_MANUAL_EJECT:return (AsbApiOperationError){409,"usb_manual_eject","The VM could not confirm ejection. Eject the drive inside the VM before requesting a forced disconnect."};
+    case ASB_USB_AGENT_REQUIRED:return (AsbApiOperationError){409,"usb_agent_required","USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools."};
+    case ASB_USB_NOT_READY:return (AsbApiOperationError){409,"usb_not_ready","The USB controller is busy, full or not ready. Refresh usb_status before trying again."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
     }
 }

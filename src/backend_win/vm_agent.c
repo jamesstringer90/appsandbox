@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "vm_agent.h"
+#include "usb_controller.h"
 #include "agent_version.h"
 #include "../core/protocol.h"
 #include "asb_events.h"
@@ -61,6 +62,8 @@ typedef struct AgentConn {
     char           cmd[64];
     char           rsp[256];
     unsigned int   cmd_seq;      /* Monotonic sequence ID for tagged commands */
+    UINT           usb_pending;
+    char           usb_reports[ASB_USB_PORTS][USB_REPORT_SIZE];
     GpuShimDelivery shim_delivery;
     wchar_t        disk[MAX_PATH];
 } AgentConn;
@@ -278,6 +281,11 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
     int hdr;
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
+    } else if (!strcmp(buf, USB_EJECT_CAPABILITY)) {
+        InterlockedExchange(&vm->usb_eject_supported, TRUE);
+    } else if (!strncmp(buf, USB_REPORT, sizeof(USB_REPORT) - 1)) {
+        if (vm->usb_eject_supported && conn->usb_pending < ASB_USB_PORTS && strlen(buf) == USB_REPORT_SIZE - 1)
+            memcpy(conn->usb_reports[conn->usb_pending++], buf, USB_REPORT_SIZE);
     } else if (strcmp(buf, "os_shutdown") == 0) {
         ui_log(L"Guest OS shutting down for \"%s\".", vm->name);
         vm->agent_online = FALSE;
@@ -426,6 +434,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
        each iteration; we never stash a stale &g_vms[idx]. */
     while (!conn->stop && (vm = asb_find_vm_by_id(conn->vm_id)) != NULL) {
         char buf[256];
+        char watch[USB_WATCH_SIZE] = {0};
         int n;
         SOCKET s;
 
@@ -455,6 +464,8 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_hdr_state, 0);
         InterlockedExchange(&vm->display_monitor_state, 0);
+        InterlockedExchange(&vm->usb_eject_supported, FALSE);
+        conn->usb_pending = 0;
         vm->agent_online = TRUE;
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
@@ -525,6 +536,13 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
                 continue;
             }
 
+            if (vm->usb_eject_supported && TryAcquireSRWLockShared(&vm->usb_lock)) {
+                BOOL changed = vm->usb && !vm->shutdown_requested &&
+                    usb_controller_agent(vm->usb, watch, buf, conn->usb_reports, &conn->usb_pending);
+                ReleaseSRWLockShared(&vm->usb_lock);
+                if (changed && send_line(s, buf, TRUE) <= 0) break;
+            }
+
             /* Wait for data with 200ms timeout */
             FD_ZERO(&rfds);
             FD_SET(s, &rfds);
@@ -546,6 +564,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         disconnected:
         /* Connection lost */
         vm->agent_online = FALSE;
+        InterlockedExchange(&vm->usb_eject_supported, FALSE);
         InterlockedExchange(&conn->shutdown_pending, FALSE);
         asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
         InterlockedExchange(&vm->display_monitor_state, 0);

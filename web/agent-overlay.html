@@ -91,7 +91,7 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 </svg></button></div>
 <div id="viewer-menu" class="viewer-panel"><button data-option="4" disabled tabindex="-1">Mute audio</button>
 <button data-option="10" disabled tabindex="-1">Share microphone &rsaquo;</button>
-<button id="usb" data-option="11" disabled tabindex="-1">USB devices</button>
+<button id="usb" data-option="15" disabled tabindex="-1">USB devices</button>
 <button data-option="3" disabled tabindex="-1">Transmit Keyboard Hotkeys</button>
 <button data-option="2" disabled tabindex="-1">Share clipboard</button>
 <button data-option="5" disabled tabindex="-1">File transfer</button>
@@ -167,11 +167,13 @@ function closeSubmenu() {
   usb.classList.remove('expanded');
 }
 function setSubmenu(items) {
+  const scroll=submenu.style.display==='block'?submenu.scrollTop:0;
   rows.replaceChildren();
   for(const item of items) {
     const row=document.createElement(item.command?'button':item.label?'div':'hr');
     if(item.command) {
       row.tabIndex=-1;
+      row.disabled=!!item.disabled;
       row.dataset.option=item.command;
       row.classList.toggle('checked',!!item.checked);
       const [title,action]=item.label.replaceAll('&&','&').split('\t');
@@ -199,7 +201,7 @@ function setSubmenu(items) {
   submenu.style.left=(right?r.right-1:left?r.left-w+1:Math.max(8,Math.min(r.left,innerWidth-8-w)))+'px';
   const y=back.hidden?usb.getBoundingClientRect().top-6:r.top;
   submenu.style.top=Math.max(52,Math.min(y,innerHeight-8-submenu.offsetHeight))+'px';
-  submenu.scrollTop=0;
+  submenu.scrollTop=scroll;
   layout();
 }
 function openSubmenu() {
@@ -223,6 +225,7 @@ function activate(button) {
   if(viewerItems.includes(button) || rows.contains(button)) {
     if(button.disabled || viewerMenu.style.display!=='block') return;
     window.chrome.webview.postMessage('viewer_option:'+button.dataset.option);
+    if(rows.contains(button) && button.classList.contains('checked')) { clearInput(); return; }
     closeSubmenu(); viewerMenu.style.display='none'; clearInput(); layout(); return;
   }
   if(button===exit) {

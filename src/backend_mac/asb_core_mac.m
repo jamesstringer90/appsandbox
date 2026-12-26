@@ -743,7 +743,8 @@ AsbUsbPort *asb_mac_vm_usb(AsbVmId vm_id) {
 BOOL asb_mac_usb_storage(AsbVmId vm_id) {
     for (int i = 0; i < asb_mac_vm_count(); ++i) {
         if (vm_id && g_vms[i].unique_id != vm_id) continue;
-        if ([vm_usb_at(i) hasStorage]) return YES;
+        for (NSDictionary *device in vm_usb_at(i).connectedDevices)
+            if ([device[@"storage"] boolValue]) return YES;
     }
     return NO;
 }
@@ -1136,6 +1137,7 @@ static void start_agent_for(int idx) {
         post_list_changed();
     };
 
+    agent.usb = vm_usb_at(idx);
     g_agent_refs[idx] = agent;
     g_vms[idx].agent = agent;
     [agent start];

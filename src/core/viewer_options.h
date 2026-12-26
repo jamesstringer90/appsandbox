@@ -11,14 +11,18 @@ enum {
     ASB_VIEWER_MIC_ACTIVE = 1u << 12,
     ASB_VIEWER_MIC_IDLE = 1u << 13,
     ASB_VIEWER_MIC_IN_USE = 1u << 14,
-    ASB_VIEWER_TOOLBAR = ASB_VIEWER_CLIPBOARD | ASB_VIEWER_MUTE | ASB_VIEWER_FILES | ASB_VIEWER_MICROPHONE
+    ASB_VIEWER_USB_INDEX = 15,
+    ASB_VIEWER_USB = 1u << ASB_VIEWER_USB_INDEX,
+    ASB_VIEWER_TOOLBAR = ASB_VIEWER_CLIPBOARD | ASB_VIEWER_MUTE | ASB_VIEWER_FILES | ASB_VIEWER_MICROPHONE | ASB_VIEWER_USB
 };
 
-static inline uint32_t asb_viewer_sharing_state(AsbMicrophoneStatus mic, int audio, int muted, int clipboard, int files)
+static inline uint32_t asb_viewer_sharing_state(AsbMicrophoneStatus mic, int audio, int muted, int clipboard, int files, int usb)
 {
     uint32_t enabled = ASB_VIEWER_CLIPBOARD, checked = 0;
     if (audio) enabled |= ASB_VIEWER_MUTE;
     if (files) enabled |= ASB_VIEWER_FILES;
+    if (usb >= 0) enabled |= ASB_VIEWER_USB;
+    if (usb > 0) checked |= ASB_VIEWER_USB;
     if (mic.supported && !mic.injecting) enabled |= ASB_VIEWER_MICROPHONE;
     if (clipboard) checked |= ASB_VIEWER_CLIPBOARD;
     if (muted) checked |= ASB_VIEWER_MUTE;

@@ -10,6 +10,8 @@ typedef struct UsbSelection {
     wchar_t device_id[21];
     wchar_t name[256];
     BOOL storage;
+    UsbStorageKey key;
+    UsbStorageState state;
 } UsbSelection;
 
 typedef struct HostUsbDevice HostUsbDevice;

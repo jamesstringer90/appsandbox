@@ -20,6 +20,7 @@
 #include "snapshot.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
+#include "viewer_options.h"
 #include "vm_agent.h"
 #include "webview2_bridge.h"
 #include "prereq.h"
@@ -67,7 +68,10 @@ static LONG_PTR g_main_style;
 static wchar_t *g_pending_grid;
 static wchar_t *g_grid_status;
 static wchar_t *g_vm_menu;
+static HMENU g_grid_menu;
+static UINT64 g_grid_menu_vm;
 #define IDT_VIEWER_GRID 1
+#define IDT_GRID_MENU 2
 #define WM_CORE_CHANGED (WM_APP + 32)
 #define WM_VM_MENU (WM_APP + 34)
 
@@ -675,6 +679,7 @@ static BOOL usb_storage(AsbVmId id)
     for (int i = 0; i < asb_vm_count(); ++i) {
         VmInstance *vm = asb_vm_instance(asb_vm_get(i));
         if (!vm || !vm->running || (id && vm->unique_id != id)) continue;
+        if (vm->usb_change == HCS_USB_ATTACHING_STORAGE) return TRUE;
         int count = hcs_get_usb(vm, devices);
         if (count == -1) return TRUE;
         for (int j = 0; j < count; ++j)
@@ -993,7 +998,7 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     ApiJsonToken tokens[32];
     ApiJson json;
     int x,y,width,height;
-    if (!g_grid_active || !api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
+    if (!g_grid_active || g_grid_menu || !api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
         !api_json_int(&json,api_json_field(&json,0,L"x"),&x) ||
         !api_json_int(&json,api_json_field(&json,0,L"y"),&y) ||
         !api_json_int(&json,api_json_field(&json,0,L"width"),&width) || width<=0 || x<0 || x>width ||
@@ -1006,18 +1011,23 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     VmDisplayIdd *display=viewer_for_vm(identity);
     UINT_PTR token=vm_display_idd_token(display);
     int shortcut=0,toolbar=0;
-    if (api_json_int(&json,api_json_field(&json,0,L"shortcut"),&shortcut) && shortcut) {
+    if (api_json_int(&json,api_json_field(&json,0,L"shortcut"),&shortcut) && shortcut && shortcut!=ASB_VIEWER_USB) {
         vm_display_idd_select_option(display,NULL,0,(UINT)shortcut);
         return;
     }
     api_json_int(&json,api_json_field(&json,0,L"toolbar"),&toolbar);
-    HMENU menu=vm_display_idd_options_menu(display,(UINT)toolbar);
+    HMENU menu=vm_display_idd_options_menu(display,(UINT)toolbar,(UINT)shortcut);
     if (!menu) return;
     RECT bounds;
     GetClientRect(hwnd,&bounds);
     POINT pt={MulDiv(x,bounds.right,width),MulDiv(y,bounds.bottom,height)};
     ClientToScreen(hwnd,&pt);
+    g_grid_menu=menu;
+    g_grid_menu_vm=identity;
+    SetTimer(hwnd,IDT_GRID_MENU,250,NULL);
     int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,NULL);
+    KillTimer(hwnd,IDT_GRID_MENU);
+    g_grid_menu=NULL;
     if (choice>0 && token && IsWindow(hwnd) && g_grid_active) {
         display=viewer_for_vm(identity);
         if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,menu,(UINT)choice,0);
@@ -2002,6 +2012,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return msg==WM_SETCURSOR || msg==WM_XBUTTONDOWN || msg==WM_XBUTTONUP || msg==WM_XBUTTONDBLCLK;
     switch (msg) {
     case WM_TIMER:
+        if (wp==IDT_GRID_MENU) {
+            if (g_grid_menu) vm_display_idd_refresh_usb(g_grid_menu,g_grid_menu_vm);
+            return 0;
+        }
         if (wp!=IDT_VIEWER_GRID) break;
         if (g_command_depth || asb_api_busy()) return 0;
         KillTimer(hwnd,IDT_VIEWER_GRID);

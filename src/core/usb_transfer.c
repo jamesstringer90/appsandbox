@@ -1,6 +1,78 @@
 #include "usb_transfer.h"
 #include <string.h>
 
+UsbStorageState asb_usb_state(AsbUsbStorage **drives, unsigned count, AsbUsbStorage *drive, int supported)
+{
+    if (asb_usb_returning(drive->state)) return drive->state;
+    if (!supported) return USB_STORAGE_OFFLINE;
+    for (unsigned i = 0; i < count; ++i)
+        if (drives[i] != drive && drives[i]->key.vendor == drive->key.vendor &&
+            drives[i]->key.product == drive->key.product) return USB_STORAGE_MANUAL;
+    return drive->state;
+}
+
+UsbStorageState asb_usb_request(AsbUsbStorage **drives, unsigned count, AsbUsbStorage *drive, int supported, int force)
+{
+    UsbStorageState state = asb_usb_state(drives, count, drive, supported);
+    if (asb_usb_returning(state)) return state;
+    if (!force && (state == USB_STORAGE_MANUAL || state == USB_STORAGE_OFFLINE || state == USB_STORAGE_EJECTING))
+        return state;
+    drive->deadline = 0;
+    drive->state = force ? USB_STORAGE_RELEASING : USB_STORAGE_EJECTING;
+    return drive->state;
+}
+
+int asb_usb_command(AsbUsbStorage **drives, unsigned count, char *watch, char *command, uint64_t now)
+{
+    if (count > ASB_USB_PORTS) return 0;
+    memcpy(command, USB_WATCH, sizeof(USB_WATCH));
+    size_t pos = sizeof(USB_WATCH) - 1;
+    AsbUsbStorage *request = NULL;
+    int expired = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        AsbUsbStorage *drive = drives[i];
+        if (drive->state == USB_STORAGE_EJECTING && drive->deadline && (!*watch || now >= drive->deadline)) {
+            drive->state = USB_STORAGE_FAILED;
+            drive->deadline = 0;
+            expired = 1;
+        }
+        UsbStorageState state = asb_usb_state(drives, count, drive, 1);
+        if (state == USB_STORAGE_MANUAL || asb_usb_returning(state)) continue;
+        usb_key_write(command + pos, drive->key);
+        pos += USB_KEY_LENGTH;
+        if (state == USB_STORAGE_EJECTING && !drive->deadline) request = drive;
+    }
+    if ((*watch || pos > sizeof(USB_WATCH) - 1) && strcmp(watch, command)) {
+        memcpy(watch, command, pos + 1);
+        return 1;
+    }
+    if (!request) return expired ? -1 : 0;
+    memcpy(command, USB_EJECT, sizeof(USB_EJECT));
+    usb_key_write(command + sizeof(USB_EJECT) - 1, request->key);
+    request->deadline = now + 30000;
+    return 1;
+}
+
+AsbUsbStorage *asb_usb_report(AsbUsbStorage **drives, unsigned count, const char *line)
+{
+    UsbStorageKey key;
+    if (strncmp(line, USB_REPORT, sizeof(USB_REPORT) - 1)) return NULL;
+    UsbStorageState state = (UsbStorageState)line[sizeof(USB_REPORT) - 1];
+    if (state != USB_STORAGE_EJECTED && state != USB_STORAGE_BUSY &&
+        state != USB_STORAGE_MANUAL && state != USB_STORAGE_FAILED) return NULL;
+    if (usb_keys_read(line + sizeof(USB_REPORT), &key, 1) != 1) return NULL;
+    for (unsigned i = 0; i < count; ++i) {
+        AsbUsbStorage *drive = drives[i];
+        if (!usb_key_equal(key, drive->key)) continue;
+        if (asb_usb_returning(drive->state) || asb_usb_state(drives, count, drive, 1) == USB_STORAGE_MANUAL ||
+            (state != USB_STORAGE_EJECTED && state != USB_STORAGE_MANUAL && drive->state != USB_STORAGE_EJECTING)) break;
+        drive->state = state;
+        drive->deadline = 0;
+        return drive;
+    }
+    return NULL;
+}
+
 enum { GIP_SET_STATE = 0x05, GIP_STOP = 0x01, GIP_OFF = 0x04, GIP_QUIESCE = 0x05, GIP_RESET = 0x07 };
 
 const uint8_t asb_usb_gip_restart[2][5] = {
