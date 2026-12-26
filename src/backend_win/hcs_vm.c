@@ -11,6 +11,10 @@
 #include "../../tools/transport/asb_automation.h"
 #include "../../tools/transport/asb_files.h"
 
+/* High MMIO gap for GPU-PV VMs (32 GB, as Easy-GPU-PV's -HighMemoryMappedIoSpace):
+   lets the guest map more of the host GPU's memory. */
+#define HCS_GPU_HIGH_MMIO_GAP_MB 32768u
+
 /* ---- HCS function pointer types ---- */
 
 typedef void (CALLBACK *HCS_OPERATION_COMPLETION)(HCS_OPERATION op, void *ctx);
@@ -988,6 +992,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
+    wchar_t mmio_section[64];
     wchar_t security_section[512];
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
@@ -1194,6 +1199,12 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     if (hcs_nested_virt_supported())
         wcscpy_s(nested_section, 128, L",\"ExposeVirtualizationExtensions\":true");
 
+    /* GPU-PV VMs: a large high MMIO gap lets the guest map more host GPU memory. */
+    mmio_section[0] = L'\0';
+    if (config->gpu_mode == GPU_DEFAULT && !config->is_template)
+        swprintf_s(mmio_section, 64,
+            L",\"HighMmioGapInMB\":%u", HCS_GPU_HIGH_MMIO_GAP_MB);
+
     written = swprintf_s(json_out, json_out_chars,
         L"{"
         L"\"SchemaVersion\":{\"Major\":2,\"Minor\":1},"
@@ -1212,6 +1223,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                     L"\"AllowOvercommit\":true,"
                     L"\"EnableDeferredCommit\":true,"
                     L"\"EnableColdDiscardHint\":true"
+                    L"%s"
                 L"},"
                 L"\"Processor\":{"
                     L"\"Count\":%lu"
@@ -1244,6 +1256,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         config->name,
         secureboot_section,
         config->ram_mb,
+        mmio_section,
         config->cpu_cores,
         nested_section,
         vhdx_esc,
