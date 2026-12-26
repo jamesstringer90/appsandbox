@@ -1066,6 +1066,7 @@ tr.selected td { background: #1a3a5a; }
 .create-choices label:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 #install-source label { gap: 7px; min-height: 36px; height: auto; padding: 5px; text-align: center; }
 #install-source svg { flex: none; width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.7; }
+#download-info { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 #create-vm-overlay h4 {
     font-size: 14px;
     font-weight: 600;

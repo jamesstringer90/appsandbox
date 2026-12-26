@@ -82,11 +82,12 @@ function installSource() {
 function updateDownloadChoice() {
     var osType = selectedOsType();
     var cached = cachedImages[osType];
-    const choice = document.getElementById('download-choice');
-    choice.textContent = cached ? 'Use cached image' : 'Download automatically';
-    choice.closest('label').title = cached && cachedImages.directory
-        ? cachedImages.directory + '\nDownloaded ' + new Date(cached * 1000).toLocaleDateString() : '';
-    document.getElementById('download-info').textContent = (cached ? '' : 'Downloads ') + installMedia[osType].name;
+    document.getElementById('download-choice').textContent = cached ? 'Use cached image' : 'Download automatically';
+    let info = (cached ? '' : 'Downloads ') + installMedia[osType].name;
+    if (cached && cachedImages.directory) {
+        info += ' · Downloaded ' + new Date(cached * 1000).toLocaleDateString() + '\n' + cachedImages.directory;
+    }
+    document.getElementById('download-info').textContent = info;
 }
 
 function applyInstallSource() {
