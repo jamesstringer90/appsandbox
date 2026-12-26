@@ -190,7 +190,7 @@ static void release_volumes(UsbStorage *storage, BOOL rollback)
     free(storage->disks);
 }
 
-static BOOL excluded(DEVINST node, UsbStorage *storage)
+static BOOL excluded(DEVINST node, UsbStorage *storage, DEVINST *disk)
 {
     GUID cls;
     DEVPROPTYPE type;
@@ -198,8 +198,11 @@ static BOOL excluded(DEVINST node, UsbStorage *storage)
     if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ClassGuid, &type, (BYTE *)&cls, &size, 0) == CR_SUCCESS &&
         type == DEVPROP_TYPE_GUID) {
         if (IsEqualGUID(&cls, &GUID_DEVCLASS_NET)) return TRUE;
-        if (storage && SUCCEEDED(storage->status) && IsEqualGUID(&cls, &GUID_DEVCLASS_DISKDRIVE))
-            storage->status = add_disk(node, storage) ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+        if (IsEqualGUID(&cls, &GUID_DEVCLASS_DISKDRIVE)) {
+            *disk = *disk ? MAXDWORD : node;
+            if (storage && SUCCEEDED(storage->status))
+                storage->status = add_disk(node, storage) ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE);
+        }
     }
 
     wchar_t ids[1024];
@@ -219,7 +222,7 @@ static BOOL excluded(DEVINST node, UsbStorage *storage)
     DEVINST child;
     if (CM_Get_Child(&child, node, 0) == CR_SUCCESS) {
         do {
-            if (excluded(child, storage)) return TRUE;
+            if (excluded(child, storage, disk)) return TRUE;
         } while (CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
     }
     return FALSE;
@@ -238,6 +241,7 @@ static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selecti
 {
     DWORD flags = 0;
     ULONG hubs = 0;
+    DEVINST disk = 0;
     wchar_t name[192], description[192];
     if (!SetupDiGetDeviceInstanceIdW(set, node, selection->id, ARRAYSIZE(selection->id), NULL) ||
         wcslen(selection->id) <= 22 || _wcsnicmp(selection->id, L"USB\\VID_", 8) ||
@@ -248,13 +252,24 @@ static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selecti
         !(flags & CM_DEVCAP_REMOVABLE) ||
         CM_Get_Device_Interface_List_SizeW(&hubs, (GUID *)&GUID_DEVINTERFACE_USB_HUB, selection->id,
                                           CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
-        hubs > 1 || excluded(node->DevInst, storage)) return FALSE;
+        hubs > 1 || excluded(node->DevInst, storage, &disk)) return FALSE;
 
     BOOL named = property(set, node, &DEVPKEY_Device_BusReportedDeviceDesc, name, ARRAYSIZE(name)) ||
                  property(set, node, &DEVPKEY_Device_FriendlyName, name, ARRAYSIZE(name));
     if (property(set, node, &DEVPKEY_Device_DeviceDesc, description, ARRAYSIZE(description)) &&
         (!named || StrStrIW(description, name))) wcscpy_s(name, ARRAYSIZE(name), description);
     else if (!named) wcscpy_s(name, ARRAYSIZE(name), L"USB device");
+    if (disk && disk != MAXDWORD) {
+        DEVPROPTYPE type;
+        ULONG size = sizeof(description);
+        if (CM_Get_DevNode_PropertyW(disk, &DEVPKEY_Device_FriendlyName, &type, (BYTE *)description, &size, 0) == CR_SUCCESS &&
+            type == DEVPROP_TYPE_STRING && size >= 2 * sizeof(wchar_t) && !description[size / sizeof(wchar_t) - 1] && *description) {
+            const wchar_t suffix[] = L" USB Device";
+            size_t length = wcslen(description), tail = ARRAYSIZE(suffix) - 1;
+            if (length > tail && !_wcsicmp(description + length - tail, suffix)) description[length - tail] = 0;
+            wcscpy_s(name, ARRAYSIZE(name), description);
+        }
+    }
 
     UINT64 arrived = arrival_time(node->DevInst), instance;
     if (!arrived || FAILED(HashData((BYTE *)selection->id, (DWORD)(wcslen(selection->id) * sizeof(wchar_t)),

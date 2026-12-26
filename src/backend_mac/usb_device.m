@@ -153,11 +153,26 @@ static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, 
     if (IORegistryEntryCreateIterator(node, kIOServicePlane, kIORegistryIterateRecursively, &children) != KERN_SUCCESS)
         return nil;
     BOOL excluded = NO;
+    NSUInteger disks = 0;
+    NSString *diskName = nil;
     io_service_t child;
     while (!excluded && (child = IOIteratorNext(children))) {
         BOOL interface = IOObjectConformsTo(child, "IOUSBHostInterface");
         unsigned cls = interface ? [property(child, @"bInterfaceClass") unsignedIntValue] : 0;
         BOOL media = IOObjectConformsTo(child, "IOMedia");
+        if (IOObjectConformsTo(child, "IOBlockStorageDevice") && ++disks == 1) {
+            NSDictionary *info = property(child, @"Device Characteristics");
+            if ([info isKindOfClass:NSDictionary.class]) {
+                NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+                NSString *model = info[@"Product Name"], *maker = info[@"Vendor Name"];
+                if ([model isKindOfClass:NSString.class]) diskName = [model stringByTrimmingCharactersInSet:space];
+                if (diskName.length && [maker isKindOfClass:NSString.class]) {
+                    maker = [maker stringByTrimmingCharactersInSet:space];
+                    if (maker.length && ![diskName localizedCaseInsensitiveContainsString:maker])
+                        diskName = [NSString stringWithFormat:@"%@ %@", maker, diskName];
+                }
+            }
+        }
         if (media || cls == 8) massStorage = YES;
         excluded = IOObjectConformsTo(child, "IONetworkController") ||
                    IOObjectConformsTo(child, "IONetworkInterface") ||
@@ -171,6 +186,7 @@ static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, 
     BOOL valid = IOIteratorIsValid(children);
     IOObjectRelease(children);
     if (excluded || !valid) return nil;
+    if (disks == 1 && diskName.length) name = diskName;
     if (storage) *storage = massStorage;
     return @{@"deviceId":identifier, @"name":[NSString stringWithFormat:@"%@ (%04X:%04X)",
         name, vendor.unsignedShortValue, product.unsignedShortValue]};
