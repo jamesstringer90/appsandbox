@@ -50,5 +50,6 @@ extern const uint8_t asb_usb_gip_restart[2][5];
 void asb_usb_prepare_output(const AsbUsbConfig *config, unsigned ep, uint8_t *data, unsigned length);
 int asb_usb_excluded(unsigned cls, unsigned subclass, unsigned protocol);
 int asb_usb_parse_config(AsbUsbConfig *config, const uint8_t *device, const uint8_t *data, unsigned length);
+int asb_usb_set_configuration(AsbUsbConfig *config, unsigned value, AsbUsbSelect select_interface, void *context);
 int asb_usb_control(AsbUsbConfig *config, AsbUsbSetup setup, uint8_t *data, unsigned *actual,
                     AsbUsbSelect select_interface, void *context);

@@ -90,6 +90,17 @@ static int change_setting(AsbUsbConfig *config, unsigned index, unsigned value,
     return ASB_USB_COMPLETE;
 }
 
+int asb_usb_set_configuration(AsbUsbConfig *config, unsigned value, AsbUsbSelect select_interface, void *context)
+{
+    if (value && value != config->value) return ASB_USB_STALL;
+    for (unsigned i = 0; i < ASB_USB_INTERFACES; ++i) {
+        if (config->alternate[i] && change_setting(config, i, 0, select_interface, context) != ASB_USB_COMPLETE)
+            return ASB_USB_STALL;
+    }
+    config->active = (uint8_t)value;
+    return ASB_USB_COMPLETE;
+}
+
 int asb_usb_control(AsbUsbConfig *config, AsbUsbSetup setup, uint8_t *data, unsigned *actual,
                     AsbUsbSelect select_interface, void *context)
 {
@@ -116,14 +127,8 @@ int asb_usb_control(AsbUsbConfig *config, AsbUsbSetup setup, uint8_t *data, unsi
     case 0x0005:
         return !setup.length && !setup.index && setup.value < 128 ? ASB_USB_COMPLETE : ASB_USB_STALL;
     case 0x0009:
-        if (setup.index || setup.length || (setup.value && setup.value != config->value))
-            return ASB_USB_STALL;
-        for (unsigned i = 0; i < ASB_USB_INTERFACES; ++i) {
-            if (config->alternate[i] && change_setting(config, i, 0, select_interface, context) != ASB_USB_COMPLETE)
-                return ASB_USB_STALL;
-        }
-        config->active = (uint8_t)setup.value;
-        return ASB_USB_COMPLETE;
+        if (setup.index || setup.length) return ASB_USB_STALL;
+        return asb_usb_set_configuration(config, setup.value, select_interface, context);
     case 0x8008:
     case 0x810a:
         if (setup.length != 1 || setup.value || (setup.request == 10 && (!config->active || setup.index > 255)))

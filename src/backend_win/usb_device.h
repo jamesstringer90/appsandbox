@@ -26,6 +26,7 @@ HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDe
 HRESULT usb_device_close(HostUsbDevice *device);
 const UsbSelection *usb_device_selection(const HostUsbDevice *device);
 BOOL usb_device_removed(HostUsbDevice *device);
+void usb_device_reset(HostUsbDevice *device);
 BOOL usb_device_endpoint(HostUsbDevice *device, UINT32 endpoint, UINT32 type);
 int usb_device_submit(HostUsbDevice *device, UINT32 endpoint, AsbUsbSetup setup, BYTE *data, UINT32 length,
                       OVERLAPPED *io, UINT32 *actual);

@@ -792,6 +792,12 @@ static int select_interface(void *context, const AsbUsbConfig *config, unsigned 
     return released && WinUsb_SetCurrentAlternateSetting(d->handles[index], alternate);
 }
 
+void usb_device_reset(HostUsbDevice *d)
+{
+    if (d && d->config.active && asb_usb_set_configuration(&d->config, 0, select_interface, d) != ASB_USB_COMPLETE)
+        mark_removed(d);
+}
+
 BOOL usb_device_endpoint(HostUsbDevice *d, UINT32 ep, UINT32 type)
 {
     return ep > 1 && ep < ASB_USB_ENDPOINTS && d->config.active && type &&

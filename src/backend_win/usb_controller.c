@@ -400,11 +400,13 @@ static void write_port(UsbController *c, UINT32 index, UINT32 v)
     *port = (*port & ~0x0e00c200u) | (v & 0x0e00c200u);
     if (!(*port & 1)) return;
     if (v & 0x80000010) {
+        Port *target = &c->ports[index % ASB_USB_PORTS];
         for (UINT32 id = 1; id <= ASB_USB_PORTS; id++) {
             Slot *s = c->slots[id];
-            if (s && s->port == &c->ports[index % ASB_USB_PORTS])
+            if (s && s->port == target)
                 for (UINT32 i = 1; i < ASB_USB_ENDPOINTS; i++) cancel(s, i);
         }
+        usb_device_reset(target->physical);
         *port = (*port & ~LINK_MASK) | 2;
         port_change(c, index, RESET_CHANGE);
     } else if (v & 2) {
@@ -485,6 +487,10 @@ static UINT32 update_context(Slot *s, const Trb *cmd)
     if (deconfigure || type == 17) {
         for (UINT32 i = 2; i < ASB_USB_ENDPOINTS; i++)
             if (s->context[i][0] & 7) disable_endpoint(s, i);
+        if (type == 17 && s->port) {
+            cancel(s, 1);
+            usb_device_reset(s->port->physical);
+        }
         slot[0] = (slot[0] & 0x07ffffff) | (1u << 27);
         slot[3] = deconfigure ? ((2u << 27) | s->id) : (1u << 27);
         sync_context(s, 0);
@@ -1171,6 +1177,7 @@ static void write_register(UsbController *c, UINT32 off, UINT32 v)
         UINT32 old = x->command;
         if (v & 2) {
             reset(c);
+            for (UINT32 i = 0; i < ASB_USB_PORTS; i++) usb_device_reset(c->ports[i].physical);
             break;
         }
         x->command = v & 0xc0d;
