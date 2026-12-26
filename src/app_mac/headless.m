@@ -869,16 +869,21 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     }
     if (!strncmp(operation,"usb_",4)) {
         __block AsbUsbPort *port=nil;
+        __block BOOL active=NO;
         on_main(^{
             AsbVmMac *machine=asb_mac_vm_find_by_id(target->id);
-            if (machine && machine->run_id==target->run_id) port=asb_mac_vm_usb(target->id);
+            active=machine && machine->running && !machine->shutting_down && machine->run_id==target->run_id;
+            if (active) port=asb_mac_vm_usb(target->id);
         });
+        if (!active) return ASB_USB_SESSION_ENDED;
         if (strcmp(operation,"usb_status")) {
             if (!port) return ASB_NOT_IMPLEMENTED;
             BOOL attach=!strcmp(operation,"usb_connect");
             uint32_t error=[port setDevice:body[@"deviceId"] connected:attach force:[body[@"force"] boolValue]];
             if (error==ASB_BUSY || error==ASB_NOT_READY) return ASB_USB_NOT_READY;
             if (error) return error;
+            on_main(^{ active=asb_mac_vm_usb(target->id)==port; });
+            if (!active) return ASB_USB_SESSION_ENDED;
         }
         *result=port.status ?: @{@"supported":@NO,@"capacity":@0,@"connected":@[],@"available":@[]};
         return 0;

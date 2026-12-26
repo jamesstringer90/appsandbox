@@ -50,15 +50,13 @@ typedef struct {
     BOOL    ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
 } VmConfig;
 
-enum { HCS_USB_IDLE, HCS_USB_CHANGING, HCS_USB_ATTACHING_STORAGE };
-
 /* Runtime state of a VM */
 typedef struct {
     UINT64      unique_id;
     HCS_SYSTEM  handle;
     SRWLOCK     usb_lock;
     struct UsbController *usb;
-    volatile LONG usb_change;
+    UINT64      usb_session;
     wchar_t     name[256];
     wchar_t     os_type[32];
     wchar_t     vhdx_path[MAX_PATH];
@@ -128,7 +126,7 @@ typedef struct {
 BOOL hcs_init(void);
 
 /* Clean up HCS module. */
-void hcs_cleanup(void);
+void hcs_cleanup(BOOL detach);
 
 /* Destroy a stale HCS system left over from a previous run. */
 void hcs_destroy_stale(const wchar_t *name);
@@ -140,8 +138,8 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance);
 HRESULT hcs_start_vm(VmInstance *instance);
 
 struct UsbSelection;
-ASB_API int hcs_get_usb(VmInstance *instance, struct UsbSelection *items);
-ASB_API HRESULT hcs_set_usb(VmInstance *instance, const GUID *runtime, const struct UsbSelection *selection,
+ASB_API int hcs_get_usb(VmInstance *instance, struct UsbSelection *items, BOOL *storage);
+ASB_API HRESULT hcs_set_usb(VmInstance *instance, UINT64 session, const struct UsbSelection *selection,
                             const wchar_t *disconnect_id, BOOL force);
 void hcs_release_usb(VmInstance *instance);
 

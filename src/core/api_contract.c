@@ -229,6 +229,7 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case ASB_USB_MANUAL_EJECT:return (AsbApiOperationError){409,"usb_manual_eject","The VM could not confirm ejection. Eject the drive inside the VM before requesting a forced disconnect."};
     case ASB_USB_AGENT_REQUIRED:return (AsbApiOperationError){409,"usb_agent_required","USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools."};
     case ASB_USB_NOT_READY:return (AsbApiOperationError){409,"usb_not_ready","The USB controller is busy, full or not ready. Refresh usb_status before trying again."};
+    case ASB_USB_SESSION_ENDED:return (AsbApiOperationError){409,"not_running","The VM session ended. Refresh usb_status for the current session."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
     }
 }

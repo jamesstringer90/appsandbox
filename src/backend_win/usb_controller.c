@@ -164,7 +164,8 @@ struct UsbController {
     HDV_HOST host;
     HDV_DEVICE device;
     SRWLOCK lock, connections;
-    CONDITION_VARIABLE configured;
+    CONDITION_VARIABLE configured, idle;
+    BOOL changing, attaching_storage, closing;
     UINT32 pci[64], msix[4], pending;
     UINT64 frequency;
     Xhci hc;
@@ -1168,19 +1169,21 @@ BOOL usb_controller_agent(UsbController *c, char *watch, char *command,
     return send;
 }
 
-UINT usb_controller_current(UsbController *c, UsbSelection *items, BOOL supported)
+UINT usb_controller_current(UsbController *c, UsbSelection *items, BOOL supported, BOOL *storage)
 {
     UINT count = 0;
     AcquireSRWLockShared(&c->connections);
     AsbUsbStorage *drives[ASB_USB_PORTS];
-    UINT storage = items ? storage_drives(c, drives) : 0;
+    UINT drive_count = items ? storage_drives(c, drives) : 0;
+    if (storage) *storage = c->attaching_storage;
     for (UINT i = 0; i < ASB_USB_PORTS; i++) {
         Port *port = &c->ports[i];
         if (!port->physical && !port->returning.storage) continue;
+        if (storage && (port->storage.key.token || port->returning.storage)) *storage = TRUE;
         if (items) {
             items[count] = port->physical ? *usb_device_selection(port->physical) : port->returning;
             if (port->storage.key.token)
-                items[count].state = asb_usb_state(drives, storage, &port->storage, supported);
+                items[count].state = asb_usb_state(drives, drive_count, &port->storage, supported);
         }
         count++;
     }
@@ -1188,7 +1191,7 @@ UINT usb_controller_current(UsbController *c, UsbSelection *items, BOOL supporte
     return count;
 }
 
-HRESULT usb_controller_disconnect(UsbController *c, const wchar_t *device_id, BOOL supported, BOOL force)
+static HRESULT disconnect_device(UsbController *c, const wchar_t *device_id, BOOL supported, BOOL force)
 {
     if (force && !device_id) return E_INVALIDARG;
     Port *port = NULL;
@@ -1229,13 +1232,13 @@ HRESULT usb_controller_disconnect(UsbController *c, const wchar_t *device_id, BO
     return close_port(device, retired);
 }
 
-HRESULT usb_controller_connect(UsbController *c, const UsbSelection *selection, BOOL supported)
+static HRESULT connect_device(UsbController *c, const UsbSelection *selection, BOOL supported)
 {
     if (!supported && selection->storage) return HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE);
     if (WaitForSingleObject(c->ready, 8000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     Port *port = NULL;
     AcquireSRWLockShared(&c->connections);
-    for (UINT i = 0; i < ASB_USB_PORTS; i++) {
+    for (UINT i = 0; !c->closing && i < ASB_USB_PORTS; i++) {
         if (!c->ports[i].physical && !c->ports[i].returning.storage) {
             port = &c->ports[i];
             break;
@@ -1252,12 +1255,13 @@ HRESULT usb_controller_connect(UsbController *c, const UsbSelection *selection, 
         return HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE);
     }
     AcquireSRWLockExclusive(&c->lock);
-    if (usb_device_removed(device) || !(c->hc.command & RUN)) {
+    AcquireSRWLockExclusive(&c->connections);
+    if (c->closing || usb_device_removed(device) || !(c->hc.command & RUN)) {
+        ReleaseSRWLockExclusive(&c->connections);
         ReleaseSRWLockExclusive(&c->lock);
         usb_device_close(device);
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
-    AcquireSRWLockExclusive(&c->connections);
     port->physical = device;
     port->storage.key = usb_device_selection(device)->key;
     ReleaseSRWLockExclusive(&c->connections);
@@ -1268,6 +1272,30 @@ HRESULT usb_controller_connect(UsbController *c, const UsbSelection *selection, 
     port_change(c, index, CONNECT_CHANGE);
     ReleaseSRWLockExclusive(&c->lock);
     return S_OK;
+}
+
+BOOL usb_controller_begin_change(UsbController *c, const UsbSelection *selection)
+{
+    AcquireSRWLockExclusive(&c->connections);
+    BOOL allowed = !c->changing && !c->closing;
+    if (allowed) {
+        c->changing = TRUE;
+        c->attaching_storage = selection && selection->storage;
+    }
+    ReleaseSRWLockExclusive(&c->connections);
+    return allowed;
+}
+
+HRESULT usb_controller_change(UsbController *c, const UsbSelection *selection, const wchar_t *disconnect_id,
+                              BOOL supported, BOOL force)
+{
+    HRESULT hr = selection ? connect_device(c, selection, supported) :
+                             disconnect_device(c, disconnect_id, supported, force);
+    AcquireSRWLockExclusive(&c->connections);
+    c->changing = c->attaching_storage = FALSE;
+    WakeConditionVariable(&c->idle);
+    ReleaseSRWLockExclusive(&c->connections);
+    return hr;
 }
 
 static UINT32 read_register(UsbController *c, UINT32 offset)
@@ -1586,6 +1614,11 @@ HRESULT usb_controller_create(void *system, UsbController **out)
 void usb_controller_destroy(UsbController *c)
 {
     if (!c) return;
+    AcquireSRWLockExclusive(&c->connections);
+    c->closing = TRUE;
+    if (c->changing) SetEvent(c->ready);
+    while (c->changing) SleepConditionVariableSRW(&c->idle, &c->connections, INFINITE, 0);
+    ReleaseSRWLockExclusive(&c->connections);
     if (c->worker) {
         SetEvent(c->events[STOP_WORKER]);
         WaitForSingleObject(c->worker, INFINITE);

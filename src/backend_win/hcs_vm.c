@@ -106,6 +106,7 @@ typedef HRESULT (WINAPI *PFN_HcsSetComputeSystemCallback)(
 /* ---- Loaded function pointers ---- */
 
 static HMODULE g_hcs_dll = NULL;
+static PTP_CLEANUP_GROUP g_vm_closes;
 
 static PFN_HcsCreateOperation          pfnCreateOp;
 static PFN_HcsWaitForOperationResult   pfnWaitOp;
@@ -768,12 +769,18 @@ BOOL hcs_init(void)
         return FALSE;
     }
 
+    g_vm_closes = CreateThreadpoolCleanupGroup();
     return TRUE;
 }
 
-void hcs_cleanup(void)
+void hcs_cleanup(BOOL detach)
 {
-    if (g_hcs_dll) {
+    if (g_vm_closes) {
+        CloseThreadpoolCleanupGroupMembers(g_vm_closes, FALSE, NULL);
+        CloseThreadpoolCleanupGroup(g_vm_closes);
+        g_vm_closes = NULL;
+    }
+    if (g_hcs_dll && !detach) {
         FreeLibrary(g_hcs_dll);
         g_hcs_dll = NULL;
     }
@@ -1520,8 +1527,10 @@ HRESULT hcs_start_vm(VmInstance *instance)
     if (!op) return E_OUTOFMEMORY;
 
     if (!instance->is_template && pfnModify && !instance->usb) {
+        static LONG64 next_usb_session;
         HRESULT usb = usb_controller_create(instance->handle, &instance->usb);
         if (FAILED(usb)) ui_log(L"USB controller unavailable (0x%08X).", usb);
+        else instance->usb_session = InterlockedIncrement64(&next_usb_session);
     }
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
@@ -1555,41 +1564,42 @@ HRESULT hcs_start_vm(VmInstance *instance)
     return hr;
 }
 
-ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items)
+ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items, BOOL *storage)
 {
     if (!vm || !TryAcquireSRWLockShared(&vm->usb_lock)) return -1;
-    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items, vm->usb_eject_supported);
+    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items, vm->usb_eject_supported, storage);
     ReleaseSRWLockShared(&vm->usb_lock);
     return active;
 }
 
-ASB_API HRESULT hcs_set_usb(VmInstance *vm, const GUID *runtime, const UsbSelection *selection,
+ASB_API HRESULT hcs_set_usb(VmInstance *vm, UINT64 session, const UsbSelection *selection,
                             const wchar_t *disconnect_id, BOOL force)
 {
-    HRESULT hr;
-    LONG change = selection && selection->storage ? HCS_USB_ATTACHING_STORAGE : HCS_USB_CHANGING;
+    HRESULT hr = S_OK;
     if (!TryAcquireSRWLockShared(&vm->usb_lock)) return HRESULT_FROM_WIN32(ERROR_BUSY);
-    if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || !IsEqualGUID(runtime, &vm->runtime_id))
+    UsbController *usb = vm->usb;
+    BOOL supported = vm->usb_eject_supported;
+    if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || session != vm->usb_session)
         hr = E_NOT_VALID_STATE;
-    else if (!vm->usb) hr = E_NOTIMPL;
-    else if (InterlockedCompareExchange(&vm->usb_change, change, HCS_USB_IDLE) != HCS_USB_IDLE)
-        hr = HRESULT_FROM_WIN32(ERROR_BUSY);
-    else {
-        hr = selection ? usb_controller_connect(vm->usb, selection, vm->usb_eject_supported) :
-                         usb_controller_disconnect(vm->usb, disconnect_id, vm->usb_eject_supported, force);
-        InterlockedExchange(&vm->usb_change, HCS_USB_IDLE);
-    }
+    else if (!usb) hr = E_NOTIMPL;
+    else if (!usb_controller_begin_change(usb, selection)) hr = HRESULT_FROM_WIN32(ERROR_BUSY);
     ReleaseSRWLockShared(&vm->usb_lock);
-    return hr;
+    return FAILED(hr) ? hr : usb_controller_change(usb, selection, disconnect_id, supported, force);
 }
 
-void hcs_release_usb(VmInstance *vm)
+static UsbController *take_usb(VmInstance *vm)
 {
     AcquireSRWLockExclusive(&vm->usb_lock);
     UsbController *usb = vm->usb;
     vm->usb = NULL;
+    vm->usb_session = 0;
     ReleaseSRWLockExclusive(&vm->usb_lock);
-    usb_controller_destroy(usb);
+    return usb;
+}
+
+void hcs_release_usb(VmInstance *vm)
+{
+    usb_controller_destroy(take_usb(vm));
 }
 
 /* Hot-detach the network adapter from a running VM so that HCS can
@@ -1709,12 +1719,17 @@ HRESULT hcs_save_vm(VmInstance *instance, const wchar_t *state_path)
     return hr;
 }
 
-static DWORD WINAPI close_vm_thread(LPVOID param)
+typedef struct {
+    HCS_SYSTEM handle;
+    UsbController *usb;
+} ClosingVm;
+
+static void CALLBACK close_vm_thread(PTP_CALLBACK_INSTANCE callback, void *context)
 {
-    HCS_SYSTEM h = (HCS_SYSTEM)param;
-    /* Callback already unregistered by hcs_close_vm before this thread starts */
-    pfnClose(h);
-    return 0;
+    ClosingVm *vm = context;
+    usb_controller_destroy(vm->usb);
+    hcs_close_handle_sync(vm->handle);
+    if (callback) free(vm);
 }
 
 void hcs_close_vm(VmInstance *instance)
@@ -1722,14 +1737,22 @@ void hcs_close_vm(VmInstance *instance)
     /* Unregister callback before closing handle. Must NOT hold any locks
        during unregister (it waits for pending callbacks). */
     hcs_unregister_vm_callback(instance);
-    hcs_release_usb(instance);
-
-    if (g_hcs_dll && pfnClose && instance->handle) {
-        HCS_SYSTEM h = instance->handle;
-        instance->handle = NULL;
-        /* HcsCloseComputeSystem can block — run it off the UI thread */
-        CloseHandle(CreateThread(NULL, 0, close_vm_thread, h, 0, NULL));
+    ClosingVm closing = { instance->handle, take_usb(instance) };
+    instance->handle = NULL;
+    if (!closing.handle && !closing.usb) return;
+    ClosingVm *job = g_vm_closes ? malloc(sizeof(*job)) : NULL;
+    if (job) {
+        *job = closing;
+        TP_CALLBACK_ENVIRON env;
+        InitializeThreadpoolEnvironment(&env);
+        SetThreadpoolCallbackCleanupGroup(&env, g_vm_closes, NULL);
+        SetThreadpoolCallbackRunsLong(&env);
+        BOOL submitted = TrySubmitThreadpoolCallback(close_vm_thread, job, &env);
+        DestroyThreadpoolEnvironment(&env);
+        if (submitted) return;
+        free(job);
     }
+    close_vm_thread(NULL, &closing);
 }
 
 void hcs_close_handle_sync(HCS_SYSTEM handle)

@@ -675,15 +675,11 @@ static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
 
 static BOOL usb_storage(AsbVmId id)
 {
-    UsbSelection devices[ASB_USB_PORTS];
     for (int i = 0; i < asb_vm_count(); ++i) {
         VmInstance *vm = asb_vm_instance(asb_vm_get(i));
         if (!vm || !vm->running || (id && vm->unique_id != id)) continue;
-        if (vm->usb_change == HCS_USB_ATTACHING_STORAGE) return TRUE;
-        int count = hcs_get_usb(vm, devices);
-        if (count == -1) return TRUE;
-        for (int j = 0; j < count; ++j)
-            if (devices[j].storage) return TRUE;
+        BOOL storage = FALSE;
+        if (hcs_get_usb(vm, NULL, &storage) == -1 || storage) return TRUE;
     }
     return FALSE;
 }

@@ -250,6 +250,7 @@ struct VmDisplayIdd {
     const wchar_t          *title_mic;
     BOOL                    mic_background, mic_focused;
     HMENU                   mic_menu, usb_menu;
+    UINT64                  usb_session;
     BOOL                    usb_changing, usb_open;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
@@ -3839,7 +3840,7 @@ static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
 static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
 {
     if (!d->mic_menu) mic.supported = 0;
-    int usb = d->usb_changing || !d->usb_menu ? -1 : hcs_get_usb(asb_find_vm_by_id(d->vm_id), NULL);
+    int usb = d->usb_changing || !d->usb_menu ? -1 : hcs_get_usb(asb_find_vm_by_id(d->vm_id), NULL, NULL);
     return asb_viewer_sharing_state(mic, TRUE, d->audio_muted, d->share_clipboard,
         agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
@@ -3904,7 +3905,7 @@ BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
 {
     if (GetMenuState(menu, IDM_USB_FIRST, MF_BYCOMMAND) == (UINT)-1) return FALSE;
     UsbSelection devices[ASB_USB_PORTS];
-    int count = hcs_get_usb(asb_find_vm_by_id(vm_id), devices);
+    int count = hcs_get_usb(asb_find_vm_by_id(vm_id), devices, NULL);
     if (count < 0) return FALSE;
     BOOL changed = FALSE;
     for (UINT id = IDM_USB_FIRST; id < IDM_USB_AVAILABLE; id += 16) {
@@ -3932,7 +3933,7 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
     while (GetMenuItemCount(menu) > 0)
         if (!DeleteMenu(menu, 0, MF_BYPOSITION)) return;
     UsbSelection devices[64];
-    int connected = hcs_get_usb(asb_find_vm_by_id(vm_id), devices);
+    int connected = hcs_get_usb(asb_find_vm_by_id(vm_id), devices, NULL);
     if (connected < 0) {
         AppendMenuW(menu, MF_GRAYED, 0, L"USB devices are unavailable");
         return;
@@ -4015,8 +4016,7 @@ void vm_display_idd_select_option(VmDisplayIdd *display,HMENU menu,UINT command,
 }
 
 typedef struct {
-    UINT64 id;
-    GUID runtime;
+    UINT64 id, session;
     HWND viewer;
     UINT_PTR token;
     UsbSelection device;
@@ -4027,7 +4027,7 @@ static DWORD WINAPI change_usb(void *arg)
 {
     UsbChange *job = arg;
     VmInstance *vm = asb_find_vm_by_id(job->id);
-    HRESULT hr = vm ? hcs_set_usb(vm, &job->runtime, job->connect ? &job->device : NULL,
+    HRESULT hr = vm ? hcs_set_usb(vm, job->session, job->connect ? &job->device : NULL,
                                    job->connect ? NULL : job->device.device_id, job->force) : E_NOT_VALID_STATE;
     PostMessageW(job->viewer, WM_IDD_USB_RESULT, (job->token << 1) | job->connect, (LPARAM)hr);
     free(job);
@@ -4038,7 +4038,7 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
 {
     UsbSelection devices[64];
     int count = connect ? (int)usb_device_list(devices, ARRAYSIZE(devices)) :
-                          hcs_get_usb(asb_find_vm_by_id(d->vm_id), devices);
+                          hcs_get_usb(asb_find_vm_by_id(d->vm_id), devices, NULL);
     int i = 0;
     while (i < count && _wcstoui64(devices[i].device_id + 4, NULL, 16) != key) ++i;
     if (i >= count) {
@@ -4079,7 +4079,7 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
     UsbChange *job = calloc(1, sizeof(*job));
     if (!job) return;
     job->id = d->vm_id;
-    job->runtime = d->runtime_id;
+    job->session = d->usb_session;
     job->viewer = d->hwnd;
     job->token = d->token;
     job->connect = connect;
@@ -4832,6 +4832,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     wcscpy_s(d->vm_name, 256, vm->name);
     wcscpy_s(d->vhdx_path, MAX_PATH, vm->vhdx_path);
     d->runtime_id   = vm->runtime_id;
+    d->usb_session  = vm->usb_session;
     wcscpy_s(d->os_type, 32, vm->os_type);
     wcscpy_s(d->gpu_id, 512, vm->gpu_id);
     d->hInstance    = hInstance;

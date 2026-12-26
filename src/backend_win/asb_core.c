@@ -1873,6 +1873,7 @@ done:
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
                     inst->usb = heap_inst->usb;
+                    inst->usb_session = heap_inst->usb_session;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
                     asb_file_activate(inst->unique_id,&inst->runtime_id);
@@ -2439,6 +2440,7 @@ done:
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
                     inst->usb = heap_inst->usb;
+                    inst->usb_session = heap_inst->usb_session;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
                     asb_file_activate(inst->unique_id,&inst->runtime_id);
@@ -2606,8 +2608,8 @@ ASB_API void asb_cleanup(void)
     }
     if (stopped_running_vm) save_vm_list();
 
+    hcs_cleanup(FALSE);
     usb_device_cleanup();
-    hcs_cleanup();
     hcn_cleanup();
     asb_clipboard_temp_shutdown();
     DeleteCriticalSection(&g_cs);
@@ -2644,6 +2646,7 @@ ASB_API void asb_detach(void)
         VM_AT(i).handle = NULL;  /* abandon handle - OS will close it */
     }
 
+    hcs_cleanup(TRUE);
     usb_device_cleanup();
     asb_clipboard_temp_shutdown();
     g_initialized = FALSE;
