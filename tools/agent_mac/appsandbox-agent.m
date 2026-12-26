@@ -11,7 +11,10 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <DiskArbitration/DiskArbitration.h>
+#import <IOKit/IOKitLib.h>
 #import "clipboard_xpc.h"
+#include "../../src/core/protocol.h"
 #include "asb_agent_build_version.h"
 #include "../transport/asb_files.h"
 #include "../transport/asb_transport.h"
@@ -532,6 +535,110 @@ static void spawn_deploy_key(int client, uint64_t gen, const char *tag, const ch
     pthread_detach(t);
 }
 
+typedef struct {
+    DASessionRef session;
+    DADiskRef drive;
+    io_service_t media;
+    UsbStorageKey key;
+    UsbStorageState result;
+    BOOL pending;
+} UsbDisk;
+
+#include "../transport/asb_usb_storage.h"
+
+static void usb_disk_close(UsbDisk *disk) {
+    if (disk->session) {
+        DASessionUnscheduleFromRunLoop(disk->session, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+        CFRelease(disk->session);
+    }
+    if (disk->media) IOObjectRelease(disk->media);
+    if (disk->drive) CFRelease(disk->drive);
+}
+
+static void usb_disk_appeared(DADiskRef drive, void *context) {
+    UsbDisk *disk = context;
+    io_service_t media = DADiskCopyIOMedia(drive);
+    if (!media) return;
+    IOOptionBits parents = kIORegistryIterateRecursively | kIORegistryIterateParents;
+    NSNumber *vendor = CFBridgingRelease(IORegistryEntrySearchCFProperty(media, kIOServicePlane,
+        CFSTR("idVendor"), kCFAllocatorDefault, parents));
+    NSNumber *product = CFBridgingRelease(IORegistryEntrySearchCFProperty(media, kIOServicePlane,
+        CFSTR("idProduct"), kCFAllocatorDefault, parents));
+    if (vendor && product && vendor.unsignedShortValue == disk->key.vendor && product.unsignedShortValue == disk->key.product) {
+        NSDictionary *info = CFBridgingRelease(DADiskCopyDescription(drive));
+        if (disk->drive || ![info[(__bridge NSString *)kDADiskDescriptionDeviceInternalKey] isEqual:@NO] ||
+            ![info[(__bridge NSString *)kDADiskDescriptionMediaEjectableKey] boolValue]) {
+            disk->result = USB_STORAGE_MANUAL;
+        } else {
+            disk->media = media;
+            disk->drive = (DADiskRef)CFRetain(drive);
+            return;
+        }
+    }
+    IOObjectRelease(media);
+}
+
+static void usb_disk_disappeared(DADiskRef drive, void *context) {
+    UsbDisk *disk = context;
+    if (disk->drive && CFEqual(disk->drive, drive) && disk->result != USB_STORAGE_MANUAL)
+        disk->result = USB_STORAGE_EJECTED;
+}
+
+static BOOL usb_disk_current(UsbDisk *disk) {
+    if (!disk->drive || disk->result || !usb_storage_current(disk->key)) return NO;
+    io_service_t media = DADiskCopyIOMedia(disk->drive);
+    if (!media) return NO;
+    BOOL current = IOObjectIsEqualTo(media, disk->media);
+    IOObjectRelease(media);
+    return current;
+}
+
+static void usb_disk_finished(DADiskRef drive, DADissenterRef error, void *context) {
+    UsbDisk *disk = context;
+    disk->pending = NO;
+    if (!disk->result) disk->result = !error ? USB_STORAGE_EJECTED :
+        DADissenterGetStatus(error) == kDAReturnBusy ? USB_STORAGE_BUSY : USB_STORAGE_FAILED;
+}
+
+static void usb_disk_unmounted(DADiskRef drive, DADissenterRef error, void *context) {
+    UsbDisk *disk = context;
+    if (error && DADissenterGetStatus(error) != kDAReturnNotMounted) {
+        usb_disk_finished(drive, error, context);
+    } else if (usb_disk_current(disk)) {
+        DADiskEject(disk->drive, kDADiskEjectOptionDefault, usb_disk_finished, disk);
+    } else if (!disk->result) {
+        disk->pending = NO;
+        disk->result = USB_STORAGE_FAILED;
+    }
+}
+
+static UsbStorageState usb_disk_check(UsbDisk *disk, UsbStorageKey key, int eject) {
+    @autoreleasepool {
+        if (!disk->session) {
+            disk->key = key;
+            disk->session = DASessionCreate(kCFAllocatorDefault);
+            if (!disk->session) return USB_STORAGE_MANUAL;
+            NSDictionary *match = @{(__bridge NSString *)kDADiskDescriptionMediaWholeKey:@YES,
+                                    (__bridge NSString *)kDADiskDescriptionDeviceProtocolKey:@"USB"};
+            DARegisterDiskAppearedCallback(disk->session, (__bridge CFDictionaryRef)match, usb_disk_appeared, disk);
+            DARegisterDiskDisappearedCallback(disk->session, (__bridge CFDictionaryRef)match, usb_disk_disappeared, disk);
+            DASessionScheduleWithRunLoop(disk->session, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        if (disk->result) {
+            UsbStorageState result = disk->result;
+            disk->result = USB_STORAGE_CONNECTED;
+            return result;
+        }
+        if (eject && !disk->pending) {
+            if (!usb_disk_current(disk)) return USB_STORAGE_FAILED;
+            disk->pending = YES;
+            DADiskUnmount(disk->drive, kDADiskUnmountOptionWhole, usb_disk_unmounted, disk);
+        }
+        return USB_STORAGE_CONNECTED;
+    }
+}
+
 static void handle_client(int client, BOOL audio) {
     char buf[512];
     uint64_t gen = conn_gen_bump();   /* this connection's identity for deploy workers */
@@ -546,6 +653,7 @@ static void handle_client(int client, BOOL audio) {
     if (send_line(client, "hello") <= 0 ||
         send_line(client, "agent_version:v" ASB_VERSION_STRING) <= 0 ||
         send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        send_line(client, USB_EJECT_CAPABILITY) <= 0 ||
         (audio && send_line(client, ASB_AUDIO_CAPABILITY) <= 0) ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
@@ -585,10 +693,15 @@ static void handle_client(int client, BOOL audio) {
     uint64_t last_heartbeat_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 
     while (!g_stop) {
+        char reports[ASB_USB_PORTS][USB_REPORT_SIZE];
+        int count;
+        int watching = usb_storage_reports(reports, &count);
+        for (int i = 0; i < count; ++i)
+            if (send_line(client, reports[i]) <= 0) goto done;
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(client, &rfds);
-        struct timeval to = { .tv_sec = 1, .tv_usec = 0 };
+        struct timeval to = watching ? (struct timeval){0, 200000} : (struct timeval){1, 0};
         int ret = select(client + 1, &rfds, NULL, NULL, &to);
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -629,6 +742,7 @@ static void handle_client(int client, BOOL audio) {
             }
         }
 
+        if (usb_storage_command(cmd)) continue;
         agent_log("Command: %s", buf);
 
         if (strcmp(cmd, "ping") == 0) {
@@ -672,6 +786,7 @@ static void handle_client(int client, BOOL audio) {
     }
 
 done:
+    usb_storage_command(USB_WATCH);
     conn_gen_bump();   /* invalidate any in-flight deploy worker before the fd is freed/reused */
     close(client);
     g_client_sock = -1;

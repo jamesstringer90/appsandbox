@@ -127,6 +127,8 @@
 		/* appsandbox-agent CLI target */
 		2030000000000000000000DD /* appsandbox-agent.m in Sources */ = {isa = PBXBuildFile; fileRef = 1030000000000000000000DD /* appsandbox-agent.m */; };
 		4030000000000000000000DD /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3006000000000000000000AA /* Foundation.framework */; };
+		4032000000000000000000DD = {isa = PBXBuildFile; fileRef = 3017000000000000000000BB; };
+		4033000000000000000000DD = {isa = PBXBuildFile; fileRef = 3033000000000000000000DD; };
 		6030000000000000000000DD /* appsandbox-agent in Embed agent_mac */ = {isa = PBXBuildFile; fileRef = C030000000000000000000DD /* appsandbox-agent */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		6031000000000000000000DD /* com.appsandbox.agent.plist in Embed agent_mac */ = {isa = PBXBuildFile; fileRef = 1031000000000000000000DD /* com.appsandbox.agent.plist */; };
 		6032000000000000000000DD /* com.appsandbox.firstboot.plist in Embed agent_mac */ = {isa = PBXBuildFile; fileRef = 1032000000000000000000DD /* com.appsandbox.firstboot.plist */; };
@@ -348,6 +350,7 @@
 		3003000000000000000000AA /* Virtualization.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Virtualization.framework; path = System/Library/Frameworks/Virtualization.framework; sourceTree = SDKROOT; };
 		3004000000000000000000AA /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		3017000000000000000000BB /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
+		3033000000000000000000DD = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = DiskArbitration.framework; path = System/Library/Frameworks/DiskArbitration.framework; sourceTree = SDKROOT; };
 		3005000000000000000000AA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3006000000000000000000AA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		3007000000000000000000AA /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -455,6 +458,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				4030000000000000000000DD /* Foundation.framework in Frameworks */,
+				4032000000000000000000DD,
+				4033000000000000000000DD,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -711,6 +716,7 @@
                 A5B100000000000000000005  ,
 				3004000000000000000000AA /* Metal.framework */,
 				3017000000000000000000BB /* IOKit.framework */,
+				3033000000000000000000DD,
                 A5BF20000000000000000013,
                 A5BF20000000000000000016,
 				A5B4D0000000000000000005,

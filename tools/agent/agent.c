@@ -2082,6 +2082,71 @@ done:
     return result;
 }
 
+static BOOL usb_has_disk(DEVINST node)
+{
+    DEVINST child;
+    if (CM_Get_Child(&child, node, 0) != CR_SUCCESS) return FALSE;
+    do {
+        wchar_t name[64];
+        ULONG size = sizeof(name);
+        if (CM_Get_DevNode_Registry_PropertyW(child, CM_DRP_CLASS, NULL, name, &size, 0) == CR_SUCCESS &&
+            !_wcsicmp(name, L"DiskDrive")) return TRUE;
+        if (usb_has_disk(child)) return TRUE;
+    } while (CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
+    return FALSE;
+}
+
+typedef struct {
+    HDEVINFO devices;
+    DEVINST node;
+} UsbDisk;
+
+#include "../transport/asb_usb_storage.h"
+
+static void usb_disk_close(UsbDisk *disk)
+{
+    if (disk->devices && disk->devices != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(disk->devices);
+    disk->devices = NULL;
+    disk->node = 0;
+}
+
+static UsbStorageState usb_disk_check(UsbDisk *disk, UsbStorageKey key, int eject)
+{
+    if (!disk->node || eject) {
+        usb_disk_close(disk);
+        wchar_t prefix[32], id[MAX_DEVICE_ID_LEN];
+        swprintf_s(prefix, ARRAYSIZE(prefix), L"USB\\VID_%04X&PID_%04X\\", key.vendor, key.product);
+        disk->devices = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (disk->devices == INVALID_HANDLE_VALUE) return eject ? USB_STORAGE_FAILED : USB_STORAGE_CONNECTED;
+        SP_DEVINFO_DATA item = {sizeof(item)};
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(disk->devices, i, &item); ++i) {
+            if (!SetupDiGetDeviceInstanceIdW(disk->devices, &item, id, ARRAYSIZE(id), NULL) ||
+                _wcsnicmp(id, prefix, wcslen(prefix))) continue;
+            if (disk->node) {
+                usb_disk_close(disk);
+                return USB_STORAGE_MANUAL;
+            }
+            disk->node = item.DevInst;
+        }
+    }
+    ULONG flags, problem, caps, size = sizeof(caps);
+    if (!disk->node || CM_Get_DevNode_Status(&flags, &problem, disk->node, 0) != CR_SUCCESS) {
+        usb_disk_close(disk);
+        return eject ? USB_STORAGE_FAILED : USB_STORAGE_CONNECTED;
+    }
+    if (problem == CM_PROB_HELD_FOR_EJECT) return USB_STORAGE_EJECTED;
+    if (!eject) return USB_STORAGE_CONNECTED;
+    if (problem || !usb_has_disk(disk->node) ||
+        CM_Get_DevNode_Registry_PropertyW(disk->node, CM_DRP_CAPABILITIES, NULL, &caps, &size, 0) != CR_SUCCESS ||
+        !(caps & CM_DEVCAP_REMOVABLE)) return USB_STORAGE_MANUAL;
+    PNP_VETO_TYPE veto;
+    wchar_t name[MAX_PATH];
+    if (!usb_storage_current(key)) return USB_STORAGE_FAILED;
+    CONFIGRET result = CM_Request_Device_EjectW(disk->node, &veto, name, ARRAYSIZE(name), 0);
+    if (result == CR_SUCCESS) return USB_STORAGE_EJECTED;
+    return result == CR_REMOVE_VETOED ? USB_STORAGE_BUSY : USB_STORAGE_FAILED;
+}
+
 static void handle_client(AsbConn *client)
 {
     char buf[256];
@@ -2102,6 +2167,7 @@ static void handle_client(AsbConn *client)
     if (send_line(client, "hello") <= 0 ||
         send_line(client, "agent_version:v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
         send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        send_line(client, USB_EJECT_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         asb_close(client);
@@ -2140,7 +2206,12 @@ static void handle_client(AsbConn *client)
             if (send_line(client, display_hdr_report(hdr)) <= 0) break;
             last_hdr = hdr;
         }
-        ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
+        char reports[ASB_USB_PORTS][USB_REPORT_SIZE];
+        int count;
+        int watching = usb_storage_reports(reports, &count);
+        for (int i = 0; i < count; ++i)
+            if (send_line(client, reports[i]) <= 0) goto disconnected;
+        ret = asb_poll(client, watching ? 200 : 1000);
         if (ret < 0) break;
 
         /* Send heartbeat if interval elapsed */
@@ -2192,6 +2263,7 @@ static void handle_client(AsbConn *client)
                 }
             }
 
+        if (usb_storage_command(cmd)) continue;
         agent_log("Command: %s", buf);
 
         /* Helper macro: send response with tag prefix */
@@ -2380,6 +2452,8 @@ static void handle_client(AsbConn *client)
         }
     }
 
+disconnected:
+    usb_storage_command(USB_WATCH);
     if (g_gpu_copy.thread) {
         InterlockedExchange(&g_gpu_copy.cancelled, TRUE);
         agent_log("Waiting for GPU copy thread to finish...");
