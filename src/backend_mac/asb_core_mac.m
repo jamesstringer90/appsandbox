@@ -2791,18 +2791,30 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
     };
 }
 
-NSArray<NSDictionary *> *asb_mac_templates(void) {
+NSDictionary *asb_mac_template_snapshot(const AsbVmMac *vm) {
+    const AsbApiGuestOs *guest = asb_api_guest_os_utf8(vm->os_type);
+    char identity[ASB_TEMPLATE_ID_TEXT_SIZE];
+    asb_template_id_format(vm->unique_id, identity);
+    BOOL ready = vm->template_ready;
+    BOOL building = asb_mac_vm_is_building(vm);
+    return @{
+        @"id": @(identity), @"name": @(vm->name),
+        @"osType": guest ? [[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding] : @(vm->os_type),
+        @"osName": guest ? [[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding] : @(vm->os_type),
+        @"hddGb": @(vm->hdd_gb), @"ready": @(ready), @"state": ready ? @"ready" : @"building",
+        @"building": @((BOOL)!ready), @"progress": @(ready ? 100 : MAX(0, vm->install_progress)),
+        @"imageStage": @(asb_api_image_stage(building, vm->install_status)),
+        @"downloadKbps": @(vm->download_kbps), @"downloadEta": @(vm->download_eta),
+        @"vhdxStaging": @((BOOL)(building && strstr(vm->install_status, "Staging") != NULL))
+    };
+}
+
+NSArray<NSDictionary *> *asb_mac_templates(NSMutableArray *building) {
     NSMutableArray *templates = [NSMutableArray array];
     for (int i = 0; i < g_vm_count; ++i) {
         AsbVmMac *vm = &g_vms[i];
-        if (!vm->template_ready) continue;
-        const AsbApiGuestOs *guest=asb_api_guest_os_utf8(vm->os_type);
-        char identity[ASB_TEMPLATE_ID_TEXT_SIZE];
-        asb_template_id_format(vm->unique_id, identity);
-        [templates addObject:@{ @"id": @(identity), @"name": @(vm->name),
-                                @"osType": guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
-                                @"osName": guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type), @"hddGb": @(vm->hdd_gb),
-                                @"ready":@YES,@"state":@"ready",@"building":@NO,@"imageStage":@"",@"progress":@100 }];
+        if (!vm->is_template || (!vm->template_ready && !building)) continue;
+        [(vm->template_ready ? templates : building) addObject:asb_mac_template_snapshot(vm)];
     }
     return templates;
 }

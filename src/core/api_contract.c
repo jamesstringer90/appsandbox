@@ -562,7 +562,7 @@ uint32_t asb_api_guest_support(int windows_host,const wchar_t *os_type,int is_te
 const char *asb_api_vm_fields_json(void)
 {
     return "[\"id\",\"name\",\"osType\",\"osName\",\"diskDirectory\",\"state\",\"running\","
-        "\"agentOnline\",\"installComplete\",\"building\",\"imageStage\",\"progress\",\"sshState\","
+        "\"agentOnline\",\"installComplete\",\"building\",\"imageStage\",\"downloadKbps\",\"downloadEta\",\"vhdxStaging\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
         "\"displayOpen\",\"gpuId\",\"gpuName\",\"diskResizeSupported\",\"fileTransferSupported\","
         "\"agentVersion\"]";

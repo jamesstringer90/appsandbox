@@ -22,7 +22,6 @@
 #include "vm_agent.h"
 #include "webview2_bridge.h"
 #include "prereq.h"
-#include "../../tools/iso-patch/image_cache.h"
 #include <dwmapi.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -229,30 +228,6 @@ static int query_disk_free_gb(const wchar_t *selected)
     return gb > INT_MAX ? INT_MAX : (int)gb;
 }
 
-static CachedImages cached_images(wchar_t *directory)
-{
-    CachedImages images = {0};
-    wchar_t pattern[MAX_PATH + 2];
-    WIN32_FIND_DATAW file;
-    if (image_cache_path(directory)) { directory[0] = 0; return images; }
-    swprintf_s(pattern, ARRAYSIZE(pattern), L"%s\\*", directory);
-    HANDLE search = FindFirstFileW(pattern, &file);
-    if (search == INVALID_HANDLE_VALUE) return images;
-    do {
-        if ((file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-            !(file.nFileSizeHigh || file.nFileSizeLow)) continue;
-        char name[MAX_PATH];
-        if (WideCharToMultiByte(CP_UTF8, 0, file.cFileName, -1, name, sizeof(name), NULL, NULL)) {
-            ULARGE_INTEGER modified;
-            modified.LowPart = file.ftLastWriteTime.dwLowDateTime;
-            modified.HighPart = file.ftLastWriteTime.dwHighDateTime;
-            image_cache_entry(&images, name, (int64_t)(modified.QuadPart / 10000000) - 11644473600LL);
-        }
-    } while (FindNextFileW(search, &file));
-    FindClose(search);
-    return images;
-}
-
 static void send_disk_space(const wchar_t *json, BOOL query)
 {
     size_t input_len = wcslen(json);
@@ -282,16 +257,7 @@ static void send_disk_space(const wchar_t *json, BOOL query)
     jb_string(&jb, L"path", path);
     jb_int(&jb, L"requestId", request_id);
     jb_int(&jb, L"freeGb", free_gb);
-    if (query) {
-        wchar_t directory[MAX_PATH], dates[96];
-        CachedImages images = cached_images(directory);
-        jb_append(&jb, L",\"cachedImages\":");
-        jb_object_begin(&jb);
-        jb_string(&jb, L"directory", directory);
-        swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld", images.windows, images.ubuntu);
-        jb_append(&jb, dates);
-        jb_object_end(&jb);
-    }
+    if (query) asb_api_append_cached_images(&jb);
     jb_object_end(&jb);
     /* WebView2 is apartment-bound; deliver the response on the UI thread. */
     if (!PostMessageW(g_hwnd_main, WM_DISK_SPACE, 0, (LPARAM)response))

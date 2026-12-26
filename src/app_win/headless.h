@@ -16,6 +16,7 @@ void asb_api_append_mcp_info(JsonBuilder *json);
 void asb_api_stop(void);
 LRESULT asb_api_dispatch(void *request);
 BOOL asb_api_busy(void);
+void asb_api_append_cached_images(JsonBuilder *json);
 void asb_api_append_network_choices(JsonBuilder *json);
 
 typedef void (*HostMonitorVisitor)(void *context, HMONITOR monitor, const MONITORINFOEXW *info, const wchar_t *name);

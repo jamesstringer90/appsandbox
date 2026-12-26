@@ -93,7 +93,8 @@ AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);
-NSArray<NSDictionary *> *asb_mac_templates(void);
+NSDictionary *asb_mac_template_snapshot(const AsbVmMac *vm);
+NSArray<NSDictionary *> *asb_mac_templates(NSMutableArray *building);
 
 NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm_name);
 

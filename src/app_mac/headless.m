@@ -1146,6 +1146,7 @@ static int handle_request(int fd, HttpReq *r) {
     }
 
     if (isGET && [path isEqualToString:@"/v1/host"]) {
+        NSDictionary *images = [HostInfo cachedImages];
         __block NSDictionary *info = nil;
         on_main(^{
             int vmCores = 0, vmRamMb = 0, vmHddGb = 0;
@@ -1156,7 +1157,7 @@ static int handle_request(int fd, HttpReq *r) {
                 if (v->running) { vmCores += v->cpu_cores; vmRamMb += v->ram_mb; }
                 vmHddGb += v->hdd_gb;
             }
-            info = @{ @"hostCores": @([HostInfo hostCores]),
+            info = @{ @"hostCores": @([HostInfo hostCores]), @"cachedImages": images,
                       @"hostRamMb": @([HostInfo hostRamMb]),
                       @"freeGb":    @([HostInfo freeGb]),
                       @"defaultDiskDirectory": [VmDir vmsRootDirectory].path,
@@ -1169,8 +1170,9 @@ static int handle_request(int fd, HttpReq *r) {
 
     if (isGET && [path isEqualToString:@"/v1/templates"]) {
         __block NSArray *templates;
-        on_main(^{ templates = asb_mac_templates(); });
-        send_json(fd, 200, "OK", json_str(@{ @"templates": templates }));
+        NSMutableArray *building = [NSMutableArray array];
+        on_main(^{ templates = asb_mac_templates(building); });
+        send_json(fd, 200, "OK", json_str(@{ @"templates": templates, @"buildingTemplates": building }));
         return 0;
     }
     if ([path hasPrefix:@"/v1/templates/"] || [path hasPrefix:@"/v1/template-ids/"]) {
@@ -1186,13 +1188,7 @@ static int handle_request(int fd, HttpReq *r) {
             if (vm && vm->is_template) {
                 identity = vm->unique_id;
                 name=@(vm->name);
-                char id[ASB_TEMPLATE_ID_TEXT_SIZE];asb_template_id_format(identity,id);
-                const AsbApiGuestOs *guest=asb_api_guest_os_utf8(vm->os_type);
-                info=@{@"id":@(id),@"name":name,@"osType":guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
-                    @"osName":guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),@"hddGb":@(vm->hdd_gb),
-                    @"ready":@((BOOL)vm->template_ready),@"state":vm->template_ready?@"ready":@"building",
-                    @"imageStage":@(asb_api_image_stage(asb_mac_vm_is_building(vm), vm->install_status)),
-                    @"building":@((BOOL)!vm->template_ready),@"progress":@(vm->template_ready?100:vm->install_progress)};
+                info = asb_mac_template_snapshot(vm);
                 if (!strcmp(r->method,"DELETE")) rc=asb_mac_template_delete(identity);
             }
         });
