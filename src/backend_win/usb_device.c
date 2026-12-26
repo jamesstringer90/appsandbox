@@ -765,7 +765,7 @@ struct UsbIso {
     UINT32 endpoint, size, packets;
     BOOL input, streaming;
     OVERLAPPED io[USB_ISO_FRAMES];
-    BOOL active[USB_ISO_FRAMES];
+    UINT32 active;
     USBD_ISO_PACKET_DESCRIPTOR results[USB_ISO_FRAMES][USB_ISO_PACKETS];
 };
 
@@ -782,7 +782,7 @@ static int select_interface(void *context, const AsbUsbConfig *config, unsigned 
         HANDLE pending[USB_ISO_FRAMES];
         DWORD count = 0;
         for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i)
-            if (iso->active[i]) pending[count++] = iso->io[i].hEvent;
+            if (iso->active & (1u << i)) pending[count++] = iso->io[i].hEvent;
         if (count && WaitForMultipleObjects(count, pending, TRUE, 100) != WAIT_OBJECT_0) return FALSE;
         if (!WinUsb_UnregisterIsochBuffer(iso->registration)) return FALSE;
         iso->registration = NULL;
@@ -847,7 +847,7 @@ void usb_iso_close(UsbIso *iso)
     if (!iso) return;
     iso->device->streams[iso->endpoint] = NULL;
     for (UINT32 i = 0; i < USB_ISO_FRAMES; ++i) {
-        if (iso->active[i]) {
+        if (iso->active & (1u << i)) {
             UINT32 ignored;
             usb_device_complete(iso->device, &iso->io[i], &ignored, TRUE);
         }
@@ -922,7 +922,7 @@ HANDLE usb_iso_submit(UsbIso *iso, UINT32 frame, UINT32 length)
         }
         int result = ok ? ASB_USB_COMPLETE : usb_result(iso->device, GetLastError());
         if (ok || result == ASB_USB_FORWARD) {
-            iso->active[frame] = TRUE;
+            iso->active |= 1u << frame;
             iso->streaming = continuous;
             if (ok) SetEvent(signal);
             return signal;
@@ -936,7 +936,8 @@ int usb_iso_complete(UsbIso *iso, UINT32 frame, UINT32 *lengths)
 {
     UINT32 ignored;
     int result = usb_device_complete(iso->device, &iso->io[frame], &ignored, FALSE);
-    iso->active[frame] = FALSE;
+    iso->active &= ~(1u << frame);
+    if (!iso->active || result != ASB_USB_COMPLETE) iso->streaming = FALSE;
     if (result != ASB_USB_COMPLETE || !iso->input) return result;
     for (UINT32 i = 0; i < iso->packets; ++i) {
         USBD_ISO_PACKET_DESCRIPTOR *p = &iso->results[frame][i];
