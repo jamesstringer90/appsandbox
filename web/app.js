@@ -70,9 +70,9 @@ function selectedOsType() {
 }
 
 var installMedia = {
-    windows11: { name: 'Windows 11 Home from Microsoft', format: 'ISO', extensions: /\.(iso|esd)$/i },
-    ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', format: 'ISO', extensions: /\.iso$/i },
-    macos27: { name: 'macOS 27 from Apple', format: 'IPSW', extensions: /\.ipsw$/i }
+    windows11: { name: 'Windows 11 Home from Microsoft', extensions: /\.(iso|esd)$/i },
+    ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', extensions: /\.iso$/i },
+    macos27: { name: 'macOS 27 from Apple' }
 };
 
 function installSource() {
@@ -113,16 +113,15 @@ function applyOsTypeUI() {
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
-    var media = installMedia[osType];
-    var image = document.getElementById('image-path');
-    image.value = '';
-    image.placeholder = 'Path to ' + media.format;
-    document.getElementById('image-choice').textContent = 'Choose ' + media.format;
+    document.getElementById('image-path').value = '';
     updateDownloadChoice();
-    var templateOption = document.querySelector('#install-source input[value="template"]');
-    templateOption.disabled = isLinux;
-    templateOption.parentElement.hidden = isLinux;
-    if (isLinux && templateOption.checked) document.querySelector('#install-source input[value="auto"]').checked = true;
+    const sources = document.getElementById('install-source');
+    for (const option of sources.querySelectorAll('input')) {
+        option.disabled = (option.value === 'file' && !installMedia[osType].extensions) ||
+            (option.value === 'template' && isLinux);
+        option.parentElement.hidden = option.disabled;
+        if (option.disabled && option.checked) sources.querySelector('input[value="auto"]').checked = true;
+    }
     populateTemplates(currentTemplates);
     var winOnly = modal.querySelectorAll('.win-only');
     var needsWindows = modal.querySelectorAll('.needs-windows');
@@ -772,7 +771,7 @@ function imagePathError() {
     if (installSource() !== 'file') return null;
     var media = installMedia[selectedOsType()];
     var path = document.getElementById('image-path').value.trim();
-    return media.extensions.test(path) ? null : 'Choose an ' + media.format + ' file.';
+    return media.extensions?.test(path) ? null : 'Choose an ISO file.';
 }
 
 function createValidationError(isTemplate) {

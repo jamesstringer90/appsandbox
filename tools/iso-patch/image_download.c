@@ -97,7 +97,7 @@ void image_download_error(int result, const char *name)
     printf("ERROR:Could not download or verify %s", name);
     if (result > 0) printf(" after %d attempts", IMAGE_ATTEMPTS);
     if (result >= 400 && result < 600) printf(" (HTTP %d)", result);
-    printf(". Try again or choose a local image.\n");
+    puts(!strcmp(name, "macOS") ? ". Try again." : ". Try again or choose a local image.");
     fflush(stdout);
 }
 

@@ -176,12 +176,12 @@
                 <div class="create-field">
                     <div id="install-source" class="create-choices" role="radiogroup" aria-label="Installation source" onchange="applyInstallSource()">
                         <label><input type="radio" name="source" value="auto" checked><svg aria-hidden="true"><use href="#i-network"/></svg><span id="download-choice">Download automatically</span></label>
-                        <label><input type="radio" name="source" value="file"><svg aria-hidden="true"><use href="#i-files"/></svg><span id="image-choice">Choose ISO</span></label>
+                        <label><input type="radio" name="source" value="file"><svg aria-hidden="true"><use href="#i-files"/></svg>Choose ISO</label>
                         <label><input type="radio" name="source" value="template"><svg aria-hidden="true"><use href="#i-branch"/></svg>Create from template</label>
                     </div>
                     <span class="host-info" id="download-info"></span>
                     <div class="image-row" hidden>
-                        <input type="text" id="image-path" aria-label="Installation image path" aria-describedby="image-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
+                        <input type="text" id="image-path" placeholder="Path to ISO" aria-label="Installation image path" aria-describedby="image-warn" autocorrect="off" autocapitalize="off" spellcheck="false">
                         <button id="btn-browse" onclick="sendCmd('browseImage')">Browse…</button>
                     </div>
                     <span class="field-warn" id="image-warn" aria-live="polite"></span>

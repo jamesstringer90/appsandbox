@@ -435,13 +435,11 @@ static void handleBrowseImage(NSDictionary *msg) {
         panel.allowsMultipleSelection = NO;
         NSMutableArray<UTType *> *types = [NSMutableArray array];
         UTType *iso  = [UTType typeWithFilenameExtension:@"iso"];
-        UTType *ipsw = [UTType typeWithFilenameExtension:@"ipsw"];
         UTType *esd = [UTType typeWithFilenameExtension:@"esd"];
         if (esd)  [types addObject:esd];
         if (iso)  [types addObject:iso];
-        if (ipsw) [types addObject:ipsw];
         panel.allowedContentTypes = types;
-        panel.message = @"Select an ISO, Windows ESD, or macOS restore image";
+        panel.message = @"Select an ISO or Windows ESD";
         [panel beginWithCompletionHandler:^(NSModalResponse result) {
             NSString *path = @"";
             if (result == NSModalResponseOK && panel.URL) path = panel.URL.path;
