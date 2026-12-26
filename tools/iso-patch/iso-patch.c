@@ -20,6 +20,8 @@
 #include <shlwapi.h>
 #include <stdio.h>
 
+#include "iso_mount.h"
+#include "ubuntu_archive.h"
 #include "ubuntu_vhdx.h"
 #include "windows_media.h"
 #include "prefetch_build_deps.h"
@@ -334,31 +336,6 @@ int run_command_capture(const wchar_t *cmdline, char *out_buf, int out_buf_size)
     return (int)exit_code;
 }
 
-/* Snapshot of which drive letters are CDROM before mounting */
-static DWORD snapshot_cdrom_drives(void)
-{
-    DWORD mask = 0;
-    wchar_t root[4] = L"A:\\";
-    for (int i = 0; i < 26; i++) {
-        root[0] = (wchar_t)(L'A' + i);
-        if (GetDriveTypeW(root) == DRIVE_CDROM)
-            mask |= (1u << i);
-    }
-    return mask;
-}
-
-/* Find a new CDROM drive letter that appeared after mounting */
-static wchar_t find_new_cdrom(DWORD before_mask)
-{
-    wchar_t root[4] = L"A:\\";
-    for (int i = 0; i < 26; i++) {
-        root[0] = (wchar_t)(L'A' + i);
-        if (!(before_mask & (1u << i)) && GetDriveTypeW(root) == DRIVE_CDROM)
-            return (wchar_t)(L'A' + i);
-    }
-    return 0;
-}
-
 /* Write an IStream to a file */
 static HRESULT write_stream_to_file(IStream *stream, const wchar_t *path)
 {
@@ -509,77 +486,121 @@ static BOOL find_volume_for_partition(DWORD disk_number, DWORD partition_number,
 }
 
 /* Extract disk number from physical path like \\.\PhysicalDrive3 */
-static DWORD get_disk_number_from_path(const wchar_t *phys_path)
+DWORD get_disk_number_from_path(const wchar_t *phys_path)
 {
-    const wchar_t *p = wcsrchr(phys_path, L'e'); /* PhysicalDriv'e' */
-    if (p && p[1] >= L'0' && p[1] <= L'9')
-        return (DWORD)_wtoi(p + 1);
-    /* Fallback: find last run of digits */
     size_t len = wcslen(phys_path);
     while (len > 0 && phys_path[len - 1] >= L'0' && phys_path[len - 1] <= L'9')
         len--;
     return (DWORD)_wtoi(phys_path + len);
 }
 
-/* Create a temporary directory under %TEMP% with given prefix.
-   Returns TRUE and fills path on success. Path includes trailing backslash. */
-static BOOL create_temp_mount_dir(const wchar_t *prefix, wchar_t *path, size_t path_len)
+BOOL mount_temp_volume(const wchar_t *volume, wchar_t dir[MAX_PATH])
 {
-    wchar_t temp_dir[MAX_PATH];
-    DWORD len = GetTempPathW(MAX_PATH, temp_dir);
-    if (len == 0) return FALSE;
-
-    swprintf_s(path, path_len, L"%s%s_%u\\", temp_dir, prefix, GetCurrentProcessId());
-
-    if (!CreateDirectoryW(path, NULL)) {
-        if (GetLastError() != ERROR_ALREADY_EXISTS)
-            return FALSE;
+    wchar_t path[MAX_PATH];
+    if (ubuntu_archive_temp_dir(path) != 0) return FALSE;
+    if (wcslen(path) + 1 >= MAX_PATH || !PathAddBackslashW(path)) {
+        RemoveDirectoryW(path);
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return FALSE;
     }
+    if (!SetVolumeMountPointW(path, volume)) {
+        DWORD error = GetLastError();
+        RemoveDirectoryW(path);
+        SetLastError(error);
+        return FALSE;
+    }
+    wcscpy_s(dir, MAX_PATH, path);
     return TRUE;
 }
 
-/* Mount a volume to a directory (no drive letter). vol_path must have trailing backslash.
-   mount_dir must have trailing backslash and must be an empty directory. */
-static BOOL mount_volume_to_dir(const wchar_t *vol_path, const wchar_t *mount_dir)
+void unmount_temp_volume(wchar_t dir[MAX_PATH])
 {
-    return SetVolumeMountPointW(mount_dir, vol_path);
+    if (!dir[0]) return;
+    PathAddBackslashW(dir);
+    if (!DeleteVolumeMountPointW(dir)) log_msg(L"Could not unmount %s (%lu)", dir, GetLastError());
+    if (!RemoveDirectoryW(dir)) log_msg(L"Could not remove %s (%lu)", dir, GetLastError());
 }
 
-/* Unmount a volume from a directory. */
-static BOOL unmount_volume_from_dir(const wchar_t *mount_dir)
+static BOOL iso_volume(HANDLE image, wchar_t volume[MAX_PATH])
 {
-    return DeleteVolumeMountPointW(mount_dir);
+    wchar_t physical[MAX_PATH], target[MAX_PATH], device[MAX_PATH];
+    DWORD length = sizeof(physical);
+    if (GetVirtualDiskPhysicalPath(image, &length, physical) != ERROR_SUCCESS ||
+        _wcsnicmp(physical, L"\\\\.\\", 4) ||
+        !QueryDosDeviceW(physical + 4, target, ARRAYSIZE(target))) return FALSE;
+
+    HANDLE search = FindFirstVolumeW(volume, MAX_PATH);
+    if (search == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL found = FALSE;
+    do {
+        size_t n = wcslen(volume);
+        if (n < 6 || volume[n - 1] != L'\\') continue;
+        volume[n - 1] = 0;
+        found = QueryDosDeviceW(volume + 4, device, ARRAYSIZE(device)) && !_wcsicmp(device, target);
+        volume[n - 1] = L'\\';
+        if (found) break;
+    } while (FindNextVolumeW(search, volume, MAX_PATH));
+    FindVolumeClose(search);
+    return found && GetVolumeInformationW(volume, NULL, 0, NULL, NULL, NULL, NULL, 0);
 }
 
-/* Format a volume using format.exe. fs_type is "FAT32" or "NTFS".
-   vol_path is e.g. \\?\Volume{guid}\ — but format.exe needs a drive letter
-   or mount point. We pass the mount_dir which has a trailing backslash. */
-static BOOL format_volume(const wchar_t *mount_dir, const wchar_t *fs_type, const wchar_t *label)
+HANDLE iso_mount(const wchar_t *path, wchar_t root[MAX_PATH])
 {
-    wchar_t cmd[512];
-    wchar_t sys_dir[MAX_PATH];
-    int ret;
-
-    GetSystemDirectoryW(sys_dir, MAX_PATH);
-
-    /* Strip trailing backslash — format.com doesn't like "path\" */
-    {
-        wchar_t mount_clean[MAX_PATH];
-        wcscpy_s(mount_clean, MAX_PATH, mount_dir);
-        size_t mlen = wcslen(mount_clean);
-        if (mlen > 0 && mount_clean[mlen - 1] == L'\\')
-            mount_clean[mlen - 1] = L'\0';
-
-        if (label && label[0]) {
-            swprintf_s(cmd, 512, L"%s\\format.com \"%s\" /FS:%s /Q /Y /V:%s",
-                        sys_dir, mount_clean, fs_type, label);
-        } else {
-            swprintf_s(cmd, 512, L"%s\\format.com \"%s\" /FS:%s /Q /Y",
-                        sys_dir, mount_clean, fs_type);
-        }
+    VIRTUAL_STORAGE_TYPE st = { VIRTUAL_STORAGE_TYPE_DEVICE_ISO };
+    OPEN_VIRTUAL_DISK_PARAMETERS op = {0};
+    op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
+    HANDLE image = INVALID_HANDLE_VALUE;
+    log_msg(L"Mounting ISO...");
+    DWORD result = OpenVirtualDisk(&st, path, VIRTUAL_DISK_ACCESS_READ,
+                                   OPEN_VIRTUAL_DISK_FLAG_NONE, &op, &image);
+    if (result != ERROR_SUCCESS) {
+        log_err(L"OpenVirtualDisk(ISO) failed (%lu)", result);
+        return INVALID_HANDLE_VALUE;
     }
+    result = AttachVirtualDisk(image, NULL, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY |
+                               ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, 0, NULL, NULL);
+    if (result != ERROR_SUCCESS) {
+        log_err(L"AttachVirtualDisk(ISO) failed (%lu)", result);
+        CloseHandle(image);
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t volume[MAX_PATH];
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (!iso_volume(image, volume)) {
+            Sleep(200);
+            continue;
+        }
+        if (!mount_temp_volume(volume, root)) {
+            log_err(L"Could not mount ISO volume in temporary directory (%lu)", GetLastError());
+            goto fail;
+        }
+        PathRemoveBackslashW(root);
+        return image;
+    }
+    log_err(L"ISO volume did not become ready");
+fail:
+    DetachVirtualDisk(image, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
+    CloseHandle(image);
+    return INVALID_HANDLE_VALUE;
+}
 
-    ret = run_command(cmd, TRUE);
+void iso_unmount(HANDLE image, wchar_t root[MAX_PATH])
+{
+    unmount_temp_volume(root);
+    DetachVirtualDisk(image, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
+    CloseHandle(image);
+}
+
+BOOL format_volume(const wchar_t *mount_dir, const wchar_t *fs_type, const wchar_t *label)
+{
+    wchar_t cmd[2 * MAX_PATH + 64], clean[MAX_PATH], sys_dir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return FALSE;
+    wcscpy_s(clean, MAX_PATH, mount_dir);
+    PathRemoveBackslashW(clean);
+    if (swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%ls\\format.com\" \"%ls\" /FS:%ls /Q /Y /V:%ls",
+                   sys_dir, clean, fs_type, label) < 0) return FALSE;
+    int ret = run_command(cmd, TRUE);
     if (ret != 0) {
         log_err(L"Failed to format volume (exit code %d)", ret);
         return FALSE;
@@ -741,12 +762,11 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
 
     /* ISO mount state */
     HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    wchar_t iso_drive = 0;
-    DWORD cdrom_before = 0;
-    wchar_t iso_root[4];
+    wchar_t iso_root[MAX_PATH];
 
     /* VHDX state */
     HANDLE vhdx_handle = INVALID_HANDLE_VALUE;
+    BOOL vhdx_created = FALSE;
     HANDLE disk_handle = INVALID_HANDLE_VALUE;
     wchar_t phys_path[MAX_PATH];
     DWORD disk_number = 0;
@@ -754,8 +774,6 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
     /* Mount points */
     wchar_t efi_mount[MAX_PATH] = {0};
     wchar_t win_mount[MAX_PATH] = {0};
-    BOOL efi_mounted = FALSE;
-    BOOL win_mounted = FALSE;
 
     /* WIM/ESD path found on ISO */
     wchar_t wim_path[MAX_PATH];
@@ -794,80 +812,16 @@ static int do_to_vhdx(const wchar_t *iso_path_arg, int image_index, int size_gb,
         goto inspect_image;
     }
 
-    /* ---- Step 1: Mount the ISO ---- */
-    log_msg(L"Mounting ISO...");
-    {
-        VIRTUAL_STORAGE_TYPE st;
-        OPEN_VIRTUAL_DISK_PARAMETERS op;
-
-        ZeroMemory(&st, sizeof(st));
-        st.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO;
-
-        ZeroMemory(&op, sizeof(op));
-        op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-
-        cdrom_before = snapshot_cdrom_drives();
-
-        result = OpenVirtualDisk(&st, iso_path,
-                                  VIRTUAL_DISK_ACCESS_READ,
-                                  OPEN_VIRTUAL_DISK_FLAG_NONE,
-                                  &op, &iso_handle);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"OpenVirtualDisk(ISO) failed (error %lu)", result);
-            goto cleanup;
-        }
-
-        result = AttachVirtualDisk(iso_handle, NULL,
-                                    ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                                    0, NULL, NULL);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"AttachVirtualDisk(ISO) failed (error %lu)", result);
-            goto cleanup;
-        }
-
-        /* Wait for drive letter */
-        for (int i = 0; i < 20; i++) {
-            DWORD cdrom_now = snapshot_cdrom_drives();
-            DWORD new_drives = cdrom_now & ~cdrom_before;
-            if (new_drives) {
-                for (int b = 0; b < 26; b++) {
-                    if (new_drives & (1u << b)) {
-                        iso_drive = (wchar_t)(L'A' + b);
-                        break;
-                    }
-                }
-                break;
-            }
-            Sleep(500);
-        }
-        if (!iso_drive) {
-            log_err(L"Mounted ISO but no drive letter appeared");
-            goto cleanup;
-        }
-    }
-    swprintf_s(iso_root, 4, L"%c:\\", iso_drive);
-
-    /* Wait for filesystem to be accessible */
-    {
-        wchar_t label[64];
-        int ready = 0;
-        for (int i = 0; i < 30; i++) {
-            if (GetVolumeInformationW(iso_root, label, 64, NULL, NULL, NULL, NULL, 0)) {
-                ready = 1;
-                break;
-            }
-            Sleep(500);
-        }
-        if (!ready) {
-            log_err(L"ISO volume never became accessible");
-            goto cleanup;
-        }
-    }
+    iso_handle = iso_mount(iso_path, iso_root);
+    if (iso_handle == INVALID_HANDLE_VALUE) goto cleanup;
 
     /* ---- Step 2: Find install.wim or install.esd ---- */
-    swprintf_s(wim_path, MAX_PATH, L"%c:\\sources\\install.wim", iso_drive);
+    if (!PathCombineW(wim_path, iso_root, L"sources\\install.wim")) {
+        log_err(L"ISO mount path too long");
+        goto cleanup;
+    }
     if (GetFileAttributesW(wim_path) == INVALID_FILE_ATTRIBUTES) {
-        swprintf_s(wim_path, MAX_PATH, L"%c:\\sources\\install.esd", iso_drive);
+        PathRenameExtensionW(wim_path, L".esd");
         if (GetFileAttributesW(wim_path) == INVALID_FILE_ATTRIBUTES) {
             log_err(L"Neither install.wim nor install.esd found on ISO");
             goto cleanup;
@@ -945,6 +899,7 @@ inspect_image:
             log_err(L"CreateVirtualDisk failed (error %lu)", result);
             goto cleanup;
         }
+        vhdx_created = TRUE;
     }
     /* ---- Step 4: Attach VHDX ---- */
     {
@@ -1115,15 +1070,10 @@ inspect_image:
             log_err(L"Could not find EFI partition volume");
             goto cleanup;
         }
-        if (!create_temp_mount_dir(L"asb_efi", efi_mount, MAX_PATH)) {
-            log_err(L"Failed to create temp mount directory");
-            goto cleanup;
-        }
-        if (!mount_volume_to_dir(efi_vol, efi_mount)) {
+        if (!mount_temp_volume(efi_vol, efi_mount)) {
             log_err(L"Failed to mount EFI partition (error %lu)", GetLastError());
             goto cleanup;
         }
-        efi_mounted = TRUE;
     }
 
     {
@@ -1132,15 +1082,10 @@ inspect_image:
             log_err(L"Could not find Windows partition volume");
             goto cleanup;
         }
-        if (!create_temp_mount_dir(L"asb_win", win_mount, MAX_PATH)) {
-            log_err(L"Failed to create temp mount directory");
-            goto cleanup;
-        }
-        if (!mount_volume_to_dir(win_vol, win_mount)) {
+        if (!mount_temp_volume(win_vol, win_mount)) {
             log_err(L"Failed to mount Windows partition (error %lu)", GetLastError());
             goto cleanup;
         }
-        win_mounted = TRUE;
     }
 
     /* ---- Step 7: Format partitions ---- */
@@ -1231,32 +1176,23 @@ inspect_image:
 
 cleanup:
     /* Unmount volumes */
-    if (win_mounted) {
-        unmount_volume_from_dir(win_mount);
-        RemoveDirectoryW(win_mount);
-    }
-    if (efi_mounted) {
-        unmount_volume_from_dir(efi_mount);
-        RemoveDirectoryW(efi_mount);
-    }
+    unmount_temp_volume(win_mount);
+    unmount_temp_volume(efi_mount);
     /* Close disk handle before detaching */
     if (disk_handle != INVALID_HANDLE_VALUE)
         CloseHandle(disk_handle);
 
     /* Detach and close VHDX */
-    if (vhdx_handle != INVALID_HANDLE_VALUE) {
+    if (vhdx_created) {
         DetachVirtualDisk(vhdx_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
         CloseHandle(vhdx_handle);
     }
 
     /* Detach and close ISO */
-    if (iso_handle != INVALID_HANDLE_VALUE) {
-        DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-        CloseHandle(iso_handle);
-    }
+    if (iso_handle != INVALID_HANDLE_VALUE) iso_unmount(iso_handle, iso_root);
 
     /* If we failed, delete the partial VHDX */
-    if (exit_code != 0 && vhdx_path[0]) {
+    if (exit_code != 0 && vhdx_created) {
         DeleteFileW(vhdx_path);
     }
 
@@ -1270,13 +1206,10 @@ cleanup:
 static int do_noprompt(const wchar_t *iso_path_arg)
 {
     HRESULT hr;
-    DWORD result;
     int exit_code = 1;
 
     /* State that needs cleanup */
     HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    wchar_t iso_drive = 0;
-    DWORD cdrom_before = 0;
     IFileSystemImage *pImage = NULL;
     IFsiDirectoryItem *pRoot = NULL;
     IFsiDirectoryItem *pBootDir = NULL;
@@ -1289,7 +1222,7 @@ static int do_noprompt(const wchar_t *iso_path_arg)
     /* Paths */
     wchar_t iso_path[MAX_PATH];
     wchar_t output_path[MAX_PATH];
-    wchar_t drive_root[4];
+    wchar_t drive_root[MAX_PATH];
     wchar_t noprompt_efisys[MAX_PATH];
     wchar_t noprompt_cdboot[MAX_PATH];
     wchar_t vol_label[MAX_PATH];
@@ -1313,105 +1246,15 @@ static int do_noprompt(const wchar_t *iso_path_arg)
         return 1;
     }
 
-    /* ---- Step 2: Mount the source ISO ---- */
-    log_msg(L"Mounting %s...", iso_path);
-    {
-        VIRTUAL_STORAGE_TYPE st;
-        OPEN_VIRTUAL_DISK_PARAMETERS op;
-
-        ZeroMemory(&st, sizeof(st));
-        st.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO;
-
-        ZeroMemory(&op, sizeof(op));
-        op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-
-        cdrom_before = snapshot_cdrom_drives();
-        log_msg(L"CDROM drives before mount: 0x%08X", cdrom_before);
-
-        result = OpenVirtualDisk(&st, iso_path,
-                                  VIRTUAL_DISK_ACCESS_READ,
-                                  OPEN_VIRTUAL_DISK_FLAG_NONE,
-                                  &op, &iso_handle);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"OpenVirtualDisk failed (error %lu)", result);
-            goto cleanup;
-        }
-        log_msg(L"OpenVirtualDisk succeeded");
-
-        result = AttachVirtualDisk(iso_handle, NULL,
-                                    ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                                    0, NULL, NULL);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"AttachVirtualDisk failed (error %lu)", result);
-            goto cleanup;
-        }
-        log_msg(L"AttachVirtualDisk succeeded");
-
-        /* Get the physical path assigned by the system */
-        {
-            wchar_t phys_path[MAX_PATH];
-            DWORD phys_len = sizeof(phys_path);
-            result = GetVirtualDiskPhysicalPath(iso_handle, &phys_len, phys_path);
-            if (result == ERROR_SUCCESS)
-                log_msg(L"Physical path: %s", phys_path);
-            else
-                log_msg(L"GetVirtualDiskPhysicalPath failed (error %lu)", result);
-        }
-
-        /* Wait for the drive letter to appear */
-        for (int i = 0; i < 20; i++) {
-            DWORD cdrom_now = snapshot_cdrom_drives();
-            DWORD new_drives = cdrom_now & ~cdrom_before;
-            if (i == 0 || (i % 4 == 0))
-                log_msg(L"Poll %d: CDROM drives now: 0x%08X, new: 0x%08X", i, cdrom_now, new_drives);
-            if (new_drives) {
-                for (int b = 0; b < 26; b++) {
-                    if (new_drives & (1u << b)) {
-                        iso_drive = (wchar_t)(L'A' + b);
-                        break;
-                    }
-                }
-                break;
-            }
-            Sleep(500);
-        }
-        if (!iso_drive) {
-            wchar_t root[4] = L"A:\\";
-            for (int i = 0; i < 26; i++) {
-                root[0] = (wchar_t)(L'A' + i);
-                UINT dt = GetDriveTypeW(root);
-                if (dt != DRIVE_NO_ROOT_DIR)
-                    log_msg(L"  %c: type=%u", (wchar_t)(L'A' + i), dt);
-            }
-            log_err(L"Mounted ISO but no new drive letter appeared");
-            goto cleanup;
-        }
-    }
-
-    swprintf_s(drive_root, 4, L"%c:\\", iso_drive);
-    log_msg(L"Mounted at %c:\\", iso_drive);
-
-    /* Wait for the filesystem to become accessible */
-    {
-        int ready = 0;
-        wchar_t test_label[64];
-        for (int i = 0; i < 30; i++) {
-            if (GetVolumeInformationW(drive_root, test_label, 64, NULL, NULL, NULL, NULL, 0)) {
-                ready = 1;
-                break;
-            }
-            log_msg(L"Waiting for volume to be ready... (attempt %d, error %lu)", i + 1, GetLastError());
-            Sleep(500);
-        }
-        if (!ready) {
-            log_err(L"Volume %c:\\ never became accessible", iso_drive);
-            goto cleanup;
-        }
-    }
+    iso_handle = iso_mount(iso_path, drive_root);
+    if (iso_handle == INVALID_HANDLE_VALUE) goto cleanup;
 
     /* ---- Step 3: Verify noprompt files ---- */
-    swprintf_s(noprompt_efisys, MAX_PATH, L"%c:\\efi\\microsoft\\boot\\efisys_noprompt.bin", iso_drive);
-    swprintf_s(noprompt_cdboot, MAX_PATH, L"%c:\\efi\\microsoft\\boot\\cdboot_noprompt.efi", iso_drive);
+    if (!PathCombineW(noprompt_efisys, drive_root, L"efi\\microsoft\\boot\\efisys_noprompt.bin") ||
+        !PathCombineW(noprompt_cdboot, drive_root, L"efi\\microsoft\\boot\\cdboot_noprompt.efi")) {
+        log_err(L"ISO mount path too long");
+        goto cleanup;
+    }
 
     log_msg(L"Checking: %s", noprompt_efisys);
     if (GetFileAttributesW(noprompt_efisys) == INVALID_FILE_ATTRIBUTES) {
@@ -1427,6 +1270,7 @@ static int do_noprompt(const wchar_t *iso_path_arg)
 
     /* ---- Step 4: Read volume label ---- */
     vol_label[0] = L'\0';
+    PathAddBackslashW(drive_root);
     GetVolumeInformationW(drive_root, vol_label, MAX_PATH, NULL, NULL, NULL, NULL, 0);
     if (vol_label[0])
         log_msg(L"Volume label: %s", vol_label);
@@ -1589,10 +1433,7 @@ cleanup:
     if (pRoot)         pRoot->lpVtbl->Release(pRoot);
     if (pImage)        pImage->lpVtbl->Release(pImage);
 
-    if (iso_handle != INVALID_HANDLE_VALUE) {
-        DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-        CloseHandle(iso_handle);
-    }
+    if (iso_handle != INVALID_HANDLE_VALUE) iso_unmount(iso_handle, drive_root);
 
     CoUninitialize();
     return exit_code;
@@ -2652,7 +2493,6 @@ static HRESULT patch_ubuntu_esp_grub_for_debug(const wchar_t *vhdx_path)
     wchar_t esp_mount[MAX_PATH] = {0};
     wchar_t grub_cfg_path[MAX_PATH];
     BOOL attached = FALSE;
-    BOOL mounted = FALSE;
     HANDLE hCfg = INVALID_HANDLE_VALUE;
     DWORD written = 0;
 
@@ -2759,18 +2599,12 @@ static HRESULT patch_ubuntu_esp_grub_for_debug(const wchar_t *vhdx_path)
     }
     log_debug(L"patch_esp: ESP volume %s", esp_vol);
 
-    if (!create_temp_mount_dir(L"asb_esp", esp_mount, MAX_PATH)) {
-        log_err(L"patch_esp: create_temp_mount_dir failed (%lu)", GetLastError());
-        hr = E_FAIL;
+    if (!mount_temp_volume(esp_vol, esp_mount)) {
+        DWORD error = GetLastError();
+        log_err(L"patch_esp: could not mount %s (%lu)", esp_vol, error);
+        hr = HRESULT_FROM_WIN32(error);
         goto cleanup;
     }
-    if (!mount_volume_to_dir(esp_vol, esp_mount)) {
-        log_err(L"patch_esp: SetVolumeMountPointW(%s -> %s) failed (%lu)",
-                esp_mount, esp_vol, GetLastError());
-        hr = HRESULT_FROM_WIN32(GetLastError());
-        goto cleanup;
-    }
-    mounted = TRUE;
     log_debug(L"patch_esp: mounted at %s", esp_mount);
 
     swprintf_s(grub_cfg_path, MAX_PATH, L"%sEFI\\ubuntu\\grub.cfg", esp_mount);
@@ -2793,8 +2627,7 @@ static HRESULT patch_ubuntu_esp_grub_for_debug(const wchar_t *vhdx_path)
 
 cleanup:
     if (hCfg != INVALID_HANDLE_VALUE) CloseHandle(hCfg);
-    if (mounted) unmount_volume_from_dir(esp_mount);
-    if (esp_mount[0]) RemoveDirectoryW(esp_mount);
+    unmount_temp_volume(esp_mount);
     if (attached) DetachVirtualDisk(hVhdx, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
     if (hVhdx != INVALID_HANDLE_VALUE) CloseHandle(hVhdx);
     return hr;

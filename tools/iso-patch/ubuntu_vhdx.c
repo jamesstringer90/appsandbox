@@ -1,7 +1,7 @@
 /* ubuntu_vhdx.c - direct Ubuntu ISO -> bootable VHDX.
  *
  * Pipeline:
- *   1. mount ISO via VirtDisk -> drive letter
+ *   1. mount ISO via VirtDisk
  *   2. create + attach fixed VHDX -> physical disk handle
  *   3. write GPT: ESP (512 MiB) + Linux root (rest)
  *   4. open ext4 writer on root partition
@@ -14,13 +14,10 @@
  *   9. find + mount ESP, format FAT32, install signed shim+grub from
  *      .debs, write tiny redirect grub.cfg
  *   10. detach VHDX -> done
- *
- * Self-contained: only uses iso-patch's logging (log_msg/log_err/...) and
- * the vendored engine (ext4 / squashfs / xz). Volume + process helpers
- * are inline here (small, parallel to iso-patch's Windows-side ones).
  */
 
 #include "ubuntu_vhdx.h"
+#include "iso_mount.h"
 #include "ubuntu_media.h"
 #include "image_download.h"
 #include "ubuntu_root.h"
@@ -61,46 +58,6 @@ static const GUID GUID_LINUX_FS = {
     0x0fc63daf, 0x8483, 0x4772,
     { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 }
 };
-
-/* ======================================================================
- *  Small helpers (analogues of iso-patch.c's static helpers — duplicated
- *  here to keep ubuntu_vhdx.c self-contained and not destabilise the
- *  Windows path).
- * ====================================================================== */
-
-static DWORD u_get_disk_number_from_path(const wchar_t *phys_path)
-{
-    size_t len = wcslen(phys_path);
-    while (len > 0 && phys_path[len - 1] >= L'0' && phys_path[len - 1] <= L'9')
-        len--;
-    return (DWORD)_wtoi(phys_path + len);
-}
-
-static DWORD u_snapshot_cdrom_drives(void)
-{
-    DWORD mask = 0;
-    wchar_t root[4] = L"A:\\";
-    for (int i = 0; i < 26; i++) {
-        root[0] = (wchar_t)(L'A' + i);
-        if (GetDriveTypeW(root) == DRIVE_CDROM)
-            mask |= (1u << i);
-    }
-    return mask;
-}
-
-
-static BOOL u_create_temp_mount_dir(const wchar_t *prefix,
-                                    wchar_t *path, size_t path_len)
-{
-    wchar_t temp_dir[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, temp_dir) == 0) return FALSE;
-    swprintf_s(path, path_len, L"%s%s_%u\\",
-               temp_dir, prefix, GetCurrentProcessId());
-    if (!CreateDirectoryW(path, NULL)) {
-        if (GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
-    }
-    return TRUE;
-}
 
 /* Find the volume corresponding to a given partition on a given disk.
  * Polls up to ~10 s waiting for the volume manager to publish it. */
@@ -143,29 +100,6 @@ static BOOL u_find_partition_volume(DWORD disk_number, uint64_t partition_offset
         Sleep(200);
     }
     return FALSE;
-}
-
-static BOOL u_mount_volume_to_dir(const wchar_t *vol, const wchar_t *dir)
-{
-    return SetVolumeMountPointW(dir, vol);
-}
-
-static BOOL u_unmount_volume_from_dir(const wchar_t *dir)
-{
-    return DeleteVolumeMountPointW(dir);
-}
-
-static BOOL u_format_fat32(const wchar_t *mount_dir, const wchar_t *label)
-{
-    wchar_t cmd[2 * MAX_PATH + 64], clean[MAX_PATH], sys_dir[MAX_PATH];
-    UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
-    if (!n || n >= MAX_PATH) return FALSE;
-    wcscpy_s(clean, MAX_PATH, mount_dir);
-    size_t cl = wcslen(clean);
-    if (cl > 0 && clean[cl - 1] == L'\\') clean[cl - 1] = 0;
-    if (swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%ls\\format.com\" \"%ls\" /FS:FAT32 /Q /Y /V:%ls",
-               sys_dir, clean, label) < 0) return FALSE;
-    return ubuntu_run_windows_command(cmd) == 0;
 }
 
 /* ======================================================================
@@ -441,83 +375,19 @@ static void ubuntu_vhdx_progress(int percent, const char *message)
         log_progress(percent, step);
 }
 
-static HANDLE open_ubuntu_iso(const wchar_t *iso_path, wchar_t *drive, ubuntu_media_t *media)
+static HANDLE open_ubuntu_iso(const wchar_t *iso_path, wchar_t root[MAX_PATH], ubuntu_media_t *media)
 {
-    HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    wchar_t iso_drive = 0;
-    DWORD result;
-    log_msg(L"Mounting ISO...");
-    {
-        VIRTUAL_STORAGE_TYPE st;
-        OPEN_VIRTUAL_DISK_PARAMETERS op;
-        ZeroMemory(&st, sizeof(st));
-        st.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO;
-        ZeroMemory(&op, sizeof(op));
-        op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-
-        DWORD cdrom_before = u_snapshot_cdrom_drives();
-        result = OpenVirtualDisk(&st, iso_path,
-                                 VIRTUAL_DISK_ACCESS_READ,
-                                 OPEN_VIRTUAL_DISK_FLAG_NONE,
-                                 &op, &iso_handle);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"OpenVirtualDisk(ISO) failed (%lu)", result);
-            return INVALID_HANDLE_VALUE;
-        }
-        result = AttachVirtualDisk(iso_handle, NULL,
-                                   ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                                   0, NULL, NULL);
-        if (result != ERROR_SUCCESS) {
-            log_err(L"AttachVirtualDisk(ISO) failed (%lu)", result);
-            CloseHandle(iso_handle);
-            return INVALID_HANDLE_VALUE;
-        }
-        for (int i = 0; i < 20; i++) {
-            DWORD now = u_snapshot_cdrom_drives();
-            DWORD newly = now & ~cdrom_before;
-            if (newly) {
-                for (int b = 0; b < 26; b++) {
-                    if (newly & (1u << b)) { iso_drive = (wchar_t)(L'A' + b); break; }
-                }
-                break;
-            }
-            Sleep(500);
-        }
-        if (!iso_drive) {
-            log_err(L"ISO mounted but no drive letter appeared");
-            goto cleanup;
-        }
-    }
-    {
-        wchar_t root[4]; swprintf(root, 4, L"%c:\\", iso_drive);
-        wchar_t label[64];
-        int ready = 0;
-        for (int i = 0; i < 30; i++) {
-            if (GetVolumeInformationW(root, label, 64, NULL, NULL, NULL, NULL, 0)) {
-                ready = 1; break;
-            }
-            Sleep(500);
-        }
-        if (!ready) {
-            log_err(L"ISO volume never became accessible");
-            goto cleanup;
-        }
-    }
-    const wchar_t root[] = { iso_drive, L':', L'\0' };
+    HANDLE image = iso_mount(iso_path, root);
+    if (image == INVALID_HANDLE_VALUE) return image;
     const char *error;
     if (ubuntu_media_open(root, IP_DEB_ARCH_A, media, &error) != 0) {
         log_err(L"%hs", error);
-        goto cleanup;
+        iso_unmount(image, root);
+        return INVALID_HANDLE_VALUE;
     }
     log_msg(L"Ubuntu media: %hs %s, kernel %hs",
             UBUNTU_CODENAME, IP_DEB_ARCH, media->kernel_version);
-    *drive = iso_drive;
-    return iso_handle;
-
-cleanup:
-    DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-    CloseHandle(iso_handle);
-    return INVALID_HANDLE_VALUE;
+    return image;
 }
 
 int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
@@ -542,21 +412,19 @@ int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
         log_progress(0, L"Preparing Ubuntu disk");
     }
     ubuntu_media_t media;
-    wchar_t iso_drive;
-    HANDLE iso = open_ubuntu_iso(iso_path, &iso_drive, &media);
+    wchar_t root[MAX_PATH];
+    HANDLE iso = open_ubuntu_iso(iso_path, root, &media);
     if (iso == INVALID_HANDLE_VALUE) return 1;
 
     wchar_t kernel[UBUNTU_KERNEL_VERSION_SIZE];
     int result = 1;
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, media.kernel_version,
                             -1, kernel, ARRAYSIZE(kernel)) != 0) {
-        const wchar_t root[] = { iso_drive, L':', L'\0' };
         result = do_prefetch_build_deps(L"resolute", kernel, out_dir, mirror, root, &media);
     }
 
     sqfs_close(media.rootfs);
-    DetachVirtualDisk(iso, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-    CloseHandle(iso);
+    iso_unmount(iso, root);
     if (!result && resolved[0]) printf("DONE:%s\n", resolved);
     else if (!result) log_done(out_dir);
     return result;
@@ -573,7 +441,7 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
     wchar_t vhdx_path[MAX_PATH];
 
     HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    wchar_t iso_drive = 0;
+    wchar_t iso_root[MAX_PATH];
     ubuntu_media_t media = {0};
     BOOL vhdx_created = FALSE;
 
@@ -583,7 +451,6 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
     DWORD disk_number = 0;
 
     wchar_t esp_mount[MAX_PATH] = { 0 };
-    BOOL esp_mounted = FALSE;
     wchar_t efi_workspace[MAX_PATH] = { 0 }, packages[EFI_PACKAGE_COUNT][MAX_PATH];
 
     if (size_gb < 16) size_gb = 16;
@@ -613,9 +480,8 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
         return 1;
     }
     log_progress(2, L"Inspecting Ubuntu ISO");
-    iso_handle = open_ubuntu_iso(iso_path, &iso_drive, &media);
+    iso_handle = open_ubuntu_iso(iso_path, iso_root, &media);
     if (iso_handle == INVALID_HANDLE_VALUE) goto cleanup;
-    const wchar_t iso_root[] = { iso_drive, L':', L'\0' };
     if (ubuntu_archive_temp_dir(efi_workspace) != 0) {
         efi_workspace[0] = 0;
         log_err(L"Could not create an Ubuntu EFI package workspace");
@@ -680,7 +546,7 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
             log_err(L"GetVirtualDiskPhysicalPath failed (%lu)", result);
             goto cleanup;
         }
-        disk_number = u_get_disk_number_from_path(phys_path);
+        disk_number = get_disk_number_from_path(phys_path);
     }
     /* FILE_FLAG_NO_BUFFERING + FILE_FLAG_WRITE_THROUGH: mandatory for fast
        writes through \\.\PhysicalDriveN. Without these,
@@ -811,17 +677,12 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
             log_err(L"Could not find ESP volume");
             goto cleanup;
         }
-        if (!u_create_temp_mount_dir(L"asb_uvhdx_esp", esp_mount, MAX_PATH)) {
-            log_err(L"create_temp_mount_dir failed");
-            goto cleanup;
-        }
-        if (!u_mount_volume_to_dir(esp_vol, esp_mount)) {
+        if (!mount_temp_volume(esp_vol, esp_mount)) {
             log_err(L"mount ESP failed: %lu", GetLastError());
             goto cleanup;
         }
-        esp_mounted = TRUE;
     }
-    if (!u_format_fat32(esp_mount, L"ESP")) {
+    if (!format_volume(esp_mount, L"FAT32", L"ESP")) {
         log_err(L"format ESP failed");
         goto cleanup;
     }
@@ -841,19 +702,13 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
 cleanup:
     sqfs_close(media.rootfs);
     if (efi_workspace[0]) ubuntu_archive_remove_tree(efi_workspace);
-    if (esp_mounted) {
-        u_unmount_volume_from_dir(esp_mount);
-        RemoveDirectoryW(esp_mount);
-    }
+    unmount_temp_volume(esp_mount);
     if (disk_handle != INVALID_HANDLE_VALUE) CloseHandle(disk_handle);
     if (vhdx_handle != INVALID_HANDLE_VALUE) {
         DetachVirtualDisk(vhdx_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
         CloseHandle(vhdx_handle);
     }
-    if (iso_handle != INVALID_HANDLE_VALUE) {
-        DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-        CloseHandle(iso_handle);
-    }
+    if (iso_handle != INVALID_HANDLE_VALUE) iso_unmount(iso_handle, iso_root);
     if (exit_code != 0 && vhdx_created) DeleteFileW(vhdx_path);
     return exit_code;
 }

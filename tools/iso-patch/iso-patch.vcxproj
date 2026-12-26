@@ -196,6 +196,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="iso_mount.h" />
     <ClInclude Include="iso_patch_log.h" />
     <ClInclude Include="ubuntu_media.h" />
     <ClInclude Include="ubuntu_root.h" />
