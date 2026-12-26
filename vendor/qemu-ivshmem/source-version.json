@@ -3,7 +3,7 @@
   "branch": "usb-passthrough",
   "tag": "",
   "upstreamTag": "v11.1.3",
-  "revision": "9d9f70f560048fcb8c61b7cc2f802641decb15b3",
+  "revision": "e0f7e49c5f50e6f61230c411736166cbe7f503f6",
   "dependencies": {
     "glib": "2.90.1",
     "gettext": "1.0",
