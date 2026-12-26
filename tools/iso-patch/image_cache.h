@@ -1,6 +1,7 @@
 #pragma once
 
 #include "target_arch.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,13 +33,19 @@ static inline int ubuntu_desktop_point(const char *filename)
 }
 
 typedef struct {
-    int windows, ubuntu;
+    int64_t windows, ubuntu;
+    int ubuntu_point;
 } CachedImages;
 
-static inline void image_cache_entry(CachedImages *images, const char *name)
+static inline void image_cache_entry(CachedImages *images, const char *name, int64_t modified)
 {
-    if (strspn(name, "0123456789abcdef") == 64 && !strcmp(name + 64, ".esd"))
-        images->windows = 1;
-    else if (ubuntu_desktop_point(name) >= 0)
-        images->ubuntu = 1;
+    if (strspn(name, "0123456789abcdef") == 64 && !strcmp(name + 64, ".esd")) {
+        if (modified > images->windows) images->windows = modified;
+        return;
+    }
+    int point = ubuntu_desktop_point(name);
+    if (point > images->ubuntu_point || (point == images->ubuntu_point && modified > images->ubuntu)) {
+        images->ubuntu_point = point;
+        images->ubuntu = modified;
+    }
 }

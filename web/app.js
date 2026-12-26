@@ -82,7 +82,10 @@ function installSource() {
 function updateDownloadChoice() {
     var osType = selectedOsType();
     var cached = cachedImages[osType];
-    document.getElementById('download-choice').textContent = cached ? 'Use cached image' : 'Download automatically';
+    const choice = document.getElementById('download-choice');
+    choice.textContent = cached ? 'Use cached image' : 'Download automatically';
+    choice.closest('label').title = cached && cachedImages.directory
+        ? cachedImages.directory + '\nDownloaded ' + new Date(cached * 1000).toLocaleDateString() : '';
     document.getElementById('download-info').textContent = (cached ? '' : 'Downloads ') + installMedia[osType].name;
 }
 

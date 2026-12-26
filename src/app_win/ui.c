@@ -229,20 +229,25 @@ static int query_disk_free_gb(const wchar_t *selected)
     return gb > INT_MAX ? INT_MAX : (int)gb;
 }
 
-static CachedImages cached_images(void)
+static CachedImages cached_images(wchar_t *directory)
 {
     CachedImages images = {0};
     wchar_t pattern[MAX_PATH + 2];
     WIN32_FIND_DATAW file;
-    if (image_cache_path(pattern) || wcscat_s(pattern, ARRAYSIZE(pattern), L"\\*")) return images;
+    if (image_cache_path(directory)) { directory[0] = 0; return images; }
+    swprintf_s(pattern, ARRAYSIZE(pattern), L"%s\\*", directory);
     HANDLE search = FindFirstFileW(pattern, &file);
     if (search == INVALID_HANDLE_VALUE) return images;
     do {
         if ((file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
             !(file.nFileSizeHigh || file.nFileSizeLow)) continue;
         char name[MAX_PATH];
-        if (WideCharToMultiByte(CP_UTF8, 0, file.cFileName, -1, name, sizeof(name), NULL, NULL))
-            image_cache_entry(&images, name);
+        if (WideCharToMultiByte(CP_UTF8, 0, file.cFileName, -1, name, sizeof(name), NULL, NULL)) {
+            ULARGE_INTEGER modified;
+            modified.LowPart = file.ftLastWriteTime.dwLowDateTime;
+            modified.HighPart = file.ftLastWriteTime.dwHighDateTime;
+            image_cache_entry(&images, name, (int64_t)(modified.QuadPart / 10000000) - 11644473600LL);
+        }
     } while (FindNextFileW(search, &file));
     FindClose(search);
     return images;
@@ -257,11 +262,12 @@ static void send_disk_space(const wchar_t *json, BOOL query)
 
     /* Preserve the requested path in the reply even when it exceeds MAX_PATH
        and is therefore rejected by the filesystem query. */
-    if (input_len > (((size_t)-1) / sizeof(wchar_t) - 256) / 2) return;
+    const size_t extra = 256 + MAX_PATH * 2;
+    if (input_len > (((size_t)-1) / sizeof(wchar_t) - extra) / 2) return;
     path = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                (input_len + 1) * sizeof(wchar_t));
     response = (wchar_t *)HeapAlloc(GetProcessHeap(), 0,
-                                   (input_len * 2 + 256) * sizeof(wchar_t));
+                                   (input_len * 2 + extra) * sizeof(wchar_t));
     if (!path || !response) {
         if (path) HeapFree(GetProcessHeap(), 0, path);
         if (response) HeapFree(GetProcessHeap(), 0, response);
@@ -270,18 +276,20 @@ static void send_disk_space(const wchar_t *json, BOOL query)
     if (json_get_string(json, L"path", path, input_len + 1) && query)
         free_gb = query_disk_free_gb(path);
     json_get_int(json, L"requestId", &request_id);
-    jb_init(&jb, response, input_len * 2 + 256);
+    jb_init(&jb, response, input_len * 2 + extra);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"diskSpace");
     jb_string(&jb, L"path", path);
     jb_int(&jb, L"requestId", request_id);
     jb_int(&jb, L"freeGb", free_gb);
     if (query) {
-        CachedImages images = cached_images();
+        wchar_t directory[MAX_PATH], dates[96];
+        CachedImages images = cached_images(directory);
         jb_append(&jb, L",\"cachedImages\":");
         jb_object_begin(&jb);
-        jb_bool(&jb, L"windows11", images.windows);
-        jb_bool(&jb, L"ubuntu2604lts", images.ubuntu);
+        jb_string(&jb, L"directory", directory);
+        swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld", images.windows, images.ubuntu);
+        jb_append(&jb, dates);
         jb_object_end(&jb);
     }
     jb_object_end(&jb);

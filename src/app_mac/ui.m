@@ -478,18 +478,18 @@ static void handleGetDiskSpace(NSDictionary *msg) {
         int freeGb = validPath ? [HostInfo freeGbForDirectory:path] : -1;
         NSURL *cache = [VmDir vmsRootDirectory].URLByDeletingLastPathComponent;
         CachedImages images = {0};
-        BOOL macOS = NO;
+        int64_t macOS = 0;
         for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:cache
                 includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
             struct stat st;
             if (lstat(file.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
             NSString *name = file.lastPathComponent;
-            if ([name isEqualToString:ASB_RESTORE_IMAGE_NAME]) macOS = YES;
-            else image_cache_entry(&images, name.UTF8String);
+            if ([name isEqualToString:ASB_RESTORE_IMAGE_NAME]) macOS = st.st_mtime;
+            else image_cache_entry(&images, name.UTF8String, st.st_mtime);
         }
         ui_post_message(@{ @"type": @"diskSpace", @"path": path,
                     @"cachedImages": @{ @"windows11": @(images.windows), @"ubuntu2604lts": @(images.ubuntu),
-                                        @"macos27": @(macOS) },
+                                        @"macos27": @(macOS), @"directory": cache.path },
                     @"requestId": requestId, @"freeGb": @(freeGb) });
     });
 }
