@@ -86,11 +86,11 @@ function openFilter(pane, kind, button) {
     if (filterPane === pane && filterKind === kind && !filterMenu.hidden) { closeFilter(); return; }
     filterPane = pane; filterKind = kind;
     const date = kind === 'date';
-    filterSort.replaceChildren(new Option('No sort', ''), new Option(date ? 'Oldest first' : 'Smallest first', kind + 'Asc'), new Option(date ? 'Newest first' : 'Largest first', kind + 'Desc'));
+    filterSort.replaceChildren(new Option(t('No sort'), ''), new Option(date ? t('Oldest first') : t('Smallest first'), kind + 'Asc'), new Option(date ? t('Newest first') : t('Largest first'), kind + 'Desc'));
     filterSort.value = pane.sort.startsWith(kind) ? pane.sort : '';
     filterMin.type = filterMax.type = date ? 'date' : 'number';
-    document.getElementById('file-min-label').textContent = date ? 'From' : 'Min (MB)';
-    document.getElementById('file-max-label').textContent = date ? 'Through' : 'Max (MB)';
+    document.getElementById('file-min-label').textContent = date ? t('From') : t('Min (MB)');
+    document.getElementById('file-max-label').textContent = date ? t('Through') : t('Max (MB)');
     filterMin.value = date ? pane.dateFrom : pane.sizeMin; filterMax.value = date ? pane.dateTo : pane.sizeMax;
     document.getElementById('filter-error').textContent = '';
     filterMenu.hidden = false;
@@ -106,7 +106,7 @@ function applyFilter(clear) {
     const date = kind === 'date', sort = clear ? '' : filterSort.value;
     const bounds = date ? [dateBound(min, false), dateBound(max, true)] : [min === '' ? null : Math.ceil(Number(min) * 1048576), max === '' ? null : Math.floor(Number(max) * 1048576)];
     if (bounds.some(n => n !== null && (!Number.isSafeInteger(n) || (!date && n < 0))) || (bounds[0] !== null && bounds[1] !== null && bounds[0] > bounds[1])) {
-        document.getElementById('filter-error').textContent = 'Enter a valid range.'; return;
+        document.getElementById('filter-error').textContent = t('Enter a valid range.'); return;
     }
     if (date) { pane.dateFrom = min; pane.dateTo = max; } else { pane.sizeMin = min; pane.sizeMax = max; }
     if (sort || pane.sort.startsWith(kind)) pane.sort = sort;
@@ -226,15 +226,15 @@ function controls() {
         pane.clearSearch.disabled = pane.search.disabled;
         pane.sizeButton.disabled = blocked || !pane.path;
         pane.dateButton.disabled = blocked || !pane.path;
-        pane.dateButton.title = 'Sort or filter by modification date';
-        for (const [kind, button, label, hasRange] of [['size', pane.sizeButton, 'Size', pane.sizeMin !== '' || pane.sizeMax !== ''], ['date', pane.dateButton, 'Modified', !!(pane.dateFrom || pane.dateTo)]]) {
+        pane.dateButton.title = t('Sort or filter by modification date');
+        for (const [kind, button, label, hasRange] of [['size', pane.sizeButton, t('Size'), pane.sizeMin !== '' || pane.sizeMax !== ''], ['date', pane.dateButton, t('Modified'), !!(pane.dateFrom || pane.dateTo)]]) {
             button.textContent = label + (pane.sort === kind + 'Asc' ? ' ↑' : pane.sort === kind + 'Desc' ? ' ↓' : ' ▾') + (hasRange ? ' *' : '');
             button.classList.toggle('filtered', hasRange || pane.sort.startsWith(kind));
         }
         pane.more.hidden = pane.nextOffset == null;
         pane.more.disabled = blocked;
         pane.transfer.disabled = !canTransfer() || !pane.selected.size;
-        pane.transfer.textContent = (pane === host ? 'Send to VM' : 'Save to host') + (pane.selected.size > 1 ? ' (' + pane.selected.size + ')' : '');
+        pane.transfer.textContent = (pane === host ? t('Send to VM') : t('Save to host')) + (pane.selected.size > 1 ? ' (' + pane.selected.size + ')' : '');
     }
 }
 
@@ -281,12 +281,12 @@ function finishLasso(pane, cancelled) {
 function drawPane(pane) {
     pane.table.replaceChildren();
     if (!pane.entries.length) {
-        const td = pane.table.insertRow().insertCell(); td.colSpan = 4; td.className = 'empty-state'; td.textContent = 'No matching files or directories';
+        const td = pane.table.insertRow().insertCell(); td.colSpan = 4; td.className = 'empty-state'; td.textContent = t('No matching files or directories');
     }
     for (const [index, entry] of pane.entries.entries()) {
         const row = pane.table.insertRow();
         const label = cell(row, entry.name); label.title = entry.name;
-        cell(row, entry.symbolicLink ? 'Symbolic link' : entry.type === 'directory' ? 'Directory' : entry.type === 'file' ? 'File' : 'Unsupported');
+        cell(row, entry.symbolicLink ? t('Symbolic link') : entry.type === 'directory' ? t('Directory') : entry.type === 'file' ? t('File') : t('Unsupported'));
         cell(row, entry.type === 'file' ? size(entry.size) : '');
         const modified = entry.modifiedMs == null ? null : new Date(entry.modifiedMs);
         const date = cell(row, modified ? modified.toLocaleDateString() : '—');
@@ -450,9 +450,9 @@ function pathName(path) {
 
 function transferName(transfer) { return pathName(transfer.direction === 'toGuest' ? transfer.hostPath : transfer.guestPath); }
 function transferDestination(transfer) { return transfer.direction === 'toGuest' ? transfer.guestPath : transfer.hostPath; }
-function transferState(transfer) { return ({ queued: 'Queued', running: 'Transferring', cancelling: 'Cancelling', completed: 'Completed', cancelled: 'Cancelled', failed: 'Failed' })[transfer.state] || transfer.state; }
+function transferState(transfer) { return ({ queued: t('Queued'), running: t('Transferring'), cancelling: t('Cancelling'), completed: t('Completed'), cancelled: t('Cancelled'), failed: t('Failed') })[transfer.state] || transfer.state; }
 function pendingTransfer(transfer) { return ['queued', 'running', 'cancelling'].includes(transfer.state); }
-function transferErrorText(transfer) { return transfer.errorCode === symbolicLinksPresent ? 'Symbolic links were found. Skip them on retry, or cancel the transfer.' : transfer.error; }
+function transferErrorText(transfer) { return transfer.errorCode === symbolicLinksPresent ? t('Symbolic links were found. Skip them on retry, or cancel the transfer.') : transfer.error; }
 
 function transferPercent(transfer) {
     return transfer.state === 'completed' ? 100 : transfer.state === 'queued' ? 0 : transfer.bytesTotal > 0 ? Math.min(100, Math.floor(100 * transfer.bytesTransferred / transfer.bytesTotal)) : null;
@@ -463,9 +463,9 @@ function transferProgress(transfer) {
     if (transfer.bytesTotal != null) {
         progress += ' / ' + size(transfer.bytesTotal);
         if (transfer.bytesTotal) progress += ' (' + transferPercent(transfer) + '%)';
-    } else if (transfer.mode === 'directory') progress += ' (' + transfer.filesCompleted + ' files)';
+    } else if (transfer.mode === 'directory') progress += ' (' + transfer.filesCompleted + t(' files)');
     if (transfer.state === 'running') progress += ' · ' + size(transfer.bytesPerSecond) + '/s';
-    if (transfer.state === 'completed' && transfer.symbolicLinksSkipped) progress += ' · ' + transfer.symbolicLinksSkipped + ' symbolic link' + (transfer.symbolicLinksSkipped === 1 ? '' : 's') + ' skipped';
+    if (transfer.state === 'completed' && transfer.symbolicLinksSkipped) progress += ' · ' + transfer.symbolicLinksSkipped + t(' symbolic link') + (transfer.symbolicLinksSkipped === 1 ? '' : 's') + t(' skipped');
     return progress;
 }
 
@@ -498,7 +498,7 @@ function drawIncoming(pane, listed = false) {
             const filename = document.createElement('div'); filename.className = 'transfer-name'; filename.textContent = name; filename.title = destination;
             const progress = document.createElement('div'); progress.className = 'prereq-progress'; progress.setAttribute('role', 'progressbar'); progress.setAttribute('aria-label', name);
             const bar = document.createElement('div'); bar.className = 'prereq-progress-bar'; progress.append(bar); label.append(filename, progress);
-            cell(row, transfer.mode === 'directory' ? 'Directory' : 'File'); cell(row, ''); cell(row, '');
+            cell(row, transfer.mode === 'directory' ? t('Directory') : t('File')); cell(row, ''); cell(row, '');
         }
         const percent = transferPercent(transfer), progress = row.querySelector('.prereq-progress');
         progress.classList.toggle('indeterminate', percent === null);
@@ -517,12 +517,12 @@ function drawIncoming(pane, listed = false) {
 function drawTransfers() {
     for (const pane of [host, guest]) drawIncoming(pane);
     const count = transfers.filter(pendingTransfer).length;
-    transferHistoryButton.title = count ? 'Transfer history (' + count + ' active)' : 'Transfer history';
+    transferHistoryButton.title = count ? t('Transfer history (') + count + t(' active)') : t('Transfer history');
     transferHistoryButton.setAttribute('aria-label', transferHistoryButton.title);
     if (transferHistory.hidden) return;
     const table = document.getElementById('transfers'); table.replaceChildren();
     if (!transfers.length) {
-        const td = table.insertRow().insertCell(); td.className = 'empty-state'; td.textContent = 'No transfers';
+        const td = table.insertRow().insertCell(); td.className = 'empty-state'; td.textContent = t('No transfers');
     }
     for (const transfer of orderedTransfers()) {
         const entry = table.insertRow().insertCell();
@@ -531,17 +531,17 @@ function drawTransfers() {
         entry.append(name);
         const destination = document.createElement('div'); destination.className = 'transfer-details transfer-destination';
         const destinationPath = transferDestination(transfer);
-        destination.textContent = 'To: ' + destinationPath; destination.title = destinationPath; entry.append(destination);
+        destination.textContent = t('To: ') + destinationPath; destination.title = destinationPath; entry.append(destination);
         const details = document.createElement('div'); details.className = 'transfer-details'; details.textContent = transferProgress(transfer);
         entry.append(details);
         const action = document.createElement('div'); action.className = 'transfer-state'; entry.append(action);
         const state = document.createElement('span'); state.className = 'transfer-details';
-        state.textContent = (transfer.direction === 'toGuest' ? 'To VM' : 'To host') + ' · ' + transferState(transfer);
+        state.textContent = (transfer.direction === 'toGuest' ? t('To VM') : t('To host')) + ' · ' + transferState(transfer);
         state.title = transferErrorText(transfer) || state.textContent;
         if (transfer.error && transfer.state === 'failed') state.style.color = 'var(--warning)';
         action.append(state);
         if (pendingTransfer(transfer)) {
-            const button = document.createElement('button'); button.textContent = 'Cancel'; button.disabled = transfer.state === 'cancelling';
+            const button = document.createElement('button'); button.textContent = t('Cancel'); button.disabled = transfer.state === 'cancelling';
             button.onclick = async () => {
                 button.disabled = true;
                 try { await request('file_transfer_cancel', { transferId: transfer.transferId }); }
@@ -549,7 +549,7 @@ function drawTransfers() {
                 await refreshTransfers();
             }; action.append(button);
         } else if (transfer.state === 'failed' || transfer.state === 'cancelled') {
-            const button = document.createElement('button'); button.textContent = 'Retry'; button.disabled = activeTransfer || startingTransfer || clearingHistory;
+            const button = document.createElement('button'); button.textContent = t('Retry'); button.disabled = activeTransfer || startingTransfer || clearingHistory;
             button.onclick = () => begin({ direction: transfer.direction, mode: transfer.mode, hostPath: transfer.hostPath, guestPath: transfer.guestPath },
                 'file_transfer_start', transfer.errorCode === symbolicLinksPresent ? new Set() : null);
             action.append(button);
@@ -669,7 +669,7 @@ function startTransfer(pane) {
     if (!canTransfer()) return;
     const selected = pane.entries.filter(entry => pane.selected.has(entry));
     if (!selected.length) return;
-    if (selected.length > maxBatchItems) { pane.error.textContent = 'Select up to ' + maxBatchItems + ' files and folders at a time.'; return; }
+    if (selected.length > maxBatchItems) { pane.error.textContent = t('Select up to ') + maxBatchItems + t(' files and folders at a time.'); return; }
     const direction = pane === host ? 'toGuest' : 'fromGuest';
     const links = new Set(selected.filter(entry => entry.symbolicLink).map(entry => entry.name));
     begin({ direction, hostPath: host.path, guestPath: guest.path,
@@ -681,7 +681,7 @@ document.getElementById('close').onclick = () => { closing = true; hostBridge.se
 window.addEventListener('pagehide', () => { closing = true; });
 showHidden.onclick = () => {
     showHiddenFiles = !showHiddenFiles;
-    showHidden.textContent = showHiddenFiles ? 'Hide hidden and dot files' : 'Show hidden and dot files';
+    showHidden.textContent = showHiddenFiles ? t('Hide hidden and dot files') : t('Show hidden and dot files');
     refreshPane(host); refreshPane(guest);
 };
 window.onHostMessage = async message => {

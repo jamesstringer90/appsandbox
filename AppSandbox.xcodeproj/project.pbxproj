@@ -63,6 +63,7 @@
 		/* App target — Resources */
 		6003000000000000000000AA /* web in Resources */ = {isa = PBXBuildFile; fileRef = 5003000000000000000000AA /* web */; };
 		6004000000000000000000AA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5004000000000000000000AA /* Assets.xcassets */; };
+		6005000000000000000000AA /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 5005000000000000000000AA /* Localizable.strings */; };
 		/* App target — Embed Frameworks */
 		6010000000000000000000BB /* AppSandboxCore.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = C002000000000000000000BB /* AppSandboxCore.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		/* Framework target — Sources (backend_mac) */
@@ -389,6 +390,7 @@
 		5002000000000000000000AA /* AppSandbox.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AppSandbox.entitlements; sourceTree = "<group>"; };
 		5003000000000000000000AA /* web */ = {isa = PBXFileReference; lastKnownFileType = folder; path = web; sourceTree = SOURCE_ROOT; };
 		5004000000000000000000AA /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5005000000000000000000AA /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		C001000000000000000000AA /* AppSandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AppSandbox.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C002000000000000000000BB /* AppSandboxCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = AppSandboxCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		A90F00000000000000000001 /* appsandbox-upgrade.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "appsandbox-upgrade.m"; sourceTree = "<group>"; };
@@ -582,6 +584,7 @@
 				5001000000000000000000AA /* Info.plist */,
 				5002000000000000000000AA /* AppSandbox.entitlements */,
 				5004000000000000000000AA /* Assets.xcassets */,
+				5005000000000000000000AA /* Localizable.strings */,
 				1020000000000000000000BB /* AppSandboxCore-Info.plist */,
 			);
 			name = app_mac;
@@ -1032,6 +1035,7 @@
 			files = (
 				6003000000000000000000AA /* web in Resources */,
 				6004000000000000000000AA /* Assets.xcassets in Resources */,
+				6005000000000000000000AA /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

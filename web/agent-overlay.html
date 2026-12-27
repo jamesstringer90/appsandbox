@@ -1,6 +1,6 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
-content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'">
 <style>
 :root { --bg:#1e1e1e; --ctrl-bg:#2d2d2d; --ctrl-border:#3e3e3e; --text:#e6e6e6;
   --text-dim:#888; --accent:#4ea6f5; --warning:#dcc800; --radius:4px; }
@@ -83,6 +83,7 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <button data-option="6" disabled tabindex="-1">Use HDR</button>
 <button data-option="0" data-windows disabled tabindex="-1">Send Ctrl+Alt+Del</button>
 <button data-option="9" disabled tabindex="-1">Show Log</button></div>
+<script src="i18n.js"></script>
 <script>
 const cursor=document.getElementById('cursor'), take=document.getElementById('take');
 const menu=document.getElementById('menu'), stop=document.getElementById('stop');
@@ -244,7 +245,7 @@ window.chrome.webview.addEventListener('message', e => {
   document.getElementById('label').textContent=identity;
   document.getElementById('model').textContent=`Vendor: ${s.context?.vendor || 'unknown'} · Model: ${s.context?.model || 'unknown'}`;
   document.getElementById('purpose').textContent=s.context?.purpose || '';
-  take.textContent=s.active?'Take control':'Return control';
+  take.textContent=s.active?t('Take control'):t('Return control');
   take.dataset.command=s.active?'take_control':'return_control';
   requestAnimationFrame(layout);
 });

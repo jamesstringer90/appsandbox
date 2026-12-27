@@ -106,14 +106,14 @@ static NSImage *menuBarLogo(void) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"AppSandbox"];
     menu.delegate = self;
     menu.autoenablesItems = NO;
-    NSMenuItem *show = [menu addItemWithTitle:self.headlessQuitHandler ? @"Headless API" : @"Show AppSandbox"
+    NSMenuItem *show = [menu addItemWithTitle:self.headlessQuitHandler ? NSLocalizedString(@"Headless API", @"") : NSLocalizedString(@"Show AppSandbox", @"")
                                      action:self.headlessQuitHandler ? NULL : @selector(showMainWindow:)
                               keyEquivalent:@""];
     show.target = self;
     show.enabled = !self.headlessQuitHandler;
     self.statusVmStart = [self addVmSectionToMenu:menu];
     [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *quit = [menu addItemWithTitle:@"Quit AppSandbox" action:@selector(terminate:) keyEquivalent:@""];
+    NSMenuItem *quit = [menu addItemWithTitle:NSLocalizedString(@"Quit AppSandbox", @"") action:@selector(terminate:) keyEquivalent:@""];
     quit.target = NSApp;
     self.statusItem.menu = menu;
     statusMenuDelegate = self;
@@ -176,15 +176,15 @@ static NSImage *menuBarLogo(void) {
 }
 
 - (NSMenu *)gridLaunchMenu {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Launch Swarm Manager"];
-    NSMenuItem *windowed = [menu addItemWithTitle:@"Windowed" action:@selector(launchGrid:) keyEquivalent:@""];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:NSLocalizedString(@"Launch Swarm Manager", @"")];
+    NSMenuItem *windowed = [menu addItemWithTitle:NSLocalizedString(@"Windowed", @"") action:@selector(launchGrid:) keyEquivalent:@""];
     windowed.target = self;
     [menu addItem:NSMenuItem.separatorItem];
     NSArray *monitors = [self.mainWindowController hostMonitors];
     for (NSUInteger i = 0; i < monitors.count; i++) {
         NSDictionary *monitor = monitors[i];
-        NSString *title = [@"Full Screen on " stringByAppendingString:monitor[@"name"]];
-        if (monitors.count > 1) title = [title stringByAppendingFormat:@" (Display %lu)", (unsigned long)i + 1];
+        NSString *title = [NSLocalizedString(@"Full Screen on ", @"") stringByAppendingString:monitor[@"name"]];
+        if (monitors.count > 1) title = [title stringByAppendingFormat:NSLocalizedString(@" (Display %lu)", @""), (unsigned long)i + 1];
         NSMenuItem *item = [menu addItemWithTitle:title action:@selector(launchGrid:) keyEquivalent:@""];
         item.representedObject = monitor[@"id"];
         if ([monitor[@"gridFullscreen"] boolValue]) item.state = NSControlStateValueOn;
@@ -195,13 +195,13 @@ static NSImage *menuBarLogo(void) {
 
 - (NSInteger)addVmSectionToMenu:(NSMenu *)menu {
     if (self.mainWindowController) {
-        NSMenuItem *grid = [menu addItemWithTitle:@"Launch Swarm Manager" action:nil keyEquivalent:@""];
+        NSMenuItem *grid = [menu addItemWithTitle:NSLocalizedString(@"Launch Swarm Manager", @"") action:nil keyEquivalent:@""];
         if (menu.delegate == self) self.statusGridItem = grid;
         else grid.submenu = [self gridLaunchMenu];
     }
     if (menu.numberOfItems) [menu addItem:[NSMenuItem separatorItem]];
     NSInteger position = menu.numberOfItems;
-    NSMenuItem *empty = [menu addItemWithTitle:@"No sandboxes" action:nil keyEquivalent:@""];
+    NSMenuItem *empty = [menu addItemWithTitle:NSLocalizedString(@"No sandboxes", @"") action:nil keyEquivalent:@""];
     empty.enabled = NO;
     empty.tag = -1;
     return position;
@@ -209,7 +209,7 @@ static NSImage *menuBarLogo(void) {
 
 - (NSMenu *)applicationDockMenu:(NSApplication *)sender {
     (void)sender;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Sandboxes"];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:NSLocalizedString(@"Sandboxes", @"")];
     menu.autoenablesItems = NO;
     [self updateVmItems:menu startingAt:[self addVmSectionToMenu:menu]];
     return menu;
@@ -229,9 +229,13 @@ static NSImage *menuBarLogo(void) {
         AsbVmMac *vm = asb_mac_vm_get(i);
         if (!vm || vm->template_ready) continue;
         count++;
-        NSString *state = asb_mac_vm_is_building(vm) ? @"Building" : vm->starting ? @"Starting"
-                         : !vm->running ? @"Stopped" : vm->shutting_down ? @"Shutting down"
-                         : !vm->install_complete ? @"Installing" : !vm->agent_online ? @"Booting" : @"Running";
+        NSString *state = asb_mac_vm_is_building(vm) ? NSLocalizedString(@"Building", @"")
+                         : vm->starting ? NSLocalizedString(@"Starting", @"")
+                         : !vm->running ? NSLocalizedString(@"Stopped", @"")
+                         : vm->shutting_down ? NSLocalizedString(@"Shutting down", @"")
+                         : !vm->install_complete ? NSLocalizedString(@"Installing", @"")
+                         : !vm->agent_online ? NSLocalizedString(@"Booting", @"")
+                         : NSLocalizedString(@"Running", @"");
         NSNumber *vmId = @(vm->unique_id);
         NSMenuItem *entry = entries[vmId];
         if (!entry) {
@@ -240,7 +244,8 @@ static NSImage *menuBarLogo(void) {
             NSMenu *actions = [[NSMenu alloc] initWithTitle:@(vm->name)];
             actions.autoenablesItems = NO;
             entry.submenu = actions;
-            NSArray<NSString *> *titles = @[@"Start", @"Connect", @"Shutdown", @"Force Stop"];
+            NSArray<NSString *> *titles = @[NSLocalizedString(@"Start", @""), NSLocalizedString(@"Connect", @""),
+                NSLocalizedString(@"Shutdown", @""), NSLocalizedString(@"Force Stop", @"")];
             for (NSInteger action = VmMenuStart; action <= VmMenuForceStop; ++action) {
                 NSMenuItem *item = [actions addItemWithTitle:titles[action - 1]
                                                     action:@selector(performVmMenuAction:)
@@ -296,10 +301,10 @@ static NSImage *menuBarLogo(void) {
     }
     if (rc != BACKEND_OK && rc != BACKEND_ERR_NOT_FOUND && rc != BACKEND_ERR_NOT_RUNNING) {
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"The VM action could not complete.";
+        alert.messageText = NSLocalizedString(@"The VM action could not complete.", @"");
         alert.informativeText = self.headlessQuitHandler
-            ? @"Check the local API or headless.log for the VM's current state."
-            : @"Open AppSandbox to check the VM's current state.";
+            ? NSLocalizedString(@"Check the local API or headless.log for the VM's current state.", @"")
+            : NSLocalizedString(@"Open AppSandbox to check the VM's current state.", @"");
         [alert runModal];
     }
 }
@@ -349,7 +354,7 @@ static NSImage *menuBarLogo(void) {
     NSMenuItem *quit = nil;
     for (NSMenuItem *item in appMenu.itemArray)
         if (item.action == @selector(terminate:)) { quit = item; break; }
-    if (!quit) quit = [appMenu addItemWithTitle:@"Quit AppSandbox"
+    if (!quit) quit = [appMenu addItemWithTitle:NSLocalizedString(@"Quit AppSandbox", @"")
                                         action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     quit.keyEquivalent = @"q";
@@ -394,13 +399,12 @@ static NSImage *menuBarLogo(void) {
     if (provisioning.count) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"Quit during macOS setup?";
+        alert.messageText = NSLocalizedString(@"Quit during macOS setup?", @"");
         alert.informativeText = [NSString stringWithFormat:
-            @"Account setup has not finished for %@. Keep AppSandbox open until setup completes. "
-             "If you quit now, these unfinished VMs will need to be recreated.",
+            NSLocalizedString(@"Account setup has not finished for %@. Keep AppSandbox open until setup completes. If you quit now, these unfinished VMs will need to be recreated.", @""),
             [provisioning componentsJoinedByString:@", "]];
-        [alert addButtonWithTitle:@"Keep AppSandbox Open"];
-        [alert addButtonWithTitle:@"Quit"];
+        [alert addButtonWithTitle:NSLocalizedString(@"Keep AppSandbox Open", @"")];
+        [alert addButtonWithTitle:NSLocalizedString(@"Quit", @"")];
         if ([alert runModal] != NSAlertSecondButtonReturn) return NSTerminateCancel;
     }
     if (inProgress.count == 0) {
@@ -410,22 +414,21 @@ static NSImage *menuBarLogo(void) {
 
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleWarning;
-    alert.messageText = downloading ? @"Quit during an OS image download?" : inProgress.count == 1
-        ? @"Quit while creating a VM?"
-        : @"Quit while creating VMs?";
+    alert.messageText = downloading ? NSLocalizedString(@"Quit during an OS image download?", @"")
+        : inProgress.count == 1 ? NSLocalizedString(@"Quit while creating a VM?", @"")
+        : NSLocalizedString(@"Quit while creating VMs?", @"");
     NSString *names = [inProgress componentsJoinedByString:@", "];
-    NSString *listNoun = inProgress.count == 1 ? @"VM is" : @"VMs are";
+    NSString *listNoun = inProgress.count == 1 ? NSLocalizedString(@"VM is", @"") : NSLocalizedString(@"VMs are", @"");
     alert.informativeText = [NSString stringWithFormat:
-        @"The following %@ still being created: %@.\n\n"
-        @"Quitting will interrupt creation. You can delete unfinished VMs after reopening AppSandbox.",
+        NSLocalizedString(@"The following %@ still being created: %@.\n\nQuitting will interrupt creation. You can delete unfinished VMs after reopening AppSandbox.", @""),
         listNoun, names];
     if (downloading) {
         alert.informativeText = [NSString stringWithFormat:
-            @"Quitting will interrupt creation of %@. When you recreate the VM, AppSandbox can resume the download if the same image is available.", names];
-        [alert addButtonWithTitle:@"Keep AppSandbox Open"];
+            NSLocalizedString(@"Quitting will interrupt creation of %@. When you recreate the VM, AppSandbox can resume the download if the same image is available.", @""), names];
+        [alert addButtonWithTitle:NSLocalizedString(@"Keep AppSandbox Open", @"")];
     }
-    [alert addButtonWithTitle:@"Quit"];
-    if (!downloading) [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:NSLocalizedString(@"Quit", @"")];
+    if (!downloading) [alert addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
 
     NSModalResponse resp = [alert runModal];
     if (resp != (downloading ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) return NSTerminateCancel;

@@ -360,6 +360,11 @@ tr.selected td { background: #1a3a5a; }
 #grid-launch button span { margin-left: auto; padding-left: 12px; color: var(--text-dim); font-size: 11px; }
 #vm-section #grid-displays svg:last-child { margin-left: auto; width: 13px; transform: rotate(-90deg); }
 #btn-show-log { margin-left: auto; color: var(--text-dim); background: transparent; padding: 0 8px; }
+#btn-language {
+    color: var(--text-dim); background: transparent; padding: 0 8px;
+    font-weight: 550; font-size: 12px; height: 29px; border: none;
+}
+#btn-language:hover { background: #ffffff0d; color: white; }
 #btn-new-sandbox { background: #326fda; }
 #btn-new-sandbox:hover { background: #3d7bea; }
 #mcp-status {
@@ -608,7 +613,7 @@ tr.selected td { background: #1a3a5a; }
 #vm-section.workspace .library-bar button { position: relative; height: 18px; border-radius: 4px; }
 .workspace .library-bar button::after { content: ""; position: absolute; inset: -2px 0; }
 #vm-section.workspace :is(.library-bar, .vm-entry) svg { width: 12px; height: 12px; stroke-width: 2; }
-.workspace #grid-view, .workspace #btn-show-log, .workspace #btn-new-sandbox, .workspace #mcp-status {
+.workspace #grid-view, .workspace #btn-show-log, .workspace #btn-language, .workspace #btn-new-sandbox, .workspace #mcp-status {
     padding: 0 6px;
     font-size: 11px;
     gap: 4px;
