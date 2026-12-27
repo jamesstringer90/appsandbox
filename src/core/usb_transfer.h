@@ -50,8 +50,6 @@ static inline const char *asb_usb_action(const char *state, int *disabled)
     }
     if (!strcmp(state, "ejecting")) return "Ejecting...";
     if (!strcmp(state, "offline")) return "Agent offline...";
-    if (!strcmp(state, "busy")) return "Drive busy...";
-    if (!strcmp(state, "failed")) return "Eject failed...";
     if (!strcmp(state, "manual")) return "Disconnect...";
     return "Eject and disconnect";
 }

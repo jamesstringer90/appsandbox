@@ -3841,7 +3841,8 @@ static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
 static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
 {
     if (!d->mic_menu) mic.supported = 0;
-    int usb = d->usb_changing || !d->usb_menu ? -1 : hcs_get_usb(asb_find_vm_by_id(d->vm_id), NULL, NULL);
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    int usb = vm && vm->usb_eject_supported && d->usb_menu && !d->usb_changing ? hcs_get_usb(vm, NULL, NULL) : -1;
     return asb_viewer_sharing_state(mic, TRUE, d->audio_muted, d->share_clipboard,
         agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
@@ -3925,7 +3926,8 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
     while (GetMenuItemCount(menu) > 0)
         if (!DeleteMenu(menu, 0, MF_BYPOSITION)) return;
     UsbSelection devices[64];
-    int connected = hcs_get_usb(asb_find_vm_by_id(vm_id), devices, NULL);
+    VmInstance *vm = asb_find_vm_by_id(vm_id);
+    int connected = vm && vm->usb_eject_supported ? hcs_get_usb(vm, devices, NULL) : -1;
     if (connected < 0) {
         AppendMenuW(menu, MF_GRAYED, 0, L"USB devices are unavailable");
         return;
@@ -4030,9 +4032,11 @@ static DWORD WINAPI change_usb(void *arg)
 
 static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
 {
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    if (!vm || !vm->usb_eject_supported) return;
     UsbSelection devices[64];
     int count = connect ? (int)usb_device_list(devices, ARRAYSIZE(devices)) :
-                          hcs_get_usb(asb_find_vm_by_id(d->vm_id), devices, NULL);
+                          hcs_get_usb(vm, devices, NULL);
     int i = 0;
     while (i < count && _wcstoui64(devices[i].device_id + 4, NULL, 16) != key) ++i;
     if (i >= count) {
@@ -4043,7 +4047,7 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
     BOOL force = FALSE;
     UsbStorageState state = devices[i].state;
     if (!connect && asb_usb_returning(state)) return;
-    int retry;
+    int retry = 0;
     const char *warning = !connect && devices[i].storage ?
         asb_usb_eject_warning(asb_usb_storage_state(state), asb_file_pending(d->vm_id), &retry) : NULL;
     if (warning) {

@@ -284,7 +284,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     AsbUsbPort *usb = asb_mac_vm_usb(self.vmId);
     uint32_t state = asb_viewer_sharing_state(asb_mic_status(self.vmId), _audio != nil, _audio.audioMuted,
         asb_mac_vm_clipboard_sharing_enabled(self.vmId), asb_file_supported(self.vmId),
-        usb && !_usbChanging ? (int)usb.connectedDevices.count : -1);
+        usb.storageOnline && !_usbChanging ? (int)usb.connectedDevices.count : -1);
     return self.attachedSheet ? state & 0xffff0000u : state;
 }
 
@@ -321,10 +321,12 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         usb.tag = ASB_VIEWER_USB;
         usb.enabled = (state & ASB_VIEWER_USB) != 0;
         usb.state = (state >> 16) & ASB_VIEWER_USB ? NSControlStateValueOn : NSControlStateValueOff;
-        usb.submenu = [NSMenu new];
-        usb.submenu.identifier = @"usb";
-        usb.submenu.autoenablesItems = NO;
-        usb.submenu.delegate = self;
+        if (usb.enabled) {
+            usb.submenu = [NSMenu new];
+            usb.submenu.identifier = @"usb";
+            usb.submenu.autoenablesItems = NO;
+            usb.submenu.delegate = self;
+        }
     }
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
@@ -433,8 +435,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)populateUSBMenu:(NSMenu *)menu {
     AsbUsbPort *port = asb_mac_vm_usb(self.vmId);
-    NSDictionary *state = port.status;
-    if (![state[@"supported"] boolValue] || _usbChanging) {
+    NSDictionary *state = port.storageOnline && !_usbChanging ? port.status : nil;
+    if (![state[@"supported"] boolValue]) {
         [menu addItemWithTitle:@"USB devices are unavailable" action:nil keyEquivalent:@""].enabled = NO;
         return;
     }
@@ -471,9 +473,9 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     NSDictionary *device = item.representedObject[@"device"];
     BOOL connect = item.state == NSControlStateValueOff;
     NSString *state = device[@"storageState"];
-    if (!port || _usbChanging || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+    if (!port.storageOnline || _usbChanging || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
     void (^apply)(BOOL) = ^(BOOL force) {
-        if (!self.isVisible || self->_usbChanging || asb_mac_vm_usb(self.vmId) != port) return;
+        if (!self.isVisible || self->_usbChanging || !port.storageOnline || asb_mac_vm_usb(self.vmId) != port) return;
         self->_usbChanging = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             uint32_t result = [port setDevice:device[@"deviceId"] connected:connect force:force];
