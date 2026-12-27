@@ -2485,9 +2485,7 @@ async function onStopCheck(msg) {
         return;
     }
     var action = msg.force ? 'Force Stop' : 'Shut Down';
-    var warnings = [];
-    if (msg.transfersPending) warnings.push('Active and queued file transfers will be canceled.');
-    if (msg.usbStorage) warnings.push('Eject USB storage inside the VM first. Unfinished writes can cause data loss.');
+    var warnings = msg.warning ? [msg.warning] : [];
     if (msg.force) warnings.push('Force Stop immediately powers off the VM and can corrupt its data.');
     var decision = showModal(action + ' "' + vm.name + '"?', warnings.join('\n\n'), action);
     var cb = document.getElementById('modal-dont-show');

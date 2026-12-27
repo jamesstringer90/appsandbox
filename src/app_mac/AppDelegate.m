@@ -378,59 +378,6 @@ static NSImage *menuBarLogo(void) {
     (void)sender;
     if (!ui_confirm_shutdown(0, YES)) return NSTerminateCancel;
 
-    BOOL downloading = NO;
-    NSMutableArray<NSString *> *inProgress = [NSMutableArray array];
-    NSMutableArray<NSString *> *provisioning = [NSMutableArray array];
-    int count = asb_mac_vm_count();
-    for (int i = 0; i < count; i++) {
-        AsbVmMac *vm = asb_mac_vm_get(i);
-        if (!vm) continue;
-        if (vm->disk_built && vm->mac_provisioning_pending)
-            [provisioning addObject:[NSString stringWithUTF8String:vm->name]];
-        if (!vm->disk_built && vm->install_progress >= 0) {
-            if (!strncmp(vm->install_status, "Download", 8)) downloading = YES;
-            [inProgress addObject:[NSString stringWithUTF8String:vm->name]];
-        }
-    }
-    if (provisioning.count) {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"Quit during macOS setup?";
-        alert.informativeText = [NSString stringWithFormat:
-            @"Account setup has not finished for %@. Keep AppSandbox open until setup completes. "
-             "If you quit now, these unfinished VMs will need to be recreated.",
-            [provisioning componentsJoinedByString:@", "]];
-        [alert addButtonWithTitle:@"Keep AppSandbox Open"];
-        [alert addButtonWithTitle:@"Quit"];
-        if ([alert runModal] != NSAlertSecondButtonReturn) return NSTerminateCancel;
-    }
-    if (inProgress.count == 0) {
-        if (self.headlessQuitHandler) self.headlessQuitHandler();
-        return NSTerminateNow;
-    }
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.alertStyle = NSAlertStyleWarning;
-    alert.messageText = downloading ? @"Quit during an OS image download?" : inProgress.count == 1
-        ? @"Quit while creating a VM?"
-        : @"Quit while creating VMs?";
-    NSString *names = [inProgress componentsJoinedByString:@", "];
-    NSString *listNoun = inProgress.count == 1 ? @"VM is" : @"VMs are";
-    alert.informativeText = [NSString stringWithFormat:
-        @"The following %@ still being created: %@.\n\n"
-        @"Quitting will interrupt creation. You can delete unfinished VMs after reopening AppSandbox.",
-        listNoun, names];
-    if (downloading) {
-        alert.informativeText = [NSString stringWithFormat:
-            @"Quitting will interrupt creation of %@. When you recreate the VM, AppSandbox can resume the download if the same image is available.", names];
-        [alert addButtonWithTitle:@"Keep AppSandbox Open"];
-    }
-    [alert addButtonWithTitle:@"Quit"];
-    if (!downloading) [alert addButtonWithTitle:@"Cancel"];
-
-    NSModalResponse resp = [alert runModal];
-    if (resp != (downloading ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) return NSTerminateCancel;
-
     if (self.headlessQuitHandler) self.headlessQuitHandler();
     return NSTerminateNow;
 }

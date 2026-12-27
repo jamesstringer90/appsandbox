@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_session.h"
+#include <stdio.h>
 
 enum {
     ASB_VIEWER_CLIPBOARD = 1u << 2,
@@ -15,6 +16,19 @@ enum {
     ASB_VIEWER_USB = 1u << ASB_VIEWER_USB_INDEX,
     ASB_VIEWER_TOOLBAR = ASB_VIEWER_CLIPBOARD | ASB_VIEWER_MUTE | ASB_VIEWER_FILES | ASB_VIEWER_MICROPHONE | ASB_VIEWER_USB
 };
+
+#define ASB_SHUTDOWN_WARNING_SIZE 384
+
+static inline void asb_shutdown_warning(char *text, int transfers, int storage, int downloading)
+{
+    snprintf(text, ASB_SHUTDOWN_WARNING_SIZE, "%s%s%s%s%s",
+        transfers ? "Active and queued file transfers will be canceled." : "",
+        transfers && storage ? "\n\n" : "",
+        storage ? "Eject USB storage inside the VM first. Unfinished writes can cause data loss." : "",
+        downloading && (transfers || storage) ? "\n\n" : "",
+        downloading ? "An OS image download is in progress. Quitting interrupts VM creation. "
+                      "App Sandbox can resume the download when you recreate the VM if the same image is available." : "");
+}
 
 static inline uint32_t asb_viewer_sharing_state(AsbMicrophoneStatus mic, int audio, int muted, int clipboard, int files, int usb)
 {

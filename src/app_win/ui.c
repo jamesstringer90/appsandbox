@@ -689,6 +689,13 @@ static BOOL usb_storage(AsbVmId id)
     return FALSE;
 }
 
+static void shutdown_warning(wchar_t *warning, BOOL transfers, BOOL storage, BOOL downloading)
+{
+    char text[ASB_SHUTDOWN_WARNING_SIZE];
+    asb_shutdown_warning(text, transfers, storage, downloading);
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, warning, ASB_SHUTDOWN_WARNING_SIZE);
+}
+
 static BOOL stop_confirmed(const VmInstance *vm, const wchar_t *json, BOOL force)
 {
     BOOL check = FALSE, transfers_confirmed = FALSE, storage_confirmed = FALSE;
@@ -698,7 +705,8 @@ static BOOL stop_confirmed(const VmInstance *vm, const wchar_t *json, BOOL force
     BOOL transfers = asb_file_pending(vm->unique_id);
     BOOL storage = usb_storage(vm->unique_id);
     if (!check && (!transfers || transfers_confirmed) && (!storage || storage_confirmed)) return TRUE;
-    wchar_t reply[256], id[ASB_TEMPLATE_ID_TEXT_SIZE];
+    wchar_t reply[640], id[ASB_TEMPLATE_ID_TEXT_SIZE], warning[ASB_SHUTDOWN_WARNING_SIZE];
+    shutdown_warning(warning, transfers, storage, FALSE);
     JsonBuilder jb;
     asb_resource_id_format_w(vm->unique_id,vm->is_template,id);
     jb_init(&jb,reply,ARRAYSIZE(reply));
@@ -708,6 +716,7 @@ static BOOL stop_confirmed(const VmInstance *vm, const wchar_t *json, BOOL force
     jb_bool(&jb,L"force",force);
     jb_bool(&jb,L"transfersPending",transfers);
     jb_bool(&jb,L"usbStorage",storage);
+    jb_string(&jb,L"warning",warning);
     jb_object_end(&jb);
     webview2_post(reply);
     return FALSE;
@@ -1285,17 +1294,8 @@ static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force)
     }
     if (!transfers && !storage && !downloading) return TRUE;
     TASKDIALOG_BUTTON buttons[]={{IDOK,!id ? L"Quit" : force ? L"Force Stop" : L"Shut Down"},{IDCANCEL,L"Cancel"}};
-    wchar_t warning[384] = L"";
-    if (transfers) wcscat_s(warning, ARRAYSIZE(warning), L"Active and queued file transfers will be canceled.");
-    if (transfers && storage) wcscat_s(warning, ARRAYSIZE(warning), L"\n\n");
-    if (storage) wcscat_s(warning, ARRAYSIZE(warning),
-        L"Eject USB storage inside the VM first. Unfinished writes can cause data loss.");
-    if (downloading) {
-        if (*warning) wcscat_s(warning, ARRAYSIZE(warning), L"\n\n");
-        wcscat_s(warning, ARRAYSIZE(warning),
-            L"An OS image download is in progress. Quitting interrupts VM creation. "
-            L"App Sandbox can resume the download when you recreate the VM if the same image is available.");
-    }
+    wchar_t warning[ASB_SHUTDOWN_WARNING_SIZE];
+    shutdown_warning(warning, transfers, storage, downloading);
     TASKDIALOGCONFIG tdc={0};
     tdc.cbSize=sizeof(tdc);
     tdc.hwndParent=hwnd;
