@@ -9,6 +9,13 @@ static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 static QueryInterfaceFn g_query;
 
 #if defined(_M_X64)
+#pragma comment(linker, "/export:nvapi_Direct_GetMethod=appsandbox-nvapi64.nvapi_Direct_GetMethod,@1")
+#pragma comment(linker, "/export:appsandbox_nvapi,@4")
+#else
+#pragma comment(linker, "/export:appsandbox_nvapi,@1")
+#endif
+
+#if defined(_M_X64)
 #include "adapter_identity.h"
 #pragma warning(push)
 #pragma warning(disable: 4201)
