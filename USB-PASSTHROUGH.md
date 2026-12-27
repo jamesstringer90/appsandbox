@@ -1,26 +1,29 @@
 # USB passthrough on the usb-passthrough branches
 
-**Mac handoff · 26 December 2026**
+**Windows handoff · 27 December 2026**
 
-Both repositories use `usb-passthrough`. The Windows x64 host has run with real devices. The Mac host, Mac guest agent and companion QEMU changes have had source review only. **Build and stage the pinned QEMU on a Mac before testing Windows or Ubuntu guests there.** An Xcode build alone embeds the older binary.
+Use `usb-passthrough` in [App Sandbox](https://github.com/jamesstringer90/appsandbox/tree/usb-passthrough). Compare with `origin/main` for release behavior and with `940fe86` for the changes since Windows testing. The release baseline at this handoff is `4e9a556`. Record the exact SHA used for each test. Keep the existing version from `Directory.Build.props`.
 
-| Repository | Starting point for this handoff |
+| App Sandbox commit | Scope for Windows review |
 | --- | --- |
-| [App Sandbox](https://github.com/jamesstringer90/appsandbox/tree/usb-passthrough) | Includes `main` through `4e9a556` and the QEMU source pin from `a6918c1`. |
-| [asb-qemu](https://github.com/jamesstringer90/asb-qemu/tree/usb-passthrough) | `e0f7e49c5f50e6f61230c411736166cbe7f503f6` builds the new USB device only on Darwin hosts. The fork changes start after `e7ce983`. Edit QEMU in this repository. |
-| [Source pin](vendor/qemu-ivshmem/source-version.json) | The full revision fixes the source for this branch. The empty tag uses the pinned commit. Tagged builds retain the tag check. |
-| [Staged runtime](vendor/qemu-ivshmem/dist/VERSIONS.txt) | Still `e7ce983`. The binary, version record and notices describe that build. No Mac binary, release or tag was produced for this handoff. |
+| `9fad735` | Mac runtime, notices and [QEMU pin](vendor/qemu-ivshmem/source-version.json). Windows uses HCS and needs no QEMU rebuild. |
+| `e1cf668` | Shared port selection, transfer checks, Xbox GIP reset, arrival timing, USB ID validation, menu states and eject warnings. Review the WinUSB and HDV call sites against `940fe86`. |
+| `998288d` | Shared shutdown messages in the native UI and WebView. App quit includes all VMs and downloads. A single VM shutdown checks only its own transfers and USB storage. |
 
-## Integration with main
+## Windows verification in order
 
-The merge includes automatic Windows and Ubuntu image downloads. [Windows API routing](src/app_win/headless.c) supports both the image cache and USB operations. The [Windows quit dialog](src/app_win/ui.c) combines active downloads, file transfers and attached USB storage in one confirmation. A single VM shutdown checks only that VM's transfers and storage.
+1. **Build both architectures.** Use the normal Release x64 and ARM64 development packaging workflow. Verify staged agents, helpers, graphics components, drivers and the nested VM upgrade archive against [make-release.ps1](tools/sign/make-release.ps1). Record builds separately from hardware runs. Keep the existing signing and staging checks.
+2. **Check provisioning.** Run fresh Windows and Ubuntu guests and a Windows template deployment on matching hosts. Inspect first-boot logs, driver status, agent capability, display, input, SSH and file transfers. Repeat with an older guest before and after a supported upgrade. Verify the source cache and guest payload below before attributing missing storage support to the host.
+3. **Exercise the product.** Use one dev launcher instance. Compare viewer, Swarm Manager, HTTP and MCP against the same running VMs. Check the 12-port inventory, stale and malformed IDs, cross-VM ownership, multiple connections and a forced disconnect without an ID. A malformed ID must return HTTP 400, a stale ID 404. Reopen the menu after hotplug.
+4. **Use approved test media.** Check automatic host volume release, guest read/write hashes, busy eject, safe retry, host remount and original INF restoration. Verify the USB menu while ejecting and returning. Check Cancel and confirmation for VM shutdown and app quit during transfers and downloads. Only format disposable media specifically approved for that test. Leave security keys and unrelated disks alone.
+5. **Exercise concurrent loads.** Run Windows and Ubuntu together. Mix USB changes with file transfers, display, input, SSH and API requests. Compare with USB detached. Check reset, controller readiness and host driver restoration after guest shutdown and restart. Review the unresolved findings below. Record failures and exact hardware, including any Windows ARM64 coverage gaps.
 
-After the merge, both Windows architectures passed full rebuilds. On x64, existing Windows and Ubuntu guests passed simultaneous USB assignment, isolation and safe storage ejection. The image cache and progress API checks passed. The invalid GPU mode test still expects `gpuMode` in the HTTP 400 message and gets `Invalid GPU mode.` Verify automatic downloads and the combined quit dialog interactively. Earlier provisioning results below predate the merge.
+The historical Windows results below predate these changes. The earlier invalid GPU mode test expected `gpuMode` and received `Invalid GPU mode.` Keep unrelated issues separate.
 
 ## Build on Apple silicon
 
 1. Use macOS 27 or later and a matching SDK. Keep a clean checkout of each branch. If you change QEMU, commit it in the fork, make that commit available to the build and update the exact App Sandbox pin. The build script manages its own source checkout under `vendor/qemu-ivshmem/qemu-build`.
-2. From App Sandbox, run the normal dependency build and staging steps. The scripts check the source and dependency versions and stage the system emulator, `vmnet-io`, dylibs, firmware and version record. Keep libusb disabled. The bridge uses Apple's IOUSBHost and the existing QEMU character device transport.
+2. The checked-in runtime is staged. When rebuilding the fork, run the normal dependency build and staging steps. The scripts check the source and dependency versions and stage the system emulator, `vmnet-io`, dylibs, firmware and version record. Keep libusb disabled. The bridge uses Apple's IOUSBHost and the existing QEMU character device transport.
 3. Use the normal full Xcode build with local development signing. Check the embedded executable too. Xcode's [embed phase](vendor/qemu-ivshmem/embed-into-bundle.sh) reads `dist`. It never builds the fork.
 
 ```sh
@@ -38,13 +41,13 @@ Keep changes to the fork pin, staged binaries, generated version record, [compon
 | Host and guest | Production path |
 | --- | --- |
 | Windows x64 or ARM64 → matching Windows 11 or Ubuntu 26.04 | [HCS](src/backend_win/hcs_vm.c) creates an HDV PCI device for each non-template VM. [usb_controller.c](src/backend_win/usb_controller.c) implements xHCI. The guest uses its inbox xHCI and device class drivers. [usb_device.c](src/backend_win/usb_device.c) uses SetupAPI, Configuration Manager and inbox WinUSB, saves the original INF, locks and takes host storage volumes offline, then restores the driver on release. No new host or guest kernel driver. |
-| Apple silicon → Windows 11 ARM64 or Ubuntu 26.04 ARM64 | [usb_device.m](src/backend_mac/usb_device.m) captures the physical device with IOUSBHost. Each of 12 connections uses a private Unix socket and USB/IP messages to the fork's [usb-ip device](https://github.com/jamesstringer90/asb-qemu/blob/e0f7e49c5f50e6f61230c411736166cbe7f503f6/hw/usb/dev-usbip.c). It plugs into the existing QEMU xHCI controller on ports 4–15. The first three ports leave room for the keyboard, tablet and setup media. There is no network USB service. |
+| Apple silicon → Windows 11 ARM64 or Ubuntu 26.04 ARM64 | [usb_device.m](src/backend_mac/usb_device.m) captures the physical device with IOUSBHost. Each of 12 connections uses a private Unix socket and USB/IP messages to the fork's [usb-ip device](https://github.com/jamesstringer90/asb-qemu/blob/2490f56bb6773941feaf61e88f30ce17664df1e4/hw/usb/dev-usbip.c). It plugs into the existing QEMU xHCI controller on ports 4–15. The first three ports leave room for the keyboard, tablet and setup media. There is no network USB service. |
 | Apple silicon → macOS | [vz_vm.m](src/backend_mac/vz_vm.m) configures VZ xHCI for interactive, non-template runs. Assign the accessory to App Sandbox in the macOS accessory menu, then choose the VM. After guest ejection and detach, return it to the host in the accessory menu. VZ headless sessions omit this controller. Failed validation retries without it. |
 | Ubuntu | Supported as a guest on both hosts. There is no Linux host implementation or Windows QEMU execution path in App Sandbox. |
 
-The host grants the VM exclusive access to the entire removable device, including its composite interfaces. Hubs, built-in devices and network adapters are excluded by device and interface checks. The Mac IOUSBHost path filters open leaf media. Unmount the drive in Disk Utility first. VZ requires usable accessory configuration data to classify the device. Device IDs can change when the device returns. Refresh the inventory before reuse.
+The host grants the VM exclusive access to the entire removable device, including its composite interfaces. Hubs, built-in devices and network adapters are excluded by device and interface checks. The Mac host uses Disk Arbitration to unmount eligible volumes and eject removable media before capture. If the drive is busy, close files and retry. VZ requires usable accessory configuration data to classify the device. Device IDs can change when the device returns. Refresh the inventory before reuse.
 
-[usb_transfer.c](src/core/usb_transfer.c) shares descriptor parsing, control requests, endpoint mapping, alternate settings, storage state and GIP handling across the Windows and IOUSBHost paths. The bridge exposes one configuration, supports control, bulk, interrupt and isochronous transfers, and bounds individual bridge transfers to 1 MiB. Windows handles GIP restart around WinUSB handoff. The native VZ path delegates USB traffic to Virtualization. Do not assume equivalent device coverage without testing.
+[usb_transfer.c](src/core/usb_transfer.c) shares descriptor parsing, control requests, endpoint mapping, alternate settings, storage state and GIP handling across the Windows and IOUSBHost paths. The bridge exposes one configuration, supports control, bulk, interrupt and isochronous transfers, and bounds individual bridge transfers to 1 MiB. Both hosts use the same GIP restart sequence with native packet I/O. The native VZ path delegates USB traffic to Virtualization. Do not assume equivalent device coverage without testing.
 
 ## Control, ejection and recovery
 
@@ -78,7 +81,21 @@ git -c core.autocrlf=false archive --format=tar.gz --prefix=appsandbox-0.1.19/ \
   src/core/protocol.h tools/linux tools/transport vendor/mesa-d3d12
 ```
 
-## Evidence from the Windows test host
+## Mac test results
+
+The Mac ran Windows 11 ARM64 and Ubuntu 26.04 ARM64 with the staged [QEMU revision](https://github.com/jamesstringer90/asb-qemu/commit/2490f56bb6773941feaf61e88f30ce17664df1e4). The fork adds a direct path for eligible bulk storage interfaces and propagates xHCI resets to forwarded devices. The older `main` executable lacks `usb-ip`.
+
+- Clean Debug and Release development builds passed with the restricted accessory entitlement omitted in a separate development checkout. The tracked configuration needs an Apple provisioning profile. Native macOS guest USB passthrough remains unverified.
+- In the rebuilt Debug app, HTTP and MCP agreed on eight available devices and 12 ports in both guests. Malformed and stale IDs were rejected. The JetFlash returned safely from each guest. The native viewer showed the eject action and the same busy state as MCP while Ubuntu held the volume open. Closing the handle and retrying ejection via HTTP returned the drive. Cancelling Quit with storage attached and two VM builds in progress preserved the guests and builds. The viewer eject click and a simultaneous live download still need verification.
+- With two existing VMs running, a fresh Ubuntu installation, a fresh Windows installation and a clone of an existing Windows template all reached agent and SSH readiness. Screenshots succeeded after startup. The Ubuntu agent was active with `asb_drm` and `xhci_hcd`. Both Windows VMs loaded the cached ARM64 development agent. The display, audio, gamepad, shared memory and xHCI devices reported code 0. Each guest mounted the 16 GB JetFlash and returned it via MCP. The three temporary VMs were removed.
+- The local Ubuntu archive contained LF copies of the branch protocol, agent, Makefile and USB storage header. All 19 payload files in the cached Windows ARM64 development upgrade ZIP matched the package byte for byte. The archive also contained the upgrader. Running a release-signed upgrade is still outstanding.
+- One attach to the new Ubuntu VM returned `usb_unavailable` after the host volume disappeared. The same USB ID succeeded on the next request and five further attach, mount and eject cycles passed. The cause remains unknown. If repeated, record the registry ID, media presence and Disk Arbitration result before reconnecting.
+- Before the final UI consolidation, both guests formatted the disposable 16 GB JetFlash as exFAT. Each guest's 32 MiB test file matched its SHA-256 hash on the other guest and macOS. CHKDSK and macOS volume verification reported no errors. Busy rejection, retry and explicitly forced return with flushed writes were exercised separately.
+- Earlier runs covered DualSense, Xbox, MIDI, Stream Deck Plus and a multi-slot reader. Ubuntu received raw Stream Deck button, dial and touch reports. Windows ran the Elgato application. The empty reader previously showed intermittent Code 10. Repeat initialization checks on Windows hosts.
+- Two Mac kernel panics involved IOHIDFamily during earlier controller testing. One revised Xbox attach and release passed. Repeated Mac reconnect safety remains unresolved. Do not run an unattended Xbox reconnect loop on this Mac.
+- Earlier multi-VM tests exposed intermittent API connection resets at 24 concurrent workers with USB detached too. Windows guest file operations could briefly return error 21 just after agent readiness. Recheck these separately from USB ownership.
+
+## Earlier Windows host results
 
 These results cover Windows HCS. They do not establish Mac behavior. The final review repeated full Windows builds, startup, device ownership, API checks and safe ejection. The earlier branch runs below used the actual product on the same PC.
 
@@ -104,11 +121,3 @@ These are code paths to follow up. The Windows runs above did not reproduce a fa
 | Cross-VM latency | [Mac USB](src/backend_mac/usb_device.m) serializes connection changes, socket import and capture on one global queue. A slow device can delay another VM's USB changes. Measure this separately from agent and display latency. |
 | Open menus | [Windows](src/backend_win/vm_display_idd.c) and [Mac](src/backend_mac/agent_overlay.m) refresh existing connected rows. Reopen the submenu to repopulate available devices. Verify how new arrivals and replugged IDs look while the menu is open. |
 | Shared startup | [Windows startup](src/app_win/main.c) and [GPU discovery](src/backend_win/gpu_enum.c) both call [`CoInitializeSecurity`](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializesecurity) with different levels. The setting is process-wide. Review the callers together before consolidating initialization. |
-
-## Mac work to do in order
-
-1. **Build and launch.** Verify the pinned dependency, full app, agent and both VM engines. Check the effective signature and profile with the existing development signing setup. [Claim USB Accessory](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.accessory-access.usb) is requested in both app configurations. Verify [profile authorization](https://developer.apple.com/documentation/Technotes/tn3125-inside-code-signing-provisioning-profiles) before treating this as ready to distribute. Validate it in the elevated GUI, including denial, absent configuration descriptors and return to the system menu. The IOUSBHost path uses [device capture](https://developer.apple.com/documentation/iousbhost/iousbhostobjectinitoptions/devicecapture) from the elevated host.
-2. **Resolve guest reset in the fork.** `usbip_class_init` currently installs control, data and cancel callbacks without a `handle_reset`. QEMU's generic reset clears the address and device state. Drain pending transfers, discard old isochronous packets, clear alternate settings and endpoints, and propagate configuration zero to the shared host path. Compare Windows port, device and controller resets. Verify guest reboot and reconnect during I/O.
-3. **Run all three guest paths.** Test Windows ARM64 and Ubuntu ARM64 on the staged QEMU and macOS on VZ. Cover fresh guests, supported templates and clones, old agents, manual updates and the previous runtime fallback. Verify the guest sees each device, the other VMs cannot claim it, and the host gets it back. Try mixed QEMU and VZ ownership, identical drives, physical unplug/replug and repeated stop/start.
-4. **Check responsiveness and recovery.** During capture, eject and return, exercise another VM's USB operations, MCP, file transfer, microphone, gamepad, clipboard, networking and display. Check shutdown warnings while a drive is attaching and make sure stale completions cannot reassign it to a restarted VM.
-5. **Exercise real interfaces.** Check viewer and Swarm routing after pane changes, multiple windows, hotplug with the menu open, cancellation, busy retry, agent offline and explicit forced release on disposable media. Test control, interrupt, large bulk reads and writes with hashes, GIP reconnects and isochronous input/output. Record the hardware, exact commits, guest agent source, observed errors and remaining gaps before claiming parity.
