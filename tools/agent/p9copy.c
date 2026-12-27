@@ -97,6 +97,7 @@ typedef struct {
     UINT32   next_fid;
     UINT32   msize;
     int      files_copied;
+    UINT64   bytes_read;
     BOOL     failed;
     P9CopyOptions options;
 } P9Session;
@@ -472,6 +473,7 @@ static BOOL p9_read(P9Session *s, UINT32 fid, UINT64 offset, UINT32 count,
             P9LOG("9P Rread count %u exceeds payload %u or request %u", nread, avail, count);
             return FALSE;
         }
+        s->bytes_read += nread;
         *nread_out = nread;
         *data_out = payload;
     }
@@ -771,6 +773,7 @@ static BOOL copy_file(P9Session *s, UINT32 parent_fid, const char *name,
     p9_clunk(s, fid);
 
     if (temporary[0]) {
+        if (ok && s->options.cancelled && s->options.cancelled(s->options.cancel_context)) ok = FALSE;
         if (ok && !commit(temporary, local_path)) {
             P9LOG("9P cannot replace file: %ls (error %lu)", local_path, GetLastError());
             ok = FALSE;
@@ -1060,7 +1063,8 @@ int p9_copy_share_ex(UINT32 port, const char *share_name,
     p9_clunk(&s, root_fid);
 
     if (result == P9_OK)
-        P9LOG("9P share '%s' copy complete (%d files).", share_name, s.files_copied);
+        P9LOG("9P share '%s' copy complete (%d files, %llu file bytes read from host).",
+              share_name, s.files_copied, (unsigned long long)s.bytes_read);
 
 done:
     if (s.is_ivshmem) {

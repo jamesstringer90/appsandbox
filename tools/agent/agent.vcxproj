@@ -157,6 +157,7 @@ xcopy /Y "$(TargetPath)" "$(SolutionDir)release\resources\"</Command>
   <ItemGroup>
     <ClCompile Include="agent.c" />
     <ClCompile Include="gl_vk_provision.c" />
+    <ClCompile Include="..\..\src\core\win_file_hash.c" />
     <ClCompile Include="p9copy.c" />
     <ClCompile Include="..\transport\asb_transport.c" />
     <ClCompile Include="..\transport\asb_files.c" />
