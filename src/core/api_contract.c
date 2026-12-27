@@ -225,9 +225,9 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
     case ASB_NOT_IMPLEMENTED:return (AsbApiOperationError){501,"not_supported","The requested feature is not supported for this guest platform."};
     case ASB_USB_UNAVAILABLE:return (AsbApiOperationError){404,"usb_unavailable","This USB device is no longer available. Refresh usb_status."};
     case ASB_USB_CAPTURE_FAILED:return (AsbApiOperationError){409,"usb_failed","The host could not claim this USB device. It may be busy or require unsupported USB features."};
-    case ASB_USB_DRIVE_BUSY:return (AsbApiOperationError){409,"usb_busy","Close files on this USB drive before connecting it to the VM."};
+    case ASB_USB_DRIVE_BUSY:return (AsbApiOperationError){409,"usb_busy",ASB_USB_DRIVE_BUSY_MESSAGE};
     case ASB_USB_MANUAL_EJECT:return (AsbApiOperationError){409,"usb_manual_eject","The VM could not confirm ejection. Eject the drive inside the VM before requesting a forced disconnect."};
-    case ASB_USB_AGENT_REQUIRED:return (AsbApiOperationError){409,"usb_agent_required","USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools."};
+    case ASB_USB_AGENT_REQUIRED:return (AsbApiOperationError){409,"usb_agent_required",ASB_USB_AGENT_REQUIRED_MESSAGE};
     case ASB_USB_NOT_READY:return (AsbApiOperationError){409,"usb_not_ready","The USB controller is busy, full or not ready. Refresh usb_status before trying again."};
     case ASB_USB_SESSION_ENDED:return (AsbApiOperationError){409,"not_running","The VM session ended. Refresh usb_status for the current session."};
     default:return (AsbApiOperationError){500,"automation_failed","The host could not complete the operation."};
@@ -381,6 +381,12 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
             for (size_t j=0;j<=n;++j) expected[j]=(unsigned char)method[j];
             if (wcscmp(verb,expected) || !match_path(pattern,route)) continue;
             valid=schema_valid(&catalog,api_json_field(&catalog,i,L"inputSchema"),&request,0,pattern);
+            if (valid && !wcscmp(pattern,L"/vm-ids/{vm_id}/usb")) {
+                int field=api_json_field(&request,0,L"deviceId");
+                wchar_t id[21];
+                if (field>=0) valid=api_json_string(&request,field,id,21) &&
+                    !wcsncmp(id,L"usb-",4) && wcsspn(id+4,L"0123456789abcdef")==16;
+            }
             wchar_t operation[64];
             if (valid && api_json_string(&catalog,api_json_field(&catalog,i,L"name"),operation,64) && !wcscmp(operation,L"input")) {
                 AsbApiInputAction actions[128]={0};int count=0;

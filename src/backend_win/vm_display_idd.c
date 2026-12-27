@@ -49,6 +49,7 @@
 #include "vm_agent.h"
 #include "hcs_vm.h"
 #include "usb_device.h"
+#include "api_operations.h"
 #include <commctrl.h>
 #include "ui.h"
 #include "resource.h"
@@ -3881,24 +3882,14 @@ static void idd_update_options(HMENU menu,UINT enabled,UINT checked)
     }
 }
 
-static const wchar_t *usb_action(const UsbSelection *device, UINT *state)
+static void usb_action(const UsbSelection *device, UINT *state, wchar_t *text, size_t capacity)
 {
-    if (!device) {
-        *state = MFS_DISABLED;
-        return L"\tDisconnected";
-    }
-    *state = MFS_CHECKED;
-    if (!device->storage) return L"\tDisconnect";
-    switch (device->state) {
-    case USB_STORAGE_EJECTING: return L"\tEjecting...";
-    case USB_STORAGE_RELEASING:
-    case USB_STORAGE_EJECTED: *state |= MFS_DISABLED; return L"\tReturning to host...";
-    case USB_STORAGE_OFFLINE: return L"\tAgent offline...";
-    case USB_STORAGE_BUSY: return L"\tDrive busy...";
-    case USB_STORAGE_FAILED: return L"\tEject failed...";
-    case USB_STORAGE_MANUAL: return L"\tDisconnect...";
-    default: return L"\tEject and disconnect";
-    }
+    int disabled = 0;
+    const char *storage = device && device->storage ? asb_usb_storage_state(device->state) : NULL;
+    const char *action = device ? asb_usb_action(storage, &disabled) : "Disconnected";
+    *state = device ? MFS_CHECKED : MFS_DISABLED;
+    if (disabled) *state |= MFS_DISABLED;
+    swprintf_s(text, capacity, L"\t%hs", action);
 }
 
 BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
@@ -3919,7 +3910,8 @@ BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
         if (!action) continue;
         int i = 0;
         while (i < count && _wcstoui64(devices[i].device_id + 4, NULL, 16) != item.dwItemData) ++i;
-        const wchar_t *next = usb_action(i < count ? &devices[i] : NULL, &item.fState);
+        wchar_t next[32];
+        usb_action(i < count ? &devices[i] : NULL, &item.fState, next, ARRAYSIZE(next));
         if (!wcscmp(action, next)) continue;
         wcscpy_s(action, ARRAYSIZE(label) - (action - label), next);
         item.fMask = MIIM_STRING | MIIM_STATE;
@@ -3957,7 +3949,9 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
                 *out++ = *p < L' ' ? L' ' : *p;
             }
             MENUITEMINFOW item = {sizeof(item)};
-            wcscpy_s(out, ARRAYSIZE(label) - (out - label), available ? L"\tConnect" : usb_action(&devices[i], &item.fState));
+            size_t remaining = ARRAYSIZE(label) - (out - label);
+            if (available) wcscpy_s(out, remaining, L"\tConnect");
+            else usb_action(&devices[i], &item.fState, out, remaining);
             item.fMask = MIIM_STRING | MIIM_DATA | MIIM_ID | MIIM_STATE;
             item.dwTypeData = label;
             item.dwItemData = _wcstoui64(devices[i].device_id + 4, NULL, 16);
@@ -4049,8 +4043,12 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
     BOOL force = FALSE;
     UsbStorageState state = devices[i].state;
     if (!connect && asb_usb_returning(state)) return;
-    if (!connect && devices[i].storage && (state != USB_STORAGE_CONNECTED || asb_file_pending(d->vm_id))) {
-        BOOL retry = state == USB_STORAGE_CONNECTED || state == USB_STORAGE_BUSY || state == USB_STORAGE_FAILED;
+    int retry;
+    const char *warning = !connect && devices[i].storage ?
+        asb_usb_eject_warning(asb_usb_storage_state(state), asb_file_pending(d->vm_id), &retry) : NULL;
+    if (warning) {
+        wchar_t message[256];
+        if (!MultiByteToWideChar(CP_UTF8, 0, warning, -1, message, ARRAYSIZE(message))) return;
         TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Eject safely"}, {IDYES, L"Disconnect anyway"}};
         TASKDIALOGCONFIG dialog = { sizeof(dialog) };
         wchar_t title[288];
@@ -4060,13 +4058,7 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
         dialog.pszWindowTitle = L"USB devices";
         dialog.pszMainIcon = TD_WARNING_ICON;
         dialog.pszMainInstruction = title;
-        dialog.pszContent = state == USB_STORAGE_CONNECTED ?
-            L"This VM has pending file transfers. Disconnecting now can interrupt transfers and corrupt data on the drive." :
-            state == USB_STORAGE_BUSY ?
-            L"The drive is busy. Close files in the VM and retry. Disconnecting now can interrupt transfers and corrupt data." :
-            state == USB_STORAGE_EJECTING ?
-            L"The VM is still ejecting the drive. Disconnecting now can interrupt transfers and corrupt data." :
-            L"Safe ejection is unconfirmed. Disconnecting now can interrupt transfers and corrupt data.";
+        dialog.pszContent = message;
         dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
         dialog.nDefaultButton = IDCANCEL;
         dialog.cButtons = retry ? 2 : 1;
@@ -4180,9 +4172,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 swprintf_s(message, ARRAYSIZE(message), L"Could not %s the USB device (0x%08X).",
                            wp & 1 ? L"connect" : L"release", (HRESULT)lp);
                 MessageBoxW(hwnd, (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE) ?
-                    L"USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools." :
+                    TEXT(ASB_USB_AGENT_REQUIRED_MESSAGE) :
                     (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ?
-                    L"Close files on this USB drive before connecting it to the VM." : message,
+                    TEXT(ASB_USB_DRIVE_BUSY_MESSAGE) : message,
                     L"USB devices", MB_ICONWARNING);
             }
         }

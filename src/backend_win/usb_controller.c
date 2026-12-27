@@ -1191,22 +1191,32 @@ UINT usb_controller_current(UsbController *c, UsbSelection *items, BOOL supporte
     return count;
 }
 
+static HRESULT select_port(UsbController *c, BOOL connect, const wchar_t *device_id, Port **port)
+{
+    unsigned occupied = 0, matches = 0, index;
+    for (UINT i = 0; i < ASB_USB_PORTS; ++i) {
+        Port *p = &c->ports[i];
+        const UsbSelection *item = p->physical ? usb_device_selection(p->physical) : p->returning.storage ? &p->returning : NULL;
+        if (!item) continue;
+        occupied |= 1u << i;
+        if (device_id && !wcscmp(device_id, item->device_id)) matches |= 1u << i;
+    }
+    DWORD error = asb_usb_select_port(occupied, matches, connect, device_id != NULL, &index);
+    *port = error || index == ASB_USB_PORTS ? NULL : &c->ports[index];
+    return HRESULT_FROM_WIN32(error);
+}
+
 static HRESULT disconnect_device(UsbController *c, const wchar_t *device_id, BOOL supported, BOOL force)
 {
     if (force && !device_id) return E_INVALIDARG;
-    Port *port = NULL;
+    Port *port;
     AcquireSRWLockExclusive(&c->connections);
-    for (UINT i = 0; i < ASB_USB_PORTS; i++) {
-        Port *p = &c->ports[i];
-        const UsbSelection *item = p->physical ? usb_device_selection(p->physical) : p->returning.storage ? &p->returning : NULL;
-        if (!item || (device_id && wcscmp(device_id, item->device_id))) continue;
-        if (port) {
-            ReleaseSRWLockExclusive(&c->connections);
-            return E_INVALIDARG;
-        }
-        port = p;
+    HRESULT hr = select_port(c, FALSE, device_id, &port);
+    if (!port) {
+        ReleaseSRWLockExclusive(&c->connections);
+        return hr;
     }
-    if (port && (port->storage.key.token || port->returning.storage)) {
+    if (port->storage.key.token || port->returning.storage) {
         AsbUsbStorage *drives[ASB_USB_PORTS];
         UINT count = storage_drives(c, drives);
         UsbStorageState state = port->returning.storage ? port->returning.state :
@@ -1218,13 +1228,10 @@ static HRESULT disconnect_device(UsbController *c, const wchar_t *device_id, BOO
         return S_OK;
     }
     ReleaseSRWLockExclusive(&c->connections);
-    if (!port) return device_id ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND) : S_OK;
     AcquireSRWLockExclusive(&c->lock);
-    while (port->configuring_until) {
-        ULONGLONG now = GetTickCount64();
-        if (now >= port->configuring_until || !SleepConditionVariableSRW(&c->configured, &c->lock,
-            (DWORD)(port->configuring_until - now), 0)) break;
-    }
+    DWORD delay;
+    while ((delay = asb_usb_remaining_ms(port->configuring_until)) != 0)
+        if (!SleepConditionVariableSRW(&c->configured, &c->lock, delay, 0)) break;
     EndpointIo retired[ASB_USB_ENDPOINTS] = {0};
     HostUsbDevice *device = port->physical ? disconnect_port(c, port, retired) : NULL;
     ReleaseSRWLockExclusive(&c->lock);
@@ -1238,17 +1245,12 @@ static HRESULT connect_device(UsbController *c, const UsbSelection *selection, B
     if (WaitForSingleObject(c->ready, 8000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     Port *port = NULL;
     AcquireSRWLockShared(&c->connections);
-    for (UINT i = 0; !c->closing && i < ASB_USB_PORTS; i++) {
-        if (!c->ports[i].physical && !c->ports[i].returning.storage) {
-            port = &c->ports[i];
-            break;
-        }
-    }
+    HRESULT hr = c->closing ? HRESULT_FROM_WIN32(ERROR_BUSY) : select_port(c, TRUE, NULL, &port);
     ReleaseSRWLockShared(&c->connections);
-    if (!port) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    if (FAILED(hr)) return hr;
     HostUsbDevice *device = NULL;
     UINT32 speed;
-    HRESULT hr = usb_device_open(selection, c->events[DEVICE_REMOVED], &device, &speed);
+    hr = usb_device_open(selection, c->events[DEVICE_REMOVED], &device, &speed);
     if (FAILED(hr)) return hr;
     if (!supported && usb_device_selection(device)->storage) {
         usb_device_close(device);
@@ -1265,7 +1267,7 @@ static HRESULT connect_device(UsbController *c, const UsbSelection *selection, B
     port->physical = device;
     port->storage.key = usb_device_selection(device)->key;
     ReleaseSRWLockExclusive(&c->connections);
-    port->configuring_until = GetTickCount64() + 1000;
+    port->configuring_until = asb_usb_now_ms() + ASB_USB_CONFIGURE_MS;
     port->speed = speed;
     UINT32 index = port_number(c, port);
     c->hc.port[index] = connected_port(port);

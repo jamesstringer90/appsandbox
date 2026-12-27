@@ -185,7 +185,7 @@ static VZMacGraphicsDeviceConfiguration *BuildGraphics(void) {
     config.audioDevices = (g_no_audio || halAudio) ? @[] : @[BuildAudio()];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
 
-    if (usb) config.usbControllers = @[[VZXHCIControllerConfiguration new]];
+    if (usb) config.usbControllers = @[[[VZXHCIControllerConfiguration alloc] init]];
     if (![config validateWithError:usb ? NULL : error]) {
         if (!usb) return nil;
         config.usbControllers = @[];

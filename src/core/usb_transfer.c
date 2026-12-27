@@ -1,5 +1,61 @@
 #include "usb_transfer.h"
+#include "../../tools/transport/asb_automation.h"
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#include <unistd.h>
+#endif
+
+uint32_t asb_usb_select_port(unsigned occupied, unsigned matches, int connect, int targeted, unsigned *index)
+{
+    unsigned candidates = connect ? ~occupied : targeted ? matches : occupied;
+    *index = ASB_USB_PORTS;
+    if (!connect && (candidates & (candidates - 1))) return ASB_INVALID;
+    for (unsigned i = 0; i < ASB_USB_PORTS; ++i) {
+        if (!(candidates & (1u << i))) continue;
+        *index = i;
+        return ASB_OK;
+    }
+    return connect ? ASB_BUSY : targeted ? ASB_NOT_FOUND : ASB_OK;
+}
+
+uint64_t asb_usb_now_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
+#endif
+}
+
+unsigned asb_usb_remaining_ms(uint64_t deadline)
+{
+    if (!deadline) return 0;
+    uint64_t now = asb_usb_now_ms();
+    return now < deadline ? (unsigned)(deadline - now) : 0;
+}
+
+uint64_t asb_usb_wait_for_arrival(uint64_t previous, uint64_t deadline,
+                                  uint64_t (*arrival)(void *context), void *context)
+{
+    unsigned remaining;
+    while ((remaining = asb_usb_remaining_ms(deadline)) != 0) {
+        unsigned delay = remaining < 40 ? remaining : 40;
+#ifdef _WIN32
+        Sleep(delay);
+#else
+        usleep(delay * 1000);
+#endif
+        uint64_t current = arrival(context);
+        if (current && current != previous) return current;
+    }
+    return 0;
+}
 
 UsbStorageState asb_usb_state(AsbUsbStorage **drives, unsigned count, AsbUsbStorage *drive, int supported)
 {
@@ -75,16 +131,26 @@ AsbUsbStorage *asb_usb_report(AsbUsbStorage **drives, unsigned count, const char
 
 enum { GIP_SET_STATE = 0x05, GIP_STOP = 0x01, GIP_OFF = 0x04, GIP_QUIESCE = 0x05, GIP_RESET = 0x07 };
 
-const uint8_t asb_usb_gip_restart[2][5] = {
-    { GIP_SET_STATE, 0x20, 0x01, 0x01, 0x00 },
-    { GIP_SET_STATE, 0x20, 0x02, 0x01, GIP_RESET }
-};
-
-void asb_usb_prepare_output(const AsbUsbConfig *config, unsigned ep, uint8_t *data, unsigned length)
+uint32_t asb_usb_restart_gip(const AsbUsbConfig *config, AsbUsbGipPacket packet, void *context)
 {
-    if (config->gip_out && ep == asb_usb_endpoint(config->gip_out) && length == 5 &&
-        data[0] == GIP_SET_STATE && data[1] == 0x20 && data[3] == 1 && (data[4] == GIP_OFF || data[4] == GIP_STOP))
-        data[4] = GIP_QUIESCE;
+    uint8_t commands[][5] = {
+        { GIP_SET_STATE, 0x20, 0x01, 0x01, 0x00 },
+        { GIP_SET_STATE, 0x20, 0x02, 0x01, GIP_RESET }
+    };
+    for (unsigned i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        unsigned bytes = 0;
+        uint32_t error = packet(context, config->gip_out, commands[i], sizeof(commands[i]), 1000, &bytes);
+        if (error) return error;
+        if (bytes != sizeof(commands[i])) return ASB_WRITE;
+        uint64_t deadline = asb_usb_now_ms() + 500;
+        for (;;) {
+            uint8_t reply[64];
+            unsigned remaining = asb_usb_remaining_ms(deadline);
+            if (!remaining || packet(context, config->gip_in, reply, sizeof(reply), remaining, &bytes)) break;
+            if (bytes >= 5 && reply[0] == 0x03 && reply[1] == 0x20) break;
+        }
+    }
+    return 0;
 }
 
 int asb_usb_excluded(unsigned cls, unsigned subclass, unsigned protocol)
@@ -113,7 +179,7 @@ static int map_interfaces(AsbUsbConfig *config)
             if (interface >= 0) {
                 if (config->interfaces[interface]) return 0;
                 config->interfaces[interface] = 1;
-                gip = interface == 0 && d[4] == 2 && d[5] == 0xff && d[6] == 0x47 && d[7] == 0xd0;
+                gip = asb_usb_gip_interface(d[2], d[4], d[5], d[6], d[7]);
                 count++;
                 pipe = 0;
             }
@@ -173,13 +239,21 @@ int asb_usb_set_configuration(AsbUsbConfig *config, unsigned value, AsbUsbSelect
     return ASB_USB_COMPLETE;
 }
 
-int asb_usb_control(AsbUsbConfig *config, AsbUsbSetup setup, uint8_t *data, unsigned *actual,
-                    AsbUsbSelect select_interface, void *context)
+int asb_usb_prepare_transfer(AsbUsbConfig *config, unsigned ep, AsbUsbSetup setup, uint8_t *data,
+                             unsigned length, unsigned *actual, AsbUsbSelect select_interface, void *context)
 {
     *actual = 0;
+    if ((length && !data) || length > ASB_USB_MAX_TRANSFER) return ASB_USB_STALL;
+    if (ep != 1) {
+        if (ep >= ASB_USB_ENDPOINTS || !config->active || config->type[ep] < 2) return ASB_USB_STALL;
+        if (config->gip_out && ep == asb_usb_endpoint(config->gip_out) && length == 5 &&
+            data[0] == GIP_SET_STATE && data[1] == 0x20 && data[3] == 1 && (data[4] == GIP_OFF || data[4] == GIP_STOP))
+            data[4] = GIP_QUIESCE;
+        return ASB_USB_FORWARD;
+    }
     unsigned recipient = setup.type & 31;
     uint8_t index = (uint8_t)setup.index;
-    if ((setup.length && !data) || (setup.type & 0x60) == 0x60 || recipient > 3) return ASB_USB_STALL;
+    if (length != setup.length || (setup.type & 0x60) == 0x60 || recipient > 3) return ASB_USB_STALL;
     if (recipient == 1 && !config->interfaces[index]) return ASB_USB_STALL;
     if (recipient == 2 && ((index & 0x70) || ((index & 15) && !config->type[asb_usb_endpoint(index)])))
         return ASB_USB_STALL;

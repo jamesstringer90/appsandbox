@@ -431,15 +431,9 @@ void usb_device_cleanup(void)
     }
 }
 
-static BOOL wait_for_arrival(DEVINST node, UINT64 previous, DWORD timeout)
+static uint64_t device_arrival(void *context)
 {
-    ULONGLONG deadline = GetTickCount64() + timeout;
-    do {
-        Sleep(40);
-        UINT64 current = arrival_time(node);
-        if (current && current != previous) return TRUE;
-    } while (GetTickCount64() < deadline);
-    return FALSE;
+    return arrival_time(*(DEVINST *)context);
 }
 
 static HRESULT hub_port(const UsbSelection *selection, const BYTE *descriptor, UINT32 *speed)
@@ -477,7 +471,7 @@ static HRESULT hub_port(const UsbSelection *selection, const BYTE *descriptor, U
         if (!DeviceIoControl(file, IOCTL_USB_HUB_CYCLE_PORT, &cycle, sizeof(cycle),
                              &cycle, sizeof(cycle), &done, NULL))
             hr = HRESULT_FROM_WIN32(GetLastError());
-        else if (cycle.StatusReturned || !wait_for_arrival(node, before, 3000))
+        else if (cycle.StatusReturned || !asb_usb_wait_for_arrival(before, asb_usb_now_ms() + 3000, device_arrival, &node))
             hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
     CloseHandle(file);
@@ -657,16 +651,19 @@ static BOOL transfer_pipe(HostUsbDevice *d, UCHAR address, BYTE *data, ULONG siz
                             : WinUsb_WritePipe(target, address, data, size, bytes, io);
 }
 
-static DWORD gip_packet(HostUsbDevice *d, UCHAR address, BYTE *data, ULONG size, DWORD timeout, ULONG *bytes)
+static uint32_t gip_packet(void *context, uint8_t address, uint8_t *data, unsigned size, unsigned timeout, unsigned *actual)
 {
+    HostUsbDevice *d = context;
+    ULONG bytes = 0;
     OVERLAPPED io = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
     if (!io.hEvent) return GetLastError();
-    DWORD error = transfer_pipe(d, address, data, size, bytes, &io) ? ERROR_SUCCESS : GetLastError();
+    DWORD error = transfer_pipe(d, address, data, size, &bytes, &io) ? ERROR_SUCCESS : GetLastError();
     if (error == ERROR_IO_PENDING) {
         if (WaitForSingleObject(io.hEvent, timeout) != WAIT_OBJECT_0) CancelIoEx(d->file, &io);
-        error = GetOverlappedResult(d->file, &io, bytes, TRUE) ? ERROR_SUCCESS : GetLastError();
+        error = GetOverlappedResult(d->file, &io, &bytes, TRUE) ? ERROR_SUCCESS : GetLastError();
     }
     CloseHandle(io.hEvent);
+    *actual = bytes;
     return error;
 }
 
@@ -676,24 +673,11 @@ static HRESULT reset_gip(HostUsbDevice *d)
     if (CM_Locate_DevNodeW(&node, d->selection.id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     UINT64 before = arrival_time(node);
-    for (UINT i = 0; i < ARRAYSIZE(asb_usb_gip_restart); ++i) {
-        ULONG bytes = 0;
-        DWORD error = gip_packet(d, d->config.gip_out, (PUCHAR)asb_usb_gip_restart[i],
-                                 sizeof(asb_usb_gip_restart[i]), 1000, &bytes);
-        if (error) return HRESULT_FROM_WIN32(error);
-        if (bytes != sizeof(asb_usb_gip_restart[i])) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-        ULONGLONG deadline = GetTickCount64() + 500;
-        for (;;) {
-            BYTE reply[64];
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            error = gip_packet(d, d->config.gip_in, reply, sizeof(reply), (DWORD)(deadline - now), &bytes);
-            if (error) break;
-            if (bytes >= 5 && reply[0] == 0x03 && reply[1] == 0x20) break;
-        }
-    }
+    DWORD error = asb_usb_restart_gip(&d->config, gip_packet, d);
+    if (error) return HRESULT_FROM_WIN32(error);
     close_interfaces(d);
-    if (!wait_for_arrival(node, before, 6000)) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if (!asb_usb_wait_for_arrival(before, asb_usb_now_ms() + ASB_USB_GIP_RECONNECT_MS, device_arrival, &node))
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     InterlockedExchange(&d->removed, FALSE);
     return S_OK;
 }
@@ -838,8 +822,7 @@ void usb_device_reset(HostUsbDevice *d)
 
 BOOL usb_device_endpoint(HostUsbDevice *d, UINT32 ep, UINT32 type)
 {
-    return ep > 1 && ep < ASB_USB_ENDPOINTS && d->config.active && type &&
-           d->config.type[ep] == type && d->handles[d->config.owner[ep]];
+    return asb_usb_endpoint_active(&d->config, ep, type) && d->handles[d->config.owner[ep]];
 }
 
 int usb_device_submit(HostUsbDevice *d, UINT32 ep, AsbUsbSetup setup, BYTE *data, UINT32 length,
@@ -847,12 +830,9 @@ int usb_device_submit(HostUsbDevice *d, UINT32 ep, AsbUsbSetup setup, BYTE *data
 {
     ULONG bytes = 0;
     BOOL ok;
-    *actual = 0;
-    if ((length && !data) || length > ASB_USB_MAX_TRANSFER) return ASB_USB_STALL;
+    int result = asb_usb_prepare_transfer(&d->config, ep, setup, data, length, actual, select_interface, d);
+    if (result != ASB_USB_FORWARD && result != ASB_USB_CLEAR_HALT) return result;
     if (ep == 1) {
-        if (length != setup.length) return ASB_USB_STALL;
-        int result = asb_usb_control(&d->config, setup, data, actual, select_interface, d);
-        if (result != ASB_USB_FORWARD && result != ASB_USB_CLEAR_HALT) return result;
         WINUSB_INTERFACE_HANDLE target = d->primary;
         if ((setup.type & 31) == 1) target = d->handles[setup.index & 0xff];
         if ((setup.type & 31) == 2 && (setup.index & 15))
@@ -862,8 +842,6 @@ int usb_device_submit(HostUsbDevice *d, UINT32 ep, AsbUsbSetup setup, BYTE *data
         WINUSB_SETUP_PACKET packet = { setup.type, setup.request, setup.value, setup.index, setup.length };
         ok = WinUsb_ControlTransfer(target, packet, data, length, &bytes, io);
     } else {
-        if (ep >= ASB_USB_ENDPOINTS || !d->config.active || d->config.type[ep] < 2) return ASB_USB_STALL;
-        if (!(ep & 1)) asb_usb_prepare_output(&d->config, ep, data, length);
         ok = transfer_pipe(d, asb_usb_address(ep), data, length, &bytes, io);
     }
     if (!ok) return usb_result(d, GetLastError());

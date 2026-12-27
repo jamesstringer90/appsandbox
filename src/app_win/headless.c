@@ -1082,11 +1082,8 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
     BOOL attach=!wcscmp(operation,L"usb_connect");
     wchar_t id[21]={0};
     int field=api_json_field(args,0,L"deviceId");
-    if (attach || field!=-1) {
-        if (!api_json_string(args,field,id,ARRAYSIZE(id)) ||
-            wcslen(id)!=20 || wcsncmp(id,L"usb-",4) || wcsspn(id+4,L"abcdef0123456789")!=16) {
-            fail(result,ERROR_INVALID_PARAMETER,0);return;
-        }
+    if ((attach || field!=-1) && !api_json_string(args,field,id,ARRAYSIZE(id))) {
+        fail(result,ERROR_INVALID_PARAMETER,0);return;
     }
     if (attach) {
         UINT count=usb_device_list(devices,ARRAYSIZE(devices)),i=0;

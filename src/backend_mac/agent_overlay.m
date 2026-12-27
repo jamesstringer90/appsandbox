@@ -10,6 +10,7 @@
 #import <Carbon/Carbon.h>
 #include "headless_vm.h"
 #include "api_operations.h"
+#include "usb_transfer.h"
 #include "../core/file_transfer.h"
 #include "asb_events.h"
 #include <math.h>
@@ -400,18 +401,16 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 }
 
 - (void)updateUSBItem:(NSMenuItem *)item port:(AsbUsbPort *)port device:(NSDictionary *)device {
-    NSString *storage = device[@"storageState"];
-    NSString *action = item.state == NSControlStateValueOff ? @"Connect" : @"Disconnect";
-    if (storage) action = @{@"connected":@"Eject and disconnect", @"busy":@"Drive busy…",
-        @"failed":@"Eject failed…", @"manual":@"Disconnect…", @"offline":@"Agent offline…",
-        @"ejecting":@"Ejecting…", @"ejected":@"Returning to host…", @"releasing":@"Returning to host…"}[storage];
+    int disabled = 0;
+    NSString *action = item.state == NSControlStateValueOff ? @"Connect" :
+        @(asb_usb_action([device[@"storageState"] UTF8String], &disabled));
     if (device) item.representedObject = @{@"port":port, @"device":device};
     else {
         action = @"Disconnected";
         item.state = NSControlStateValueOff;
     }
     item.title = [NSString stringWithFormat:@"%@ %@", action, item.representedObject[@"device"][@"name"]];
-    item.enabled = device && ![storage isEqual:@"ejected"] && ![storage isEqual:@"releasing"];
+    item.enabled = device && !disabled;
 }
 
 - (void)refreshUSBItems:(NSArray<NSMenuItem *> *)items port:(AsbUsbPort *)port {
@@ -465,8 +464,6 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         [menu addItemWithTitle:@"Connecting gives this VM exclusive device access." action:nil keyEquivalent:@""].enabled = NO;
     if (port.requiresAccessoryAccess)
         [menu addItemWithTitle:@"Assign or return devices in the macOS USB accessory menu." action:nil keyEquivalent:@""].enabled = NO;
-    else if (!available.count)
-        [menu addItemWithTitle:@"For storage, unmount the drive in Disk Utility first." action:nil keyEquivalent:@""].enabled = NO;
 }
 
 - (void)chooseUSB:(NSMenuItem *)item {
@@ -486,21 +483,20 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
                 NSAlert *failure = [NSAlert new];
                 failure.messageText = @"Could not change the USB connection.";
                 failure.informativeText = result == ASB_USB_AGENT_REQUIRED ?
-                    @"USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools." :
+                    @ASB_USB_AGENT_REQUIRED_MESSAGE :
+                    result == ASB_USB_DRIVE_BUSY ? @ASB_USB_DRIVE_BUSY_MESSAGE :
                     @"The device may be busy, disconnected or unsupported.";
                 [failure beginSheetModalForWindow:self completionHandler:nil];
             });
         });
     };
-    if (state && (![state isEqual:@"connected"] || asb_file_pending(self.vmId))) {
-        BOOL retry = [state isEqual:@"connected"] || [state isEqual:@"busy"] || [state isEqual:@"failed"];
+    int retry;
+    const char *message = asb_usb_eject_warning(state.UTF8String, state && asb_file_pending(self.vmId), &retry);
+    if (message) {
         NSAlert *warning = [NSAlert new];
         warning.alertStyle = NSAlertStyleWarning;
         warning.messageText = [NSString stringWithFormat:@"Disconnect %@?", device[@"name"]];
-        NSString *reason = [state isEqual:@"connected"] ? @"This VM has pending file transfers." :
-            [state isEqual:@"busy"] ? @"The drive is busy. Close files in the VM and retry." :
-            [state isEqual:@"ejecting"] ? @"The VM is still ejecting the drive." : @"Safe ejection is unconfirmed.";
-        warning.informativeText = [reason stringByAppendingString:@" Disconnecting now can interrupt transfers and corrupt data."];
+        warning.informativeText = @(message);
         [warning addButtonWithTitle:@"Cancel"];
         if (retry) [warning addButtonWithTitle:@"Eject safely"];
         [warning addButtonWithTitle:@"Disconnect anyway"];

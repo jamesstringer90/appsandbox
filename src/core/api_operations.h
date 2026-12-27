@@ -9,6 +9,8 @@
 #define ASB_USB_AGENT_REQUIRED 0x20001004u
 #define ASB_USB_NOT_READY 0x20001005u
 #define ASB_USB_SESSION_ENDED 0x20001006u
+#define ASB_USB_AGENT_REQUIRED_MESSAGE "USB storage needs the updated guest agent. Wait for the VM to start or upgrade its guest tools."
+#define ASB_USB_DRIVE_BUSY_MESSAGE "Close files on this USB drive before connecting it to the VM."
 #define ASB_MIC_CHUNK_BASE64 64000
 #define ASB_MIC_CHUNK_BYTES (ASB_MIC_CHUNK_BASE64 / 4 * 3)
 const char *asb_api_operations_json(void);
