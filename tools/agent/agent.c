@@ -688,6 +688,17 @@ done:
     return result;
 }
 
+static BOOL wait_gpu_ready(GpuCopyState *state, BOOL check_runtime)
+{
+    BOOL ready;
+    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+        check_gpu_error43(NULL, &ready);
+        if (ready && (!check_runtime || gpu_graphics_driver_ready())) return TRUE;
+        Sleep(500);
+    }
+    return FALSE;
+}
+
 static BOOL metal_gpu_ready(GpuCopyState *state, BOOL activate)
 {
     BOOL present = FALSE, ready = FALSE;
@@ -700,12 +711,7 @@ static BOOL metal_gpu_ready(GpuCopyState *state, BOOL activate)
         }
         Sleep(500);
     }
-    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
-        check_gpu_error43(NULL, &ready);
-        if (ready) return TRUE;
-        Sleep(500);
-    }
-    return FALSE;
+    return wait_gpu_ready(state, FALSE);
 }
 
 static BOOL disable_metal_gpu_runtimes(void)
@@ -799,11 +805,14 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
                 FALSE, NULL, "appsandbox-nvidia-vk-gl-shim.dll;appsandbox-nvidia-vk-gl-shim32.dll;"
                              "appsandbox-nvidia-dlss-shim.dll;appsandbox-nvidia-cuda-shim.dll;"
                              "appsandbox-nvidia-opencl-shim.dll",
-                NULL, NULL, commit_default, gpu_copy_cancelled, state
+                NULL, NULL, nvidia_shim_commit_copy, gpu_copy_cancelled, state
             };
-            rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
-                                 si->filter[0] ? si->filter : NULL,
-                                 &options, &files);
+            if (!nvidia_shim_repair_filter(dest_wide, options.refresh_filter, si->filter, sizeof(si->filter)))
+                rc = P9_ERR_IO;
+            else
+                rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
+                                     si->filter[0] ? si->filter : NULL,
+                                     &options, &files);
         } else if (strncmp(si->share_name, "AppSandbox.Drv.", 15) == 0) {
             const P9CopyOptions options = {
                 FALSE, NULL, NULL, nvidia_opencl_copy_target, nvidia_opencl_commit_copy,
@@ -851,10 +860,17 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
         agent_log("GPU driver package preparation failed (%lu).", GetLastError());
         failed_shares++;
     }
-    if (failed_shares == 0 && (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()) &&
+    if (failed_shares == 0 && !metal_dir[0] && !gpu_copy_cancelled(state) &&
+        total_files > 0 && check_gpu_error43(NULL, NULL)) {
+        agent_log("GPU drivers copied and error 43 detected - attempting device restart.");
+        if (!cycle_gpu_devices(state->notify_sock, TRUE) || !wait_gpu_ready(state, native_dir[0] != 0))
+            failed_shares++;
+    }
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) &&
+        (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()) &&
         !gl_provision(gl_dir, native_dir, FALSE))
         failed_shares++;
-    if (failed_shares == 0 && !gpu_copy_cancelled(state) && !nvidia_runtime_provision(native_dir))
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) && !nvidia_runtime_provision(native_dir, agent_log))
         failed_shares++;
 
     if (failed_shares == 0 && !gpu_copy_cancelled(state) && metal_dir[0]) {
@@ -862,10 +878,6 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
             state->activation_pending = FALSE;
         else
             failed_shares++;
-    } else if (failed_shares == 0 && !gpu_copy_cancelled(state) &&
-               total_files > 0 && check_gpu_error43(NULL, NULL)) {
-        agent_log("GPU drivers copied and error 43 detected - attempting device restart.");
-        if (!cycle_gpu_devices(state->notify_sock, TRUE)) failed_shares++;
     }
 
     if (failed_shares == 0 && video_dir[0] && !gpu_copy_cancelled(state)) {

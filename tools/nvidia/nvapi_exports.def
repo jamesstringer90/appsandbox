@@ -1,4 +1,3 @@
 EXPORTS
     nvapi_QueryInterface @2
-    appsandbox_nvapi @1
     appsandbox_nvidia_register_opencl_adapter @3

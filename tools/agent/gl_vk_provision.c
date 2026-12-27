@@ -15,10 +15,13 @@
 #include <string.h>
 #include <wchar.h>
 #include "gl_vk_provision.h"
+#include "../../src/core/win_file_hash.h"
 
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "version.lib")
+
+static const wchar_t nvidia_key[] = L"SOFTWARE\\AppSandbox\\NVIDIA";
 
 BOOL gpu_prefers_system_opengl(void)
 {
@@ -580,10 +583,10 @@ static HANDLE create_ngx_junction_directory(const wchar_t *path, BOOL *created)
     return directory;
 }
 
-static BOOL nvidia_ngx_junction(const wchar_t *sys, const wchar_t *package)
+static BOOL nvidia_ngx_junction(const wchar_t *sys, const wchar_t *package, wchar_t link[MAX_PATH])
 {
     wchar_t host_prefix[MAX_PATH], driver_prefix[MAX_PATH], target[MAX_PATH];
-    wchar_t link[MAX_PATH], file[MAX_PATH], native[MAX_PATH + 4];
+    wchar_t file[MAX_PATH], native[MAX_PATH + 4];
     const wchar_t *leaf;
     NvidiaNgxJunction reparse = { 0 };
     HANDLE directory;
@@ -653,6 +656,72 @@ static BOOL nvidia_ngx_junction(const wchar_t *sys, const wchar_t *package)
     }
     CloseHandle(directory);
     return result;
+}
+
+static BOOL register_ngx_path(const wchar_t *path)
+{
+    static const wchar_t key[] = L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore";
+    wchar_t current[MAX_PATH], owned[MAX_PATH];
+    DWORD size = sizeof(current), installed = 1;
+    LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, key, L"FullPath", RRF_RT_REG_SZ,
+                                  NULL, current, &size);
+    if (status == ERROR_SUCCESS) {
+        size = sizeof(owned);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, nvidia_key, L"NGXPath", RRF_RT_REG_SZ,
+                         NULL, owned, &size) != ERROR_SUCCESS || _wcsicmp(current, owned))
+            return !_wcsicmp(current, path);
+    } else if (status != ERROR_FILE_NOT_FOUND) return FALSE;
+
+    if (status != ERROR_SUCCESS || _wcsicmp(current, path)) {
+        size = (DWORD)((wcslen(path) + 1) * sizeof(wchar_t));
+        if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, L"FullPath", REG_SZ, path, size) != ERROR_SUCCESS ||
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, nvidia_key, L"NGXPath", REG_SZ, path, size) != ERROR_SUCCESS)
+            return FALSE;
+    }
+    size = sizeof(installed);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"Installed", RRF_RT_REG_DWORD,
+                     NULL, &installed, &size) == ERROR_SUCCESS && installed == 1) return TRUE;
+    installed = 1;
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, L"Installed", REG_DWORD,
+                           &installed, sizeof(installed)) == ERROR_SUCCESS;
+}
+
+static BOOL install_nvidia_tool(const wchar_t *source, const wchar_t *sys,
+                                const wchar_t *name, const char *required_export)
+{
+    wchar_t target[MAX_PATH];
+    BYTE previous[ASB_SHA256_SIZE], digest[ASB_SHA256_SIZE];
+    DWORD size = sizeof(previous), attributes;
+
+    if (swprintf_s(target, MAX_PATH, L"%s\\%s", sys, name) < 0) return FALSE;
+    attributes = GetFileAttributesW(target);
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
+        if (files_equal(source, target)) return TRUE;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, nvidia_key, name, RRF_RT_REG_BINARY,
+                         NULL, previous, &size) != ERROR_SUCCESS || size != sizeof(previous) ||
+            !asb_file_sha256(target, digest) || memcmp(previous, digest, sizeof(digest)))
+            return !required_export || validate_dll_export(target, IMAGE_FILE_MACHINE_AMD64, required_export);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return FALSE;
+
+    if (!validate_dll_export(source, IMAGE_FILE_MACHINE_AMD64, required_export) ||
+        !gpu_verify_signed_file(source, NULL) || !asb_file_sha256(source, digest) ||
+        !gpu_replace_file(source, target)) return FALSE;
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, nvidia_key, name, REG_BINARY,
+                           digest, sizeof(digest)) == ERROR_SUCCESS;
+}
+
+static BOOL provision_nvidia_smi(const wchar_t *sys)
+{
+    wchar_t sources[32][MAX_PATH], loader[MAX_PATH], *slash;
+    UINT count = find_nvidia_driver_files(sources, sys, L"nvidia-smi.exe");
+    if (!count) return TRUE;
+    if (count != 1 || wcscpy_s(loader, MAX_PATH, sources[0]) || !(slash = wcsrchr(loader, L'\\')))
+        return FALSE;
+    *slash = 0;
+    if (wcscat_s(loader, MAX_PATH, L"\\nvml_loader.dll")) return FALSE;
+    return install_nvidia_tool(loader, sys, L"nvml.dll", "nvmlInit_v2") &&
+        install_nvidia_tool(sources[0], sys, L"nvidia-smi.exe", NULL);
 }
 
 static BOOL provision_nvapi(const wchar_t *native_dir, const wchar_t *sys,
@@ -1164,6 +1233,18 @@ failed:
 #endif
 }
 
+BOOL gpu_graphics_driver_ready(void)
+{
+#if defined(_M_X64)
+    wchar_t sys[MAX_PATH], paths[32][MAX_PATH];
+    UINT length = GetSystemDirectoryW(sys, MAX_PATH);
+    return gpu_prefers_system_opengl() ||
+        (length && length < MAX_PATH && find_nvidia_driver_files(paths, sys, L"nvoglv64.dll") != 0);
+#else
+    return TRUE;
+#endif
+}
+
 BOOL gl_vk_provision_runtime(const wchar_t *dir, const wchar_t *native_dir,
                              const wchar_t *sys, BOOL *native_runtime)
 {
@@ -1211,10 +1292,10 @@ BOOL gl_vk_provision_runtime(const wchar_t *dir, const wchar_t *native_dir,
 #endif
 }
 
-BOOL nvidia_runtime_provision(const wchar_t *native_dir)
+BOOL nvidia_runtime_provision(const wchar_t *native_dir, void (*log)(const char *, ...))
 {
 #if defined(_M_X64)
-    wchar_t sys[MAX_PATH], payload[MAX_PATH], packages[32][MAX_PATH];
+    wchar_t sys[MAX_PATH], payload[MAX_PATH], packages[32][MAX_PATH], link[MAX_PATH];
     UINT count, i, length;
     BOOL result = TRUE;
 
@@ -1224,6 +1305,7 @@ BOOL nvidia_runtime_provision(const wchar_t *native_dir)
     if (!provision_nvidia_library(sys, L"nvoptix.dll", "optixQueryFunctionTable")) result = FALSE;
     if (!provision_cuda(native_dir, sys)) result = FALSE;
     if (!provision_nvidia_opencl(native_dir, sys)) result = FALSE;
+    if (!provision_nvidia_smi(sys)) log("NVIDIA: could not provision nvidia-smi with a compatible NVML loader.");
     if (!native_dir || !native_dir[0]) return result;
     if (swprintf_s(payload, MAX_PATH, L"%s\\appsandbox-nvidia-dlss-shim.dll", native_dir) < 0)
         return FALSE;
@@ -1235,13 +1317,50 @@ BOOL nvidia_runtime_provision(const wchar_t *native_dir)
         wchar_t *slash = wcsrchr(packages[i], L'\\');
         if (!slash) return FALSE;
         *slash = 0;
-        if (!nvidia_ngx_junction(sys, packages[i])) result = FALSE;
+        if (!nvidia_ngx_junction(sys, packages[i], link)) result = FALSE;
+        else if (count == 1 && !register_ngx_path(link))
+            log("NVIDIA: could not register the active NGXCore path: %ls", link);
     }
     return result;
 #else
     (void)native_dir;
+    (void)log;
     return TRUE;
 #endif
+}
+
+BOOL nvidia_shim_commit_copy(const wchar_t *source, const wchar_t *target)
+{
+    const wchar_t *name = wcsrchr(target, L'\\');
+    BYTE digest[ASB_SHA256_SIZE];
+    if (!name || !asb_file_sha256(source, digest) || !gpu_replace_file(source, target)) return FALSE;
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, nvidia_key, name + 1, REG_BINARY,
+                           digest, sizeof(digest)) == ERROR_SUCCESS;
+}
+
+BOOL nvidia_shim_repair_filter(const wchar_t *dir, const char *names, char *filter, size_t capacity)
+{
+    char list[512], *context, *name;
+    if (!filter[0]) return TRUE;
+    if (strcpy_s(list, sizeof(list), names)) return FALSE;
+    for (name = strtok_s(list, ";", &context); name; name = strtok_s(NULL, ";", &context)) {
+        wchar_t path[MAX_PATH], *leaf;
+        BYTE previous[ASB_SHA256_SIZE], digest[ASB_SHA256_SIZE];
+        DWORD size = sizeof(previous);
+        LSTATUS status;
+        if (strstr(filter, name)) continue;
+        if (swprintf_s(path, MAX_PATH, L"%s\\%hs", dir, name) < 0 || !(leaf = wcsrchr(path, L'\\')))
+            return FALSE;
+        status = RegGetValueW(HKEY_LOCAL_MACHINE, nvidia_key, leaf + 1, RRF_RT_REG_BINARY,
+                              NULL, previous, &size);
+        if (status == ERROR_FILE_NOT_FOUND && name != list &&
+            GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) continue;
+        if (status == ERROR_SUCCESS && size == sizeof(previous) && asb_file_sha256(path, digest) &&
+            !memcmp(previous, digest, sizeof(digest))) continue;
+        if ((filter[strlen(filter) - 1] != ';' && strcat_s(filter, capacity, ";")) ||
+            strcat_s(filter, capacity, name)) return FALSE;
+    }
+    return TRUE;
 }
 
 BOOL nvidia_opencl_copy_target(const wchar_t *path, wchar_t target[MAX_PATH])
