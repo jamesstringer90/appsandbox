@@ -1,7 +1,5 @@
 #import "usb_device.h"
-#import <AccessoryAccess/AccessoryAccess.h>
 #import <DiskArbitration/DiskArbitration.h>
-#import <Virtualization/Virtualization.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
 #import <IOKit/usb/IOUSBHostFamilyDefinitions.h>
@@ -40,85 +38,21 @@ enum {
 @property (nonatomic, weak) AsbUsbPort *owner;
 @property (nonatomic, copy) NSString *path;
 @property (nonatomic, readonly) NSDictionary *current;
-@property (nonatomic, readonly) VZUSBPassthroughDevice *passthrough;
 @property (nonatomic, readonly) BOOL changing;
 @property (atomic) BOOL attachingStorage;
 @property (nonatomic, copy) NSDictionary *restartMatch;
 - (NSString *)restartDevice:(NSString *)identifier;
 - (uint32_t)connect:(NSString *)deviceId ejectMedia:(uint64_t *)media;
-- (void)returnStorage;
 - (void)disconnectWhenReady:(void (^)(uint32_t))completion;
-- (void)changeController:(VZUSBController *)controller accessory:(AAUSBAccessory *)accessory
-              completion:(void (^)(uint32_t))completion;
 - (void)disconnect;
-@end
-
-@interface AsbUsbAccessories : NSObject <AAUSBAccessoryListener>
-@property (nonatomic, readonly) NSMutableDictionary<NSString *, AAUSBAccessory *> *devices;
-@property (nonatomic, readonly) BOOL failed;
-- (void)stop;
 @end
 
 static dispatch_queue_t usbQueue;
 static NSMutableDictionary<NSString *, AsbUsbConnection *> *claimed;
-static AsbUsbAccessories *accessories;
-static unsigned accessoryUsers;
 
 static NSString *deviceIdentifier(uint64_t entry) {
     return [NSString stringWithFormat:@"usb-%016llx", (unsigned long long)entry];
 }
-
-@implementation AsbUsbAccessories {
-    BOOL _registered;
-}
-
-- (instancetype)init {
-    if (!(self = [super init])) return nil;
-    _devices = [NSMutableDictionary dictionary];
-    [AAUSBAccessoryManager.sharedManager registerListener:self withMatchingCriteria:@[]
-        completionHandler:^(NSArray<AAUSBAccessory *> *devices, NSError *error) {
-            dispatch_async(usbQueue, ^{
-                self->_registered = !error;
-                if (self != accessories) {
-                    [self stop];
-                    return;
-                }
-                if (error) {
-                    @synchronized (claimed) { self->_failed = YES; }
-                    NSLog(@"USB accessory access failed: %@", error.localizedDescription);
-                    return;
-                }
-                @synchronized (claimed) {
-                    for (AAUSBAccessory *device in devices)
-                        self->_devices[deviceIdentifier(device.registryID)] = device;
-                }
-            });
-        }];
-    return self;
-}
-
-- (void)stop {
-    if (_registered) [AAUSBAccessoryManager.sharedManager unregisterListener:self completionHandler:^{}];
-}
-
-- (void)usbAccessoryDidConnect:(AAUSBAccessory *)accessory {
-    dispatch_async(usbQueue, ^{
-        @synchronized (claimed) { self->_devices[deviceIdentifier(accessory.registryID)] = accessory; }
-    });
-}
-
-- (void)usbAccessoryDidDisconnect:(AAUSBAccessory *)accessory {
-    dispatch_async(usbQueue, ^{
-        if (self != accessories) return;
-        NSString *identifier = deviceIdentifier(accessory.registryID);
-        @synchronized (claimed) { [self->_devices removeObjectForKey:identifier]; }
-        AsbUsbConnection *port = claimed[identifier];
-        if (port.passthrough && !port.changing)
-            [port changeController:nil accessory:nil completion:nil];
-    });
-}
-
-@end
 
 static id property(io_service_t node, NSString *key) {
     return CFBridgingRelease(IORegistryEntryCreateCFProperty(node, (__bridge CFStringRef)key, NULL, 0));
@@ -142,15 +76,13 @@ static BOOL deviceReady(io_service_t node) {
     return IOServiceGetBusyState(node, &busy) == KERN_SUCCESS && !busy && IORegistryEntryInPlane(node, kIOServicePlane);
 }
 
-static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, BOOL *gip, unsigned *speed,
+static NSDictionary *selection(io_service_t node, BOOL *storage, BOOL *gip, unsigned *speed,
                                uint64_t *drive, BOOL *emptyReader) {
     uint64_t entry;
     if (IORegistryEntryGetRegistryEntryID(node, &entry) != KERN_SUCCESS) return nil;
     NSString *identifier = deviceIdentifier(entry);
-    AAUSBAccessory *accessory;
     @synchronized (claimed) {
-        accessory = accessories.devices[identifier];
-        if (claimed[identifier] || assigned != (accessory != nil)) return nil;
+        if (claimed[identifier]) return nil;
         for (NSString *key in claimed) {
             NSDictionary *match = claimed[key].restartMatch;
             boolean_t matches;
@@ -158,26 +90,15 @@ static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, 
                 matches) return nil;
         }
     }
-    if (!assigned) {
-        unsigned value = usbSpeed(node);
-        if (!value) return nil;
-        if (speed) *speed = value;
-    }
+    unsigned value = usbSpeed(node);
+    if (!value) return nil;
+    if (speed) *speed = value;
     unsigned deviceClass = [property(node, @"bDeviceClass") unsignedIntValue];
     BOOL massStorage = deviceClass == 8;
     if (builtIn(node, @"non-removable") || builtIn(node, @"Built-In") || builtIn(node, @"built-in") ||
         asb_usb_excluded(deviceClass,
                          [property(node, @"bDeviceSubClass") unsignedIntValue],
                          [property(node, @"bDeviceProtocol") unsignedIntValue])) return nil;
-    NSData *configuration = accessory.configurationDescriptorData;
-    if (assigned && !configuration.length) return nil;
-    if (configuration) {
-        NSData *device = accessory.deviceDescriptorData;
-        AsbUsbConfig config;
-        if (device.length < sizeof(config.descriptor) || configuration.length > UINT16_MAX ||
-            !asb_usb_parse_config(&config, device.bytes, configuration.bytes, (unsigned)configuration.length)) return nil;
-        massStorage |= config.storage;
-    }
     NSNumber *vendor = property(node, @"idVendor"), *product = property(node, @"idProduct");
     NSString *name = property(node, @"USB Product Name");
     if (![vendor isKindOfClass:NSNumber.class] || ![product isKindOfClass:NSNumber.class]) return nil;
@@ -226,7 +147,7 @@ static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, 
         if (media) {
             hasMedia = YES;
             if ([property(child, @"Leaf") boolValue] && [property(child, @"Open") boolValue]) inUse = YES;
-            if (!assigned && !whole && [property(child, @"Whole") boolValue] &&
+            if (!whole && [property(child, @"Whole") boolValue] &&
                 !IOObjectConformsTo(child, "IOCDMedia") && !IOObjectConformsTo(child, "IODVDMedia") &&
                 !IOObjectConformsTo(child, "IOBDMedia")) {
                 ejectable = [property(child, @"Ejectable") boolValue];
@@ -241,7 +162,7 @@ static NSDictionary *selection(io_service_t node, BOOL assigned, BOOL *storage, 
     BOOL valid = IOIteratorIsValid(children);
     IOObjectRelease(children);
     if (disks != 1 || (!ejectable && !(externalUSB && inUse))) whole = 0;
-    if (excluded || !valid || (inUse && !whole) || (whole && !drive) || (!assigned && !deviceReady(node))) return nil;
+    if (excluded || !valid || (inUse && !whole) || (whole && !drive) || !deviceReady(node)) return nil;
     if (drive) *drive = whole;
     if (disks == 1 && diskName.length) name = diskName;
     if (storage) *storage = massStorage;
@@ -296,14 +217,14 @@ static uint32_t ejectDrive(uint64_t entry) {
     return result;
 }
 
-static NSArray *availableDevices(BOOL assigned) {
+static NSArray *availableDevices(void) {
     NSMutableArray *result = [NSMutableArray array];
     io_iterator_t it;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) == KERN_SUCCESS) {
         io_service_t node;
         while ((node = IOIteratorNext(it))) {
             uint64_t drive;
-            NSDictionary *item = selection(node, assigned, NULL, NULL, NULL, &drive, NULL);
+            NSDictionary *item = selection(node, NULL, NULL, NULL, &drive, NULL);
             if (item) [result addObject:item];
             IOObjectRelease(node);
         }
@@ -312,14 +233,13 @@ static NSArray *availableDevices(BOOL assigned) {
     return result;
 }
 
-@interface AsbUsbPort () <VZUSBControllerDelegate>
+@interface AsbUsbPort ()
 - (void)storageChanged;
 @end
 
 @implementation AsbUsbPort {
     NSArray<AsbUsbConnection *> *_connections;
     NSString *_directory;
-    VZUSBController *_controller;
     BOOL _storageOnline;
 }
 
@@ -330,55 +250,22 @@ static NSArray *availableDevices(BOOL assigned) {
     }
 }
 
-- (instancetype)init {
+- (instancetype)initWithArguments:(NSMutableArray<NSString *> *)arguments {
     if (!(self = [super init])) return nil;
+    char directory[] = "/private/tmp/asb-usb.XXXXXX";
+    if (!mkdtemp(directory)) return nil;
+    _directory = [NSString stringWithUTF8String:directory];
     NSMutableArray *ports = [NSMutableArray arrayWithCapacity:ASB_USB_PORTS];
     for (unsigned i = 0; i < ASB_USB_PORTS; ++i) {
         AsbUsbConnection *port = [AsbUsbConnection new];
         port.owner = self;
         [ports addObject:port];
-    }
-    _connections = ports;
-    return self;
-}
-
-- (instancetype)initWithController:(VZUSBController *)controller {
-    if (!(self = [self init])) return nil;
-    _controller = controller;
-    controller.delegate = self;
-    dispatch_async(usbQueue, ^{
-        if (!accessories) {
-            AsbUsbAccessories *listener = [AsbUsbAccessories new];
-            @synchronized (claimed) { accessories = listener; }
-        }
-        ++accessoryUsers;
-    });
-    return self;
-}
-
-- (BOOL)requiresAccessoryAccess {
-    return _controller != nil;
-}
-
-- (void)usbController:(VZUSBController *)controller usbPassthroughDeviceDidDisconnect:(VZUSBPassthroughDevice *)device {
-    dispatch_async(usbQueue, ^{
-        for (AsbUsbConnection *port in self->_connections)
-            if (port.passthrough == device) [port disconnect];
-    });
-}
-
-- (instancetype)initWithArguments:(NSMutableArray<NSString *> *)arguments {
-    if (!(self = [self init])) return nil;
-    char directory[] = "/private/tmp/asb-usb.XXXXXX";
-    if (!mkdtemp(directory)) return nil;
-    _directory = [NSString stringWithUTF8String:directory];
-    for (unsigned i = 0; i < ASB_USB_PORTS; ++i) {
-        AsbUsbConnection *port = _connections[i];
         port.path = [NSString stringWithFormat:@"%@/device%u", _directory, i];
         [arguments addObjectsFromArray:@[@"-chardev",
             [NSString stringWithFormat:@"socket,id=usbhost%u,path=%@,server=on,wait=off", i, port.path],
             @"-device", [NSString stringWithFormat:@"usb-ip,bus=usb.0,port=%u,chardev=usbhost%u,busid=asb", i + 4, i]]];
     }
+    _connections = ports;
     return self;
 }
 
@@ -403,7 +290,7 @@ static NSArray *availableDevices(BOOL assigned) {
 - (unsigned)storageDrives:(AsbUsbStorage **)drives {
     unsigned count = 0;
     for (AsbUsbConnection *port in _connections)
-        if (port->_storage.key.token && (!_controller || port.passthrough)) drives[count++] = &port->_storage;
+        if (port->_storage.key.token) drives[count++] = &port->_storage;
     return count;
 }
 
@@ -432,7 +319,7 @@ static NSArray *availableDevices(BOOL assigned) {
         uint32_t token = drive->key.token;
         dispatch_async(usbQueue, ^{
             for (AsbUsbConnection *port in self->_connections)
-                if (port->_storage.key.token == token && !port.changing) [port returnStorage];
+                if (port->_storage.key.token == token && !port.changing) [port disconnect];
         });
     }
 }
@@ -451,7 +338,7 @@ static NSArray *availableDevices(BOOL assigned) {
         AsbUsbStorage *drives[ASB_USB_PORTS];
         unsigned count = [self storageDrives:drives];
         for (AsbUsbConnection *port in _connections) {
-            if (!port.current || (_controller && !port.passthrough)) continue;
+            if (!port.current) continue;
             if (!port->_storage.key.token) {
                 [current addObject:port.current];
                 continue;
@@ -468,11 +355,8 @@ static NSArray *availableDevices(BOOL assigned) {
 - (NSDictionary *)status {
     NSUInteger capacity;
     @synchronized (self) { capacity = _connections.count; }
-    if (_controller) {
-        @synchronized (claimed) { if (accessories.failed) capacity = 0; }
-    }
     return @{@"supported":@(capacity != 0), @"capacity":@(capacity),
-             @"connected":self.connectedDevices, @"available":capacity ? availableDevices(self.requiresAccessoryAccess) : @[]};
+             @"connected":self.connectedDevices, @"available":capacity ? availableDevices() : @[]};
 }
 
 - (uint32_t)setDevice:(NSString *)deviceId connected:(BOOL)connected force:(BOOL)force {
@@ -488,10 +372,6 @@ static NSArray *availableDevices(BOOL assigned) {
     dispatch_sync(usbQueue, ^{
         if (!self->_connections) {
             result = ASB_NOT_READY;
-            return;
-        }
-        if (self->_controller && accessories.failed) {
-            result = ASB_NOT_IMPLEMENTED;
             return;
         }
         unsigned occupied = 0, matches = 0, index;
@@ -517,7 +397,6 @@ static NSArray *availableDevices(BOOL assigned) {
                 return;
             }
             selected.attachingStorage = NO;
-            if (result) return;
         } else if (selected->_storage.key.token) {
             UsbStorageState state;
             @synchronized (self) {
@@ -527,26 +406,17 @@ static NSArray *availableDevices(BOOL assigned) {
             }
             if (state == USB_STORAGE_OFFLINE) result = ASB_USB_AGENT_REQUIRED;
             else if (state == USB_STORAGE_MANUAL) result = ASB_USB_MANUAL_EJECT;
-            else if (asb_usb_returning(state)) [selected returnStorage];
+            else if (asb_usb_returning(state)) [selected disconnect];
             [self storageChanged];
-            return;
-        }
-        if (self->_controller || !connected) {
+        } else {
             finished = dispatch_semaphore_create(0);
             pending = YES;
-            __weak AsbUsbConnection *port = selected;
-            void (^done)(uint32_t) = ^(uint32_t status) {
-                if (!pending) {
-                    if (connected && !status) [port changeController:nil accessory:nil completion:nil];
-                    return;
-                }
+            [selected disconnectWhenReady:^(uint32_t status) {
+                if (!pending) return;
                 pending = NO;
                 result = status;
                 dispatch_semaphore_signal(finished);
-            };
-            if (self->_controller)
-                [selected changeController:self->_controller accessory:connected ? accessories.devices[deviceId] : nil completion:done];
-            else [selected disconnectWhenReady:done];
+            }];
         }
     });
     if (preparing) {
@@ -584,10 +454,6 @@ static NSArray *availableDevices(BOOL assigned) {
             if (port.path) unlink(port.path.fileSystemRepresentation);
         }
         if (self->_directory) rmdir(self->_directory.fileSystemRepresentation);
-        if (self->_controller && --accessoryUsers == 0) {
-            [accessories stop];
-            @synchronized (claimed) { accessories = nil; }
-        }
         @synchronized (self) { self->_connections = nil; }
     });
 }
@@ -616,47 +482,6 @@ static NSArray *availableDevices(BOOL assigned) {
     return _closing || _completion || _attachingStorage || (_restartMatch && !_current);
 }
 
-- (void)changeController:(VZUSBController *)controller accessory:(AAUSBAccessory *)accessory
-              completion:(void (^)(uint32_t))completion {
-    NSDictionary *item = _current;
-    VZUSBPassthroughDevice *active = _passthrough;
-    _completion = completion ?: ^(uint32_t status) {};
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSError *error = nil;
-        VZUSBPassthroughDevice *device = active;
-        if (accessory) {
-            VZUSBPassthroughDeviceConfiguration *config =
-                [[VZUSBPassthroughDeviceConfiguration alloc] initWithDevice:accessory];
-            device = [[VZUSBPassthroughDevice alloc] initWithConfiguration:config error:&error];
-        }
-        void (^finish)(NSError *) = ^(NSError *failure) {
-            BOOL attached = device.usbController != nil;
-            dispatch_async(usbQueue, ^{
-                if (self->_current != item) {
-                    if (accessory && attached) dispatch_async(dispatch_get_main_queue(), ^{
-                        [device.usbController detachDevice:device completionHandler:^(NSError *ignored) {}];
-                    });
-                    return;
-                }
-                void (^done)(uint32_t) = self->_completion;
-                self->_completion = nil;
-                if (attached) {
-                    @synchronized (self.owner) { self->_passthrough = device; }
-                } else [self disconnect];
-                if (accessory && accessories.devices[item[@"deviceId"]] != accessory) {
-                    if (attached) [self changeController:nil accessory:nil completion:nil];
-                    done(ASB_USB_UNAVAILABLE);
-                } else {
-                    done(failure || attached != (accessory != nil) ? ASB_USB_CAPTURE_FAILED : ASB_OK);
-                }
-            });
-        };
-        if (accessory && device) [controller attachDevice:device completionHandler:finish];
-        else if (active.usbController) [active.usbController detachDevice:active completionHandler:finish];
-        else finish(error);
-    });
-}
-
 - (void)closeChannel {
     if (_channel) dispatch_io_close(_channel, DISPATCH_IO_STOP);
     _channel = nil;
@@ -669,21 +494,6 @@ static NSArray *availableDevices(BOOL assigned) {
     dispatch_async(usbQueue, ^{
         if (device && self->_device == device) [self disconnect];
     });
-}
-
-- (void)returnStorage {
-    if (!_passthrough) {
-        [self disconnect];
-        return;
-    }
-    __weak AsbUsbConnection *weakSelf = self;
-    [self changeController:nil accessory:nil completion:^(uint32_t status) {
-        AsbUsbConnection *port = weakSelf;
-        if (status && port && port.current) {
-            @synchronized (port.owner) { port->_storage.state = USB_STORAGE_MANUAL; }
-            [port.owner storageChanged];
-        }
-    }];
 }
 
 static uint32_t gipPacket(void *context, uint8_t address, uint8_t *data, unsigned size, unsigned timeout, unsigned *actual) {
@@ -848,7 +658,6 @@ static void controllerPublished(void *context, io_iterator_t iterator) {
     @synchronized (owner) {
         _storage = (AsbUsbStorage){0};
         _current = nil;
-        _passthrough = nil;
     }
     [owner storageChanged];
     if (_completion) {
@@ -876,7 +685,7 @@ static void controllerPublished(void *context, io_iterator_t iterator) {
     if (_device) dispatch_sync(_ioQueue, ^{
         [self closeDeviceAfterReset:NO restoreDriver:self->_restartMatch != nil];
     });
-    [self finishDisconnect:_path ? ASB_OK : ASB_USB_UNAVAILABLE];
+    [self finishDisconnect:ASB_OK];
 }
 
 - (BOOL)openDevice:(io_service_t)node options:(IOUSBHostObjectInitOptions)options {
@@ -1004,7 +813,7 @@ static int selectInterface(void *context, const AsbUsbConfig *config, unsigned i
         node = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry));
         if (!node) return ASB_USB_UNAVAILABLE;
         NSDictionary *item = IOObjectConformsTo(node, "IOUSBHostDevice") ?
-            selection(node, !_path, &isStorage, &gip, &speed, media, &emptyReader) : nil;
+            selection(node, &isStorage, &gip, &speed, media, &emptyReader) : nil;
         if (![item[@"deviceId"] isEqual:deviceId]) {
             IOObjectRelease(node);
             return ASB_USB_UNAVAILABLE;
@@ -1012,11 +821,11 @@ static int selectInterface(void *context, const AsbUsbConfig *config, unsigned i
         name = item[@"name"];
     }
 
-    if (_path && !_ioQueue) _ioQueue = dispatch_queue_create("app.appsandbox.usb.io", DISPATCH_QUEUE_SERIAL);
+    if (!_ioQueue) _ioQueue = dispatch_queue_create("app.appsandbox.usb.io", DISPATCH_QUEUE_SERIAL);
     uint16_t vendor = [property(node, @"idVendor") unsignedShortValue];
     uint16_t product = [property(node, @"idProduct") unsignedShortValue];
     self.attachingStorage = isStorage;
-    if (_path && media && ((!isStorage && gip) || (emptyReader && self.owner.storageOnline))) {
+    if (media && ((!isStorage && gip) || (emptyReader && self.owner.storageOnline))) {
         NSNumber *location = property(node, @"locationID");
         NSString *serial = property(node, @"USB Serial Number");
         if (location && [serial isKindOfClass:NSString.class] && serial.length) {
@@ -1035,7 +844,7 @@ static int selectInterface(void *context, const AsbUsbConfig *config, unsigned i
         return self.owner.storageOnline ? ASB_OK : ASB_USB_AGENT_REQUIRED;
     }
     uint32_t result = isStorage && !self.owner.storageOnline ? ASB_USB_AGENT_REQUIRED :
-        _path ? [self connectSocket:node speed:speed] : ASB_OK;
+        [self connectSocket:node speed:speed];
     IOObjectRelease(node);
     if (result) return result;
     isStorage |= _config.storage;

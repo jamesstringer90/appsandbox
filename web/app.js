@@ -1407,6 +1407,7 @@ function updateRow(entry, vm, snapshotLabel) {
     if (gridMode && hasViewer(vm)) {
         if (vm.displayOpen) {
             for (const [action, label, bit] of viewerShortcuts) {
+                if (action === 'usb' && vm.osType === 'macos27') continue;
                 const button = vmAction(action, label, false, () => showWindowOptions(button, vm.id));
                 button.dataset.shortcut = bit;
                 if (action === 'mic' || action === 'usb') button.setAttribute('aria-haspopup', 'menu');

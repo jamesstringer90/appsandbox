@@ -460,12 +460,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
             [self updateUSBItem:item port:port device:device];
         }
     }
-    if (full) return;
-    [menu addItem:NSMenuItem.separatorItem];
-    if (available.count)
+    if (!full && available.count) {
+        [menu addItem:NSMenuItem.separatorItem];
         [menu addItemWithTitle:@"Connecting gives this VM exclusive device access." action:nil keyEquivalent:@""].enabled = NO;
-    if (port.requiresAccessoryAccess)
-        [menu addItemWithTitle:@"Assign or return devices in the macOS USB accessory menu." action:nil keyEquivalent:@""].enabled = NO;
+    }
 }
 
 - (void)chooseUSB:(NSMenuItem *)item {

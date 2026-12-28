@@ -193,8 +193,11 @@
                 continue;
             }
 
-            NSString *storage = [self.usb storageCommand:watch now:[self nowMs]];
-            if (storage && [self sendLine:fd string:storage] <= 0) break;
+            AsbUsbPort *usb = self.usb;
+            if (usb) {
+                NSString *storage = [usb storageCommand:watch now:[self nowMs]];
+                if (storage && [self sendLine:fd string:storage] <= 0) break;
+            }
 
             /* Wait for next line with short timeout to allow cmd pickup. */
             fd_set rfds;

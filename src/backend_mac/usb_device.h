@@ -2,14 +2,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class VZUSBController;
 FOUNDATION_EXPORT NSNotificationName const AsbUsbStorageChanged;
 
 @interface AsbUsbPort : NSObject
-@property (nonatomic, readonly) BOOL requiresAccessoryAccess;
 @property (atomic) BOOL storageOnline;
 - (nullable instancetype)initWithArguments:(NSMutableArray<NSString *> *)arguments;
-- (instancetype)initWithController:(VZUSBController *)controller;
 - (NSDictionary *)status;
 - (BOOL)hasStorage;
 - (NSArray<NSDictionary *> *)connectedDevices;

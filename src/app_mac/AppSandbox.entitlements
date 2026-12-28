@@ -8,8 +8,6 @@
 	<true/>
 	<key>com.apple.security.virtualization</key>
 	<true/>
-	<key>com.apple.developer.accessory-access.usb</key>
-	<true/>
 	<key>com.apple.security.hypervisor</key>
 	<true/>
 	<key>com.apple.security.network.client</key>

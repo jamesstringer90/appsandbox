@@ -7,8 +7,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AsbUsbPort;
-
 typedef void (^VzVmStateChangeBlock)(VZVirtualMachineState state);
 
 void vz_vm_set_no_audio(BOOL no_audio);
@@ -16,7 +14,6 @@ void vz_vm_set_no_audio(BOOL no_audio);
 @interface VzVm : NSObject
 
 @property (nonatomic, strong, readonly) VZVirtualMachine *machine;
-@property (nonatomic, strong, readonly, nullable) AsbUsbPort *usb;
 @property (nonatomic, strong, readonly) NSString *name;
 @property (nonatomic, copy, nullable) VzVmStateChangeBlock onStateChange;
 
@@ -24,7 +21,6 @@ void vz_vm_set_no_audio(BOOL no_audio);
  * Returns a ready-to-start wrapper, or nil on error. */
 + (nullable VzVm *)loadVmNamed:(NSString *)name
                       halAudio:(BOOL)halAudio
-                           usb:(BOOL)usb
                          ramMb:(int)ramMb
                       cpuCores:(int)cpuCores
                     macAddress:(VZMACAddress *)macAddress
