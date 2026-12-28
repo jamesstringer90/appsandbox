@@ -256,7 +256,7 @@ struct VmDisplayIdd {
     BOOL                    mic_background, mic_focused;
     HMENU                   mic_menu, usb_menu;
     UINT64                  usb_session;
-    BOOL                    usb_changing, usb_open;
+    BOOL                    usb_changing;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
     ID3D11ShaderResourceView *frame_srv;
@@ -3673,20 +3673,8 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     }
 
-    /* Add options to the system menu (right-click title bar) */
-    {
-        HMENU sysmenu = GetSystemMenu(d->hwnd, FALSE);
-        if (sysmenu) {
-            AppendMenuW(sysmenu, MF_SEPARATOR, 0, NULL);
-            idd_append_options(sysmenu,!_wcsicmp(d->os_type,L"Windows"));
-            d->mic_menu = idd_submenu(sysmenu, IDM_MICROPHONE);
-            d->usb_menu = idd_submenu(sysmenu, IDM_USB);
-            CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                          MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
-        }
-    }
+    d->mic_menu = CreatePopupMenu();
+    d->usb_menu = CreatePopupMenu();
 
     /* Bring the display window to the foreground on open */
     if (!d->grid_only) {
@@ -4227,6 +4215,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     d = (VmDisplayIdd *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
+    if ((msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP || msg == WM_NCRBUTTONDBLCLK) && wp == HTCAPTION)
+        return 0;
+
     if (d && d->bar_height) {
         if (msg==WM_NCCALCSIZE && wp) {
             RECT *client=&((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
@@ -4362,24 +4353,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         }
         return 0;
-    case WM_INITMENUPOPUP:
-        if (d && d->mic_menu && (HMENU)wp == d->mic_menu) microphone_menu(d);
-        if (d && d->usb_menu && (HMENU)wp == d->usb_menu) {
-            d->usb_open = TRUE;
-            usb_menu(d->usb_menu, d->vm_id);
-        }
-        break;
-    case WM_UNINITMENUPOPUP:
-        if (d && (HMENU)wp == d->usb_menu) d->usb_open = FALSE;
-        break;
-    case WM_INITMENU:
-        if (d) {
-            UINT enabled,checked;
-            HMENU menu = GetSystemMenu(hwnd, FALSE);
-            idd_viewer_option_state(d,&enabled,&checked,FALSE);
-            idd_update_options(menu,enabled,checked);
-        }
-        break;
     case WM_IDD_USB_SELECT:
         if (d && !d->stop && (wp >> 1) == d->token && !d->usb_changing) select_usb(d, wp & 1, (UINT64)lp);
         return 0;
@@ -4401,10 +4374,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_SYSCOMMAND:
-        if (d && wp >= IDM_USB_FIRST && wp < IDM_USB_END) {
-            vm_display_idd_select_option(d, d->usb_menu, (UINT)wp & 0xFFF0, 0);
-            return 0;
-        }
         if (d && d->in_grid && (wp & 0xFFF0)==SC_CLOSE) {
             PostMessageW(d->main_hwnd,WM_EXIT_VIEWER_GRID,0,0);
             return 0;
@@ -4451,10 +4420,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_SHARE_CLIPBOARD) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
             d->share_clipboard = !d->share_clipboard;
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
             SendMessageW(hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
             if (!idd_display_settings_save(d))
                 idd_log(d, L"Could not save viewer settings.");
@@ -4503,22 +4469,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
             d->audio_muted = !d->audio_muted;
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_AUDIO_MUTE,
-                              MF_BYCOMMAND | (d->audio_muted ? MF_CHECKED : MF_UNCHECKED));
-            }
             idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_XMIT_HOTKEYS) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
             d->transmit_hotkeys = !d->transmit_hotkeys;
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                              MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            }
             if (!d->transmit_hotkeys) {
                 /* Release anything the guest may be holding from this mode. */
                 idd_flush_held_keys(d);
@@ -4629,7 +4585,15 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd, IDT_PRESENT);
         if (d && d->bar_icon) DestroyIcon(d->bar_icon);
         if (d && d->caption_font) DeleteObject(d->caption_font);
-        if (d && d->mic_menu) clear_microphones(d->mic_menu);
+        if (d && d->mic_menu) {
+            clear_microphones(d->mic_menu);
+            DestroyMenu(d->mic_menu);
+            d->mic_menu = NULL;
+        }
+        if (d && d->usb_menu) {
+            DestroyMenu(d->usb_menu);
+            d->usb_menu = NULL;
+        }
         if (d) idd_remove_kbd_hook(d);  /* safety net if WM_CLOSE was bypassed */
         if (d) {
             agent_overlay_destroy(d->agent_overlay);
@@ -4757,7 +4721,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ULONGLONG now = GetTickCount64();
             if (now >= d->options_due) {
                 d->options_due = now + 250;
-                if ((d->usb_open || agent_overlay_submenu_open(d->agent_overlay, ASB_VIEWER_USB_INDEX)) &&
+                if (agent_overlay_submenu_open(d->agent_overlay, ASB_VIEWER_USB_INDEX) &&
                     vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
                     agent_overlay_submenu(d->agent_overlay, ASB_VIEWER_USB_INDEX, d->usb_menu);
                 if (d->in_grid) {

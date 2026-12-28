@@ -133,6 +133,74 @@ const shortcuts=[];
 const options=vmAction('window-options','Window options',true,()=>activate(options));
 const power=vmAction('shutdown','Power',true,()=>activate(power));
 const divider=viewerMenu.firstElementChild;
+let toolbarState, hasOptions;
+function sendToolbarImages() {
+  if(!shortcuts.length) return;
+  options.hidden=!hasOptions&&shortcuts.every(button=>getComputedStyle(button).display!=='none');
+  function image(button) {
+    const icon=button.querySelector('svg');
+    const style=getComputedStyle(icon), box=getComputedStyle(button);
+    const symbol=document.querySelector(icon.querySelector('use').getAttribute('href'));
+    const svg=document.createElementNS(icon.namespaceURI,'svg');
+    const w=parseFloat(box.width), h=parseFloat(box.height);
+    const iw=parseFloat(style.width), ih=parseFloat(style.height);
+    svg.setAttribute('width',w);
+    svg.setAttribute('height',h);
+    const background=document.createElementNS(icon.namespaceURI,'rect');
+    background.setAttribute('width',w);
+    background.setAttribute('height',h);
+    background.setAttribute('rx',parseFloat(box.borderRadius));
+    background.setAttribute('fill',box.backgroundColor);
+    svg.append(background);
+    const glyph=document.createElementNS(icon.namespaceURI,'svg');
+    glyph.setAttribute('viewBox',symbol.getAttribute('viewBox'));
+    glyph.setAttribute('x',(w-iw)/2);
+    glyph.setAttribute('y',(h-ih)/2);
+    glyph.setAttribute('width',iw);
+    glyph.setAttribute('height',ih);
+    glyph.setAttribute('stroke',style.color);
+    glyph.setAttribute('color',style.color);
+    glyph.setAttribute('stroke-width',parseFloat(style.strokeWidth));
+    glyph.setAttribute('stroke-linecap',style.strokeLinecap);
+    glyph.setAttribute('stroke-linejoin',style.strokeLinejoin);
+    glyph.setAttribute('fill',style.fill);
+    glyph.append(...symbol.cloneNode(true).children);
+    for(const use of glyph.querySelectorAll('use')) {
+      const source=document.querySelector(use.getAttribute('href')).cloneNode(true);
+      use.replaceWith(...source.children);
+    }
+    if(button.dataset.capture) {
+      const dot=glyph.querySelector('circle');
+      icon.append(dot);
+      const {stroke,fill}=getComputedStyle(dot);
+      dot.setAttribute('stroke',stroke);
+      dot.setAttribute('fill',fill);
+      glyph.append(dot);
+    }
+    svg.append(glyph);
+    return new XMLSerializer().serializeToString(svg);
+  }
+  const items=[];
+  const gap=parseFloat(getComputedStyle(actions).gap);
+  let margin=0;
+  for(const button of actions.children) {
+    const style=getComputedStyle(button);
+    if(style.display==='none') continue;
+    if(button.classList.contains('sep')) {
+      items.push({id:button.className,separator:parseFloat(style.height),gap:gap+parseFloat(style.marginLeft)});
+      margin=parseFloat(style.marginRight);
+      continue;
+    }
+    const id=button===power?'power':button===options?'options':button.dataset.shortcut;
+    const normal=image(button);
+    button.classList.add('hovered');
+    const hover=image(button);
+    button.classList.remove('hovered');
+    items.push({id,title:button.title,image:normal,hover,gap:items.length?gap+margin:0});
+    margin=0;
+  }
+  window.chrome.webview.postMessage({toolbar:items,state:toolbarState});
+}
 function buildToolbar(order,windowsGuest) {
   const commands=[...viewerShortcuts,['hotkeys','Transmit Keyboard Hotkeys',1<<3],['sas','Send Ctrl+Alt+Del',1],
                   ['match','Match window size',1<<1],['expand','Enter fullscreen',1<<7]];
@@ -170,6 +238,12 @@ function updateMenu() {
 function updateOptions(s) {
   if(!shortcuts.length&&s.toolbar) buildToolbar(s.toolbar,s.windowsGuest);
   updateViewerControls(actions,s);
+  if(window.chrome.webview.nativeToolbar) {
+    hasOptions=s.hasOptions;
+    toolbarState=(s.enabled|(s.checked<<16))>>>0;
+    sendToolbarImages();
+    return;
+  }
   for(const b of document.querySelectorAll('[data-windows]')) b.hidden=!s.windowsGuest;
   for(const item of viewerMenu.querySelectorAll('button')) {
     const bit=1<<Number(item.dataset.option);
@@ -418,5 +492,11 @@ window.chrome.webview.addEventListener('message', e => {
   take.dataset.command=s.active?'take_control':'return_control';
   requestAnimationFrame(layout);
 });
+if(window.chrome.webview.nativeToolbar) {
+  lightTheme.addEventListener('change',sendToolbarImages);
+  for(const rule of document.styleSheets[0].cssRules)
+    if(rule instanceof CSSMediaRule&&rule.conditionText.includes('max-width'))
+      matchMedia(rule.conditionText).addEventListener('change',sendToolbarImages);
+}
 window.chrome.webview.postMessage('ready');
 </script></body></html>

@@ -817,25 +817,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL key=event.type==NSEventTypeKeyDown || event.type==NSEventTypeKeyUp || event.type==NSEventTypeFlagsChanged;
     if (!key && [_agentOverlay handleViewerMouseEvent:event]) return nil;
     if (_stop) return event;
-    BOOL contextClick = event.type == NSEventTypeRightMouseDown ||
-        (event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl));
-    if (contextClick && !_trackingMenus) {
-        NSPoint screenPoint = event.window ? [event.window convertPointToScreen:event.locationInWindow] : [NSEvent mouseLocation];
-        BOOL targetsWindow = event.window == self.window;
-        if (!event.window)
-            targetsWindow = [NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] == self.window.windowNumber;
-        NSPoint point = [self.window convertPointFromScreen:screenPoint];
-        if (targetsWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen) &&
-            point.x >= 0 && point.x < self.window.frame.size.width &&
-            point.y >= NSMaxY(self.window.contentLayoutRect) && point.y < self.window.frame.size.height) {
-            [NSApp activateIgnoringOtherApps:YES];
-            [self.window makeKeyAndOrderFront:nil];
-            [self.window makeFirstResponder:self.view];
-            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
-            return nil;
-        }
-    }
     if (_hotkeysCaptured && !_trackingMenus && NSApp.isActive && self.window.isKeyWindow &&
         event.window == self.window && self.window.firstResponder == self.view && !self.window.attachedSheet &&
         (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged)) {

@@ -2,7 +2,7 @@
 #include "../core/viewer_options.h"
 
 FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
-@interface AsbViewerWindow:NSWindow <NSMenuDelegate, NSToolbarDelegate>
+@interface AsbViewerWindow:NSWindow <NSMenuDelegate>
 @property(nonatomic,copy) NSString *vmName;
 @property(nonatomic) uint64_t vmId;
 @property(nonatomic,readonly) uint32_t sharingState;

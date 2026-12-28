@@ -343,7 +343,7 @@ static NSImage *menuBarLogo(void) {
     self.viewerMenuItem.title = viewer.vmName ?: @"";
     self.viewerMenuItem.submenu.title = self.viewerMenuItem.title;
     self.viewerMenuItem.hidden = !viewer.vmName.length;
-    if (viewer && !viewer.inGrid && !viewer.toolbar)
+    if (viewer && !viewer.inGrid && !viewer.titlebarAccessoryViewControllers.count)
         [viewer installToolbarWithPowerMenu:[self vmActionsForId:@(viewer.vmId) powerOnly:YES]];
     if (viewer && self.viewerMenuItem) [viewer populateViewerMenu:self.viewerMenuItem.submenu];
 }

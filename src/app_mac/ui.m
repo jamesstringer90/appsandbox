@@ -105,7 +105,7 @@ static void showVmContextMenu(NSDictionary *message) {
     if ((shortcut && ![shortcut isKindOfClass:NSNumber.class]) || (toolbar && ![toolbar isKindOfClass:NSNumber.class])) return;
     if (shortcut.integerValue && (!viewer.inGrid || !viewer.visible || !(shortcut.integerValue & ASB_VIEWER_TOOLBAR))) return;
     [AsbVmMenuPanel showInWindow:g_webView.window atPoint:point alignRight:message[@"width"] != nil && !shortcut.integerValue
-                         viewer:viewer toolbar:toolbar.unsignedIntegerValue shortcut:shortcut.integerValue
+                         viewer:viewer toolbar:(toolbar.unsignedIntegerValue & ASB_VIEWER_TOOLBAR) shortcut:shortcut.integerValue
                         actions:actions select:^(NSString *action) {
         ui_post_message(@{@"type":@"vmContextAction", @"vmId":vmId, @"menuAction":action});
     }];
