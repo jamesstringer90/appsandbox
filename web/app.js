@@ -2862,7 +2862,7 @@ async function modalResolve(result) {
 
 /* ---- Minimum size reporting ---- */
 
-const fittedDialogs = ':is(#mcp-overlay, #create-vm-overlay)';
+const fittedDialogs = ':is(#mcp-overlay, #create-vm-overlay, #edit-vm-overlay)';
 let lastDialogHeight = 0;
 const dialogSizer = new ResizeObserver(() => {
     const dialog = document.querySelector(fittedDialogs + '.active .modal');
@@ -2884,7 +2884,7 @@ function reportMinSize() {
     if (hostBridge.isWebView2) {
         if (!grid.childElementCount) height = 240;
         if (gridLaunch.matches(':popover-open')) height = Math.max(height, 240);
-        if (document.querySelector('.modal-overlay.active:not(#mcp-overlay, #create-vm-overlay)')) {
+        if (document.querySelector('.modal-overlay.active:not(' + fittedDialogs + ')')) {
             height = Math.max(height, 460);
             maxHeight = 0;
         }
