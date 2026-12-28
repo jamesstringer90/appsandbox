@@ -20,7 +20,9 @@
 #include "iso_mount.h"
 #include "ubuntu_media.h"
 #include "image_download.h"
+#include "image_cache.h"
 #include "ubuntu_root.h"
+#include "omarchy_media.h"
 #include "ubuntu_archive.h"
 #include "prefetch_build_deps.h"
 #include "iso_patch_log.h"
@@ -433,7 +435,7 @@ int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
 int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
                       const wchar_t *vhdx_path_arg,
                       int size_gb,
-                      const wchar_t *manifest_path, const wchar_t *extras)
+                      const wchar_t *manifest_path, const wchar_t *extras, int omarchy)
 {
     int exit_code = 1;
     DWORD result;
@@ -456,38 +458,49 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
     if (size_gb < 16) size_gb = 16;
     uint64_t total_bytes = (uint64_t)size_gb * 1024ULL * 1024ULL * 1024ULL;
 
+    wchar_t cache[MAX_PATH], cached[MAX_PATH];
+    if (omarchy) {
+        log_progress(0, L"Checking image");
+        if (image_cache_dir(cache) || ubuntu_archive_temp_dir(efi_workspace)) return 1;
+        int rc = omarchy_resolve_iso(cache, efi_workspace, iso_path_arg, cached);
+        if (rc) {
+            image_download_error(rc, "Omarchy " OMARCHY_SERIES ".x");
+            goto cleanup;
+        }
+        if (!iso_path_arg || !*iso_path_arg) iso_path_arg = cached;
+    }
     DWORD path_length = GetFullPathNameW(iso_path_arg, MAX_PATH, iso_path, NULL);
     if (!path_length || path_length >= MAX_PATH) {
         log_err(L"Invalid ISO path: %s", iso_path_arg);
-        return 1;
+        goto cleanup;
     }
     if (GetFileAttributesW(iso_path) == INVALID_FILE_ATTRIBUTES) {
         log_err(L"ISO not found: %s", iso_path);
-        return 1;
+        goto cleanup;
     }
     path_length = GetFullPathNameW(vhdx_path_arg, MAX_PATH, vhdx_path, NULL);
     if (!path_length || path_length >= MAX_PATH) {
         log_err(L"Invalid VHDX path: %s", vhdx_path_arg);
-        return 1;
+        goto cleanup;
     }
     if (_wcsicmp(iso_path, vhdx_path) == 0) {
         log_err(L"The input ISO and output VHDX must be different files");
-        return 1;
+        goto cleanup;
     }
 
     if (extras && (!manifest_path || ubuntu_stage_manifest(NULL, manifest_path, 1, NULL) != 0)) {
-        log_err(L"Invalid Ubuntu provisioning manifest");
-        return 1;
+        log_err(L"Invalid Linux provisioning manifest");
+        goto cleanup;
     }
-    log_progress(2, L"Inspecting Ubuntu ISO");
-    iso_handle = open_ubuntu_iso(iso_path, iso_root, &media);
+    log_progress(2, omarchy ? L"Inspecting Omarchy ISO" : L"Inspecting Ubuntu ISO");
+    iso_handle = omarchy ? iso_mount(iso_path, iso_root) : open_ubuntu_iso(iso_path, iso_root, &media);
     if (iso_handle == INVALID_HANDLE_VALUE) goto cleanup;
-    if (ubuntu_archive_temp_dir(efi_workspace) != 0) {
+    if (!omarchy && ubuntu_archive_temp_dir(efi_workspace) != 0) {
         efi_workspace[0] = 0;
         log_err(L"Could not create an Ubuntu EFI package workspace");
         goto cleanup;
     }
-    if (prepare_efi_packages(iso_root, efi_workspace, packages) != 0) goto cleanup;
+    if (!omarchy && prepare_efi_packages(iso_root, efi_workspace, packages) != 0) goto cleanup;
     if (!DeleteFileW(vhdx_path) && GetLastError() != ERROR_FILE_NOT_FOUND) {
         log_err(L"Could not replace output VHDX: %s", vhdx_path);
         goto cleanup;
@@ -574,12 +587,12 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
     Sleep(250);  /* let Windows settle */
 
     /* ---- Step 5: Open ext4 writer, ingest squashfs into root. ---- */
-    log_msg(L"Building ext4 + ingesting squashfs...");
+    log_msg(omarchy ? L"Building ext4 and staging Omarchy..." : L"Building ext4 + ingesting squashfs...");
     log_progress(10, L"Building ext4 root");
     uint64_t root_lba_start = layout.root_offset / 512ULL;
     uint64_t root_lba_count = layout.root_length / 512ULL;
 
-    uint64_t inode_count = (uint64_t)sqfs_sb(media.rootfs)->inode_count * 2 + 4096;
+    uint64_t inode_count = omarchy ? OMARCHY_INODES : (uint64_t)sqfs_sb(media.rootfs)->inode_count * 2 + 4096;
     if (inode_count > UINT32_MAX) {
         log_err(L"Ubuntu image requires too many filesystem inodes");
         goto cleanup;
@@ -598,34 +611,43 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
     ext4_writer_get_uuid_text(ew, uuid_text, sizeof(uuid_text));
     log_msg(L"root UUID: %hs", uuid_text);
 
-    if (ubuntu_ingest_rootfs(ew, media.rootfs, ubuntu_vhdx_progress) != 0) {
-        log_err(L"SquashFS root filesystem ingest failed");
-        ext4_writer_close(ew);
-        goto cleanup;
+    if (omarchy) {
+        if (omarchy_stage_root(ew, iso_root, cache, efi_workspace, ubuntu_windows_tar,
+                               uuid_text, UBUNTU_BOOT_HYPERV, NULL)) {
+            log_err(L"Could not build the Omarchy root filesystem");
+            ext4_writer_close(ew);
+            goto cleanup;
+        }
+    } else {
+        if (ubuntu_ingest_rootfs(ew, media.rootfs, ubuntu_vhdx_progress) != 0) {
+            log_err(L"SquashFS root filesystem ingest failed");
+            ext4_writer_close(ew);
+            goto cleanup;
+        }
+
+        /* ---- Step 7: Stage grub modules + shim binaries from .debs. ---- */
+        log_msg(L"Installing grub modules + shim from ISO .debs...");
+        /* "Building" — not "Staging". This is part of the vanilla Ubuntu
+           install; the AppSandbox-extras staging phase is later (Step 10). */
+        log_progress(78, L"Installing grub modules");
+        stage_grub_modules(packages, ew);
+
+        /* ---- Step 7b: Stage the ISO's pool/main + dists/ into rootfs so
+           first-boot apt operations (dkms + build-essential +
+           linux-headers-$(uname -r)) work offline without needing internet
+           or a fresh apt update against archive.ubuntu.com. ~296 MiB. ---- */
+        log_msg(L"Staging ISO pool/main + dists/ as a local apt source...");
+        log_progress(80, L"Building local apt mirror");
+        if (ubuntu_stage_iso_apt(ew, iso_root, NULL) != 0) {
+            log_err(L"Could not stage the Ubuntu ISO package repository");
+            ext4_writer_close(ew);
+            goto cleanup;
+        }
     }
 
-    /* ---- Step 7: Stage grub modules + shim binaries from .debs. ---- */
-    log_msg(L"Installing grub modules + shim from ISO .debs...");
-    /* "Building" — not "Staging". This is part of the vanilla Ubuntu
-       install; the AppSandbox-extras staging phase is later (Step 10). */
-    log_progress(78, L"Installing grub modules");
-    stage_grub_modules(packages, ew);
-
-    /* ---- Step 7b: Stage the ISO's pool/main + dists/ into rootfs so
-       first-boot apt operations (dkms + build-essential +
-       linux-headers-$(uname -r)) work offline without needing internet
-       or a fresh apt update against archive.ubuntu.com. ~296 MiB. ---- */
-    log_msg(L"Staging ISO pool/main + dists/ as a local apt source...");
-    log_progress(80, L"Building local apt mirror");
-    if (ubuntu_stage_iso_apt(ew, iso_root, NULL) != 0) {
-        log_err(L"Could not stage the Ubuntu ISO package repository");
-        ext4_writer_close(ew);
-        goto cleanup;
-    }
-
-    if (ubuntu_write_boot_config(ew, media.kernel_version, 0) != 0 ||
-        ubuntu_install_firstboot(ew, 0) != 0) {
-        log_err(L"Could not write Ubuntu boot and provisioning files");
+    if ((!omarchy && ubuntu_write_boot_config(ew, media.kernel_version, UBUNTU_BOOT_HYPERV) != 0) ||
+        ubuntu_install_firstboot(ew, UBUNTU_BOOT_HYPERV, omarchy ? LINUX_OMARCHY : LINUX_UBUNTU) != 0) {
+        log_err(L"Could not write Linux boot and provisioning files");
         ext4_writer_close(ew);
         goto cleanup;
     }
@@ -636,7 +658,7 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
        into the rootfs. Everything before this point is the vanilla
        Ubuntu install (reports as "Building" / "Installing"). ---- */
     if (extras && ubuntu_stage_tree(ew, extras, "/opt/appsandbox", NULL) != 0) {
-        log_err(L"Could not stage the Ubuntu extras directory");
+        log_err(L"Could not stage the Linux extras directory");
         ext4_writer_close(ew);
         goto cleanup;
     }
@@ -644,7 +666,7 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
         log_msg(L"Staging AppSandbox extras from manifest...");
         log_progress(85, L"Staging AppSandbox extras");
         if (ubuntu_stage_manifest(ew, manifest_path, extras != NULL, NULL) != 0) {
-            log_err(L"Could not stage the Ubuntu provisioning manifest");
+            log_err(L"Could not stage the Linux provisioning manifest");
             ext4_writer_close(ew);
             goto cleanup;
         }
@@ -687,13 +709,21 @@ int do_ubuntu_to_vhdx(const wchar_t *iso_path_arg,
         goto cleanup;
     }
 
-    log_msg(L"Installing signed shim + grub from ISO .debs...");
+    log_msg(L"Installing Linux EFI boot files...");
     log_progress(95, L"Installing boot loader");
-    if (install_signed_efi(packages, esp_mount) != 0) {
+    if (omarchy) {
+        wchar_t boot[MAX_PATH], source[MAX_PATH], dest[MAX_PATH];
+        if (ubuntu_archive_join(boot, esp_mount, "EFI/BOOT") || ubuntu_archive_mkdirs(boot) ||
+            ubuntu_archive_join(source, iso_root, UBUNTU_EFI_BOOT UBUNTU_EFI_FALLBACK) ||
+            ubuntu_archive_join(dest, boot, UBUNTU_EFI_FALLBACK) || !CopyFileW(source, dest, FALSE)) {
+            log_err(L"Could not install the Omarchy EFI boot loader");
+            goto cleanup;
+        }
+    } else if (install_signed_efi(packages, esp_mount) != 0) {
         log_err(L"Could not install Ubuntu EFI boot files");
         goto cleanup;
     }
-    if (write_redirect_grub_cfg(esp_mount, uuid_text) != 0) goto cleanup;
+    if (!omarchy && write_redirect_grub_cfg(esp_mount, uuid_text) != 0) goto cleanup;
 
     log_progress(99, L"Done");
     log_done(vhdx_path);

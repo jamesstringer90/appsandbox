@@ -17,9 +17,10 @@ typedef enum { UBUNTU_SOURCE_CLIENT, UBUNTU_SOURCE_DXGKRNL } ubuntu_source_t;
 enum {
     UBUNTU_SOURCE_ALLOW_MAIN = 1,
     UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES = 2,
+    UBUNTU_SOURCE_OMARCHY = 4,
 };
 typedef int (*ubuntu_tar_t)(const sqfs_path_char *archive, const sqfs_path_char *directory,
-                            int strip_root);
+                            int strip_root, const char *member);
 typedef int (*ubuntu_source_download_t)(const char *url_path, const sqfs_path_char *output);
 typedef int (*ubuntu_source_stage_t)(void *context, const sqfs_path_char *source,
                                      const char *destination, int tree);
@@ -43,7 +44,7 @@ int ubuntu_archive_mkdirs(const wchar_t *path);
 int ubuntu_archive_temp_dir(wchar_t path[UBUNTU_ARCHIVE_PATH]);
 void ubuntu_archive_remove_tree(const wchar_t *directory);
 int ubuntu_run_windows_command(wchar_t *command);
-int ubuntu_windows_tar(const wchar_t *archive, const wchar_t *directory, int strip_root);
+int ubuntu_windows_tar(const wchar_t *archive, const wchar_t *directory, int strip_root, const char *member);
 #endif
 
 #endif

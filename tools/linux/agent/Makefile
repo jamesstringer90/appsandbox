@@ -32,7 +32,7 @@ USER_UNITS   :=
 
 all: $(BINS)
 
-appsandbox-agent: appsandbox-agent.c $(CAPTURE_DIR)/asb_usb_storage.h $(wildcard protocol.h ../../../src/core/protocol.h) $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
+appsandbox-agent: appsandbox-agent.c session-socket.h $(CAPTURE_DIR)/asb_usb_storage.h $(wildcard protocol.h ../../../src/core/protocol.h) $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files.h $(CAPTURE_DIR)/asb_files_posix.c $(CAPTURE_DIR)/asb_files_posix.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_automation.h
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Display daemon needs libdrm for drmModeGetFB2 + drmPrimeHandleToFD.
@@ -45,7 +45,7 @@ appsandbox-display: appsandbox-display.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) d
 	       -o $@ appsandbox-display.c display-gpu.c $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_service.c \
 	       $(TRANSPORT_SRC) $(LDFLAGS) $(shell pkg-config --libs libdrm) -ldl -lsystemd -lm
 
-appsandbox-input: appsandbox-input.c $(CAPTURE_DIR)/asb_gamepad_worker.h $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
+appsandbox-input: appsandbox-input.c session-socket.h $(CAPTURE_DIR)/asb_socket_io.h $(CAPTURE_DIR)/asb_gamepad_worker.h $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) $(wildcard protocol.h ../../../src/core/protocol.h)
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ $< $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Audio daemon uses libasound to talk to the kernel snd-aloop driver.
@@ -62,7 +62,7 @@ install-pointer:
 	install -d $(DESTDIR)$(EXTENSIONDIR)
 	install -m 0644 gnome/$(POINTER_EXT)/metadata.json gnome/$(POINTER_EXT)/extension.js $(DESTDIR)$(EXTENSIONDIR)/
 
-install: $(BINS) install-pointer
+install: $(BINS) $(if $(wildcard gnome/$(POINTER_EXT)),install-pointer)
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 0755 $(BINS) $(DESTDIR)$(BINDIR)/
 	install -d $(DESTDIR)$(SYSTEMDDIR)

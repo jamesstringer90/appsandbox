@@ -761,7 +761,8 @@ ext4_writer_t *ext4_writer_open(ext4_device_t phys,
      * never DOWN. Always a multiple of 8 (kernel requirement). */
     if (est_inodes > w->num_groups * w->inodes_per_group) {
         uint32_t per = (est_inodes + w->num_groups - 1) / w->num_groups;
-        per = (per + 7) & ~7u;
+        uint32_t per_block = BLOCK_SIZE / INODE_SIZE;
+        per = (per + per_block - 1) & ~(per_block - 1);
         /* A single 4 KiB inode bitmap block addresses at most BLOCK_SIZE*8
          * inodes; never let inodes_per_group exceed that or write_inode_bitmap
          * overruns its fixed bm[BLOCK_SIZE] stack buffer. */

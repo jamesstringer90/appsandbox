@@ -1061,6 +1061,7 @@ tr.selected td { background: #1a3a5a; }
     cursor: pointer;
 }
 .create-choices input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+#os-type [href="#i-omarchy"], [data-os="omarchy"] .os-mark { color: #8adbaa; }
 #os-type svg { width: 21px; height: 21px; fill: currentColor; }
 #os-type [href="#i-windows11"] { color: #63aeff; }
 #os-type [href="#i-ubuntu2604lts"] { color: #ff895c; }

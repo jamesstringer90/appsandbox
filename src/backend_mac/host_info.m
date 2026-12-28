@@ -74,7 +74,7 @@ static uint32_t gpuPlatformDeviceId(io_registry_entry_t entry) {
         if ([name isEqualToString:ASB_RESTORE_IMAGE_NAME]) macOS = st.st_mtime;
         else image_cache_entry(&images, name.UTF8String, st.st_mtime);
     }
-    return @{ @"windows11": @(images.windows), @"ubuntu2604lts": @(images.ubuntu),
+    return @{ @"windows11": @(images.windows), @"ubuntu2604lts": @(images.ubuntu), @"omarchy": @(images.omarchy),
               @"macos27": @(macOS), @"directory": cache.path };
 }
 

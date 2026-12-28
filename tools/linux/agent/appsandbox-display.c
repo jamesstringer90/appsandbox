@@ -1027,6 +1027,18 @@ static void display_wait_runtime(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--session")) return display_session(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--mode")) {
+        struct drm_asb_display_config mode = { .operation = ASB_DRM_DISPLAY_GET };
+        int fd = capture_open();
+        if (fd < 0) return 1;
+        int result = drmIoctl(fd, DRM_IOCTL_ASB_DISPLAY_CONFIG, &mode);
+        close(fd);
+        if (result < 0) return 1;
+        if (mode.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
+            printf("%ux%u@%u\n", mode.width, mode.height, mode.refresh);
+        if (mode.flags & ASB_DRM_DISPLAY_HDR) puts("hdr");
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     /* Install SIGINT/SIGTERM WITHOUT SA_RESTART so a blocking accept()
      * returns EINTR on signal (the loop below checks for it) instead of

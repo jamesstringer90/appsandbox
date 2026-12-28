@@ -23,7 +23,7 @@
 int do_ubuntu_to_vhdx(const wchar_t *iso_path,
                       const wchar_t *vhdx_path,
                       int size_gb,
-                      const wchar_t *manifest_path, const wchar_t *extras);
+                      const wchar_t *manifest_path, const wchar_t *extras, int omarchy);
 
 int prefetch_ubuntu_iso_build_deps(const wchar_t *iso_path,
                                   const wchar_t *out_dir, const wchar_t *mirror);
