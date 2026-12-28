@@ -310,7 +310,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-    window.title = [NSString stringWithFormat:@"%@ — Display", vm.name];
+    window.title = vm.name;
     if (offscreen) {
         window.releasedWhenClosed=NO;window.ignoresMouseEvents=YES;
         window.excludedFromWindowsMenu=YES;window.accessibilityElement=NO;

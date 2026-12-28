@@ -62,6 +62,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 @implementation AsbViewerWindow {
     AsbVmAudio *_audio;
+    NSMenu *_powerMenu;
+    NSMenu *_toolbarCommands;
+    uint32_t _toolbarState;
+    NSTimeInterval _toolbarDue;
     BOOL _microphoneInBackground;
     BOOL _usbChanging;
     __weak NSMenu *_usbMenu;
@@ -110,6 +114,9 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         self.gridWillResize(frame.size);
     if (entering) {
         _inGrid = YES;
+        self.toolbar = nil;
+        _powerMenu = nil;
+        _toolbarCommands = nil;
         if (self.isMiniaturized) [self deminiaturize:nil];
         [self orderOut:nil];
         self.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -260,12 +267,128 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     [self microphoneFocusChanged:nil];
 }
 
-- (void)refreshAudioStatus {
-    if (!_audio || self.inGrid) return;
-    AsbMicrophoneStatus mic = asb_mic_status(self.vmId);
-    NSString *subtitle = mic.active ? @"Microphone shared" : mic.enabled ? @"Microphone paused" :
-        mic.authorized ? @"Microphone muted" : @"";
-    if (![self.subtitle isEqualToString:subtitle]) self.subtitle = subtitle;
+- (void)installToolbarWithPowerMenu:(NSMenu *)menu {
+    _powerMenu = menu;
+    _toolbarCommands = [NSMenu new];
+    [self populateViewerMenu:_toolbarCommands];
+    _toolbarState = UINT32_MAX;
+    _toolbarDue = 0;
+    self.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:[NSString stringWithFormat:@"Viewer-%llu", (unsigned long long)self.vmId]];
+    toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+    toolbar.delegate = self;
+    self.toolbar = toolbar;
+    [self refreshViewerToolbar];
+}
+
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    NSMutableArray *items = [@[NSToolbarFlexibleSpaceItemIdentifier] mutableCopy];
+    for (size_t i = 0; i < sizeof(asb_viewer_toolbar_order) / sizeof(asb_viewer_toolbar_order[0]); ++i) {
+        uint32_t tag = asb_viewer_toolbar_order[i];
+        if (tag != ASB_VIEWER_MUTE && ![_toolbarCommands itemWithTag:tag]) continue;
+        if (tag == ASB_VIEWER_HOTKEYS || tag == ASB_VIEWER_MATCH) [items addObject:NSToolbarSpaceItemIdentifier];
+        [items addObject:@(tag).stringValue];
+    }
+    if ([_toolbarCommands itemWithTag:ASB_VIEWER_HDR] || [_toolbarCommands itemWithTag:ASB_VIEWER_AUTO_DISPLAYS])
+        [items addObject:@"options"];
+    [items addObject:@"power"];
+    return items;
+}
+
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier
+    willBeInsertedIntoToolbar:(BOOL)inserting {
+    NSInteger tag = identifier.integerValue;
+    BOOL power = [identifier isEqual:@"power"];
+    BOOL options = [identifier isEqual:@"options"];
+    if (!tag && !power && !options) return nil;
+    NSMenuItem *command = tag ? [_toolbarCommands itemWithTag:tag] : nil;
+    NSToolbarItem *item;
+    if (power || options || tag == ASB_VIEWER_MICROPHONE || tag == ASB_VIEWER_USB) {
+        NSMenuToolbarItem *button = [[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];
+        button.showsIndicator = NO;
+        if (power) button.menu = _powerMenu;
+        else {
+            NSMenu *menu = [NSMenu new];
+            menu.identifier = tag == ASB_VIEWER_USB ? @"usb" : identifier;
+            menu.delegate = self;
+            menu.autoenablesItems = NO;
+            button.menu = menu;
+        }
+        item = button;
+    } else {
+        item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        item.target = tag == ASB_VIEWER_MUTE ? self : command.target;
+        item.action = tag == ASB_VIEWER_MUTE ? @selector(toggleAudioMute:) : command.action;
+    }
+    item.tag = tag;
+    item.autovalidates = NO;
+    item.label = power ? @"Power" : options ? @"Window options" :
+        tag == ASB_VIEWER_MUTE ? @"Mute audio" : tag == ASB_VIEWER_USB ? @"USB devices" : command.title;
+    item.toolTip = item.label;
+    NSString *symbol = nil;
+    switch (tag) {
+        case ASB_VIEWER_SAS: item.title = @"Ctrl+Alt+Del"; break;
+        case ASB_VIEWER_MICROPHONE: symbol = @"mic"; break;
+        case ASB_VIEWER_MUTE: symbol = @"speaker.wave.2"; break;
+        case ASB_VIEWER_USB: symbol = @"cable.connector"; break;
+        case ASB_VIEWER_CLIPBOARD: symbol = @"list.clipboard"; break;
+        case ASB_VIEWER_FILES: symbol = @"folder"; break;
+        case ASB_VIEWER_HOTKEYS: symbol = @"keyboard"; break;
+        case ASB_VIEWER_MATCH: symbol = @"arrow.left.and.right.square"; break;
+        case ASB_VIEWER_FULLSCREEN: symbol = @"arrow.up.left.and.arrow.down.right"; break;
+        default: symbol = power ? @"power" : @"gearshape"; break;
+    }
+    if (symbol) item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.label];
+    return item;
+}
+
+- (void)refreshViewerToolbar {
+    if (!self.toolbar || !self.visible || self.isMiniaturized || self.inGrid) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now < _toolbarDue) return;
+    _toolbarDue = now + 0.25;
+    uint32_t state = self.sharingState;
+    if (self.displayOptions) state |= self.displayOptions(nil);
+    if ([self canChangeFullscreen]) state |= ASB_VIEWER_FULLSCREEN;
+    if (self.viewerFullscreen) state |= ASB_VIEWER_FULLSCREEN << 16;
+    if (self.attachedSheet) state &= 0xffff0000u;
+    if (state == _toolbarState) return;
+    _toolbarState = state;
+    uint32_t checked = state >> 16;
+    for (NSToolbarItem *item in self.toolbar.items) {
+        if (!item.tag) continue;
+        item.enabled = (state & item.tag) != 0;
+        BOOL on = (checked & item.tag) != 0;
+        if (item.tag == ASB_VIEWER_MICROPHONE) {
+            BOOL recording = checked & ASB_VIEWER_MIC_IN_USE;
+            BOOL idle = checked & ASB_VIEWER_MIC_IDLE;
+            BOOL active = checked & ASB_VIEWER_MIC_ACTIVE;
+            item.toolTip = recording ? @"Microphone shared — guest capture active" :
+                idle ? @"Microphone shared — guest capture idle" : active ? @"Microphone shared — guest capture status unavailable" :
+                checked & ASB_VIEWER_MIC_ENABLED ? @"Microphone paused" : on ? @"Microphone muted" : item.label;
+            NSImage *mic = [NSImage imageWithSystemSymbolName:@"mic" accessibilityDescription:item.toolTip];
+            item.image = [NSImage imageWithSize:NSMakeSize(20, 18) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                [mic drawInRect:NSMakeRect(1, 0, 13, 18)];
+                NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(14, 12, 5, 5)];
+                if (recording || idle) {
+                    [(recording ? NSColor.blackColor : [NSColor colorWithSRGBRed:0.5 green:1.0/3 blue:0 alpha:1]) setStroke];
+                    [dot stroke];
+                }
+                NSColor *color = [NSColor colorWithSRGBRed:1 green:(idle ? 192.0/255 : 0) blue:0 alpha:1];
+                [(idle || active ? color : NSColor.systemGrayColor) set];
+                if (active && !recording && !idle) [dot stroke]; else [dot fill];
+                return YES;
+            }];
+        } else if (item.tag == ASB_VIEWER_MUTE || item.tag == ASB_VIEWER_FULLSCREEN) {
+            BOOL mute = item.tag == ASB_VIEWER_MUTE;
+            item.toolTip = mute ? (on ? @"Unmute audio" : @"Mute audio") : (on ? @"Exit Full Screen" : @"Enter Full Screen");
+            NSString *symbol = mute ? (on ? @"speaker.slash" : @"speaker.wave.2") :
+                (on ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right");
+            item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.toolTip];
+        } else if (item.tag & (ASB_VIEWER_USB | ASB_VIEWER_CLIPBOARD | ASB_VIEWER_HOTKEYS | ASB_VIEWER_MATCH)) {
+            item.style = on ? NSToolbarItemStyleProminent : NSToolbarItemStylePlain;
+        }
+    }
 }
 
 - (void)stopAudio:(NSNotification *)notification {
@@ -277,7 +400,6 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)toggleAudioMute:(id)sender {
     _audio.audioMuted = !_audio.audioMuted;
-    self.title = [NSString stringWithFormat:@"%@%@ — Display", _audio.audioMuted ? @"🔇 " : @"", self.vmName];
 }
 
 - (uint32_t)sharingState {
@@ -295,18 +417,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)populateViewerMenu:(NSMenu *)menu {
     [menu removeAllItems];
-    if (_audio) {
-        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
-        mute.target = self;
-        mute.tag = ASB_VIEWER_MUTE;
-        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
-    }
-    if (self.populateViewerOptions) self.populateViewerOptions(menu);
     uint32_t state = self.sharingState;
-    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
-    clipboard.tag = ASB_VIEWER_CLIPBOARD;
-    clipboard.target = self;
-    clipboard.state = (state >> 16) & ASB_VIEWER_CLIPBOARD ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *share = [menu addItemWithTitle:@"Share microphone" action:nil keyEquivalent:@""];
     share.tag = ASB_VIEWER_MICROPHONE;
     share.enabled = (state & ASB_VIEWER_MICROPHONE) != 0;
@@ -315,6 +426,12 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         NSMenu *inputs = [NSMenu new];
         inputs.delegate = self;
         share.submenu = inputs;
+    }
+    if (_audio) {
+        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
+        mute.target = self;
+        mute.tag = ASB_VIEWER_MUTE;
+        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
     }
     if (asb_mac_vm_usb(self.vmId)) {
         NSMenuItem *usb = [menu addItemWithTitle:@"USB devices" action:nil keyEquivalent:@""];
@@ -328,18 +445,30 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
             usb.submenu.delegate = self;
         }
     }
+    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
+    clipboard.tag = ASB_VIEWER_CLIPBOARD;
+    clipboard.target = self;
+    clipboard.state = (state >> 16) & ASB_VIEWER_CLIPBOARD ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
     files.target=self;files.enabled=(state & ASB_VIEWER_FILES) != 0;
-    if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *fullscreen = [menu addItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
-                                            action:@selector(toggleFullScreen:) keyEquivalent:@""];
+    if (self.displayOptions) self.displayOptions(menu);
+    NSInteger match = [menu indexOfItemWithTag:ASB_VIEWER_MATCH];
+    NSMenuItem *fullscreen = [menu insertItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
+        action:@selector(toggleFullScreen:) keyEquivalent:@"" atIndex:match < 0 ? menu.numberOfItems : match + 1];
+    fullscreen.tag = ASB_VIEWER_FULLSCREEN;
     fullscreen.target = self;
     fullscreen.enabled = [self canChangeFullscreen];
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)inputs {
     [inputs removeAllItems];
+    if ([inputs.identifier isEqualToString:@"options"]) {
+        if (self.displayOptions) self.displayOptions(inputs);
+        for (NSMenuItem *item in inputs.itemArray)
+            if (!(item.tag & (ASB_VIEWER_HDR | ASB_VIEWER_AUTO_DISPLAYS))) [inputs removeItem:item];
+        return;
+    }
     if ([inputs.identifier isEqualToString:@"usb"]) {
         [self populateUSBMenu:inputs];
         return;
@@ -356,6 +485,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         item.target = self;
         if (asb_mic_selected(self.vmId, device.uniqueID.UTF8String)) item.state = NSControlStateValueOn;
     }
+    if (inputs.numberOfItems == 1)
+        [inputs addItemWithTitle:@"No microphone available" action:nil keyEquivalent:@""].enabled = NO;
     [inputs addItem:NSMenuItem.separatorItem];
     NSMenuItem *background = [inputs addItemWithTitle:@"Send microphone audio when this VM is in the background"
         action:@selector(toggleMicrophoneBackground:) keyEquivalent:@""];
@@ -932,7 +1063,7 @@ static AsbVmMenuPanel *activeVmMenu;
 {
     if (_closed) return;
     NSWindow *window = _view.window;
-    if ([window isKindOfClass:AsbViewerWindow.class]) [(AsbViewerWindow *)window refreshAudioStatus];
+    if ([window isKindOfClass:AsbViewerWindow.class]) [(AsbViewerWindow *)window refreshViewerToolbar];
     if (!_input) {
         AsbMacHeadlessTarget target={0};
         if (asb_mac_target(_identity,&target)) {

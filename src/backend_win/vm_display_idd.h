@@ -4,6 +4,8 @@
 #include <windows.h>
 #include "hcs_vm.h"
 
+#define ASB_VIEWER_VM_ID_PROPERTY L"AppSandbox.ViewerVmId"
+
 typedef struct VmDisplayIdd VmDisplayIdd;
 typedef struct {
     RECT frame, panel;

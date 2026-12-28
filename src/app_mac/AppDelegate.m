@@ -90,6 +90,11 @@ static NSImage *menuBarLogo(void) {
         [NSApp activateIgnoringOtherApps:YES];
         [self installMenuItems];
     }
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                                      NSWindowWillCloseNotification])
+        [center addObserver:self selector:@selector(viewerMenuFocusChanged:) name:name object:nil];
+    [self updateViewerMenuForWindow:NSApp.keyWindow];
     @try {
         [self installStatusItem];
     } @catch (NSException *exception) {
@@ -219,6 +224,21 @@ static NSImage *menuBarLogo(void) {
     if (self.statusItem.menu) [self updateVmItems:self.statusItem.menu startingAt:self.statusVmStart];
 }
 
+- (NSMenu *)vmActionsForId:(NSNumber *)vmId powerOnly:(BOOL)powerOnly {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = powerOnly;
+    if (powerOnly) menu.identifier = @"viewerPower";
+    NSArray<NSString *> *titles = @[@"Start", @"Connect", powerOnly ? @"Shut Down" : @"Shutdown",
+                                   powerOnly ? @"Force Stop…" : @"Force Stop"];
+    for (NSInteger action = powerOnly ? VmMenuShutdown : VmMenuStart; action <= VmMenuForceStop; ++action) {
+        NSMenuItem *item = [menu addItemWithTitle:titles[action - 1] action:@selector(performVmMenuAction:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = action;
+        item.representedObject = vmId;
+    }
+    return menu;
+}
+
 - (void)updateVmItems:(NSMenu *)menu startingAt:(NSInteger)position {
     NSMutableDictionary<NSNumber *, NSMenuItem *> *entries = [NSMutableDictionary dictionary];
     for (NSMenuItem *item in menu.itemArray)
@@ -237,18 +257,7 @@ static NSImage *menuBarLogo(void) {
         if (!entry) {
             entry = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
             entry.representedObject = vmId;
-            NSMenu *actions = [[NSMenu alloc] initWithTitle:@(vm->name)];
-            actions.autoenablesItems = NO;
-            entry.submenu = actions;
-            NSArray<NSString *> *titles = @[@"Start", @"Connect", @"Shutdown", @"Force Stop"];
-            for (NSInteger action = VmMenuStart; action <= VmMenuForceStop; ++action) {
-                NSMenuItem *item = [actions addItemWithTitle:titles[action - 1]
-                                                    action:@selector(performVmMenuAction:)
-                                             keyEquivalent:@""];
-                item.target = self;
-                item.tag = action;
-                item.representedObject = vmId;
-            }
+            entry.submenu = [self vmActionsForId:vmId powerOnly:NO];
         }
         [entries removeObjectForKey:vmId];
         if ([menu indexOfItem:entry] != position) {
@@ -290,9 +299,17 @@ static NSImage *menuBarLogo(void) {
         case VmMenuStart: rc = asb_mac_vm_start(vm_id); break;
         case VmMenuConnect: rc = ui_open_display(vm_id); break;
         case VmMenuShutdown:
-        case VmMenuForceStop:
-            if (!ui_confirm_shutdown(vm_id, item.tag == VmMenuForceStop)) return;
-            rc = asb_mac_vm_stop(vm_id, item.tag == VmMenuForceStop); break;
+        case VmMenuForceStop: {
+            AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+            if (!vm) return;
+            uint64_t run = vm->run_id;
+            BOOL force = item.tag == VmMenuForceStop;
+            if (!ui_confirm_shutdown(vm_id, force, [item.menu.identifier isEqual:@"viewerPower"])) return;
+            vm = asb_mac_vm_find_by_id(vm_id);
+            if (!vm || vm->run_id != run || ![self validateMenuItem:item]) return;
+            rc = asb_mac_vm_stop(vm_id, force);
+            break;
+        }
     }
     if (rc != BACKEND_OK && rc != BACKEND_ERR_NOT_FOUND && rc != BACKEND_ERR_NOT_RUNNING) {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -326,7 +343,9 @@ static NSImage *menuBarLogo(void) {
     self.viewerMenuItem.title = viewer.vmName ?: @"";
     self.viewerMenuItem.submenu.title = self.viewerMenuItem.title;
     self.viewerMenuItem.hidden = !viewer.vmName.length;
-    if (viewer) [viewer populateViewerMenu:self.viewerMenuItem.submenu];
+    if (viewer && !viewer.inGrid && !viewer.toolbar)
+        [viewer installToolbarWithPowerMenu:[self vmActionsForId:@(viewer.vmId) powerOnly:YES]];
+    if (viewer && self.viewerMenuItem) [viewer populateViewerMenu:self.viewerMenuItem.submenu];
 }
 
 - (void)viewerMenuFocusChanged:(NSNotification *)notification {
@@ -361,11 +380,6 @@ static NSImage *menuBarLogo(void) {
     self.viewerMenuItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     self.viewerMenuItem.submenu = viewerMenu;
     [mainMenu addItem:self.viewerMenuItem];
-    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
-                                      NSWindowWillCloseNotification])
-        [center addObserver:self selector:@selector(viewerMenuFocusChanged:) name:name object:nil];
-    [self updateViewerMenuForWindow:NSApp.keyWindow];
     [NSApp setMainMenu:mainMenu];
 }
 
@@ -376,7 +390,7 @@ static NSImage *menuBarLogo(void) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    if (!ui_confirm_shutdown(0, YES)) return NSTerminateCancel;
+    if (!ui_confirm_shutdown(0, YES, NO)) return NSTerminateCancel;
 
     if (self.headlessQuitHandler) self.headlessQuitHandler();
     return NSTerminateNow;

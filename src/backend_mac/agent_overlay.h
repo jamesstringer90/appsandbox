@@ -2,7 +2,7 @@
 #include "../core/viewer_options.h"
 
 FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
-@interface AsbViewerWindow:NSWindow <NSMenuDelegate>
+@interface AsbViewerWindow:NSWindow <NSMenuDelegate, NSToolbarDelegate>
 @property(nonatomic,copy) NSString *vmName;
 @property(nonatomic) uint64_t vmId;
 @property(nonatomic,readonly) uint32_t sharingState;
@@ -13,7 +13,8 @@ FOUNDATION_EXPORT NSString *const AsbAgentOverlayLayerName;
 @property(nonatomic,copy) void (^gridDidShow)(void);
 - (void)placeInGrid:(NSWindow *)host frame:(NSRect)frame;
 - (void)setGridPanelRect:(NSRect)rect dragVmId:(uint64_t)dragVmId;
-@property(nonatomic,copy) void (^populateViewerOptions)(NSMenu *menu);
+@property(nonatomic,copy) uint32_t (^displayOptions)(NSMenu *menu);
+- (void)installToolbarWithPowerMenu:(NSMenu *)menu;
 - (BOOL)setFullscreenEnabled:(BOOL)enabled;
 - (void)fullscreenTransitionFinished;
 - (void)startAudio;

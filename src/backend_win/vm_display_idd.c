@@ -120,7 +120,6 @@ static const GUID AUDIO_SERVICE_GUID =
 #define WM_IDD_USB_RESULT       (WM_USER + 113)
 #define WM_IDD_USB_SELECT       (WM_USER + 114)
 #define WM_IDD_FRAME_READY      (WM_USER + 100)
-#define WM_IDD_TITLE_CHANGED    (WM_USER + 110)
 #define WM_IDD_FOCUS            (WM_USER + 101)
 #define WM_IDD_INPUT_READY      (WM_USER + 102)
 #define WM_IDD_CURSOR_CHANGED   (WM_USER + 103)
@@ -247,8 +246,13 @@ struct VmDisplayIdd {
     volatile LONG           gpu_refresh_requested;
     CONDITION_VARIABLE      gpu_refresh_done;
     volatile LONG           rendered_size;
-    BOOL                    title_muted;
-    const wchar_t          *title_mic;
+    int                     bar_height;
+    int                     bar_inset;
+    int                     caption_width;
+    UINT                    caption_hover, caption_pressed;
+    HICON                   bar_icon;
+    HFONT                   caption_font;
+    BOOL                    fullscreen_hint;
     BOOL                    mic_background, mic_focused;
     HMENU                   mic_menu, usb_menu;
     UINT64                  usb_session;
@@ -400,6 +404,10 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_MICROPHONE     0x10A0
 #define IDM_MIC_BACKGROUND 0x10B0
 #define IDM_USB            0x10C0
+#define IDM_FULLSCREEN_HINT 0x10D0
+#define FULLSCREEN_HINT_INDEX 16
+#define SHUTDOWN_INDEX 17
+#define FORCE_STOP_INDEX 18
 #define IDM_MIC_OFF        0x1100
 #define IDM_MIC_FIRST      0x1110
 #define IDM_USB_FIRST      0x2200
@@ -407,7 +415,7 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_USB_END        (IDM_USB_AVAILABLE + 64 * 16)
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
     IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,
-    [ASB_VIEWER_USB_INDEX]=IDM_USB};
+    [ASB_VIEWER_USB_INDEX]=IDM_USB,[FULLSCREEN_HINT_INDEX]=IDM_FULLSCREEN_HINT};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -519,7 +527,11 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+        POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+        MapWindowPoints(hwnd,GetParent(hwnd),&pt,1);
+        return SendMessageW(GetParent(hwnd),msg,wp,MAKELPARAM(pt.x,pt.y));
+    }
     case WM_MOUSEWHEEL:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
@@ -743,9 +755,9 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d}\n",
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d}\n",
                  d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
-                 d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0) > 0;
+                 d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -764,6 +776,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
     d->match_window_preferred = TRUE;
+    d->fullscreen_hint = TRUE;
     if (!d->vhdx_path[0]) return;
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
@@ -786,6 +799,9 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"microphoneInBackground", &value) ||
             api_json_get_int(buf, L"microphoneInBackground", &value))
             d->mic_background = value == 1;
+        if (api_json_get_bool(buf, L"showFullscreenMenuHint", &value) ||
+            api_json_get_int(buf, L"showFullscreenMenuHint", &value))
+            d->fullscreen_hint = value != 0;
     }
     fclose(f);
 }
@@ -1115,7 +1131,6 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     d->agent_waiting=waiting;d->agent_finished=finished;
     if (InterlockedExchange(&d->agent_control,state)!=state) {
         changed=TRUE;
-        PostMessageW(d->hwnd,WM_IDD_TITLE_CHANGED,0,0);
         PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
     }
     if (InterlockedExchange(&d->agent_x,(LONG)status.x)!=(LONG)status.x) changed=TRUE;
@@ -2030,10 +2045,114 @@ static BOOL idd_window_controls_size(VmDisplayIdd *d)
         (d->shared_resize || (!d->shared_ready && GetTickCount64() < d->size_reconnect_until));
 }
 
+static RECT idd_window_frame(UINT dpi, BOOL toolbar)
+{
+    RECT frame = {0};
+    AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    if (toolbar) frame.top = -MulDiv(40, dpi, 96);
+    return frame;
+}
+
+static const struct {
+    UINT hit, index;
+    WCHAR glyph;
+} caption_buttons[] = {{HTMINBUTTON, 2, L'\xe921'}, {HTMAXBUTTON, 3, L'\xe922'}, {HTCLOSE, 5, L'\xe8bb'}};
+
+static RECT idd_caption_rect(VmDisplayIdd *d, int right, int button)
+{
+    int width = d->caption_width / ARRAYSIZE(caption_buttons);
+    int left = right - d->caption_width + button * width;
+    RECT rect = {left, d->bar_inset, left + width, d->bar_height};
+    return rect;
+}
+
+static UINT idd_caption_hit(VmDisplayIdd *d, int right, POINT point)
+{
+    for (int i = 0; i < ARRAYSIZE(caption_buttons); i++) {
+        RECT rect = idd_caption_rect(d, right, i);
+        if (PtInRect(&rect, point)) return caption_buttons[i].hit;
+    }
+    return 0;
+}
+
+static void idd_caption_state(VmDisplayIdd *d, UINT hover, UINT pressed)
+{
+    if (d->caption_hover == hover && d->caption_pressed == pressed) return;
+    d->caption_hover = hover;
+    d->caption_pressed = pressed;
+    RECT buttons;
+    GetClientRect(d->hwnd, &buttons);
+    buttons.left = buttons.right - d->caption_width;
+    buttons.bottom = d->bar_height;
+    InvalidateRect(d->hwnd, &buttons, FALSE);
+    if (hover && !pressed) {
+        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE | TME_NONCLIENT, d->hwnd, 0};
+        TrackMouseEvent(&track);
+    }
+}
+
+static void idd_update_frame(VmDisplayIdd *d)
+{
+    UINT dpi = GetDpiForWindow(d->hwnd);
+    RECT frame = {0};
+    if (d->caption_pressed && GetCapture() == d->hwnd) ReleaseCapture();
+    if (d->bar_icon) DestroyIcon(d->bar_icon);
+    if (d->caption_font) DeleteObject(d->caption_font);
+    d->bar_icon = NULL;
+    d->caption_font = NULL;
+    d->caption_hover = d->caption_pressed = 0;
+    d->caption_width = 0;
+    if (!d->in_grid && !d->fullscreen && agent_overlay_is_ready(d->agent_overlay)) {
+        frame = idd_window_frame(dpi, TRUE);
+        d->caption_width = (int)ARRAYSIZE(caption_buttons) * MulDiv(46, dpi, 96);
+        d->caption_font = CreateFontW(-MulDiv(10, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
+        LoadIconWithScaleDown(d->hInstance, MAKEINTRESOURCEW(IDI_APPSANDBOX),
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), &d->bar_icon);
+    }
+    d->bar_inset = IsZoomed(d->hwnd) ? frame.bottom : 0;
+    d->bar_height = d->bar_inset - frame.top;
+    agent_overlay_set_layout(d->agent_overlay,d->fullscreen,d->bar_height,d->bar_inset,d->caption_width);
+}
+
+static void idd_paint_title(VmDisplayIdd *d, HDC dc)
+{
+    BOOL light = agent_overlay_light(d->agent_overlay);
+    RECT bar;
+    GetClientRect(d->hwnd, &bar);
+    bar.bottom = d->bar_height;
+    SetDCBrushColor(dc, light ? RGB(243,243,243) : RGB(35,37,42));
+    FillRect(dc, &bar, GetStockObject(DC_BRUSH));
+    if (d->bar_icon) {
+        UINT dpi = GetDpiForWindow(d->hwnd);
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        DrawIconEx(dc, MulDiv(13,dpi,96), (d->bar_height+d->bar_inset-size)/2, d->bar_icon, size, size, 0, NULL, DI_NORMAL);
+    }
+    HGDIOBJ prior = SelectObject(dc, d->caption_font);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < ARRAYSIZE(caption_buttons); i++) {
+        RECT rect = idd_caption_rect(d, bar.right, i);
+        UINT hit = caption_buttons[i].hit;
+        WCHAR glyph = hit == HTMAXBUTTON && IsZoomed(d->hwnd) ? L'\xe923' : caption_buttons[i].glyph;
+        BOOL hot = d->caption_hover == hit;
+        if (hot) {
+            BOOL pressed = d->caption_pressed == hit;
+            COLORREF fill = light ? (pressed ? RGB(212,212,212) : RGB(226,226,226)) :
+                                    (pressed ? RGB(69,71,76) : RGB(54,56,61));
+            if (hit == HTCLOSE) fill = pressed ? RGB(167,37,25) : RGB(196,43,28);
+            SetDCBrushColor(dc, fill);
+            FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+        }
+        SetTextColor(dc, light && !(hot && hit == HTCLOSE) ? RGB(25,27,32) : RGB(244,246,250));
+        DrawTextW(dc, &glyph, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SelectObject(dc, prior);
+}
+
 static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *clamped)
 {
     RECT rc;
-    if (!GetClientRect(d->hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
+    if (!d->render_hwnd || !GetClientRect(d->render_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
     BOOL windows = !_wcsicmp(d->os_type, L"Windows");
     DisplayWindowSize minimum = display_window_minimum(windows, d->shared_small_modes);
     DisplayWindowSize size = display_window_size((UINT)rc.right, (UINT)rc.bottom, minimum,
@@ -2046,7 +2165,6 @@ static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *cl
 
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 {
-    RECT rc;
     UINT width, height, mode, refresh;
     BOOL active, resize_window = FALSE;
     if (!d || !d->hwnd) return;
@@ -2092,12 +2210,8 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             if (d->size_mode == DISPLAY_SIZE_WINDOW) return;
             ShowWindow(d->hwnd, SW_RESTORE);
         }
-        rc.left = rc.top = 0;
-        rc.right = (LONG)width;
-        rc.bottom = (LONG)height;
-        AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
-            FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd));
-        SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+        RECT frame = idd_window_frame(GetDpiForWindow(d->hwnd), d->bar_height != 0);
+        SetWindowPos(d->hwnd, NULL, 0, 0, (LONG)width + frame.right - frame.left, (LONG)height + frame.bottom - frame.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
@@ -2690,11 +2804,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
 
     if (frame_uploaded && d->hwnd) {
         LONG size = MAKELONG(d->frame_width, d->frame_height);
-        if (InterlockedExchange(&d->rendered_size, size) != size ||
-            d->title_muted != d->audio_muted) {
-            d->title_muted = d->audio_muted;
-            PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
-        }
+        InterlockedExchange(&d->rendered_size, size);
     }
     d->ctx->lpVtbl->OMSetRenderTargets(d->ctx, 1, &d->rtv, NULL);
     d->ctx->lpVtbl->RSSetViewports(d->ctx, 1, &vp);
@@ -3501,20 +3611,20 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
 static void idd_append_options(HMENU menu,BOOL windowsGuest)
 {
-    AppendMenuW(menu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MICROPHONE, L"Share microphone");
+    AppendMenuW(menu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USB, L"USB devices");
-    AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
     AppendMenuW(menu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
+    AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
+    if (windowsGuest)
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
     AppendMenuW(menu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
     if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
                     L"Automatically disable non AppSandbox displays");
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
-    if (windowsGuest)
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
     AppendMenuW(menu, MF_STRING, IDM_SHOW_LOG, L"Show Viewer Log");
 }
 
@@ -3532,25 +3642,21 @@ static HMENU idd_submenu(HMENU menu, UINT command)
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
-    wchar_t title[300];
     MSG msg;
     HRESULT apartment = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     ensure_idd_class(d->hInstance);
 
-    swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
-
     /* Compute outer window size so the client area is exactly 1920x1080 */
     {
         DWORD style   = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | (d->grid_only ? 0 : WS_VISIBLE);
         DWORD exstyle = 0;
-        RECT wr = { 0, 0, 1920, 1080 };
-        AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+        RECT frame = idd_window_frame(GetDpiForSystem(), TRUE);
 
         d->hwnd = CreateWindowExW(
-            exstyle, IDD_DISPLAY_CLASS, title, style,
+            exstyle, IDD_DISPLAY_CLASS, d->vm_name, style,
             CW_USEDEFAULT, CW_USEDEFAULT,
-            wr.right - wr.left, wr.bottom - wr.top,
+            DEFAULT_WIDTH + frame.right - frame.left, DEFAULT_HEIGHT + frame.bottom - frame.top,
             NULL, NULL, d->hInstance, d);
     }
 
@@ -3652,7 +3758,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->render_retry_at = GetTickCount64() + 1000;
     }
     if (SUCCEEDED(apartment))
-        d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
+        d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_VIEWER_OPTIONS,d->vm_id);
 
     SendMessageW(d->hwnd,WM_IDD_GRID,0,0);
 
@@ -3725,11 +3831,14 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
     idd_update_relative_mouse(d);
     agent_overlay_cancel_input(d->agent_overlay);
     InterlockedExchange(&d->fullscreen,enabled);
+    idd_update_frame(d);
     if (enabled && !ui_fit_fullscreen(d->hwnd,MonitorFromWindow(d->hwnd,MONITOR_DEFAULTTONEAREST)))
         InterlockedExchange(&d->fullscreen,FALSE);
-    if (!d->fullscreen) ui_restore_window(d->hwnd,&d->windowed_placement,d->windowed_style);
+    if (!d->fullscreen) {
+        if (enabled) idd_update_frame(d);
+        ui_restore_window(d->hwnd,&d->windowed_placement,d->windowed_style);
+    }
     d->input_sizing=FALSE;
-    agent_overlay_set_fullscreen(d->agent_overlay,d->fullscreen);
     idd_update_display_size(d,FALSE);
     idd_update_relative_mouse(d);
     asb_events_changed();
@@ -3771,6 +3880,8 @@ static void idd_apply_grid(VmDisplayIdd *d)
         if (!ui_make_borderless(d->hwnd,&d->windowed_placement,&d->windowed_style)) return;
         SetWindowLongPtrW(d->hwnd,GWLP_HWNDPARENT,(LONG_PTR)d->main_hwnd);
         d->in_grid=TRUE;
+        agent_overlay_cancel_input(d->agent_overlay);
+        idd_update_frame(d);
         EnterCriticalSection(&d->frame_cs);
         d->size_mode=DISPLAY_SIZE_WINDOW;
         LeaveCriticalSection(&d->frame_cs);
@@ -3825,16 +3936,13 @@ static void idd_apply_grid(VmDisplayIdd *d)
     idd_update_relative_mouse(d);
 }
 
-static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
+static int idd_frame_hdr_state(VmDisplayIdd *d, int state)
 {
-    int state = asb_vm_display_hdr_state(vm);
     if (state < 0) return -1;
-    EnterCriticalSection(&d->frame_cs);
     BOOL ready = d->shared_ready && !d->shared_disabled && d->shared_front >= 0;
     state = display_hdr_frame_state(state, d->shared_format == DXGI_FORMAT_R16G16B16A16_FLOAT,
         d->shared_format == DXGI_FORMAT_R10G10B10A2_UNORM && (d->shared_color_flags & DISPLAY_GPU_COLOR_PQ),
         d->shared_color_flags);
-    LeaveCriticalSection(&d->frame_cs);
     return ready ? state : -1;
 }
 
@@ -3847,31 +3955,42 @@ static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
         agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
 
-static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
+static BOOL idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked,BOOL polling)
 {
-    AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-    int hdr = idd_viewer_hdr_state(d, vm);
+    VmInstance *inst=asb_find_vm_by_id(d->vm_id);
+    AsbVm vm=(AsbVm)inst;
+    int hdr=asb_vm_display_hdr_state(vm);
+    if (polling) {
+        if (!TryEnterCriticalSection(&d->frame_cs)) return FALSE;
+    } else EnterCriticalSection(&d->frame_cs);
+    hdr=idd_frame_hdr_state(d,hdr);
+    BOOL match=idd_can_match_window(d);
+    BOOL matching=match && d->size_mode==DISPLAY_SIZE_WINDOW;
+    LeaveCriticalSection(&d->frame_cs);
     DWORD sharing=idd_sharing_state(d,asb_mic_status(d->vm_id));
-    *enabled=LOWORD(sharing)|8;
-    *checked=HIWORD(sharing)&ASB_VIEWER_TOOLBAR;
-    if (!d->in_grid && agent_overlay_is_ready(d->agent_overlay)) *enabled|=128;
-    if (d->fullscreen) *checked|=128;
+    *enabled=LOWORD(sharing)|ASB_VIEWER_HOTKEYS;
+    *checked=HIWORD(sharing);
+    if (d->main_hwnd && !d->in_grid && inst && inst->running && !inst->is_template && !inst->starting && !inst->building_vhdx) {
+        *enabled|=1u<<FORCE_STOP_INDEX;
+        if (!inst->shutdown_requested) *enabled|=1u<<SHUTDOWN_INDEX;
+    }
+    *enabled|=1u<<FULLSCREEN_HINT_INDEX;
+    if (d->fullscreen_hint) *checked|=1u<<FULLSCREEN_HINT_INDEX;
+    if (!d->in_grid && agent_overlay_is_ready(d->agent_overlay)) *enabled|=ASB_VIEWER_FULLSCREEN;
+    if (d->fullscreen) *checked|=ASB_VIEWER_FULLSCREEN;
     if (!_wcsicmp(d->os_type,L"Windows")) {
         int state=asb_vm_display_monitor_state(vm);
-        if (state>=0) *enabled|=256;
-        if (state>0) *checked|=256;
+        if (state>=0) *enabled|=ASB_VIEWER_AUTO_DISPLAYS;
+        if (state>0) *checked|=ASB_VIEWER_AUTO_DISPLAYS;
     }
-    *enabled|=512;
-    if (hdr >= 0) *enabled|=64;
-    if (hdr > 0) *checked|=64;
-    if (asb_vm_sas_supported(vm)) *enabled|=1;
-    EnterCriticalSection(&d->frame_cs);
-    if (idd_can_match_window(d)) {
-        if (!d->in_grid) *enabled|=2;
-        if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
-    }
-    LeaveCriticalSection(&d->frame_cs);
-    if (d->transmit_hotkeys) *checked|=8;
+    *enabled|=ASB_VIEWER_LOG;
+    if (hdr >= 0) *enabled|=ASB_VIEWER_HDR;
+    if (hdr > 0) *checked|=ASB_VIEWER_HDR;
+    if (asb_vm_sas_supported(vm)) *enabled|=ASB_VIEWER_SAS;
+    if (match && !d->in_grid) *enabled|=ASB_VIEWER_MATCH;
+    if (matching) *checked|=ASB_VIEWER_MATCH;
+    if (d->transmit_hotkeys) *checked|=ASB_VIEWER_HOTKEYS;
+    return TRUE;
 }
 
 static void idd_update_options(HMENU menu,UINT enabled,UINT checked)
@@ -4099,6 +4218,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     if (msg == WM_CREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        VmDisplayIdd *viewer = cs->lpCreateParams;
+        if (!SetPropW(hwnd, ASB_VIEWER_VM_ID_PROPERTY, (HANDLE)(UINT_PTR)viewer->vm_id)) return -1;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
         AddClipboardFormatListener(hwnd);
         return 0;
@@ -4106,9 +4227,81 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     d = (VmDisplayIdd *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
+    if (d && d->bar_height) {
+        if (msg==WM_NCCALCSIZE && wp) {
+            RECT *client=&((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
+            LONG top=client->top;
+            DefWindowProcW(hwnd,msg,wp,lp);
+            client->top=top;
+            return 0;
+        }
+        if (msg==WM_GETTITLEBARINFOEX && lp) {
+            TITLEBARINFOEX *info=(TITLEBARINFOEX *)lp;
+            LRESULT result=DefWindowProcW(hwnd,msg,wp,lp);
+            if (info->cbSize!=sizeof(*info)) return result;
+            RECT bar;
+            GetClientRect(hwnd,&bar);
+            bar.top=d->bar_inset;
+            bar.bottom=d->bar_height;
+            MapWindowPoints(hwnd,NULL,(POINT *)&bar,2);
+            info->rcTitleBar=bar;
+            for (int i=0;i<ARRAYSIZE(caption_buttons);i++) {
+                RECT rect=idd_caption_rect(d,bar.right,i);
+                OffsetRect(&rect,0,bar.top-d->bar_inset);
+                info->rgrect[caption_buttons[i].index]=rect;
+            }
+            return result;
+        }
+        if (msg==WM_NCHITTEST) {
+            POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+            ScreenToClient(hwnd,&pt);
+            if (pt.y<d->bar_inset || pt.y>=d->bar_height) return DefWindowProcW(hwnd,msg,wp,lp);
+            RECT client;
+            GetClientRect(hwnd,&client);
+            if (pt.x<0 || pt.x>=client.right) return DefWindowProcW(hwnd,msg,wp,lp);
+            UINT button=idd_caption_hit(d,client.right,pt);
+            if (button) return button;
+            int edge=GetSystemMetricsForDpi(SM_CYSIZEFRAME,GetDpiForWindow(hwnd));
+            if (!IsZoomed(hwnd) && pt.y<edge) return HTTOP;
+            if (pt.x<d->bar_height-d->bar_inset) return HTSYSMENU;
+            return agent_overlay_hit_test(d->agent_overlay,pt)?HTCLIENT:HTCAPTION;
+        }
+        if (msg==WM_NCMOUSEMOVE || msg==WM_NCLBUTTONDOWN) {
+            UINT button=wp==HTMINBUTTON || wp==HTMAXBUTTON || wp==HTCLOSE ? (UINT)wp : 0;
+            if (msg==WM_NCLBUTTONDOWN && button) {
+                SetCapture(hwnd);
+                if (GetCapture()==hwnd) idd_caption_state(d,button,button);
+                return 0;
+            }
+            idd_caption_state(d,button,0);
+        } else if (msg==WM_CAPTURECHANGED || (msg==WM_NCMOUSELEAVE && !d->caption_pressed)) {
+            idd_caption_state(d,0,0);
+        } else if (d->caption_pressed && (msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)) {
+            POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+            RECT client;
+            GetClientRect(hwnd,&client);
+            UINT pressed=d->caption_pressed;
+            BOOL over=idd_caption_hit(d,client.right,pt)==pressed;
+            if (msg==WM_MOUSEMOVE) idd_caption_state(d,over?pressed:0,pressed);
+            else {
+                ReleaseCapture();
+                if (over) {
+                    UINT command=pressed==HTCLOSE?SC_CLOSE:pressed==HTMINBUTTON?SC_MINIMIZE:IsZoomed(hwnd)?SC_RESTORE:SC_MAXIMIZE;
+                    ClientToScreen(hwnd,&pt);
+                    PostMessageW(hwnd,WM_SYSCOMMAND,command,MAKELPARAM(pt.x,pt.y));
+                }
+            }
+            return 0;
+        }
+    }
     if (d && d->grid_panel && msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) return 0;
     if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
     if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
+    if (d && d->bar_height && msg>=WM_MOUSEMOVE && msg<=WM_MBUTTONDBLCLK) {
+        int y=(SHORT)HIWORD(lp)-d->bar_height;
+        if (y<0 && !d->mouse_buttons) return 0;
+        lp=MAKELPARAM(LOWORD(lp),y);
+    }
 
     switch (msg) {
     case WM_IDD_GRID:
@@ -4117,27 +4310,44 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_IDD_OPTION_STATE:
         if (d && !d->stop) {
             UINT enabled,checked;
-            idd_viewer_option_state(d,&enabled,&checked);
+            idd_viewer_option_state(d,&enabled,&checked,FALSE);
             return MAKELRESULT(enabled,checked);
         }
         return 0;
     case WM_IDD_VIEWER_OPTIONS:
-        if (d && !d->stop && (lp || d->fullscreen)) {
+        if (d && !d->stop && (lp || !d->in_grid)) {
+            if (wp==(WPARAM)-1 && !d->fullscreen && !d->bar_height) {
+                idd_update_frame(d);
+                SetWindowPos(hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+            }
             UINT enabled=0,checked=0;
-            idd_viewer_option_state(d,&enabled,&checked);
+            idd_viewer_option_state(d,&enabled,&checked,FALSE);
+            if (!lp && (wp==SHUTDOWN_INDEX || wp==FORCE_STOP_INDEX) && (enabled&(1u<<wp))) {
+                PostMessageW(d->main_hwnd,WM_VIEWER_POWER,(d->token<<1)|(wp==FORCE_STOP_INDEX),(LPARAM)hwnd);
+                return 0;
+            }
             if (!lp && wp >= IDM_USB_FIRST && wp < IDM_USB_END) {
                 vm_display_idd_select_option(d, d->usb_menu, (UINT)wp, 0);
                 return 0;
             }
-            if (wp<ARRAYSIZE(g_viewer_commands) && g_viewer_commands[wp] && (enabled&(1u<<wp))) {
+            if (!lp && (enabled&ASB_VIEWER_MICROPHONE) &&
+                (wp==IDM_MIC_OFF || wp==IDM_MIC_BACKGROUND || (wp>=IDM_MIC_FIRST && wp<IDM_MIC_FIRST+256*16)) &&
+                GetMenuState(d->mic_menu,(UINT)wp,MF_BYCOMMAND)!=(UINT)-1) {
+                SendMessageW(hwnd,WM_SYSCOMMAND,wp,0);
+            } else if (wp<ARRAYSIZE(g_viewer_commands) && g_viewer_commands[wp] && (enabled&(1u<<wp))) {
                 if (!lp && g_viewer_commands[wp] == IDM_USB) {
                     usb_menu(d->usb_menu, d->vm_id);
-                    agent_overlay_submenu(d->agent_overlay, d->usb_menu);
+                    agent_overlay_submenu(d->agent_overlay, (UINT)wp, d->usb_menu);
+                    return 0;
+                }
+                if (!lp && g_viewer_commands[wp] == IDM_MICROPHONE) {
+                    microphone_menu(d);
+                    agent_overlay_submenu(d->agent_overlay, (UINT)wp, d->mic_menu);
                     return 0;
                 }
                 SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
                 if (lp) return 0;
-                idd_viewer_option_state(d,&enabled,&checked);
+                idd_viewer_option_state(d,&enabled,&checked,FALSE);
             }
             if (!lp) agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
         }
@@ -4166,7 +4376,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) {
             UINT enabled,checked;
             HMENU menu = GetSystemMenu(hwnd, FALSE);
-            idd_viewer_option_state(d,&enabled,&checked);
+            idd_viewer_option_state(d,&enabled,&checked,FALSE);
             idd_update_options(menu,enabled,checked);
         }
         break;
@@ -4219,7 +4429,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (d && (wp & 0xFFF0) == IDM_USE_HDR) {
             AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-            int state = idd_viewer_hdr_state(d, vm);
+            int state = asb_vm_display_hdr_state(vm);
+            EnterCriticalSection(&d->frame_cs);
+            state = idd_frame_hdr_state(d,state);
+            LeaveCriticalSection(&d->frame_cs);
             if (state >= 0 && FAILED(asb_vm_set_display_hdr_enabled(vm, !state)))
                 idd_log(d, L"Could not queue the HDR setting.");
             return 0;
@@ -4229,6 +4442,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int state = asb_vm_display_monitor_state(vm);
             if (state >= 0 && FAILED(asb_vm_set_display_monitor_enabled(vm, !state)))
                 idd_log(d, L"Could not queue the display watcher setting.");
+            return 0;
+        }
+        if (d && (wp & 0xFFF0) == IDM_FULLSCREEN_HINT) {
+            d->fullscreen_hint = !d->fullscreen_hint;
+            if (!idd_display_settings_save(d))
+                idd_log(d, L"Could not save viewer settings.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_SHARE_CLIPBOARD) {
@@ -4290,7 +4509,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 CheckMenuItem(sysmenu, IDM_AUDIO_MUTE,
                               MF_BYCOMMAND | (d->audio_muted ? MF_CHECKED : MF_UNCHECKED));
             }
-            PostMessageW(hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
             idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
             return 0;
         }
@@ -4407,7 +4625,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        RemovePropW(hwnd, ASB_VIEWER_VM_ID_PROPERTY);
         KillTimer(hwnd, IDT_PRESENT);
+        if (d && d->bar_icon) DestroyIcon(d->bar_icon);
+        if (d && d->caption_font) DeleteObject(d->caption_font);
         if (d && d->mic_menu) clear_microphones(d->mic_menu);
         if (d) idd_remove_kbd_hook(d);  /* safety net if WM_CLOSE was bypassed */
         if (d) {
@@ -4424,28 +4645,22 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
         if (d && (d->fullscreen || d->in_grid)) return 0;
-        DWORD style   = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
-        DWORD exstyle = (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE);
-        RECT wr;
+        RECT frame = idd_window_frame(GetDpiForWindow(hwnd), d && d->bar_height);
+        LONG border_width = frame.right - frame.left;
+        LONG border_height = frame.bottom - frame.top;
         BOOL match_window = d && idd_window_controls_size(d);
-        wr.left = 0; wr.top = 0;
-        wr.right = 320;
-        wr.bottom = 180;
+        LONG min_width = d && d->bar_height ? MulDiv(320, GetDpiForWindow(hwnd), 96) : 320;
+        LONG min_height = 180;
         if (match_window) {
             DisplayWindowSize minimum = display_window_minimum(!_wcsicmp(d->os_type, L"Windows"), d->shared_small_modes);
-            wr.right = max(wr.right, (LONG)minimum.width);
-            wr.bottom = max(wr.bottom, (LONG)minimum.height);
+            min_width = max(min_width, (LONG)minimum.width);
+            min_height = max(min_height, (LONG)minimum.height);
         }
-        AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
-        mmi->ptMinTrackSize.x = wr.right - wr.left;
-        mmi->ptMinTrackSize.y = wr.bottom - wr.top;
+        mmi->ptMinTrackSize.x = min_width + border_width;
+        mmi->ptMinTrackSize.y = min_height + border_height;
         if (d && d->frame_width > 0 && d->frame_height > 0) {
-            wr.left = 0; wr.top = 0;
-            wr.right = (LONG)(match_window ? DISPLAY_MAX_WIDTH : d->frame_width);
-            wr.bottom = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : d->frame_height);
-            AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
-            mmi->ptMaxTrackSize.x = wr.right - wr.left;
-            mmi->ptMaxTrackSize.y = wr.bottom - wr.top;
+            mmi->ptMaxTrackSize.x = (LONG)(match_window ? DISPLAY_MAX_WIDTH : d->frame_width) + border_width;
+            mmi->ptMaxTrackSize.y = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : d->frame_height) + border_height;
         }
         return 0;
     }
@@ -4453,10 +4668,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (d) {
             RECT rc;
+            if (d->bar_height && ((wp==SIZE_MAXIMIZED && !d->bar_inset) || (wp==SIZE_RESTORED && d->bar_inset)))
+                idd_update_frame(d);
             idd_microphone_focus(d, hwnd, FALSE);
             GetClientRect(hwnd, &rc);
             if (d->render_hwnd)
-                MoveWindow(d->render_hwnd, 0, 0, rc.right, rc.bottom, TRUE);
+                MoveWindow(d->render_hwnd, 0, d->bar_height, rc.right, max(0,rc.bottom-d->bar_height), TRUE);
             agent_overlay_resize(d->agent_overlay);
             idd_request_render(d, TRUE);
             if (d->size_mode == DISPLAY_SIZE_WINDOW) idd_update_display_size(d, FALSE);
@@ -4473,6 +4690,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && d->fullscreen) {
             ui_fit_fullscreen(d->hwnd,MonitorFromRect((RECT *)lp,MONITOR_DEFAULTTONEAREST));
             agent_overlay_resize(d->agent_overlay);
+            return 0;
+        }
+        if (d && !d->in_grid) {
+            RECT *target=(RECT *)lp;
+            idd_update_frame(d);
+            SetWindowPos(hwnd,NULL,target->left,target->top,target->right-target->left,target->bottom-target->top,
+                SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
             return 0;
         }
         break;
@@ -4520,8 +4744,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        if (d) idd_request_render(d, FALSE);
+        HDC dc=BeginPaint(hwnd, &ps);
+        if (d && d->bar_height) idd_paint_title(d,dc);
+        if (d && ps.rcPaint.bottom > d->bar_height) idd_request_render(d, FALSE);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -4532,20 +4757,17 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ULONGLONG now = GetTickCount64();
             if (now >= d->options_due) {
                 d->options_due = now + 250;
-                if ((d->usb_open || agent_overlay_submenu_open(d->agent_overlay)) && vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
-                    agent_overlay_submenu(d->agent_overlay, d->usb_menu);
-                AsbMicrophoneStatus mic = asb_mic_status(d->vm_id);
+                if ((d->usb_open || agent_overlay_submenu_open(d->agent_overlay, ASB_VIEWER_USB_INDEX)) &&
+                    vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
+                    agent_overlay_submenu(d->agent_overlay, ASB_VIEWER_USB_INDEX, d->usb_menu);
                 if (d->in_grid) {
-                    DWORD options = idd_sharing_state(d, mic);
+                    DWORD options = idd_sharing_state(d, asb_mic_status(d->vm_id));
                     if (options != d->grid_options && PostMessageW(d->main_hwnd,WM_GRID_OPTIONS,d->token,options))
                         d->grid_options = options;
-                } else {
-                    const wchar_t *title = mic.active ? L" [Mic]" : mic.enabled ? L" [Mic paused]" :
-                                           mic.authorized ? L" [Mic muted]" : NULL;
-                    if (title != d->title_mic) {
-                        d->title_mic = title;
-                        PostMessageW(hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
-                    }
+                } else if (agent_overlay_is_ready(d->agent_overlay) && !IsIconic(hwnd)) {
+                    UINT enabled,checked;
+                    if (idd_viewer_option_state(d,&enabled,&checked,TRUE))
+                        agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
                 }
             }
             if (d->grid_dragging) idd_move_grid_preview(d);
@@ -4565,18 +4787,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_IDD_FRAME_READY:
         if (d) idd_request_render(d, FALSE);
-        return 0;
-
-    case WM_IDD_TITLE_CHANGED:
-        if (d) {
-            wchar_t title[300];
-            UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-            swprintf_s(title, ARRAYSIZE(title), L"%s%s Display %ux%u%s",
-                d->audio_muted ? L"\U0001F507 " : L"",
-                d->vm_name, (UINT)LOWORD(size), (UINT)HIWORD(size),
-                d->title_mic ? d->title_mic : L"");
-            SetWindowTextW(hwnd, title);
-        }
         return 0;
 
     case WM_CLIPBOARDUPDATE:
@@ -4738,11 +4948,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            POINT point;
-            BOOL menu = d && GetCursorPos(&point) && ScreenToClient(d->render_hwnd, &point) &&
-                agent_overlay_hit_test(d->agent_overlay, point);
-            if (menu)
+            POINT point={0};
+            BOOL positioned = d && GetCursorPos(&point) && ScreenToClient(hwnd, &point);
+            if (positioned && agent_overlay_hit_test(d->agent_overlay, point))
                 SetCursor(LoadCursorW(NULL, IDC_HAND));
+            else if (positioned && point.y < d->bar_height)
+                SetCursor(LoadCursorW(NULL, IDC_ARROW));
             else if (d && d->agent_control == ASB_CONTROL_AGENT)
                 SetCursor(LoadCursorW(NULL, IDC_ARROW));
             else if (d && (!d->cursor_visible || d->mouse_sync_pending))
