@@ -1572,19 +1572,19 @@ ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items, BOOL *storage)
     return active;
 }
 
-ASB_API HRESULT hcs_set_usb(VmInstance *vm, UINT64 session, const UsbSelection *selection,
-                            const wchar_t *disconnect_id, BOOL force)
+ASB_API HRESULT hcs_set_usb(VmInstance *vm, UINT64 session, BOOL connect, const wchar_t *device_id, BOOL force)
 {
     HRESULT hr = S_OK;
+    if (connect && (!device_id || !*device_id || force)) return E_INVALIDARG;
     if (!TryAcquireSRWLockShared(&vm->usb_lock)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     UsbController *usb = vm->usb;
     BOOL supported = vm->usb_eject_supported;
     if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || session != vm->usb_session)
         hr = E_NOT_VALID_STATE;
     else if (!usb) hr = E_NOTIMPL;
-    else if (!usb_controller_begin_change(usb, selection)) hr = HRESULT_FROM_WIN32(ERROR_BUSY);
+    else if (!usb_controller_begin_change(usb)) hr = HRESULT_FROM_WIN32(ERROR_BUSY);
     ReleaseSRWLockShared(&vm->usb_lock);
-    return FAILED(hr) ? hr : usb_controller_change(usb, selection, disconnect_id, supported, force);
+    return FAILED(hr) ? hr : usb_controller_change(usb, connect, device_id, supported, force);
 }
 
 static UsbController *take_usb(VmInstance *vm)

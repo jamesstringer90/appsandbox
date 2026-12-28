@@ -1067,6 +1067,7 @@ static void usb_json(ApiJsonBuffer *json,const UsbSelection *device,BOOL connect
         if (connected && device->storage) {
             api_json_text(json,",\"storageState\":");
             api_json_quote(json,asb_usb_storage_state(device->state));
+            if (device->restore_failed) api_json_text(json,",\"hostRestoreFailed\":true");
         }
         api_json_text(json,"}");
     }
@@ -1086,17 +1087,11 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
         fail(result,ERROR_INVALID_PARAMETER,0);return;
     }
     if (attach) {
-        UINT count=usb_device_list(devices,ARRAYSIZE(devices)),i=0;
-        while (i<count && wcscmp(id,devices[i].device_id)) i++;
-        if (i==count) {
-            fail(result,ASB_USB_UNAVAILABLE,0);
-            return;
-        }
-        hr=hcs_set_usb(vm,target->usb_session,&devices[i],NULL,FALSE);
+        hr=hcs_set_usb(vm,target->usb_session,TRUE,id,FALSE);
     } else if (!wcscmp(operation,L"usb_disconnect")) {
         int force=0,flag=api_json_field(args,0,L"force");
         if (flag!=-1 && !api_json_bool(args,flag,&force)) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
-        hr=hcs_set_usb(vm,target->usb_session,NULL,*id?id:NULL,force);
+        hr=hcs_set_usb(vm,target->usb_session,FALSE,*id?id:NULL,force);
     }
     if (FAILED(hr)) {
         if (hr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) {
@@ -1137,7 +1132,7 @@ static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operati
         usb_json(&json,&devices[i],TRUE);
     }
     api_json_text(&json,"],\"available\":[");
-    UINT count=usb_device_list(devices,ARRAYSIZE(devices));
+    UINT count=usb_device_list(devices,ARRAYSIZE(devices),NULL);
     for (UINT i=0;i<count;i++) {
         if (i) api_json_text(&json,",");
         usb_json(&json,&devices[i],FALSE);

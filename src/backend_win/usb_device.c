@@ -20,6 +20,7 @@ static const DEVPROPKEY redirected = {
 };
 static SRWLOCK binding_lock = SRWLOCK_INIT;
 static HostUsbDevice *active;
+static UsbRestore *restores;
 static HCMNOTIFICATION arrivals;
 static PTP_WORK recovery;
 
@@ -275,6 +276,7 @@ static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selecti
     if (!arrived || FAILED(HashData((BYTE *)selection->id, (DWORD)(wcslen(selection->id) * sizeof(wchar_t)),
                                     (BYTE *)&instance, sizeof(instance)))) return FALSE;
     selection->storage = disk != 0;
+    selection->restore_failed = FALSE;
     selection->key = (UsbStorageKey){0};
     selection->state = USB_STORAGE_CONNECTED;
     swprintf_s(selection->device_id, ARRAYSIZE(selection->device_id), L"usb-%016llx", arrived ^ instance);
@@ -283,14 +285,16 @@ static BOOL supported(HDEVINFO set, SP_DEVINFO_DATA *node, UsbSelection *selecti
     return TRUE;
 }
 
-ASB_API UINT usb_device_list(UsbSelection *items, UINT capacity)
+ASB_API UINT usb_device_list(UsbSelection *items, UINT capacity, const wchar_t *device_id)
 {
+    if (!usb_device_ready()) return 0;
     HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
     if (set == INVALID_HANDLE_VALUE) return 0;
     SP_DEVINFO_DATA node = { sizeof(node) };
     UINT count = 0;
     for (DWORD i = 0; count < capacity && SetupDiEnumDeviceInfo(set, i, &node); i++)
-        if (supported(set, &node, &items[count], NULL)) count++;
+        if (supported(set, &node, &items[count], NULL) &&
+            (!device_id || !wcscmp(device_id, items[count].device_id))) count++;
     SetupDiDestroyDeviceInfoList(set);
     return count;
 }
@@ -363,13 +367,57 @@ static BOOL reserve_binding(HostUsbDevice *d)
     return available;
 }
 
-static void release_binding(HostUsbDevice *d, BOOL retry)
+static void finish_restore(const wchar_t *id)
+{
+    UsbRestore **link = &restores;
+    while (*link && _wcsicmp((*link)->id, id)) link = &(*link)->next;
+    if (*link) {
+        UsbRestore *item = *link;
+        *link = item->next;
+        item->id[0] = 0;
+        item->next = NULL;
+    }
+}
+
+BOOL usb_restore_pending(UsbRestore *item, BOOL retry)
+{
+    AcquireSRWLockShared(&binding_lock);
+    BOOL pending = item->id[0] != 0;
+    if (pending && retry && recovery) SubmitThreadpoolWork(recovery);
+    ReleaseSRWLockShared(&binding_lock);
+    return pending;
+}
+
+void usb_restore_forget(UsbRestore *item)
+{
+    AcquireSRWLockExclusive(&binding_lock);
+    if (*item->id) finish_restore(item->id);
+    ReleaseSRWLockExclusive(&binding_lock);
+}
+
+static void release_binding(HostUsbDevice *d, HRESULT result, UsbRestore *watch, BOOL recovering)
 {
     AcquireSRWLockExclusive(&binding_lock);
     HostUsbDevice **link = binding(d->selection.id);
     if (*link == d) *link = d->next;
-    if (retry && recovery) SubmitThreadpoolWork(recovery);
+    if (watch || (recovering && SUCCEEDED(result))) finish_restore(d->selection.id);
+    if (FAILED(result)) {
+        if (watch) {
+            wcscpy_s(watch->id, ARRAYSIZE(watch->id), d->selection.id);
+            watch->next = restores;
+            restores = watch;
+        }
+        if (!recovering && recovery) SubmitThreadpoolWork(recovery);
+    }
     ReleaseSRWLockExclusive(&binding_lock);
+    if (FAILED(result)) {
+        DEVINST node;
+        if (CM_Locate_DevNodeW(&node, d->selection.id, CM_LOCATE_DEVNODE_NORMAL) == CR_NO_SUCH_DEVNODE) {
+            AcquireSRWLockExclusive(&binding_lock);
+            if (!*binding(d->selection.id)) finish_restore(d->selection.id);
+            ReleaseSRWLockExclusive(&binding_lock);
+        }
+    }
 }
 
 static void CALLBACK recover(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
@@ -386,20 +434,25 @@ static void CALLBACK recover(PTP_CALLBACK_INSTANCE instance, void *context, PTP_
             !SetupDiGetDeviceInstanceIdW(set, &node, pending.selection.id, ARRAYSIZE(pending.selection.id), NULL) ||
             !reserve_binding(&pending)) continue;
         HRESULT hr = restore(set, &node);
-        release_binding(&pending, FALSE);
+        release_binding(&pending, hr, NULL, TRUE);
         if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
     }
     SetupDiDestroyDeviceInfoList(set);
 }
 
-static DWORD CALLBACK arrived(HCMNOTIFICATION registration, void *context, CM_NOTIFY_ACTION action,
-                               PCM_NOTIFY_EVENT_DATA data, DWORD size)
+static DWORD CALLBACK device_changed(HCMNOTIFICATION registration, void *context, CM_NOTIFY_ACTION action,
+                                     PCM_NOTIFY_EVENT_DATA data, DWORD size)
 {
     UNREFERENCED_PARAMETER(registration);
     UNREFERENCED_PARAMETER(size);
-    if (action == CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED &&
-        !_wcsnicmp(data->u.DeviceInstance.InstanceId, L"USB\\VID_", 8))
-        SubmitThreadpoolWork(context);
+    const wchar_t *id = data->u.DeviceInstance.InstanceId;
+    if (_wcsnicmp(id, L"USB\\VID_", 8)) return ERROR_SUCCESS;
+    if (action == CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED) SubmitThreadpoolWork(context);
+    if (action == CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED) {
+        AcquireSRWLockExclusive(&binding_lock);
+        if (!*binding(id)) finish_restore(id);
+        ReleaseSRWLockExclusive(&binding_lock);
+    }
     return ERROR_SUCCESS;
 }
 
@@ -409,12 +462,20 @@ void usb_device_init(void)
     filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE;
     filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES;
     recovery = CreateThreadpoolWork(recover, NULL, NULL);
-    if (!recovery) return;
-    if (CM_Register_Notification(&filter, recovery, arrived, &arrivals) != CR_SUCCESS) {
+    if (!recovery) {
+        ui_log(L"Could not initialize USB driver recovery. USB forwarding is unavailable.");
+        return;
+    }
+    if (CM_Register_Notification(&filter, recovery, device_changed, &arrivals) != CR_SUCCESS) {
         arrivals = NULL;
         ui_log(L"Could not monitor USB device arrivals. USB forwarding is unavailable.");
     }
     SubmitThreadpoolWork(recovery);
+}
+
+BOOL usb_device_ready(void)
+{
+    return arrivals != NULL;
 }
 
 void usb_device_cleanup(void)
@@ -696,7 +757,7 @@ static HRESULT handoff(HostUsbDevice *d)
     return reset_gip(d);
 }
 
-static HRESULT release_device(HostUsbDevice *d, BOOL marked)
+static HRESULT release_device(HostUsbDevice *d, BOOL marked, UsbRestore *watch)
 {
     if (d->file != INVALID_HANDLE_VALUE) close_interfaces(d);
     HRESULT hr = S_OK;
@@ -710,14 +771,14 @@ static HRESULT release_device(HostUsbDevice *d, BOOL marked)
         }
         if (FAILED(hr)) ui_log(L"Could not restore the host USB driver (0x%08X).", hr);
     }
-    release_binding(d, FAILED(hr));
+    release_binding(d, hr, watch, FALSE);
     free(d);
     return hr;
 }
 
 HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDevice **out, UINT32 *speed)
 {
-    if (!arrivals) return E_NOTIMPL;
+    if (!usb_device_ready()) return E_NOTIMPL;
     HostUsbDevice *d = calloc(1, sizeof(*d));
     if (!d) return E_OUTOFMEMORY;
     d->file = INVALID_HANDLE_VALUE;
@@ -736,7 +797,7 @@ HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDe
         if (hr == S_OK) hr = open_interfaces(d);
     }
     if (FAILED(hr)) {
-        release_device(d, marked);
+        release_device(d, marked, NULL);
         return hr;
     }
     d->selection.storage |= d->config.storage;
@@ -754,12 +815,12 @@ HRESULT usb_device_open(const UsbSelection *selection, HANDLE removed, HostUsbDe
     return S_OK;
 }
 
-HRESULT usb_device_close(HostUsbDevice *d)
+HRESULT usb_device_close(HostUsbDevice *d, UsbRestore *watch)
 {
     if (!d) return S_OK;
     HRESULT hr = handoff(d);
     if (FAILED(hr)) ui_log(L"Could not reset the GIP device before returning it to the host (0x%08X).", hr);
-    HRESULT released = release_device(d, TRUE);
+    HRESULT released = release_device(d, TRUE, watch);
     return FAILED(released) ? released : FAILED(hr) ? hr : S_OK;
 }
 

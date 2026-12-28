@@ -141,8 +141,7 @@ HRESULT hcs_start_vm(VmInstance *instance);
 
 struct UsbSelection;
 ASB_API int hcs_get_usb(VmInstance *instance, struct UsbSelection *items, BOOL *storage);
-ASB_API HRESULT hcs_set_usb(VmInstance *instance, UINT64 session, const struct UsbSelection *selection,
-                            const wchar_t *disconnect_id, BOOL force);
+ASB_API HRESULT hcs_set_usb(VmInstance *instance, UINT64 session, BOOL connect, const wchar_t *device_id, BOOL force);
 void hcs_release_usb(VmInstance *instance);
 
 /* Graceful shutdown. */

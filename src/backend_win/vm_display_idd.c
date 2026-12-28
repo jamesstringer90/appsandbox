@@ -3887,10 +3887,18 @@ static void usb_action(const UsbSelection *device, UINT *state, wchar_t *text, s
 {
     int disabled = 0;
     const char *storage = device && device->storage ? asb_usb_storage_state(device->state) : NULL;
-    const char *action = device ? asb_usb_action(storage, &disabled) : "Disconnected";
+    const char *action = !device ? "Disconnected" : device->restore_failed ?
+        "Retry host driver restore" : asb_usb_action(storage, &disabled);
     *state = device ? MFS_CHECKED : MFS_DISABLED;
     if (disabled) *state |= MFS_DISABLED;
     swprintf_s(text, capacity, L"\t%hs", action);
+}
+
+static const UsbSelection *usb_menu_device(const UsbSelection *devices, int count, UINT64 key)
+{
+    for (int i = 0; i < count; ++i)
+        if (_wcstoui64(devices[i].device_id + 4, NULL, 16) == key) return &devices[i];
+    return NULL;
 }
 
 BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
@@ -3909,10 +3917,8 @@ BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
         if (!GetMenuItemInfoW(menu, id, FALSE, &item)) break;
         wchar_t *action = wcschr(label, L'\t');
         if (!action) continue;
-        int i = 0;
-        while (i < count && _wcstoui64(devices[i].device_id + 4, NULL, 16) != item.dwItemData) ++i;
         wchar_t next[32];
-        usb_action(i < count ? &devices[i] : NULL, &item.fState, next, ARRAYSIZE(next));
+        usb_action(usb_menu_device(devices, count, item.dwItemData), &item.fState, next, ARRAYSIZE(next));
         if (!wcscmp(action, next)) continue;
         wcscpy_s(action, ARRAYSIZE(label) - (action - label), next);
         item.fMask = MIIM_STRING | MIIM_STATE;
@@ -3938,7 +3944,7 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
             AppendMenuW(menu, MF_GRAYED, 0, L"All USB ports are in use");
             break;
         }
-        UINT count = available ? usb_device_list(devices, ARRAYSIZE(devices)) : (UINT)connected;
+        UINT count = available ? usb_device_list(devices, ARRAYSIZE(devices), NULL) : (UINT)connected;
         if (!count) {
             if (available) AppendMenuW(menu, MF_GRAYED, 0, L"No USB devices available");
             continue;
@@ -4015,7 +4021,7 @@ typedef struct {
     UINT64 id, session;
     HWND viewer;
     UINT_PTR token;
-    UsbSelection device;
+    wchar_t device_id[21];
     BOOL connect, force;
 } UsbChange;
 
@@ -4023,8 +4029,7 @@ static DWORD WINAPI change_usb(void *arg)
 {
     UsbChange *job = arg;
     VmInstance *vm = asb_find_vm_by_id(job->id);
-    HRESULT hr = vm ? hcs_set_usb(vm, job->session, job->connect ? &job->device : NULL,
-                                   job->connect ? NULL : job->device.device_id, job->force) : E_NOT_VALID_STATE;
+    HRESULT hr = vm ? hcs_set_usb(vm, job->session, job->connect, job->device_id, job->force) : E_NOT_VALID_STATE;
     PostMessageW(job->viewer, WM_IDD_USB_RESULT, (job->token << 1) | job->connect, (LPARAM)hr);
     free(job);
     return 0;
@@ -4034,29 +4039,29 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
 {
     VmInstance *vm = asb_find_vm_by_id(d->vm_id);
     if (!vm || !vm->usb_eject_supported) return;
-    UsbSelection devices[64];
-    int count = connect ? (int)usb_device_list(devices, ARRAYSIZE(devices)) :
-                          hcs_get_usb(vm, devices, NULL);
-    int i = 0;
-    while (i < count && _wcstoui64(devices[i].device_id + 4, NULL, 16) != key) ++i;
-    if (i >= count) {
-        MessageBoxW(d->hwnd, L"This device is no longer available. Reopen USB devices to refresh the list.",
-                    L"USB devices", MB_ICONWARNING);
-        return;
+    UsbSelection devices[ASB_USB_PORTS];
+    const UsbSelection *device = NULL;
+    if (!connect) {
+        int count = hcs_get_usb(vm, devices, NULL);
+        device = usb_menu_device(devices, count, key);
+        if (!device) {
+            MessageBoxW(d->hwnd, L"This device is no longer available. Reopen USB devices to refresh the list.",
+                        L"USB devices", MB_ICONWARNING);
+            return;
+        }
+        if (asb_usb_returning(device->state)) return;
     }
     BOOL force = FALSE;
-    UsbStorageState state = devices[i].state;
-    if (!connect && asb_usb_returning(state)) return;
     int retry = 0;
-    const char *warning = !connect && devices[i].storage ?
-        asb_usb_eject_warning(asb_usb_storage_state(state), asb_file_pending(d->vm_id), &retry) : NULL;
+    const char *warning = device && device->storage && !device->restore_failed ?
+        asb_usb_eject_warning(asb_usb_storage_state(device->state), asb_file_pending(d->vm_id), &retry) : NULL;
     if (warning) {
         wchar_t message[256];
         if (!MultiByteToWideChar(CP_UTF8, 0, warning, -1, message, ARRAYSIZE(message))) return;
         TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Eject safely"}, {IDYES, L"Disconnect anyway"}};
         TASKDIALOGCONFIG dialog = { sizeof(dialog) };
         wchar_t title[288];
-        swprintf_s(title, ARRAYSIZE(title), L"Disconnect %s?", devices[i].name);
+        swprintf_s(title, ARRAYSIZE(title), L"Disconnect %s?", device->name);
         dialog.hwndParent = d->hwnd;
         dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
         dialog.pszWindowTitle = L"USB devices";
@@ -4080,7 +4085,7 @@ static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
     job->token = d->token;
     job->connect = connect;
     job->force = force;
-    job->device = devices[i];
+    swprintf_s(job->device_id, ARRAYSIZE(job->device_id), L"usb-%016llx", key);
     d->usb_changing = TRUE;
     if (!QueueUserWorkItem(change_usb, job, WT_EXECUTELONGFUNCTION)) {
         d->usb_changing = FALSE;
@@ -4178,7 +4183,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 MessageBoxW(hwnd, (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE) ?
                     TEXT(ASB_USB_AGENT_REQUIRED_MESSAGE) :
                     (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ?
-                    TEXT(ASB_USB_DRIVE_BUSY_MESSAGE) : message,
+                    TEXT(ASB_USB_DRIVE_BUSY_MESSAGE) :
+                    (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ?
+                    L"This device is no longer available. Reopen USB devices to refresh the list." : message,
                     L"USB devices", MB_ICONWARNING);
             }
         }
