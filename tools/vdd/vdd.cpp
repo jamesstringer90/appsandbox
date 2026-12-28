@@ -132,7 +132,7 @@ static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, B
             0x02, 0x03, 18, 0,
             0xe2, 0x00, 0x40,
             0xe3, 0x05, 0x80, 0,
-            0xe6, 0x06, 0x05, 0x01, 138, 96, 5
+            0xe6, 0x06, 0x05, 0x01, 245, 245, 1
         };
         edid[20] = (edid[20] & 0x8f) | 0x30;
         edid[24] &= ~4;
