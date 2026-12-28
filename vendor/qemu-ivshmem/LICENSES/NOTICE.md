@@ -7,7 +7,7 @@ See `../VERSIONS.txt` in the app or `../dist/VERSIONS.txt` in the source tree.
 ## QEMU — GPL-2.0  (`GPL-2.0.txt`)
 The hardware/firmware virtualizer. We ship a patched build (ivshmem-plain on
 macOS/HVF). **Corresponding source:** our fork
-`https://github.com/jamesstringer90/asb-qemu`, branch `usb-passthrough`
+`https://github.com/jamesstringer90/asb-qemu`, tag `2026-12-27` on branch `asb-ivshmem-11.1.3-r7`
 (upstream tag `v11.1.3` with ivshmem, GPU-PV and USB passthrough changes). The exact source revision is recorded
 in the bundled `VERSIONS.txt`. QEMU runs as a separate process on Mac hosts,
 so it is aggregated with — not linked into — the AppSandbox application. The

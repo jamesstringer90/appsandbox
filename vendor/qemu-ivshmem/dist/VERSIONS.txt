@@ -4,7 +4,7 @@ Licenses + notices: ../LICENSES/ ; written offer: ../WRITTEN_OFFER.txt
 
 QEMU emulator version 11.1.3
   GPL-2.0   source: https://github.com/jamesstringer90/asb-qemu/tree/2490f56bb6773941feaf61e88f30ce17664df1e4
-  branch: usb-passthrough; upstream: v11.1.3; ivshmem and GPU-PV changes
+  branch: asb-ivshmem-11.1.3-r7; tag: 2026-12-27; upstream: v11.1.3; ivshmem, GPU-PV and USB passthrough changes
 vmnet-io  GPL-2.0-or-later   source: same QEMU revision above (libvhost-user)
 glib     2.90.1   LGPL-2.1   source: glib-2.90.1.tar.xz + glib-2.90.1-homebrew-hardcoded-paths.diff
 gettext  1.0   LGPL-2.1   source: gettext-1.0.tar.gz  (libintl runtime only; not the GPL tools)

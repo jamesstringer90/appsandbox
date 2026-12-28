@@ -133,7 +133,7 @@ The index covers both platforms, including components fetched during VM creation
 - **Copyright:** the QEMU, GLib, GNU gettext, PCRE2 (University of Cambridge,
   Philip Hazel, Zoltan Herczeg and other contributors),
   and TianoCore/EDK2 contributors.
-- **Source:** [asb-qemu, 2490f56](https://github.com/jamesstringer90/asb-qemu/tree/2490f56bb6773941feaf61e88f30ce17664df1e4).
+- **Source:** [asb-qemu, 2026-12-27](https://github.com/jamesstringer90/asb-qemu/tree/2026-12-27).
   The exact revision and runtime dependency versions are recorded in
   [`vendor/qemu-ivshmem/dist/VERSIONS.txt`](vendor/qemu-ivshmem/dist/VERSIONS.txt).
 - The macOS host runs Windows and Ubuntu guests on a vendored, patched build of **QEMU

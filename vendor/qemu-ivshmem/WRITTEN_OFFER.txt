@@ -25,7 +25,7 @@ The corresponding source is also published and available at no charge:
 
 The Mac app records the exact revision in Contents/Resources/qemu/VERSIONS.txt.
 The corresponding source mirror is at
-https://github.com/jamesstringer90/asb-qemu/tree/2490f56bb6773941feaf61e88f30ce17664df1e4/contrib/appsandbox/source-mirror
+https://github.com/jamesstringer90/asb-qemu/tree/2026-12-27/contrib/appsandbox/source-mirror
 
 Download the AppSandbox source for your version at
 https://github.com/jamesstringer90/appsandbox/releases

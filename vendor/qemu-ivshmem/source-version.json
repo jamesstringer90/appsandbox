@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/jamesstringer90/asb-qemu.git",
-  "branch": "usb-passthrough",
-  "tag": "",
+  "branch": "asb-ivshmem-11.1.3-r7",
+  "tag": "2026-12-27",
   "upstreamTag": "v11.1.3",
   "revision": "2490f56bb6773941feaf61e88f30ce17664df1e4",
   "dependencies": {
