@@ -15,3 +15,7 @@ asb_drm-y := \
 	asb_drm_writeback.o
 
 ccflags-y := -Wall -Werror=implicit-function-declaration
+
+ifneq ($(shell grep -s '^struct drm_atomic_commit {' $(srctree)/include/drm/drm_atomic.h),)
+ccflags-y += -Ddrm_atomic_state=drm_atomic_commit
+endif
