@@ -16,8 +16,9 @@ typedef struct {
    main_hwnd receives WM_VM_DISPLAY_CLOSED when closed. */
 VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd, const VmDisplayGrid *grid);
 
-HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar);
-void vm_display_idd_select_option(VmDisplayIdd *display, UINT command, UINT shortcut);
+HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar, UINT shortcut);
+BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id);
+void vm_display_idd_select_option(VmDisplayIdd *display, HMENU menu, UINT command, UINT shortcut);
 void vm_display_idd_set_grid(VmDisplayIdd *display, const VmDisplayGrid *grid);
 void vm_display_idd_request_close(VmDisplayIdd *display);
 BOOL vm_display_idd_wait_closed(VmDisplayIdd *display, DWORD timeout);

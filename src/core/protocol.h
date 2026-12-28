@@ -114,6 +114,67 @@ static inline int input_pad_decode(const InputPacket *p,uint32_t *slot,InputPadS
     return 1;
 }
 
+#define ASB_USB_PORTS 12u
+#define USB_EJECT_CAPABILITY "usb_eject:supported"
+#define USB_WATCH "usb_watch:"
+#define USB_EJECT "usb_eject:"
+#define USB_REPORT "usb_storage:"
+#define USB_KEY_LENGTH 16
+#define USB_WATCH_SIZE (sizeof(USB_WATCH) + ASB_USB_PORTS * USB_KEY_LENGTH)
+#define USB_REPORT_SIZE (sizeof(USB_REPORT) + 1 + USB_KEY_LENGTH)
+
+typedef enum {
+    USB_STORAGE_CONNECTED = 0,
+    USB_STORAGE_OFFLINE = 'o',
+    USB_STORAGE_EJECTING = 'p',
+    USB_STORAGE_BUSY = 'b',
+    USB_STORAGE_EJECTED = 'e',
+    USB_STORAGE_RELEASING = 'r',
+    USB_STORAGE_MANUAL = 'm',
+    USB_STORAGE_FAILED = 'f'
+} UsbStorageState;
+
+typedef struct {
+    uint32_t token;
+    uint16_t vendor, product;
+} UsbStorageKey;
+
+static inline int usb_key_equal(UsbStorageKey a, UsbStorageKey b)
+{
+    return a.token == b.token && a.vendor == b.vendor && a.product == b.product;
+}
+
+static inline void usb_key_write(char *out, UsbStorageKey key)
+{
+    uint64_t value = ((uint64_t)key.token << 32) | ((uint32_t)key.vendor << 16) | key.product;
+    out[USB_KEY_LENGTH] = 0;
+    for (int i = USB_KEY_LENGTH; i--;) {
+        out[i] = "0123456789abcdef"[value & 15];
+        value >>= 4;
+    }
+}
+
+static inline int usb_keys_read(const char *text, UsbStorageKey *keys, unsigned capacity)
+{
+    size_t size = strlen(text);
+    if (size % USB_KEY_LENGTH || size > capacity * USB_KEY_LENGTH) return -1;
+    for (unsigned i = 0; i < size / USB_KEY_LENGTH; ++i) {
+        uint64_t value = 0;
+        for (int j = 0; j < USB_KEY_LENGTH; ++j) {
+            unsigned c = (unsigned char)*text++;
+            if (c >= '0' && c <= '9') c -= '0';
+            else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
+            else return -1;
+            value = (value << 4) | c;
+        }
+        keys[i].token = (uint32_t)(value >> 32);
+        keys[i].vendor = (uint16_t)(value >> 16);
+        keys[i].product = (uint16_t)value;
+        if (!keys[i].token) return -1;
+    }
+    return (int)(size / USB_KEY_LENGTH);
+}
+
 #define DISPLAY_HDR_DISABLE "display_hdr:0"
 #define DISPLAY_HDR_ENABLE  "display_hdr:1"
 

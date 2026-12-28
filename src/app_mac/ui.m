@@ -325,32 +325,60 @@ static void handleStartVm(NSDictionary *msg) {
     asb_mac_vm_start(vm_id);
 }
 
-static void handleStopVm(NSDictionary *msg) {
+static void handleStopVm(NSDictionary *msg, BOOL force) {
     AsbVmId vm_id = vmIdForMessage(msg);
     if (!vm_id) return;
-    BOOL pending=asb_file_pending(vm_id);
-    if ([msg[@"checkOnly"] boolValue] || (pending && ![msg[@"fileTransfersConfirmed"] boolValue])) {
-        ui_post_message(@{@"type":@"forceStopCheck",@"vmId":msg[@"vmId"] ?: msg[@"templateId"],@"transfersPending":@(pending)});
+    BOOL transfers = asb_file_pending(vm_id);
+    BOOL storage = asb_mac_usb_storage(vm_id);
+    if ([msg[@"checkOnly"] boolValue] || (transfers && ![msg[@"fileTransfersConfirmed"] boolValue]) ||
+        (storage && ![msg[@"usbStorageConfirmed"] boolValue])) {
+        char warning[ASB_SHUTDOWN_WARNING_SIZE];
+        asb_shutdown_warning(warning, transfers, storage, NO);
+        ui_post_message(@{@"type":@"stopCheck", @"warning":@(warning), @"vmId":msg[@"vmId"] ?: msg[@"templateId"],
+                          @"force":@(force), @"transfersPending":@(transfers), @"usbStorage":@(storage)});
         return;
     }
-    asb_mac_vm_stop(vm_id, 1);
+    asb_mac_vm_stop(vm_id, force);
 }
 
-BOOL ui_confirm_transfer_shutdown(uint64_t vm_id) {
-    if (!asb_file_pending(vm_id)) return YES;
-    NSAlert *alert=[[NSAlert alloc] init];
-    alert.alertStyle=NSAlertStyleWarning;
-    alert.messageText=@"File transfers are in progress";
-    alert.informativeText=@"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Force Stop"];
-    return [alert runModal]==NSAlertSecondButtonReturn;
-}
-
-static void handleShutdownVm(NSDictionary *msg) {
-    AsbVmId vm_id = vmIdForMessage(msg);
-    if (!vm_id) return;
-    asb_mac_vm_stop(vm_id, 0);
+BOOL ui_confirm_shutdown(uint64_t vm_id, BOOL force) {
+    BOOL downloading = NO;
+    NSMutableArray<NSString *> *inProgress = [NSMutableArray array];
+    NSMutableArray<NSString *> *provisioning = [NSMutableArray array];
+    if (!vm_id) {
+        for (int i = 0; i < asb_mac_vm_count(); i++) {
+            AsbVmMac *vm = asb_mac_vm_get(i);
+            if (!vm) continue;
+            if (vm->disk_built && vm->mac_provisioning_pending)
+                [provisioning addObject:@(vm->name)];
+            if (!vm->disk_built && vm->install_progress >= 0) {
+                if (!strncmp(vm->install_status, "Download", 8)) downloading = YES;
+                [inProgress addObject:@(vm->name)];
+            }
+        }
+    }
+    char warning[ASB_SHUTDOWN_WARNING_SIZE];
+    asb_shutdown_warning(warning, asb_file_pending(vm_id), asb_mac_usb_storage(vm_id), downloading);
+    NSMutableArray *warnings = [NSMutableArray array];
+    if (*warning) [warnings addObject:@(warning)];
+    if (inProgress.count) {
+        NSString *names = [inProgress componentsJoinedByString:@", "];
+        [warnings addObject:[NSString stringWithFormat:downloading ? @"VM creation in progress: %@" :
+            @"Quitting will interrupt creation of %@. You can delete unfinished VMs after reopening AppSandbox.", names]];
+    }
+    if (provisioning.count)
+        [warnings addObject:[NSString stringWithFormat:
+            @"Account setup has not finished for %@. Keep AppSandbox open until setup completes. "
+             "If you quit now, these unfinished VMs will need to be recreated.",
+            [provisioning componentsJoinedByString:@", "]]];
+    if (!warnings.count) return YES;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = !vm_id ? @"Quit App Sandbox and stop all VMs?" : force ? @"Force stop this VM?" : @"Shut down this VM?";
+    alert.informativeText = [warnings componentsJoinedByString:@"\n\n"];
+    [alert addButtonWithTitle:downloading || provisioning.count ? @"Keep AppSandbox Open" : @"Cancel"];
+    [alert addButtonWithTitle:!vm_id ? @"Quit" : force ? @"Force Stop" : @"Shut Down"];
+    return [alert runModal] == NSAlertSecondButtonReturn;
 }
 
 static void handleDeleteVm(NSDictionary *msg) {
@@ -524,10 +552,8 @@ void ui_handle_message(NSString *json) {
         handleCreateVm(msg);
     } else if ([action isEqualToString:@"startVm"]) {
         handleStartVm(msg);
-    } else if ([action isEqualToString:@"stopVm"]) {
-        handleStopVm(msg);
-    } else if ([action isEqualToString:@"shutdownVm"]) {
-        handleShutdownVm(msg);
+    } else if ([action isEqualToString:@"stopVm"] || [action isEqualToString:@"shutdownVm"]) {
+        handleStopVm(msg, [action isEqualToString:@"stopVm"]);
     } else if ([action isEqualToString:@"deleteVm"]) {
         handleDeleteVm(msg);
     } else if ([action isEqualToString:@"connectIddVm"]) {

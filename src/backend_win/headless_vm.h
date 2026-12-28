@@ -8,7 +8,7 @@ typedef struct {
     GUID runtime;
     wchar_t name[256],os_type[32],user[128];
     DWORD ssh_port;
-    UINT64 ssh_session,transfer_id;
+    UINT64 ssh_session,transfer_id,usb_session;
 } AsbHeadlessTarget;
 typedef struct AsbInputSession AsbInputSession;
 typedef struct {

@@ -54,6 +54,9 @@ typedef struct {
 typedef struct {
     UINT64      unique_id;
     HCS_SYSTEM  handle;
+    SRWLOCK     usb_lock;
+    struct UsbController *usb;
+    UINT64      usb_session;
     wchar_t     name[256];
     wchar_t     os_type[32];
     wchar_t     vhdx_path[MAX_PATH];
@@ -80,6 +83,7 @@ typedef struct {
     volatile LONG display_monitor_state;
     volatile LONG display_hdr_state;
     volatile LONG sas_supported;
+    volatile LONG usb_eject_supported;
     BOOL        idd_ready;        /* TRUE once the agent reports the display driver is up (idd_status:ok) */
     BOOL        is_template;     /* TRUE = template VM (sysprep after install) */
     BOOL        install_complete; /* TRUE after guest agent first comes online */
@@ -124,7 +128,7 @@ typedef struct {
 BOOL hcs_init(void);
 
 /* Clean up HCS module. */
-void hcs_cleanup(void);
+void hcs_cleanup(BOOL detach);
 
 /* Destroy a stale HCS system left over from a previous run. */
 void hcs_destroy_stale(const wchar_t *name);
@@ -134,6 +138,11 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance);
 
 /* Start a previously created VM. */
 HRESULT hcs_start_vm(VmInstance *instance);
+
+struct UsbSelection;
+ASB_API int hcs_get_usb(VmInstance *instance, struct UsbSelection *items, BOOL *storage);
+ASB_API HRESULT hcs_set_usb(VmInstance *instance, UINT64 session, BOOL connect, const wchar_t *device_id, BOOL force);
+void hcs_release_usb(VmInstance *instance);
 
 /* Graceful shutdown. */
 HRESULT hcs_stop_vm(VmInstance *instance);

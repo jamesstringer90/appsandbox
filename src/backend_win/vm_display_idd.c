@@ -48,6 +48,9 @@
 #include "vm_clipboard.h"
 #include "vm_agent.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
+#include "api_operations.h"
+#include <commctrl.h>
 #include "ui.h"
 #include "resource.h"
 #include "gpu_broker.h"
@@ -65,6 +68,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "comctl32.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -113,6 +117,8 @@ static const GUID AUDIO_SERVICE_GUID =
 #define WM_VM_DISPLAY_CLOSED    (WM_APP + 5)
 #define WM_IDD_GRID             (WM_USER + 111)
 #define WM_IDD_OPTION_STATE     (WM_USER + 112)
+#define WM_IDD_USB_RESULT       (WM_USER + 113)
+#define WM_IDD_USB_SELECT       (WM_USER + 114)
 #define WM_IDD_FRAME_READY      (WM_USER + 100)
 #define WM_IDD_TITLE_CHANGED    (WM_USER + 110)
 #define WM_IDD_FOCUS            (WM_USER + 101)
@@ -244,7 +250,9 @@ struct VmDisplayIdd {
     BOOL                    title_muted;
     const wchar_t          *title_mic;
     BOOL                    mic_background, mic_focused;
-    HMENU                   mic_menu;
+    HMENU                   mic_menu, usb_menu;
+    UINT64                  usb_session;
+    BOOL                    usb_changing, usb_open;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
     ID3D11ShaderResourceView *frame_srv;
@@ -391,10 +399,15 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_USE_HDR        0x1090
 #define IDM_MICROPHONE     0x10A0
 #define IDM_MIC_BACKGROUND 0x10B0
+#define IDM_USB            0x10C0
 #define IDM_MIC_OFF        0x1100
 #define IDM_MIC_FIRST      0x1110
+#define IDM_USB_FIRST      0x2200
+#define IDM_USB_AVAILABLE  (IDM_USB_FIRST + ASB_USB_PORTS * 16)
+#define IDM_USB_END        (IDM_USB_AVAILABLE + 64 * 16)
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
-    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE};
+    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,
+    [ASB_VIEWER_USB_INDEX]=IDM_USB};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -3490,6 +3503,7 @@ static void idd_append_options(HMENU menu,BOOL windowsGuest)
 {
     AppendMenuW(menu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MICROPHONE, L"Share microphone");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USB, L"USB devices");
     AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
     AppendMenuW(menu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
@@ -3502,6 +3516,17 @@ static void idd_append_options(HMENU menu,BOOL windowsGuest)
     if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
     AppendMenuW(menu, MF_STRING, IDM_SHOW_LOG, L"Show Viewer Log");
+}
+
+static HMENU idd_submenu(HMENU menu, UINT command)
+{
+    MENUITEMINFOW item = {sizeof(item)};
+    item.fMask = MIIM_SUBMENU;
+    item.hSubMenu = CreatePopupMenu();
+    if (!item.hSubMenu) return NULL;
+    if (SetMenuItemInfoW(menu, command, FALSE, &item)) return item.hSubMenu;
+    DestroyMenu(item.hSubMenu);
+    return NULL;
 }
 
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
@@ -3548,16 +3573,8 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         if (sysmenu) {
             AppendMenuW(sysmenu, MF_SEPARATOR, 0, NULL);
             idd_append_options(sysmenu,!_wcsicmp(d->os_type,L"Windows"));
-            d->mic_menu = CreatePopupMenu();
-            if (d->mic_menu) {
-                MENUITEMINFOW item = {sizeof(item)};
-                item.fMask = MIIM_SUBMENU;
-                item.hSubMenu = d->mic_menu;
-                if (!SetMenuItemInfoW(sysmenu, IDM_MICROPHONE, FALSE, &item)) {
-                    DestroyMenu(d->mic_menu);
-                    d->mic_menu = NULL;
-                }
-            }
+            d->mic_menu = idd_submenu(sysmenu, IDM_MICROPHONE);
+            d->usb_menu = idd_submenu(sysmenu, IDM_USB);
             CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
                           MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
@@ -3824,8 +3841,10 @@ static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
 static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
 {
     if (!d->mic_menu) mic.supported = 0;
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    int usb = vm && vm->usb_eject_supported && d->usb_menu && !d->usb_changing ? hcs_get_usb(vm, NULL, NULL) : -1;
     return asb_viewer_sharing_state(mic, TRUE, d->audio_muted, d->share_clipboard,
-        agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id));
+        agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
 
 static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
@@ -3858,34 +3877,219 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
 static void idd_update_options(HMENU menu,UINT enabled,UINT checked)
 {
     for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
+        if (!g_viewer_commands[i]) continue;
         EnableMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((enabled&(1u<<i))?MF_ENABLED:MF_GRAYED));
         CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
     }
 }
 
-HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar)
+static void usb_action(const UsbSelection *device, UINT *state, wchar_t *text, size_t capacity)
+{
+    int disabled = 0;
+    const char *storage = device && device->storage ? asb_usb_storage_state(device->state) : NULL;
+    const char *action = !device ? "Disconnected" : device->restore_failed ?
+        "Retry host driver restore" : asb_usb_action(storage, &disabled);
+    *state = device ? MFS_CHECKED : MFS_DISABLED;
+    if (disabled) *state |= MFS_DISABLED;
+    swprintf_s(text, capacity, L"\t%hs", action);
+}
+
+static const UsbSelection *usb_menu_device(const UsbSelection *devices, int count, UINT64 key)
+{
+    for (int i = 0; i < count; ++i)
+        if (_wcstoui64(devices[i].device_id + 4, NULL, 16) == key) return &devices[i];
+    return NULL;
+}
+
+BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
+{
+    if (GetMenuState(menu, IDM_USB_FIRST, MF_BYCOMMAND) == (UINT)-1) return FALSE;
+    UsbSelection devices[ASB_USB_PORTS];
+    int count = hcs_get_usb(asb_find_vm_by_id(vm_id), devices, NULL);
+    if (count < 0) return FALSE;
+    BOOL changed = FALSE;
+    for (UINT id = IDM_USB_FIRST; id < IDM_USB_AVAILABLE; id += 16) {
+        MENUITEMINFOW item = {sizeof(item)};
+        wchar_t label[540];
+        item.fMask = MIIM_STRING | MIIM_DATA;
+        item.dwTypeData = label;
+        item.cch = ARRAYSIZE(label);
+        if (!GetMenuItemInfoW(menu, id, FALSE, &item)) break;
+        wchar_t *action = wcschr(label, L'\t');
+        if (!action) continue;
+        wchar_t next[32];
+        usb_action(usb_menu_device(devices, count, item.dwItemData), &item.fState, next, ARRAYSIZE(next));
+        if (!wcscmp(action, next)) continue;
+        wcscpy_s(action, ARRAYSIZE(label) - (action - label), next);
+        item.fMask = MIIM_STRING | MIIM_STATE;
+        if (SetMenuItemInfoW(menu, id, FALSE, &item)) changed = TRUE;
+    }
+    return changed;
+}
+
+static void usb_menu(HMENU menu, UINT64 vm_id)
+{
+    while (GetMenuItemCount(menu) > 0)
+        if (!DeleteMenu(menu, 0, MF_BYPOSITION)) return;
+    UsbSelection devices[64];
+    VmInstance *vm = asb_find_vm_by_id(vm_id);
+    int connected = vm && vm->usb_eject_supported ? hcs_get_usb(vm, devices, NULL) : -1;
+    if (connected < 0) {
+        AppendMenuW(menu, MF_GRAYED, 0, L"USB devices are unavailable");
+        return;
+    }
+    for (int available = 0; available <= 1; ++available) {
+        if (available && connected) AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        if (available && connected == ASB_USB_PORTS) {
+            AppendMenuW(menu, MF_GRAYED, 0, L"All USB ports are in use");
+            break;
+        }
+        UINT count = available ? usb_device_list(devices, ARRAYSIZE(devices), NULL) : (UINT)connected;
+        if (!count) {
+            if (available) AppendMenuW(menu, MF_GRAYED, 0, L"No USB devices available");
+            continue;
+        }
+        AppendMenuW(menu, MF_GRAYED, 0, available ? L"Available" : L"Connected to this VM");
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t label[540], *out = label;
+            for (const wchar_t *p = devices[i].name; *p; ++p) {
+                if (*p == L'&') *out++ = L'&';
+                *out++ = *p < L' ' ? L' ' : *p;
+            }
+            MENUITEMINFOW item = {sizeof(item)};
+            size_t remaining = ARRAYSIZE(label) - (out - label);
+            if (available) wcscpy_s(out, remaining, L"\tConnect");
+            else usb_action(&devices[i], &item.fState, out, remaining);
+            item.fMask = MIIM_STRING | MIIM_DATA | MIIM_ID | MIIM_STATE;
+            item.dwTypeData = label;
+            item.dwItemData = _wcstoui64(devices[i].device_id + 4, NULL, 16);
+            item.wID = (available ? IDM_USB_AVAILABLE : IDM_USB_FIRST) + i * 16;
+            InsertMenuItemW(menu, (UINT)-1, TRUE, &item);
+        }
+        if (available) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, MF_GRAYED, 0, L"Connecting gives this VM exclusive device access.");
+        }
+    }
+}
+
+HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar, UINT shortcut)
 {
     DWORD_PTR state=0;
     if (!vm_display_idd_is_open(display) ||
         !SendMessageTimeoutW(display->hwnd,WM_IDD_OPTION_STATE,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,&state) ||
-        !state) return NULL;
+        !state || (shortcut && (shortcut != ASB_VIEWER_USB || !(LOWORD(state) & shortcut)))) return NULL;
     HMENU menu=CreatePopupMenu();
     if (!menu) return NULL;
+    if (shortcut == ASB_VIEWER_USB) {
+        usb_menu(menu, display->vm_id);
+        return menu;
+    }
     idd_append_options(menu,!_wcsicmp(display->os_type,L"Windows"));
     idd_update_options(menu,LOWORD(state),HIWORD(state));
+    if ((LOWORD(state) & ASB_VIEWER_USB) && !(toolbar & ASB_VIEWER_USB)) {
+        HMENU usb = idd_submenu(menu, IDM_USB);
+        if (usb) usb_menu(usb, display->vm_id);
+        else EnableMenuItem(menu, IDM_USB, MF_BYCOMMAND | MF_GRAYED);
+    }
     for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i)
         if (toolbar & ASB_VIEWER_TOOLBAR & (1u<<i)) DeleteMenu(menu,g_viewer_commands[i],MF_BYCOMMAND);
     return menu;
 }
 
-void vm_display_idd_select_option(VmDisplayIdd *display,UINT command,UINT shortcut)
+void vm_display_idd_select_option(VmDisplayIdd *display,HMENU menu,UINT command,UINT shortcut)
 {
     if (!vm_display_idd_is_open(display)) return;
+    if (menu && command >= IDM_USB_FIRST && command < IDM_USB_END) {
+        MENUITEMINFOW item = {sizeof(item)};
+        item.fMask = MIIM_DATA | MIIM_STATE;
+        if (GetMenuItemInfoW(menu, command, FALSE, &item) && !(item.fState & MFS_DISABLED))
+            PostMessageW(display->hwnd, WM_IDD_USB_SELECT, (display->token << 1) | (command >= IDM_USB_AVAILABLE),
+                         (LPARAM)item.dwItemData);
+        return;
+    }
     for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
+        if (!g_viewer_commands[i]) continue;
         if (g_viewer_commands[i]==command || (shortcut==(1u<<i) && (shortcut & ASB_VIEWER_TOOLBAR))) {
             PostMessageW(display->hwnd,WM_IDD_VIEWER_OPTIONS,i,1);
             return;
         }
+    }
+}
+
+typedef struct {
+    UINT64 id, session;
+    HWND viewer;
+    UINT_PTR token;
+    wchar_t device_id[21];
+    BOOL connect, force;
+} UsbChange;
+
+static DWORD WINAPI change_usb(void *arg)
+{
+    UsbChange *job = arg;
+    VmInstance *vm = asb_find_vm_by_id(job->id);
+    HRESULT hr = vm ? hcs_set_usb(vm, job->session, job->connect, job->device_id, job->force) : E_NOT_VALID_STATE;
+    PostMessageW(job->viewer, WM_IDD_USB_RESULT, (job->token << 1) | job->connect, (LPARAM)hr);
+    free(job);
+    return 0;
+}
+
+static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
+{
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    if (!vm || !vm->usb_eject_supported) return;
+    UsbSelection devices[ASB_USB_PORTS];
+    const UsbSelection *device = NULL;
+    if (!connect) {
+        int count = hcs_get_usb(vm, devices, NULL);
+        device = usb_menu_device(devices, count, key);
+        if (!device) {
+            MessageBoxW(d->hwnd, L"This device is no longer available. Reopen USB devices to refresh the list.",
+                        L"USB devices", MB_ICONWARNING);
+            return;
+        }
+        if (asb_usb_returning(device->state)) return;
+    }
+    BOOL force = FALSE;
+    int retry = 0;
+    const char *warning = device && device->storage && !device->restore_failed ?
+        asb_usb_eject_warning(asb_usb_storage_state(device->state), asb_file_pending(d->vm_id), &retry) : NULL;
+    if (warning) {
+        wchar_t message[256];
+        if (!MultiByteToWideChar(CP_UTF8, 0, warning, -1, message, ARRAYSIZE(message))) return;
+        TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Eject safely"}, {IDYES, L"Disconnect anyway"}};
+        TASKDIALOGCONFIG dialog = { sizeof(dialog) };
+        wchar_t title[288];
+        swprintf_s(title, ARRAYSIZE(title), L"Disconnect %s?", device->name);
+        dialog.hwndParent = d->hwnd;
+        dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        dialog.pszWindowTitle = L"USB devices";
+        dialog.pszMainIcon = TD_WARNING_ICON;
+        dialog.pszMainInstruction = title;
+        dialog.pszContent = message;
+        dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        dialog.nDefaultButton = IDCANCEL;
+        dialog.cButtons = retry ? 2 : 1;
+        dialog.pButtons = retry ? buttons : buttons + 1;
+        int confirmed = 0;
+        if (FAILED(TaskDialogIndirect(&dialog, &confirmed, NULL, NULL)) || d->stop) return;
+        force = confirmed == IDYES;
+        if (!force && (!retry || confirmed != IDOK)) return;
+    }
+    UsbChange *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->id = d->vm_id;
+    job->session = d->usb_session;
+    job->viewer = d->hwnd;
+    job->token = d->token;
+    job->connect = connect;
+    job->force = force;
+    swprintf_s(job->device_id, ARRAYSIZE(job->device_id), L"usb-%016llx", key);
+    d->usb_changing = TRUE;
+    if (!QueueUserWorkItem(change_usb, job, WT_EXECUTELONGFUNCTION)) {
+        d->usb_changing = FALSE;
+        free(job);
     }
 }
 
@@ -3921,7 +4125,16 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && !d->stop && (lp || d->fullscreen)) {
             UINT enabled=0,checked=0;
             idd_viewer_option_state(d,&enabled,&checked);
-            if (wp<ARRAYSIZE(g_viewer_commands) && (enabled&(1u<<wp))) {
+            if (!lp && wp >= IDM_USB_FIRST && wp < IDM_USB_END) {
+                vm_display_idd_select_option(d, d->usb_menu, (UINT)wp, 0);
+                return 0;
+            }
+            if (wp<ARRAYSIZE(g_viewer_commands) && g_viewer_commands[wp] && (enabled&(1u<<wp))) {
+                if (!lp && g_viewer_commands[wp] == IDM_USB) {
+                    usb_menu(d->usb_menu, d->vm_id);
+                    agent_overlay_submenu(d->agent_overlay, d->usb_menu);
+                    return 0;
+                }
                 SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
                 if (lp) return 0;
                 idd_viewer_option_state(d,&enabled,&checked);
@@ -3941,6 +4154,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_INITMENUPOPUP:
         if (d && d->mic_menu && (HMENU)wp == d->mic_menu) microphone_menu(d);
+        if (d && d->usb_menu && (HMENU)wp == d->usb_menu) {
+            d->usb_open = TRUE;
+            usb_menu(d->usb_menu, d->vm_id);
+        }
+        break;
+    case WM_UNINITMENUPOPUP:
+        if (d && (HMENU)wp == d->usb_menu) d->usb_open = FALSE;
         break;
     case WM_INITMENU:
         if (d) {
@@ -3950,7 +4170,31 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             idd_update_options(menu,enabled,checked);
         }
         break;
+    case WM_IDD_USB_SELECT:
+        if (d && !d->stop && (wp >> 1) == d->token && !d->usb_changing) select_usb(d, wp & 1, (UINT64)lp);
+        return 0;
+    case WM_IDD_USB_RESULT:
+        if (d && !d->stop && (wp >> 1) == d->token) {
+            d->usb_changing = FALSE;
+            if (FAILED((HRESULT)lp)) {
+                wchar_t message[320];
+                swprintf_s(message, ARRAYSIZE(message), L"Could not %s the USB device (0x%08X).",
+                           wp & 1 ? L"connect" : L"release", (HRESULT)lp);
+                MessageBoxW(hwnd, (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE) ?
+                    TEXT(ASB_USB_AGENT_REQUIRED_MESSAGE) :
+                    (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ?
+                    TEXT(ASB_USB_DRIVE_BUSY_MESSAGE) :
+                    (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ?
+                    L"This device is no longer available. Reopen USB devices to refresh the list." : message,
+                    L"USB devices", MB_ICONWARNING);
+            }
+        }
+        return 0;
     case WM_SYSCOMMAND:
+        if (d && wp >= IDM_USB_FIRST && wp < IDM_USB_END) {
+            vm_display_idd_select_option(d, d->usb_menu, (UINT)wp & 0xFFF0, 0);
+            return 0;
+        }
         if (d && d->in_grid && (wp & 0xFFF0)==SC_CLOSE) {
             PostMessageW(d->main_hwnd,WM_EXIT_VIEWER_GRID,0,0);
             return 0;
@@ -4288,6 +4532,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ULONGLONG now = GetTickCount64();
             if (now >= d->options_due) {
                 d->options_due = now + 250;
+                if ((d->usb_open || agent_overlay_submenu_open(d->agent_overlay)) && vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
+                    agent_overlay_submenu(d->agent_overlay, d->usb_menu);
                 AsbMicrophoneStatus mic = asb_mic_status(d->vm_id);
                 if (d->in_grid) {
                     DWORD options = idd_sharing_state(d, mic);
@@ -4589,6 +4835,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     wcscpy_s(d->vm_name, 256, vm->name);
     wcscpy_s(d->vhdx_path, MAX_PATH, vm->vhdx_path);
     d->runtime_id   = vm->runtime_id;
+    d->usb_session  = vm->usb_session;
     wcscpy_s(d->os_type, 32, vm->os_type);
     wcscpy_s(d->gpu_id, 512, vm->gpu_id);
     d->hInstance    = hInstance;

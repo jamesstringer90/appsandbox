@@ -1,6 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "agent_overlay.h"
 #import "asb_core_mac.h"
+#import "usb_device.h"
 #import "vm_audio.h"
 #import "vm_dir.h"
 #import "file_explorer.h"
@@ -8,6 +9,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Carbon/Carbon.h>
 #include "headless_vm.h"
+#include "api_operations.h"
+#include "usb_transfer.h"
 #include "../core/file_transfer.h"
 #include "asb_events.h"
 #include <math.h>
@@ -60,6 +63,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 @implementation AsbViewerWindow {
     AsbVmAudio *_audio;
     BOOL _microphoneInBackground;
+    BOOL _usbChanging;
+    __weak NSMenu *_usbMenu;
     NSInteger _fullscreenTransition;
     NSColor *_gridBackground;
     BOOL _gridOpaque;
@@ -75,6 +80,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     self.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(stopAudio:) name:NSWindowWillCloseNotification object:self];
+    [center addObserver:self selector:@selector(storageChanged:) name:AsbUsbStorageChanged object:nil];
     for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
                                       NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification])
         [center addObserver:self selector:@selector(fullscreenChanged:) name:name object:self];
@@ -275,8 +281,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 }
 
 - (uint32_t)sharingState {
+    AsbUsbPort *usb = asb_mac_vm_usb(self.vmId);
     uint32_t state = asb_viewer_sharing_state(asb_mic_status(self.vmId), _audio != nil, _audio.audioMuted,
-        asb_mac_vm_clipboard_sharing_enabled(self.vmId), asb_file_supported(self.vmId));
+        asb_mac_vm_clipboard_sharing_enabled(self.vmId), asb_file_supported(self.vmId),
+        usb.storageOnline && !_usbChanging ? (int)usb.connectedDevices.count : -1);
     return self.attachedSheet ? state & 0xffff0000u : state;
 }
 
@@ -308,6 +316,18 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         inputs.delegate = self;
         share.submenu = inputs;
     }
+    if (asb_mac_vm_usb(self.vmId)) {
+        NSMenuItem *usb = [menu addItemWithTitle:@"USB devices" action:nil keyEquivalent:@""];
+        usb.tag = ASB_VIEWER_USB;
+        usb.enabled = (state & ASB_VIEWER_USB) != 0;
+        usb.state = (state >> 16) & ASB_VIEWER_USB ? NSControlStateValueOn : NSControlStateValueOff;
+        if (usb.enabled) {
+            usb.submenu = [NSMenu new];
+            usb.submenu.identifier = @"usb";
+            usb.submenu.autoenablesItems = NO;
+            usb.submenu.delegate = self;
+        }
+    }
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
     files.target=self;files.enabled=(state & ASB_VIEWER_FILES) != 0;
@@ -320,6 +340,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)menuNeedsUpdate:(NSMenu *)inputs {
     [inputs removeAllItems];
+    if ([inputs.identifier isEqualToString:@"usb"]) {
+        [self populateUSBMenu:inputs];
+        return;
+    }
     NSMenuItem *off = [inputs addItemWithTitle:@"Off" action:@selector(shareInput:) keyEquivalent:@""];
     off.target = self;
     off.state = asb_mic_status(self.vmId).authorized ? NSControlStateValueOff : NSControlStateValueOn;
@@ -368,6 +392,119 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
             }
         });
     }];
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    if ([menu.identifier isEqualToString:@"usb"]) _usbMenu = menu;
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    if (_usbMenu == menu) _usbMenu = nil;
+}
+
+- (void)updateUSBItem:(NSMenuItem *)item port:(AsbUsbPort *)port device:(NSDictionary *)device {
+    int disabled = 0;
+    NSString *action = item.state == NSControlStateValueOff ? @"Connect" :
+        @(asb_usb_action([device[@"storageState"] UTF8String], &disabled));
+    if (device) item.representedObject = @{@"port":port, @"device":device};
+    else {
+        action = @"Disconnected";
+        item.state = NSControlStateValueOff;
+    }
+    item.title = [NSString stringWithFormat:@"%@ %@", action, item.representedObject[@"device"][@"name"]];
+    item.enabled = device && !disabled;
+}
+
+- (void)refreshUSBItems:(NSArray<NSMenuItem *> *)items port:(AsbUsbPort *)port {
+    NSArray *current = port.connectedDevices;
+    for (NSMenuItem *item in items) {
+        if (item.action != @selector(chooseUSB:) || item.state != NSControlStateValueOn ||
+            item.representedObject[@"port"] != port) continue;
+        NSString *deviceId = item.representedObject[@"device"][@"deviceId"];
+        NSDictionary *match = nil;
+        for (NSDictionary *device in current)
+            if ([device[@"deviceId"] isEqual:deviceId]) { match = device; break; }
+        [self updateUSBItem:item port:port device:match];
+    }
+}
+
+- (void)storageChanged:(NSNotification *)notification {
+    if (_usbMenu && asb_mac_vm_usb(self.vmId) == notification.object)
+        [self refreshUSBItems:_usbMenu.itemArray port:notification.object];
+}
+
+- (void)populateUSBMenu:(NSMenu *)menu {
+    AsbUsbPort *port = asb_mac_vm_usb(self.vmId);
+    NSDictionary *state = port.storageOnline && !_usbChanging ? port.status : nil;
+    if (![state[@"supported"] boolValue]) {
+        [menu addItemWithTitle:@"USB devices are unavailable" action:nil keyEquivalent:@""].enabled = NO;
+        return;
+    }
+    NSArray *connected = state[@"connected"], *available = state[@"available"];
+    BOOL full = connected.count >= [state[@"capacity"] unsignedIntegerValue];
+    for (int connect = 0; connect <= 1; ++connect) {
+        NSArray *devices = connect ? available : connected;
+        if (connect && connected.count) [menu addItem:NSMenuItem.separatorItem];
+        if (connect && (full || !devices.count)) {
+            NSString *message = full ? @"All USB ports are in use" : @"No USB devices available";
+            [menu addItemWithTitle:message action:nil keyEquivalent:@""].enabled = NO;
+            break;
+        }
+        if (!devices.count) continue;
+        NSString *heading = connect ? @"Available" : @"Connected to this VM";
+        [menu addItemWithTitle:heading action:nil keyEquivalent:@""].enabled = NO;
+        for (NSDictionary *device in devices) {
+            NSMenuItem *item = [menu addItemWithTitle:@"" action:@selector(chooseUSB:) keyEquivalent:@""];
+            item.target = self;
+            item.state = connect ? NSControlStateValueOff : NSControlStateValueOn;
+            [self updateUSBItem:item port:port device:device];
+        }
+    }
+    if (!full && available.count) {
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItemWithTitle:@"Connecting gives this VM exclusive device access." action:nil keyEquivalent:@""].enabled = NO;
+    }
+}
+
+- (void)chooseUSB:(NSMenuItem *)item {
+    AsbUsbPort *port = item.representedObject[@"port"];
+    NSDictionary *device = item.representedObject[@"device"];
+    BOOL connect = item.state == NSControlStateValueOff;
+    NSString *state = device[@"storageState"];
+    if (!port.storageOnline || _usbChanging || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+    void (^apply)(BOOL) = ^(BOOL force) {
+        if (!self.isVisible || self->_usbChanging || !port.storageOnline || asb_mac_vm_usb(self.vmId) != port) return;
+        self->_usbChanging = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint32_t result = [port setDevice:device[@"deviceId"] connected:connect force:force];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_usbChanging = NO;
+                if (!result || !self.isVisible || self.attachedSheet || asb_mac_vm_usb(self.vmId) != port) return;
+                NSAlert *failure = [NSAlert new];
+                failure.messageText = @"Could not change the USB connection.";
+                failure.informativeText = result == ASB_USB_AGENT_REQUIRED ?
+                    @ASB_USB_AGENT_REQUIRED_MESSAGE :
+                    result == ASB_USB_DRIVE_BUSY ? @ASB_USB_DRIVE_BUSY_MESSAGE :
+                    @"The device may be busy, disconnected or unsupported.";
+                [failure beginSheetModalForWindow:self completionHandler:nil];
+            });
+        });
+    };
+    int retry;
+    const char *message = asb_usb_eject_warning(state.UTF8String, state && asb_file_pending(self.vmId), &retry);
+    if (message) {
+        NSAlert *warning = [NSAlert new];
+        warning.alertStyle = NSAlertStyleWarning;
+        warning.messageText = [NSString stringWithFormat:@"Disconnect %@?", device[@"name"]];
+        warning.informativeText = @(message);
+        [warning addButtonWithTitle:@"Cancel"];
+        if (retry) [warning addButtonWithTitle:@"Eject safely"];
+        [warning addButtonWithTitle:@"Disconnect anyway"];
+        [warning beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
+            if (response == NSAlertSecondButtonReturn) apply(!retry);
+            else if (retry && response == NSAlertThirdButtonReturn) apply(YES);
+        }];
+    } else apply(NO);
 }
 
 - (void)openFileTransfer:(id)sender {
@@ -449,6 +586,7 @@ static AsbVmMenuPanel *activeVmMenu;
         if (item.isSeparatorItem) height += 9;
         else rows++;
     }
+    width = MIN(width, NSWidth(area));
     CGFloat rowHeight = MIN(28, floor((NSHeight(area) - height) / MAX(1, rows)));
     height += rows * rowHeight;
     CGFloat x = alignRight ? point.x - width : point.x;
@@ -507,6 +645,7 @@ static AsbVmMenuPanel *activeVmMenu;
         button.layer.cornerRadius = 5;
         NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
         style.firstLineHeadIndent = 24;
+        style.lineBreakMode = NSLineBreakByTruncatingMiddle;
         NSColor *color = [item.representedObject isEqual:@"delete"] || [item.representedObject isEqual:@"stop"]
             ? [NSColor colorWithSRGBRed:1 green:0.53 blue:0.53 alpha:1] : NSColor.whiteColor;
         button.attributedTitle = [[NSAttributedString alloc] initWithString:item.title attributes:@{
@@ -536,6 +675,7 @@ static AsbVmMenuPanel *activeVmMenu;
     }
     activeVmMenu = panel;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:panel selector:@selector(storageChanged:) name:AsbUsbStorageChanged object:nil];
     for (NSWindow *owner in (viewer && viewer != host ? @[host, viewer] : @[host])) {
         for (NSNotificationName name in @[NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification,
                                           NSWindowDidMoveNotification, NSWindowDidResizeNotification])
@@ -560,6 +700,29 @@ static AsbVmMenuPanel *activeVmMenu;
 - (void)ownerChanged:(NSNotification *)notification {
     (void)notification;
     [self dismiss];
+}
+
+- (void)storageChanged:(NSNotification *)notification {
+    AsbVmMenuPanel *panel = _submenu ?: self;
+    if (panel->_submenuTag != ASB_VIEWER_USB || notification.object != asb_mac_vm_usb(_viewer.vmId)) return;
+    [_viewer refreshUSBItems:panel->_items port:notification.object];
+    for (NSView *view in panel.contentView.subviews) {
+        if (![view isKindOfClass:NSButton.class]) continue;
+        NSButton *button = (NSButton *)view;
+        NSMenuItem *item = panel->_items[button.tag];
+        if (item.action != @selector(chooseUSB:)) continue;
+        button.enabled = item.enabled;
+        if (item.state == NSControlStateValueOff && !item.enabled) {
+            for (NSView *tick in button.subviews) tick.hidden = YES;
+            [button setAccessibilityValue:@NO];
+        }
+        NSMutableAttributedString *title = [button.attributedTitle mutableCopy];
+        [title.mutableString setString:item.title];
+        [title addAttribute:NSForegroundColorAttributeName value:[NSColor colorWithWhite:1 alpha:item.enabled ? 1 : 0.4]
+                      range:NSMakeRange(0, title.length)];
+        button.attributedTitle = title;
+        [button setAccessibilityLabel:item.title];
+    }
 }
 
 - (void)resignKeyWindow {
@@ -656,6 +819,10 @@ static AsbVmMenuPanel *activeVmMenu;
             return;
         }
         if (event.keyCode == kVK_Escape) { [self dismiss]; return; }
+        if (event.keyCode == kVK_RightArrow && _highlight && _items[_highlight.tag].submenu) {
+            [self choose:_highlight];
+            return;
+        }
         AsbVmMenuPanel *menu = _submenu ?: self;
         if (event.keyCode == kVK_Return || event.keyCode == kVK_Space) { [menu->_highlight performClick:nil]; return; }
         if (event.keyCode == kVK_DownArrow || event.keyCode == kVK_UpArrow || event.keyCode == kVK_Tab) {

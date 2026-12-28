@@ -4,6 +4,7 @@
 #import <Virtualization/Virtualization.h>
 #include <strings.h>               /* strcasecmp */
 #import "asb_core_mac.h"
+#import "usb_device.h"
 #import "vz_display.h"              /* VzDisplayWindow.userClosed (displayOpen status) */
 #import "host_info.h"
 #import "vm_dir.h"
@@ -860,6 +861,27 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
         *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!strcmp(operation,"ssh_close"))};return 0;
     }
+    if (!strncmp(operation,"usb_",4)) {
+        __block AsbUsbPort *port=nil;
+        __block BOOL active=NO;
+        on_main(^{
+            AsbVmMac *machine=asb_mac_vm_find_by_id(target->id);
+            active=machine && machine->running && !machine->shutting_down && machine->run_id==target->run_id;
+            if (active) port=asb_mac_vm_usb(target->id);
+        });
+        if (!active) return ASB_USB_SESSION_ENDED;
+        if (strcmp(operation,"usb_status")) {
+            if (!port) return ASB_NOT_IMPLEMENTED;
+            BOOL attach=!strcmp(operation,"usb_connect");
+            uint32_t error=[port setDevice:body[@"deviceId"] connected:attach force:[body[@"force"] boolValue]];
+            if (error==ASB_BUSY || error==ASB_NOT_READY) return ASB_USB_NOT_READY;
+            if (error) return error;
+            on_main(^{ active=asb_mac_vm_usb(target->id)==port; });
+            if (!active) return ASB_USB_SESSION_ENDED;
+        }
+        *result=port.status ?: @{@"supported":@NO,@"capacity":@0,@"connected":@[],@"available":@[]};
+        return 0;
+    }
     if (!strncmp(operation,"microphone_",11)) {
         if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status") &&
             !asb_mic_status(target->id).supported) return ASB_NOT_IMPLEMENTED;
@@ -1015,7 +1037,7 @@ static void *service_thread(void *context)
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
             if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
-            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4) && strncmp(call->operation,"microphone_",11));
+            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4) && strncmp(call->operation,"microphone_",11) && strncmp(call->operation,"usb_",4));
             else {
                 int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
                 send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));

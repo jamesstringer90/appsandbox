@@ -30,6 +30,7 @@
 #include <string.h>
 #include "api_json.h"
 #include "audio_session.h"
+#include "usb_device.h"
 #include "../../tools/iso-patch/image_cache.h"
 #include "api_operations.h"
 #include "api_contract.h"
@@ -1055,6 +1056,92 @@ static DWORD png(const AsbCapture *capture,char **encoded)
     return SUCCEEDED(hr)?0:(DWORD)hr;
 }
 
+static void usb_json(ApiJsonBuffer *json,const UsbSelection *device,BOOL connected)
+{
+    char *id=utf8(device->device_id),*name=utf8(device->name);
+    if (!id || !name) json->failed=1;
+    else {
+        api_json_text(json,"{\"deviceId\":");api_json_quote(json,id);
+        api_json_text(json,",\"name\":");api_json_quote(json,name);
+        if (connected) api_json_text(json,device->storage?",\"storage\":true":",\"storage\":false");
+        if (connected && device->storage) {
+            api_json_text(json,",\"storageState\":");
+            api_json_quote(json,asb_usb_storage_state(device->state));
+            if (device->restore_failed) api_json_text(json,",\"hostRestoreFailed\":true");
+        }
+        api_json_text(json,"}");
+    }
+    free(id);free(name);
+}
+
+static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *args,HeadlessResult *result)
+{
+    VmInstance *vm=asb_find_vm_by_id(target->id);
+    UsbSelection devices[64];
+    if (!vm || vm->usb_session!=target->usb_session) { fail(result,ASB_USB_SESSION_ENDED,0);return; }
+    HRESULT hr=S_OK;
+    BOOL attach=!wcscmp(operation,L"usb_connect");
+    wchar_t id[21]={0};
+    int field=api_json_field(args,0,L"deviceId");
+    if ((attach || field!=-1) && !api_json_string(args,field,id,ARRAYSIZE(id))) {
+        fail(result,ERROR_INVALID_PARAMETER,0);return;
+    }
+    if (attach) {
+        hr=hcs_set_usb(vm,target->usb_session,TRUE,id,FALSE);
+    } else if (!wcscmp(operation,L"usb_disconnect")) {
+        int force=0,flag=api_json_field(args,0,L"force");
+        if (flag!=-1 && !api_json_bool(args,flag,&force)) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
+        hr=hcs_set_usb(vm,target->usb_session,FALSE,*id?id:NULL,force);
+    }
+    if (FAILED(hr)) {
+        if (hr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) {
+            fail(result,ASB_USB_UNAVAILABLE,0);return;
+        }
+        if (hr==E_INVALIDARG) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE)) { fail(result,ASB_USB_DRIVE_BUSY,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE)) { fail(result,ASB_USB_AGENT_REQUIRED,0);return; }
+        if (!attach && hr==HRESULT_FROM_WIN32(ERROR_UNABLE_TO_UNLOAD_MEDIA)) { fail(result,ASB_USB_MANUAL_EJECT,0);return; }
+        if (hr==E_NOT_VALID_STATE) { fail(result,ASB_USB_SESSION_ENDED,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_BUSY) || hr==HRESULT_FROM_WIN32(ERROR_NOT_READY)) {
+            fail(result,ASB_USB_NOT_READY,0);return;
+        }
+        if (hr==E_NOTIMPL) { fail(result,ASB_NOT_IMPLEMENTED,0);return; }
+        char message[180];
+        sprintf_s(message,sizeof(message),"The host could not %s the USB device (0x%08X).",
+            attach?"connect":"disconnect",hr);
+        result->status=hr==E_ACCESSDENIED?403:409;
+        result->json=asb_api_error_json("usb_failed",message);
+        return;
+    }
+    int connected=hcs_get_usb(vm,devices,NULL);
+    if (!vm->running || vm->unique_id!=target->id || vm->usb_session!=target->usb_session) {
+        fail(result,ASB_USB_SESSION_ENDED,0);return;
+    }
+    if (connected==-2) {
+        result->json=_strdup("{\"supported\":false,\"capacity\":0,\"connected\":[],\"available\":[]}");
+        if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+        return;
+    }
+    if (connected<0) { fail(result,ASB_USB_NOT_READY,0);return; }
+    ApiJsonBuffer json={0};
+    char status[80];
+    sprintf_s(status,sizeof(status),"{\"supported\":true,\"capacity\":%u,\"connected\":[",ASB_USB_PORTS);
+    api_json_text(&json,status);
+    for (int i=0;i<connected;i++) {
+        if (i) api_json_text(&json,",");
+        usb_json(&json,&devices[i],TRUE);
+    }
+    api_json_text(&json,"],\"available\":[");
+    UINT count=usb_device_list(devices,ARRAYSIZE(devices),NULL);
+    for (UINT i=0;i<count;i++) {
+        if (i) api_json_text(&json,",");
+        usb_json(&json,&devices[i],FALSE);
+    }
+    api_json_text(&json,"]}");
+    result->json=api_json_finish(&json);
+    if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+}
+
 static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
@@ -1074,6 +1161,10 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
     if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
+    if (!wcsncmp(operation,L"usb_",4)) {
+        usb_operation(target,operation,&json,result);
+        goto done;
+    }
     if (!wcsncmp(operation,L"microphone_",11)) {
         if (!wcscmp(operation,L"microphone_cancel")) {
             error=asb_mic_cancel(target->id);
@@ -1197,7 +1288,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
         free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid or oversized request body.");return;
     }
     if (!call->body[0]) wcscpy_s(call->body,ARRAYSIZE(call->body),L"{}");
-    call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;
+    call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;call->target.usb_session=vm->usb_session;
     wcscpy_s(call->target.name,ARRAYSIZE(call->target.name),vm->name);
     wcscpy_s(call->target.os_type,ARRAYSIZE(call->target.os_type),vm->os_type);
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);

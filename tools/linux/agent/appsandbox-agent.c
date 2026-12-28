@@ -37,6 +37,7 @@
 
 #include <netinet/in.h>
 #include <sys/mount.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -44,6 +45,7 @@
 
 #include <linux/vm_sockets.h>
 #include <systemd/sd-bus.h>
+#include <systemd/sd-device.h>
 #include "asb_files.h"
 #include "asb_files_posix.h"
 
@@ -1222,6 +1224,194 @@ static void handle_gpu_query_response(int fd, int n_shares)
     agent_log("gpu_query: mounted %d/%d shares", n_mounted, n_shares);
 }
 
+#define UDISKS "org.freedesktop.UDisks2"
+#define UDISKS_PATH "/org/freedesktop/UDisks2"
+
+typedef struct {
+    sd_bus *bus;
+    char *drive, *job, *remove;
+    int notify, ejected;
+    uint64_t diskseq;
+} UsbDisk;
+
+#include "asb_usb_storage.h"
+
+static void usb_disk_close(UsbDisk *disk)
+{
+    sd_bus_close_unref(disk->bus);
+    if (disk->notify) close(disk->notify - 1);
+    free(disk->drive);
+    free(disk->job);
+    free(disk->remove);
+    memset(disk, 0, sizeof(*disk));
+}
+
+static int usb_job(sd_bus_message *message, void *context, sd_bus_error *error)
+{
+    UsbDisk *disk = context;
+    const char *job, *iface;
+    (void)error;
+    if (sd_bus_message_is_signal(message, UDISKS ".Job", "Completed")) {
+        int success;
+        if (disk->job && !strcmp(sd_bus_message_get_path(message), disk->job) &&
+            sd_bus_message_read(message, "b", &success) > 0) {
+            disk->ejected = success;
+            free(disk->job);
+            disk->job = NULL;
+        }
+        return 0;
+    }
+    if (sd_bus_message_read(message, "o", &job) <= 0 ||
+        sd_bus_message_enter_container(message, 'a', "{sa{sv}}") <= 0 ||
+        sd_bus_message_enter_container(message, 'e', "sa{sv}") <= 0 ||
+        sd_bus_message_read(message, "s", &iface) <= 0 || strcmp(iface, UDISKS ".Job") ||
+        sd_bus_message_enter_container(message, 'a', "{sv}") <= 0) return 0;
+    int eject = 0, target = 0;
+    while (sd_bus_message_enter_container(message, 'e', "sv") > 0) {
+        const char *key, *value;
+        if (sd_bus_message_read(message, "s", &key) <= 0) return 0;
+        if (!strcmp(key, "Operation")) {
+            if (sd_bus_message_read(message, "v", "s", &value) <= 0) return 0;
+            eject = !strcmp(value, "drive-eject");
+        } else if (!strcmp(key, "Objects")) {
+            if (sd_bus_message_enter_container(message, 'v', "ao") <= 0 ||
+                sd_bus_message_enter_container(message, 'a', "o") <= 0) return 0;
+            while (sd_bus_message_read(message, "o", &value) > 0)
+                if (!strcmp(value, disk->drive)) target = 1;
+            if (sd_bus_message_exit_container(message) < 0 || sd_bus_message_exit_container(message) < 0) return 0;
+        } else if (sd_bus_message_skip(message, "v") < 0) return 0;
+        if (sd_bus_message_exit_container(message) < 0) return 0;
+    }
+    if (eject && target) {
+        free(disk->job);
+        disk->job = strdup(job);
+    }
+    return 0;
+}
+
+static int usb_disk_open(UsbDisk *disk, sd_device *device, sd_device *usb)
+{
+    const char *name, *path, *drive;
+    char *block = NULL;
+    sd_bus_message *reply = NULL;
+    int system = 1;
+    if (sd_device_get_sysname(device, &name) < 0 || sd_device_get_syspath(usb, &path) < 0 ||
+        sd_device_get_diskseq(device, &disk->diskseq) < 0 ||
+        sd_bus_path_encode(UDISKS_PATH "/block_devices", name, &block) < 0 ||
+        sd_bus_open_system(&disk->bus) < 0 ||
+        sd_bus_set_method_call_timeout(disk->bus, 8000000) < 0 ||
+        sd_bus_get_property_trivial(disk->bus, UDISKS, block, UDISKS ".Block", "HintSystem", NULL, 'b', &system) < 0 ||
+        system || sd_bus_get_property(disk->bus, UDISKS, block, UDISKS ".Block", "Drive", NULL, &reply, "o") < 0 ||
+        sd_bus_message_read(reply, "o", &drive) <= 0 || !strcmp(drive, "/") ||
+        !(disk->drive = strdup(drive)) || asprintf(&disk->remove, "%s/remove", path) < 0 ||
+        sd_bus_match_signal(disk->bus, NULL, UDISKS, UDISKS_PATH, "org.freedesktop.DBus.ObjectManager",
+                            "InterfacesAdded", usb_job, disk) < 0 ||
+        sd_bus_match_signal(disk->bus, NULL, UDISKS, NULL, UDISKS ".Job", "Completed", usb_job, disk) < 0) {
+        usb_disk_close(disk);
+    } else {
+        disk->notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC) + 1;
+        if (!disk->notify || inotify_add_watch(disk->notify - 1, disk->remove, IN_CLOSE_WRITE) < 0)
+            usb_disk_close(disk);
+    }
+    sd_bus_message_unref(reply);
+    free(block);
+    return disk->bus != NULL;
+}
+
+static UsbStorageState usb_disk_call(UsbDisk *disk, const char *path, const char *iface, const char *method)
+{
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    int rc = sd_bus_call_method(disk->bus, UDISKS, path, iface, method, &error, NULL, "a{sv}",
+                                1, "auth.no_user_interaction", "b", 1);
+    UsbStorageState state = USB_STORAGE_CONNECTED;
+    if (rc < 0) {
+        if (sd_bus_error_has_name(&error, UDISKS ".Error.DeviceBusy")) state = USB_STORAGE_BUSY;
+        else if (strcmp(method, "Unmount") ||
+                 (!sd_bus_error_has_name(&error, UDISKS ".Error.NotMounted") &&
+                  !sd_bus_error_has_name(&error, SD_BUS_ERROR_UNKNOWN_METHOD) &&
+                  !sd_bus_error_has_name(&error, SD_BUS_ERROR_UNKNOWN_INTERFACE))) state = USB_STORAGE_FAILED;
+    }
+    sd_bus_error_free(&error);
+    return state;
+}
+
+static int usb_disk_current(UsbDisk *disk, UsbStorageKey key, sd_device *device)
+{
+    sd_device *current = NULL;
+    const char *path;
+    uint64_t seq;
+    int valid = usb_storage_current(key) && sd_device_get_syspath(device, &path) >= 0 &&
+        sd_device_new_from_syspath(&current, path) >= 0 && sd_device_get_diskseq(current, &seq) >= 0 &&
+        seq == disk->diskseq;
+    sd_device_unref(current);
+    return valid;
+}
+
+static UsbStorageState usb_disk_eject(UsbDisk *disk, UsbStorageKey key, sd_device *device,
+                                      sd_device_enumerator *blocks, sd_device *usb)
+{
+    int power = 0;
+    if (sd_bus_get_property_trivial(disk->bus, UDISKS, disk->drive, UDISKS ".Drive", "CanPowerOff",
+                                    NULL, 'b', &power) < 0) return USB_STORAGE_FAILED;
+    for (sd_device *part = sd_device_enumerator_get_device_first(blocks); part;
+         part = sd_device_enumerator_get_device_next(blocks)) {
+        sd_device *parent;
+        const char *name, *path, *root;
+        if (sd_device_get_parent_with_subsystem_devtype(part, "usb", "usb_device", &parent) < 0 ||
+            sd_device_get_syspath(parent, &path) < 0 || sd_device_get_syspath(usb, &root) < 0 ||
+            strcmp(root, path)) continue;
+        if (!usb_disk_current(disk, key, device)) return USB_STORAGE_FAILED;
+        char *block = NULL;
+        if (sd_device_get_sysname(part, &name) < 0 ||
+            sd_bus_path_encode(UDISKS_PATH "/block_devices", name, &block) < 0) return USB_STORAGE_FAILED;
+        UsbStorageState state = usb_disk_call(disk, block, UDISKS ".Filesystem", "Unmount");
+        free(block);
+        if (state) return state;
+    }
+    if (!usb_disk_current(disk, key, device)) return USB_STORAGE_FAILED;
+    UsbStorageState state = usb_disk_call(disk, disk->drive, UDISKS ".Drive", power ? "PowerOff" : "Eject");
+    return state ? state : USB_STORAGE_EJECTED;
+}
+
+static UsbStorageState usb_disk_check(UsbDisk *disk, UsbStorageKey key, int eject)
+{
+    if (disk->bus) {
+        int rc;
+        while ((rc = sd_bus_process(disk->bus, NULL)) > 0) {}
+        if (disk->ejected) return USB_STORAGE_EJECTED;
+        struct inotify_event event;
+        while (read(disk->notify - 1, &event, sizeof(event)) == sizeof(event)) {
+            if (!(event.mask & IN_CLOSE_WRITE)) continue;
+            if (access(disk->remove, F_OK) < 0 && errno == ENOENT) return USB_STORAGE_EJECTED;
+        }
+        if (rc < 0) usb_disk_close(disk);
+        else if (!eject) return USB_STORAGE_CONNECTED;
+    }
+    sd_device_enumerator *blocks = NULL;
+    sd_device *device = NULL, *usb = NULL;
+    UsbStorageState state = eject ? USB_STORAGE_FAILED : USB_STORAGE_CONNECTED;
+    if (sd_device_enumerator_new(&blocks) < 0 ||
+        sd_device_enumerator_add_match_subsystem(blocks, "block", 1) < 0) goto done;
+    for (sd_device *part = sd_device_enumerator_get_device_first(blocks); part;
+         part = sd_device_enumerator_get_device_next(blocks)) {
+        const char *type, *vendor, *product;
+        sd_device *parent;
+        if (sd_device_get_devtype(part, &type) < 0 || strcmp(type, "disk") ||
+            sd_device_get_parent_with_subsystem_devtype(part, "usb", "usb_device", &parent) < 0 ||
+            sd_device_get_sysattr_value(parent, "idVendor", &vendor) < 0 ||
+            sd_device_get_sysattr_value(parent, "idProduct", &product) < 0 ||
+            strtoul(vendor, NULL, 16) != key.vendor || strtoul(product, NULL, 16) != key.product) continue;
+        if (device) { state = USB_STORAGE_MANUAL; goto done; }
+        device = part;
+        usb = parent;
+    }
+    if (!device || (!disk->bus && !usb_disk_open(disk, device, usb))) goto done;
+    if (eject) state = usb_disk_eject(disk, key, device, blocks, usb);
+done:
+    sd_device_enumerator_unref(blocks);
+    return state;
+}
+
 /* ---- Per-client command dispatch ---- */
 
 static void handle_client(int fd)
@@ -1237,6 +1427,7 @@ static void handle_client(int fd)
     if (send_line(fd, "hello") < 0 ||
         send_line(fd, "agent_version:v" ASB_AGENT_VERSION) < 0 ||
         send_line(fd, ASB_FILES_CAPABILITY) < 0 ||
+        send_line(fd, USB_EJECT_CAPABILITY) < 0 ||
         send_line(fd, "disk_resize:supported") < 0) {
         agent_log("handshake: send failed");
         goto out;
@@ -1257,6 +1448,16 @@ static void handle_client(int fd)
         int hdr_requested;
         char *colon;
 
+        char reports[ASB_USB_PORTS][USB_REPORT_SIZE];
+        int count;
+        if (usb_storage_reports(reports, &count)) {
+            for (int i = 0; i < count; ++i)
+                if (send_line(fd, reports[i]) < 0) goto out;
+            struct pollfd input = { .fd = fd, .events = POLLIN };
+            int ready = poll(&input, 1, 200);
+            if (!ready || (ready < 0 && errno == EINTR)) continue;
+            if (ready < 0) break;
+        }
         n = recv_line(fd, line, sizeof(line));
         if (n <= 0) break;
 
@@ -1276,6 +1477,7 @@ static void handle_client(int fd)
             }
         }
 
+        if (usb_storage_command(cmd)) continue;
         agent_log("cmd: %s", line);
 
         if (strcmp(cmd, "ping") == 0) {
@@ -1329,6 +1531,7 @@ static void handle_client(int fd)
     }
 
 out:
+    usb_storage_command(USB_WATCH);
     agent_log("client disconnected");
     g_client_fd = -1;
     if (hb_started) {

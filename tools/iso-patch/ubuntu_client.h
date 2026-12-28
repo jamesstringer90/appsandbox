@@ -17,6 +17,9 @@
 #define UBUNTU_CLIENT_GAMEPAD_FILES(X) \
     X("tools/transport/asb_gamepad_worker.h", "agent-src/transport/asb_gamepad_worker.h")
 
+#define UBUNTU_CLIENT_USB_FILES(X) \
+    X("tools/transport/asb_usb_storage.h", "agent-src/transport/asb_usb_storage.h")
+
 #define UBUNTU_CLIENT_DISPLAY_GPU_FILES(X) \
     X("tools/linux/agent/display-gpu.c", "agent-src/display-gpu.c") \
     X("tools/linux/agent/display-gpu.h", "agent-src/display-gpu.h")
