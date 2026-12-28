@@ -105,7 +105,7 @@ static void showVmContextMenu(NSDictionary *message) {
     if ((shortcut && ![shortcut isKindOfClass:NSNumber.class]) || (toolbar && ![toolbar isKindOfClass:NSNumber.class])) return;
     if (shortcut.integerValue && (!viewer.inGrid || !viewer.visible || !(shortcut.integerValue & ASB_VIEWER_TOOLBAR))) return;
     [AsbVmMenuPanel showInWindow:g_webView.window atPoint:point alignRight:message[@"width"] != nil && !shortcut.integerValue
-                         viewer:viewer toolbar:toolbar.unsignedIntegerValue shortcut:shortcut.integerValue
+                         viewer:viewer toolbar:(toolbar.unsignedIntegerValue & ASB_VIEWER_TOOLBAR) shortcut:shortcut.integerValue
                         actions:actions select:^(NSString *action) {
         ui_post_message(@{@"type":@"vmContextAction", @"vmId":vmId, @"menuAction":action});
     }];
@@ -341,7 +341,7 @@ static void handleStopVm(NSDictionary *msg, BOOL force) {
     asb_mac_vm_stop(vm_id, force);
 }
 
-BOOL ui_confirm_shutdown(uint64_t vm_id, BOOL force) {
+BOOL ui_confirm_shutdown(uint64_t vm_id, BOOL force, BOOL viewer) {
     BOOL downloading = NO;
     NSMutableArray<NSString *> *inProgress = [NSMutableArray array];
     NSMutableArray<NSString *> *provisioning = [NSMutableArray array];
@@ -361,6 +361,7 @@ BOOL ui_confirm_shutdown(uint64_t vm_id, BOOL force) {
     asb_shutdown_warning(warning, asb_file_pending(vm_id), asb_mac_usb_storage(vm_id), downloading);
     NSMutableArray *warnings = [NSMutableArray array];
     if (*warning) [warnings addObject:@(warning)];
+    if (viewer && force) [warnings addObject:@ASB_FORCE_STOP_WARNING];
     if (inProgress.count) {
         NSString *names = [inProgress componentsJoinedByString:@", "];
         [warnings addObject:[NSString stringWithFormat:downloading ? @"VM creation in progress: %@" :

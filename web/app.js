@@ -175,7 +175,7 @@ window.onHostMessage = function(msg) {
             const entry = rowCache[msg.vmId];
             if (!entry || !gridMode) break;
             entry.gridOptions = msg;
-            updateGridOptions(entry);
+            updateViewerControls(entry, entry.gridOptions);
             break;
         }
         case 'gridOpen':
@@ -1287,28 +1287,6 @@ function updateStatusCell(td, vm) {
     }
 }
 
-function vmIcon(name) {
-    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    var use = document.createElementNS(svg.namespaceURI, 'use');
-    use.setAttribute('href', '#i-' + name);
-    svg.setAttribute('aria-hidden', 'true');
-    svg.appendChild(use);
-    return svg;
-}
-
-function vmAction(action, label, enabled, handler, title) {
-    var button = document.createElement('button');
-    button.className = action;
-    button.dataset.vmAction = action;
-    button.dataset.menuLabel = label;
-    button.setAttribute('aria-label', label);
-    button.title = title || label;
-    button.disabled = !enabled;
-    button.appendChild(vmIcon(action));
-    button.onclick = handler;
-    return button;
-}
-
 function updateSpecs(entry, vm) {
     var gpu = vm.gpuName || (vm.gpuMode === 1 ? 'Default GPU' : 'None');
     entry.dataset.os = vm.osType;
@@ -1329,50 +1307,6 @@ function updateSpecs(entry, vm) {
     spec('disk', vm.hddGb + ' GB', 'Virtual disk size');
     spec('gpu', gpu, 'GPU: ' + gpu);
     spec('network', netNames[vm.networkMode] || 'None', 'Network mode');
-}
-
-const viewerShortcuts = [
-    ['mic', 'Microphone', 1 << 10],
-    ['speaker', 'Audio', 1 << 4],
-    ['usb', 'USB devices', 1 << 15],
-    ['clipboard', 'Clipboard', 1 << 2],
-    ['files', 'File transfer', 1 << 5]
-];
-const micFlags = {enabled: 1 << 11, active: 1 << 12, idle: 1 << 13, inUse: 1 << 14};
-
-function updateGridOptions(entry) {
-    const {enabled = 0, checked = 0} = entry.gridOptions || {};
-    for (const button of entry.querySelectorAll('[data-shortcut]')) {
-        const bit = Number(button.dataset.shortcut);
-        const on = !!(checked & bit);
-        let icon = button.dataset.vmAction, label;
-        button.disabled = !(enabled & bit);
-        if (icon === 'mic') {
-            const state = checked & micFlags.inUse ? 'active' : checked & micFlags.idle ? 'idle' :
-                checked & micFlags.active ? 'unknown' : 'off';
-            button.dataset.capture = state;
-            label = state === 'active' ? 'Microphone shared — guest capture active' :
-                state === 'idle' ? 'Microphone shared — guest capture idle' :
-                state === 'unknown' ? 'Microphone shared — guest capture status unavailable' :
-                checked & micFlags.enabled ? 'Microphone paused' : on ? 'Microphone muted' : 'Share microphone';
-        } else if (icon === 'speaker') {
-            if (on) icon = 'speaker-off';
-            label = on ? 'Unmute audio' : 'Mute audio';
-            button.setAttribute('aria-pressed', String(on));
-        } else if (icon === 'usb') {
-            label = on ? 'USB devices connected to this VM' : 'USB devices';
-            button.classList.toggle('on', on);
-        } else if (icon === 'clipboard') {
-            if (on) icon = 'clipboard-on';
-            label = on ? 'Stop sharing clipboard' : 'Share clipboard';
-            button.classList.toggle('on', on);
-            button.setAttribute('aria-pressed', String(on));
-        } else label = 'File transfer';
-        if (button.disabled) label = button.dataset.menuLabel + ' unavailable';
-        button.title = label;
-        button.setAttribute('aria-label', label);
-        button.querySelector('use').setAttribute('href', '#i-' + icon);
-    }
 }
 
 function updateRow(entry, vm, snapshotLabel) {
@@ -1406,14 +1340,11 @@ function updateRow(entry, vm, snapshotLabel) {
     if (!gridMode || !vm.displayOpen) entry.gridOptions = null;
     if (gridMode && hasViewer(vm)) {
         if (vm.displayOpen) {
-            for (const [action, label, bit] of viewerShortcuts) {
-                if (action === 'usb' && vm.osType === 'macos27') continue;
-                const button = vmAction(action, label, false, () => showWindowOptions(button, vm.id));
-                button.dataset.shortcut = bit;
-                if (action === 'mic' || action === 'usb') button.setAttribute('aria-haspopup', 'menu');
-                actions.appendChild(button);
+            for (const shortcut of viewerShortcuts) {
+                if (shortcut[0] === 'usb' && vm.osType === 'macos27') continue;
+                actions.appendChild(viewerShortcut(shortcut, button => showWindowOptions(button, vm.id)));
             }
-            updateGridOptions(entry);
+            updateViewerControls(entry, entry.gridOptions);
         }
         var zoom = vm.id === expandedVm;
         actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? 'Show all viewers' : 'Enlarge viewer', true, function() {

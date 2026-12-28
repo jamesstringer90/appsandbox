@@ -402,6 +402,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
 - (BOOL)canMatchWindowSize:(BOOL *)smallModes;
+- (uint32_t)displayOptionsForMenu:(NSMenu *)menu;
 - (void)updateDisplaySize:(BOOL)follow;
 - (void)flushDisplaySize;
 - (void)scheduleDisplaySize;
@@ -547,7 +548,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                                                   styleMask:style
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
-    window.title = [NSString stringWithFormat:@"%@ — Display", name];
+    window.title = name;
     [window setAcceptsMouseMovedEvents:YES];
     [window center];
 
@@ -560,7 +561,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _windowsGuest = vm && !strcasecmp(vm->os_type, "Windows");
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
-    window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.displayOptions = ^uint32_t(NSMenu *menu) { return [weakSelf displayOptionsForMenu:menu]; };
     window.gridDidShow = ^{ [weakSelf updateDisplaySize:NO]; };
     window.vmId = self.vmId;
     _transport = transport;
@@ -746,34 +747,50 @@ static __weak IddDisplayWindow *g_mouseOwner;
     return (_gpuColorPQ ? _mtlPqPS : _mtlHdrPS) && state >= 0;
 }
 
-- (void)populateViewerOptions:(NSMenu *)menu {
-    NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
-                                       action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
-    hotkeys.target = self;
-    hotkeys.state = _transmitHotkeys ? NSControlStateValueOn : NSControlStateValueOff;
-    int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
-    NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
-        action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
-    displays.target = self;
-    displays.enabled = displayMonitor >= 0;
-    displays.state = displayMonitor > 0 ? NSControlStateValueOn : NSControlStateValueOff;
-    NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
-                                      action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
-    match.target = self;
+- (uint32_t)displayOptionsForMenu:(NSMenu *)menu {
     BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
     BOOL ready = [self canMatchWindowSize:NULL];
-    match.enabled = !grid && ready;
-    match.state = ready && (grid || _matchWindowPreferred) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (_gpuSocketPath.length) {
-        BOOL checked;
-        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
-        hdr.target = self;
-        hdr.enabled = [self canToggleDisplayHdrWithState:&checked];
-        hdr.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    uint32_t enabled = ASB_VIEWER_HOTKEYS, checked = _transmitHotkeys ? ASB_VIEWER_HOTKEYS : 0;
+    if (_windowsGuest && asb_mac_vm_sas_supported(self.vmId)) enabled |= ASB_VIEWER_SAS;
+    if (!grid && ready) enabled |= ASB_VIEWER_MATCH;
+    if (ready && (grid || _matchWindowPreferred)) checked |= ASB_VIEWER_MATCH;
+    uint32_t state = enabled | (checked << 16);
+    if (!menu) return state;
+    NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
+                                       action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
+    hotkeys.tag = ASB_VIEWER_HOTKEYS;
+    hotkeys.target = self;
+    hotkeys.state = checked & ASB_VIEWER_HOTKEYS ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_windowsGuest) {
+        NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
+        sas.target = self;
+        sas.tag = ASB_VIEWER_SAS;
+        sas.enabled = (enabled & ASB_VIEWER_SAS) != 0;
     }
-    NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
-    sas.target = self;
-    sas.enabled = asb_mac_vm_sas_supported(self.vmId);
+    NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
+                                      action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
+    match.tag = ASB_VIEWER_MATCH;
+    match.target = self;
+    match.enabled = (enabled & ASB_VIEWER_MATCH) != 0;
+    match.state = checked & ASB_VIEWER_MATCH ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_gpuSocketPath.length) {
+        BOOL hdrChecked;
+        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
+        hdr.tag = ASB_VIEWER_HDR;
+        hdr.target = self;
+        hdr.enabled = [self canToggleDisplayHdrWithState:&hdrChecked];
+        hdr.state = hdrChecked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (_windowsGuest) {
+        int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
+        NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
+            action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
+        displays.tag = ASB_VIEWER_AUTO_DISPLAYS;
+        displays.target = self;
+        displays.enabled = displayMonitor >= 0;
+        displays.state = displayMonitor > 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return state;
 }
 
 - (void)sendSas:(id)sender {
@@ -800,25 +817,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL key=event.type==NSEventTypeKeyDown || event.type==NSEventTypeKeyUp || event.type==NSEventTypeFlagsChanged;
     if (!key && [_agentOverlay handleViewerMouseEvent:event]) return nil;
     if (_stop) return event;
-    BOOL contextClick = event.type == NSEventTypeRightMouseDown ||
-        (event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl));
-    if (contextClick && !_trackingMenus) {
-        NSPoint screenPoint = event.window ? [event.window convertPointToScreen:event.locationInWindow] : [NSEvent mouseLocation];
-        BOOL targetsWindow = event.window == self.window;
-        if (!event.window)
-            targetsWindow = [NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] == self.window.windowNumber;
-        NSPoint point = [self.window convertPointFromScreen:screenPoint];
-        if (targetsWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen) &&
-            point.x >= 0 && point.x < self.window.frame.size.width &&
-            point.y >= NSMaxY(self.window.contentLayoutRect) && point.y < self.window.frame.size.height) {
-            [NSApp activateIgnoringOtherApps:YES];
-            [self.window makeKeyAndOrderFront:nil];
-            [self.window makeFirstResponder:self.view];
-            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
-            return nil;
-        }
-    }
     if (_hotkeysCaptured && !_trackingMenus && NSApp.isActive && self.window.isKeyWindow &&
         event.window == self.window && self.window.firstResponder == self.view && !self.window.attachedSheet &&
         (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged)) {

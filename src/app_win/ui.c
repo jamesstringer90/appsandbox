@@ -1279,7 +1279,7 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
-static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force)
+static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force, BOOL viewer)
 {
     BOOL transfers = asb_file_pending(id), storage = usb_storage(id);
     BOOL downloading = FALSE;
@@ -1292,10 +1292,15 @@ static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force)
             }
         }
     }
-    if (!transfers && !storage && !downloading) return TRUE;
+    BOOL warn_force = viewer && force;
+    if (!transfers && !storage && !downloading && !warn_force) return TRUE;
     TASKDIALOG_BUTTON buttons[]={{IDOK,!id ? L"Quit" : force ? L"Force Stop" : L"Shut Down"},{IDCANCEL,L"Cancel"}};
-    wchar_t warning[ASB_SHUTDOWN_WARNING_SIZE];
+    wchar_t warning[ASB_SHUTDOWN_WARNING_SIZE+sizeof(ASB_FORCE_STOP_WARNING)+2];
     shutdown_warning(warning, transfers, storage, downloading);
+    if (warn_force) {
+        if (*warning) wcscat_s(warning,ARRAYSIZE(warning),L"\n\n");
+        wcscat_s(warning,ARRAYSIZE(warning),TEXT(ASB_FORCE_STOP_WARNING));
+    }
     TASKDIALOGCONFIG tdc={0};
     tdc.cbSize=sizeof(tdc);
     tdc.hwndParent=hwnd;
@@ -1308,6 +1313,29 @@ static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force)
     tdc.nDefaultButton=IDCANCEL;
     int button=0;
     return SUCCEEDED(TaskDialogIndirect(&tdc,&button,NULL,NULL)) && button==IDOK;
+}
+
+static void vm_power_action(HWND owner, AsbVmId id, BOOL force, UINT_PTR token)
+{
+    VmInstance *vm=asb_find_vm_by_id(id);
+    if (!vm || (token && (vm->is_template || !vm->running || vm->starting || vm->building_vhdx))) return;
+    GUID run=vm->runtime_id;
+    if (!confirm_shutdown(owner,id,force,token!=0)) return;
+    vm=asb_find_vm_by_id(id);
+    if (!vm || !IsEqualGUID(&vm->runtime_id,&run)) return;
+    if (token) {
+        VmDisplayIdd *viewer=viewer_for_vm(id);
+        if (g_grid_active || vm_display_idd_token(viewer)!=token || !vm_display_idd_is_open(viewer)) return;
+    }
+    if (force) {
+        int idx=asb_vm_index((AsbVm)vm);
+        if (idx<0) return;
+        reconcile_displays();
+        safe_destroy_rdp(idx);
+        safe_destroy_idd(idx);
+        asb_vm_stop((AsbVm)vm);
+    } else if (!vm->shutdown_requested) asb_vm_shutdown((AsbVm)vm);
+    send_vm_list();
 }
 
 typedef struct {
@@ -1422,29 +1450,11 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
         ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
-        if (confirm_shutdown(hwnd, 0, TRUE)) DestroyWindow(hwnd);
-    } else if (cmd >= TRAY_CMD_STOP_BASE) {
-        int slot = cmd - TRAY_CMD_STOP_BASE;
-        VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
-        int vi = vm ? asb_vm_index((AsbVm)vm) : -1;
-        if (vi < 0) return;
-        if (!confirm_shutdown(hwnd,vm->unique_id,TRUE)) return;
-        vm=asb_find_vm_by_id(vm_ids[slot]);
-        vi=vm?asb_vm_index((AsbVm)vm):-1;
-        if (vi<0) return;
-        reconcile_displays();
-        safe_destroy_rdp(vi);
-        safe_destroy_idd(vi);
-        asb_vm_stop((AsbVm)vm);
-        send_vm_list();
+        if (confirm_shutdown(hwnd, 0, TRUE, FALSE)) DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
-        int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
-        VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
-        if (!vm || !confirm_shutdown(hwnd, vm->unique_id, FALSE)) return;
-        vm = asb_find_vm_by_id(vm_ids[slot]);
-        if (!vm) return;
-        asb_vm_shutdown((AsbVm)vm);
-        send_vm_list();
+        BOOL force=cmd>=TRAY_CMD_STOP_BASE;
+        int slot=cmd-(force?TRAY_CMD_STOP_BASE:TRAY_CMD_SHUTDOWN_BASE);
+        if (slot<ASB_MAX_VMS) vm_power_action(hwnd,vm_ids[slot],force,0);
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
         int slot = cmd - TRAY_CMD_CONNECT_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
@@ -2044,6 +2054,15 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
 
+    case WM_VIEWER_POWER:
+        if (g_grid_active || !(wp>>1) || !IsWindow((HWND)lp)) return 0;
+        for (int i=0;i<ASB_MAX_VMS;++i) {
+            if (vm_display_idd_token(g_idd_displays[i])!=(wp>>1)) continue;
+            vm_power_action((HWND)lp,g_display_vm_ids[i],wp&1,wp>>1);
+            break;
+        }
+        return 0;
+
     case WM_GRID_OPTIONS:
         if (!g_grid_active || !wp) return 0;
         for (int i=0;i<ASB_MAX_VMS;++i) {
@@ -2403,7 +2422,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             webview2_post(L"{\"type\":\"gridClosed\"}");
             return 0;
         }
-        if (confirm_shutdown(hwnd, 0, TRUE)) DestroyWindow(hwnd);
+        if (confirm_shutdown(hwnd, 0, TRUE, FALSE)) DestroyWindow(hwnd);
         return 0;
     }
 

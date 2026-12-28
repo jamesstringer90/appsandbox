@@ -4,9 +4,16 @@
 #include <stdio.h>
 
 enum {
+    ASB_VIEWER_SAS = 1u << 0,
+    ASB_VIEWER_MATCH = 1u << 1,
     ASB_VIEWER_CLIPBOARD = 1u << 2,
+    ASB_VIEWER_HOTKEYS = 1u << 3,
     ASB_VIEWER_MUTE = 1u << 4,
     ASB_VIEWER_FILES = 1u << 5,
+    ASB_VIEWER_HDR = 1u << 6,
+    ASB_VIEWER_FULLSCREEN = 1u << 7,
+    ASB_VIEWER_AUTO_DISPLAYS = 1u << 8,
+    ASB_VIEWER_LOG = 1u << 9,
     ASB_VIEWER_MICROPHONE = 1u << 10,
     ASB_VIEWER_MIC_ENABLED = 1u << 11,
     ASB_VIEWER_MIC_ACTIVE = 1u << 12,
@@ -17,7 +24,13 @@ enum {
     ASB_VIEWER_TOOLBAR = ASB_VIEWER_CLIPBOARD | ASB_VIEWER_MUTE | ASB_VIEWER_FILES | ASB_VIEWER_MICROPHONE | ASB_VIEWER_USB
 };
 
+static const uint32_t asb_viewer_toolbar_order[] = {
+    ASB_VIEWER_MICROPHONE, ASB_VIEWER_MUTE, ASB_VIEWER_USB, ASB_VIEWER_CLIPBOARD, ASB_VIEWER_FILES,
+    ASB_VIEWER_HOTKEYS, ASB_VIEWER_SAS, ASB_VIEWER_MATCH, ASB_VIEWER_FULLSCREEN
+};
+
 #define ASB_SHUTDOWN_WARNING_SIZE 384
+#define ASB_FORCE_STOP_WARNING "Force Stop immediately powers off the VM and can corrupt its data."
 
 static inline void asb_shutdown_warning(char *text, int transfers, int storage, int downloading)
 {

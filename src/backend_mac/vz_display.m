@@ -239,14 +239,6 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
 
 - (NSEvent *)routeViewerInput:(NSEvent *)event {
     if (event.window!=self.window) return event;
-    if (event.type == NSEventTypeRightMouseDown && !self.window.attachedSheet) {
-        NSPoint location = event.locationInWindow;
-        if (location.y >= NSMaxY(self.window.contentLayoutRect) && location.y < self.window.frame.size.height) {
-            [AsbVmMenuPanel showInWindow:self.window atPoint:[self.window convertPointToScreen:location] alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
-            return nil;
-        }
-    }
     BOOL allowed=[self updateInputControl];
     BOOL key=event.type==NSEventTypeKeyDown || event.type==NSEventTypeKeyUp || event.type==NSEventTypeFlagsChanged;
     if (!key && [_overlay handleViewerMouseEvent:event]) return nil;
@@ -310,7 +302,7 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-    window.title = [NSString stringWithFormat:@"%@ — Display", vm.name];
+    window.title = vm.name;
     if (offscreen) {
         window.releasedWhenClosed=NO;window.ignoresMouseEvents=YES;
         window.excludedFromWindowsMenu=YES;window.accessibilityElement=NO;
