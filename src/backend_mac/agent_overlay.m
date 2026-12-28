@@ -60,8 +60,45 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 - (NSArray *)accessibilityChildren { return @[]; }
 @end
 
+@interface AsbViewerButton : NSButton
+@property(nonatomic, strong) NSImage *hoverImage;
+@end
+
+@implementation AsbViewerButton {
+    BOOL _hovered;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.bordered = NO;
+    self.imagePosition = NSImageOnly;
+    self.title = @"";
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+        owner:self userInfo:nil]];
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)mouseEntered:(NSEvent *)event { _hovered = YES; self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)event { _hovered = NO; self.needsDisplay = YES; }
+
+- (void)drawRect:(NSRect)rect {
+    NSImage *image = self.enabled && (_hovered || self.highlighted) ? self.hoverImage : self.image;
+    [image drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+             fraction:self.enabled ? 1 : 0.32 respectFlipped:YES hints:nil];
+}
+@end
+
 @implementation AsbViewerWindow {
     AsbVmAudio *_audio;
+    NSMenu *_powerMenu;
+    NSMenu *_toolbarCommands;
+    NSTitlebarAccessoryViewController *_viewerToolbar;
+    uint32_t _visibleCommands;
+    uint32_t _toolbarState;
+    NSTimeInterval _toolbarDue;
     BOOL _microphoneInBackground;
     BOOL _usbChanging;
     __weak NSMenu *_usbMenu;
@@ -110,6 +147,10 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         self.gridWillResize(frame.size);
     if (entering) {
         _inGrid = YES;
+        [_viewerToolbar removeFromParentViewController];
+        _viewerToolbar = nil;
+        _powerMenu = nil;
+        _toolbarCommands = nil;
         if (self.isMiniaturized) [self deminiaturize:nil];
         [self orderOut:nil];
         self.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -260,12 +301,105 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
     [self microphoneFocusChanged:nil];
 }
 
-- (void)refreshAudioStatus {
-    if (!_audio || self.inGrid) return;
-    AsbMicrophoneStatus mic = asb_mic_status(self.vmId);
-    NSString *subtitle = mic.active ? @"Microphone shared" : mic.enabled ? @"Microphone paused" :
-        mic.authorized ? @"Microphone muted" : @"";
-    if (![self.subtitle isEqualToString:subtitle]) self.subtitle = subtitle;
+- (void)installToolbarWithPowerMenu:(NSMenu *)menu {
+    _powerMenu = menu;
+    _toolbarCommands = [NSMenu new];
+    [self populateViewerMenu:_toolbarCommands];
+    _viewerToolbar = [NSTitlebarAccessoryViewController new];
+    _viewerToolbar.layoutAttribute = NSLayoutAttributeRight;
+    _viewerToolbar.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 30)];
+    [self addTitlebarAccessoryViewController:_viewerToolbar];
+    _toolbarState = UINT32_MAX;
+    _toolbarDue = 0;
+}
+
+- (NSDictionary *)viewerToolbarUpdate {
+    if (!_viewerToolbar || !self.visible || self.isMiniaturized || self.inGrid) return nil;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now < _toolbarDue) return nil;
+    _toolbarDue = now + 0.25;
+    uint32_t state = self.sharingState;
+    if (self.displayOptions) state |= self.displayOptions(nil);
+    if ([self canChangeFullscreen]) state |= ASB_VIEWER_FULLSCREEN;
+    if (self.viewerFullscreen) state |= ASB_VIEWER_FULLSCREEN << 16;
+    if (self.attachedSheet) state &= 0xffff0000u;
+    if (state == _toolbarState) return nil;
+    NSMutableArray *order = [NSMutableArray array];
+    for (size_t i = 0; i < sizeof(asb_viewer_toolbar_order) / sizeof(asb_viewer_toolbar_order[0]); ++i) {
+        uint32_t tag = asb_viewer_toolbar_order[i];
+        if (tag == ASB_VIEWER_MUTE || [_toolbarCommands itemWithTag:tag]) [order addObject:@(tag)];
+    }
+    return @{@"type":@"viewer_options", @"toolbar":order, @"windowsGuest":@([_toolbarCommands itemWithTag:ASB_VIEWER_SAS] != nil),
+             @"enabled":@(state & 0xffff), @"checked":@(state >> 16),
+             @"hasOptions":@([_toolbarCommands itemWithTag:ASB_VIEWER_HDR] || [_toolbarCommands itemWithTag:ASB_VIEWER_AUTO_DISPLAYS])};
+}
+
+- (void)updateToolbarButtons:(NSArray *)items state:(uint32_t)state {
+    NSView *bar = _viewerToolbar.view;
+    if (!bar || !items.count) return;
+    _toolbarState = state;
+    NSMutableDictionary *previous = [NSMutableDictionary dictionary];
+    for (NSView *view in bar.subviews) previous[view.identifier] = view;
+    _visibleCommands = 0;
+    CGFloat x = 0;
+    for (NSDictionary *item in items) {
+        NSString *key = item[@"id"];
+        NSInteger tag = key.integerValue;
+        BOOL power = [key isEqual:@"power"], options = [key isEqual:@"options"];
+        x += [item[@"gap"] doubleValue];
+        if (item[@"separator"]) {
+            NSBox *line = previous[key];
+            if (!line) {
+                line = [NSBox new];
+                line.identifier = key;
+                line.boxType = NSBoxSeparator;
+                [bar addSubview:line];
+            }
+            CGFloat height = [item[@"separator"] doubleValue];
+            line.frame = NSMakeRect(x, floor((bar.bounds.size.height - height) / 2), 1, height);
+            line.autoresizingMask = NSViewMinYMargin | NSViewMaxYMargin;
+            [previous removeObjectForKey:key];
+            x += 1;
+            continue;
+        }
+        if (!power && !options && tag != ASB_VIEWER_MUTE && ![_toolbarCommands itemWithTag:tag]) continue;
+        AsbViewerButton *button = previous[key];
+        if (!button) {
+            button = [[AsbViewerButton alloc] initWithFrame:NSZeroRect];
+            button.identifier = key;
+            button.tag = tag;
+            button.target = self;
+            button.action = @selector(performToolbarAction:);
+            if (power || options || tag == ASB_VIEWER_MICROPHONE || tag == ASB_VIEWER_USB)
+                [button setAccessibilityRole:NSAccessibilityMenuButtonRole];
+            [bar addSubview:button];
+        }
+        [previous removeObjectForKey:key];
+        _visibleCommands |= tag;
+        button.enabled = !self.attachedSheet && (!tag || (_toolbarState & tag));
+        button.toolTip = item[@"title"];
+        [button setAccessibilityLabel:button.toolTip];
+        button.image = [[NSImage alloc] initWithData:[item[@"image"] dataUsingEncoding:NSUTF8StringEncoding]];
+        button.hoverImage = [[NSImage alloc] initWithData:[item[@"hover"] dataUsingEncoding:NSUTF8StringEncoding]];
+        NSSize size = button.image.size;
+        button.frame = NSMakeRect(x, floor((bar.bounds.size.height - size.height) / 2), size.width, size.height);
+        button.autoresizingMask = NSViewMinYMargin | NSViewMaxYMargin;
+        x += size.width;
+    }
+    for (NSView *view in previous.allValues) [view removeFromSuperview];
+    [bar setFrameSize:NSMakeSize(x + 6, bar.frame.size.height)];
+}
+
+- (void)performToolbarAction:(NSButton *)button {
+    if (self.attachedSheet || self.inGrid || !self.visible) return;
+    NSPoint point = NSMakePoint(button.tag ? 0 : NSWidth(button.bounds), NSMaxY(button.bounds));
+    if ([button.identifier isEqual:@"power"]) {
+        [_powerMenu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, point.y) inView:button];
+        return;
+    }
+    point = [self convertPointToScreen:[button convertPoint:point toView:nil]];
+    [AsbVmMenuPanel showInWindow:self atPoint:point alignRight:!button.tag
+                         viewer:self toolbar:_visibleCommands shortcut:button.tag actions:nil select:nil];
 }
 
 - (void)stopAudio:(NSNotification *)notification {
@@ -277,7 +411,6 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)toggleAudioMute:(id)sender {
     _audio.audioMuted = !_audio.audioMuted;
-    self.title = [NSString stringWithFormat:@"%@%@ — Display", _audio.audioMuted ? @"🔇 " : @"", self.vmName];
 }
 
 - (uint32_t)sharingState {
@@ -295,18 +428,7 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
 
 - (void)populateViewerMenu:(NSMenu *)menu {
     [menu removeAllItems];
-    if (_audio) {
-        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
-        mute.target = self;
-        mute.tag = ASB_VIEWER_MUTE;
-        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
-    }
-    if (self.populateViewerOptions) self.populateViewerOptions(menu);
     uint32_t state = self.sharingState;
-    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
-    clipboard.tag = ASB_VIEWER_CLIPBOARD;
-    clipboard.target = self;
-    clipboard.state = (state >> 16) & ASB_VIEWER_CLIPBOARD ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *share = [menu addItemWithTitle:@"Share microphone" action:nil keyEquivalent:@""];
     share.tag = ASB_VIEWER_MICROPHONE;
     share.enabled = (state & ASB_VIEWER_MICROPHONE) != 0;
@@ -315,6 +437,12 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         NSMenu *inputs = [NSMenu new];
         inputs.delegate = self;
         share.submenu = inputs;
+    }
+    if (_audio) {
+        NSMenuItem *mute = [menu addItemWithTitle:@"Mute audio" action:@selector(toggleAudioMute:) keyEquivalent:@""];
+        mute.target = self;
+        mute.tag = ASB_VIEWER_MUTE;
+        mute.state = _audio.audioMuted ? NSControlStateValueOn : NSControlStateValueOff;
     }
     if (asb_mac_vm_usb(self.vmId)) {
         NSMenuItem *usb = [menu addItemWithTitle:@"USB devices" action:nil keyEquivalent:@""];
@@ -328,12 +456,18 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
             usb.submenu.delegate = self;
         }
     }
+    NSMenuItem *clipboard = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
+    clipboard.tag = ASB_VIEWER_CLIPBOARD;
+    clipboard.target = self;
+    clipboard.state = (state >> 16) & ASB_VIEWER_CLIPBOARD ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *files=[menu addItemWithTitle:@"File transfer" action:@selector(openFileTransfer:) keyEquivalent:@""];
     files.tag = ASB_VIEWER_FILES;
     files.target=self;files.enabled=(state & ASB_VIEWER_FILES) != 0;
-    if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *fullscreen = [menu addItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
-                                            action:@selector(toggleFullScreen:) keyEquivalent:@""];
+    if (self.displayOptions) self.displayOptions(menu);
+    NSInteger match = [menu indexOfItemWithTag:ASB_VIEWER_MATCH];
+    NSMenuItem *fullscreen = [menu insertItemWithTitle:self.viewerFullscreen ? @"Exit Full Screen" : @"Enter Full Screen"
+        action:@selector(toggleFullScreen:) keyEquivalent:@"" atIndex:match < 0 ? menu.numberOfItems : match + 1];
+    fullscreen.tag = ASB_VIEWER_FULLSCREEN;
     fullscreen.target = self;
     fullscreen.enabled = [self canChangeFullscreen];
 }
@@ -356,6 +490,8 @@ NSString *const AsbAgentOverlayLayerName=@"AppSandbox agent overlay";
         item.target = self;
         if (asb_mic_selected(self.vmId, device.uniqueID.UTF8String)) item.state = NSControlStateValueOn;
     }
+    if (inputs.numberOfItems == 1)
+        [inputs addItemWithTitle:@"No microphone available" action:nil keyEquivalent:@""].enabled = NO;
     [inputs addItem:NSMenuItem.separatorItem];
     NSMenuItem *background = [inputs addItemWithTitle:@"Send microphone audio when this VM is in the background"
         action:@selector(toggleMicrophoneBackground:) keyEquivalent:@""];
@@ -564,7 +700,7 @@ static AsbVmMenuPanel *activeVmMenu;
         toolbar = 0;
     }
     for (NSMenuItem *item in options.itemArray)
-        if (item.tag & toolbar & ASB_VIEWER_TOOLBAR) [options removeItem:item];
+        if (item.tag & toolbar) [options removeItem:item];
     NSMutableArray<NSMenuItem *> *items = [options.itemArray mutableCopy];
     for (NSDictionary *entry in actions) {
         if (items.count && ([entry[@"action"] isEqual:@"log"] || [items.lastObject.representedObject isEqual:@"log"]))
@@ -874,7 +1010,7 @@ static AsbVmMenuPanel *activeVmMenu;
     }
     WKWebViewConfiguration *configuration=[WKWebViewConfiguration new];
     WKUserContentController *messages=[WKUserContentController new];
-    NSString *bridge=@"window.chrome={webview:{postMessage:s=>window.webkit.messageHandlers.agentOverlay.postMessage(s),addEventListener:(name,fn)=>{if(name==='message')window.__asbOverlayMessage=data=>fn({data});}}};";
+    NSString *bridge=@"window.chrome={webview:{nativeToolbar:true,postMessage:s=>window.webkit.messageHandlers.agentOverlay.postMessage(s),addEventListener:(name,fn)=>{if(name==='message')window.__asbOverlayMessage=data=>fn({data});}}};";
     [messages addUserScript:[[WKUserScript alloc] initWithSource:bridge injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     [messages addScriptMessageHandler:self name:@"agentOverlay"];
     configuration.userContentController=messages;
@@ -932,7 +1068,10 @@ static AsbVmMenuPanel *activeVmMenu;
 {
     if (_closed) return;
     NSWindow *window = _view.window;
-    if ([window isKindOfClass:AsbViewerWindow.class]) [(AsbViewerWindow *)window refreshAudioStatus];
+    if (_ready && [window isKindOfClass:AsbViewerWindow.class]) {
+        NSDictionary *update = [(AsbViewerWindow *)window viewerToolbarUpdate];
+        if (update) [self post:update completion:nil];
+    }
     if (!_input) {
         AsbMacHeadlessTarget target={0};
         if (asb_mac_target(_identity,&target)) {
@@ -1058,7 +1197,16 @@ static AsbVmMenuPanel *activeVmMenu;
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message
 {
     (void)controller;
-    if (_closed || !message.frameInfo.mainFrame || ![message.body isKindOfClass:NSString.class]) return;
+    if (_closed || !message.frameInfo.mainFrame) return;
+    if ([message.body isKindOfClass:NSDictionary.class]) {
+        NSDictionary *data = message.body;
+        NSWindow *window = _view.window;
+        if ([window isKindOfClass:AsbViewerWindow.class] && [data[@"toolbar"] isKindOfClass:NSArray.class] &&
+            [data[@"state"] isKindOfClass:NSNumber.class])
+            [(AsbViewerWindow *)window updateToolbarButtons:data[@"toolbar"] state:[data[@"state"] unsignedIntValue]];
+        return;
+    }
+    if (![message.body isKindOfClass:NSString.class]) return;
     NSString *command=message.body;
     if ([command isEqualToString:@"ready"]) { _ready=YES;[self refresh];return; }
     if ([command hasPrefix:@"layout:"]) {

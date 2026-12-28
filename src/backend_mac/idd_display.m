@@ -402,6 +402,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)releaseKeyboardCapture;
 - (void)updateKeyboardCapture;
 - (BOOL)canMatchWindowSize:(BOOL *)smallModes;
+- (uint32_t)displayOptionsForMenu:(NSMenu *)menu;
 - (void)updateDisplaySize:(BOOL)follow;
 - (void)flushDisplaySize;
 - (void)scheduleDisplaySize;
@@ -547,7 +548,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                                                   styleMask:style
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
-    window.title = [NSString stringWithFormat:@"%@ — Display", name];
+    window.title = name;
     [window setAcceptsMouseMovedEvents:YES];
     [window center];
 
@@ -560,7 +561,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _windowsGuest = vm && !strcasecmp(vm->os_type, "Windows");
     window.vmName = _name;
     __weak IddDisplayWindow *weakSelf = self;
-    window.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+    window.displayOptions = ^uint32_t(NSMenu *menu) { return [weakSelf displayOptionsForMenu:menu]; };
     window.gridDidShow = ^{ [weakSelf updateDisplaySize:NO]; };
     window.vmId = self.vmId;
     _transport = transport;
@@ -746,34 +747,50 @@ static __weak IddDisplayWindow *g_mouseOwner;
     return (_gpuColorPQ ? _mtlPqPS : _mtlHdrPS) && state >= 0;
 }
 
-- (void)populateViewerOptions:(NSMenu *)menu {
-    NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
-                                       action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
-    hotkeys.target = self;
-    hotkeys.state = _transmitHotkeys ? NSControlStateValueOn : NSControlStateValueOff;
-    int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
-    NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
-        action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
-    displays.target = self;
-    displays.enabled = displayMonitor >= 0;
-    displays.state = displayMonitor > 0 ? NSControlStateValueOn : NSControlStateValueOff;
-    NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
-                                      action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
-    match.target = self;
+- (uint32_t)displayOptionsForMenu:(NSMenu *)menu {
     BOOL grid = ((AsbViewerWindow *)self.window).inGrid;
     BOOL ready = [self canMatchWindowSize:NULL];
-    match.enabled = !grid && ready;
-    match.state = ready && (grid || _matchWindowPreferred) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (_gpuSocketPath.length) {
-        BOOL checked;
-        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
-        hdr.target = self;
-        hdr.enabled = [self canToggleDisplayHdrWithState:&checked];
-        hdr.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    uint32_t enabled = ASB_VIEWER_HOTKEYS, checked = _transmitHotkeys ? ASB_VIEWER_HOTKEYS : 0;
+    if (_windowsGuest && asb_mac_vm_sas_supported(self.vmId)) enabled |= ASB_VIEWER_SAS;
+    if (!grid && ready) enabled |= ASB_VIEWER_MATCH;
+    if (ready && (grid || _matchWindowPreferred)) checked |= ASB_VIEWER_MATCH;
+    uint32_t state = enabled | (checked << 16);
+    if (!menu) return state;
+    NSMenuItem *hotkeys = [menu addItemWithTitle:@"Transmit Keyboard Hotkeys"
+                                       action:@selector(toggleTransmitHotkeys:) keyEquivalent:@""];
+    hotkeys.tag = ASB_VIEWER_HOTKEYS;
+    hotkeys.target = self;
+    hotkeys.state = checked & ASB_VIEWER_HOTKEYS ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_windowsGuest) {
+        NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
+        sas.target = self;
+        sas.tag = ASB_VIEWER_SAS;
+        sas.enabled = (enabled & ASB_VIEWER_SAS) != 0;
     }
-    NSMenuItem *sas = [menu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(sendSas:) keyEquivalent:@""];
-    sas.target = self;
-    sas.enabled = asb_mac_vm_sas_supported(self.vmId);
+    NSMenuItem *match = [menu addItemWithTitle:@"Match window size"
+                                      action:@selector(toggleMatchWindowSize:) keyEquivalent:@""];
+    match.tag = ASB_VIEWER_MATCH;
+    match.target = self;
+    match.enabled = (enabled & ASB_VIEWER_MATCH) != 0;
+    match.state = checked & ASB_VIEWER_MATCH ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_gpuSocketPath.length) {
+        BOOL hdrChecked;
+        NSMenuItem *hdr = [menu addItemWithTitle:@"Use HDR" action:@selector(toggleDisplayHdr:) keyEquivalent:@""];
+        hdr.tag = ASB_VIEWER_HDR;
+        hdr.target = self;
+        hdr.enabled = [self canToggleDisplayHdrWithState:&hdrChecked];
+        hdr.state = hdrChecked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (_windowsGuest) {
+        int displayMonitor = asb_mac_vm_display_monitor_state(self.vmId);
+        NSMenuItem *displays = [menu addItemWithTitle:@"Automatically disable non AppSandbox displays"
+            action:@selector(toggleDisplayMonitor:) keyEquivalent:@""];
+        displays.tag = ASB_VIEWER_AUTO_DISPLAYS;
+        displays.target = self;
+        displays.enabled = displayMonitor >= 0;
+        displays.state = displayMonitor > 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return state;
 }
 
 - (void)sendSas:(id)sender {
@@ -800,25 +817,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
     BOOL key=event.type==NSEventTypeKeyDown || event.type==NSEventTypeKeyUp || event.type==NSEventTypeFlagsChanged;
     if (!key && [_agentOverlay handleViewerMouseEvent:event]) return nil;
     if (_stop) return event;
-    BOOL contextClick = event.type == NSEventTypeRightMouseDown ||
-        (event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl));
-    if (contextClick && !_trackingMenus) {
-        NSPoint screenPoint = event.window ? [event.window convertPointToScreen:event.locationInWindow] : [NSEvent mouseLocation];
-        BOOL targetsWindow = event.window == self.window;
-        if (!event.window)
-            targetsWindow = [NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] == self.window.windowNumber;
-        NSPoint point = [self.window convertPointFromScreen:screenPoint];
-        if (targetsWindow && !(self.window.styleMask & NSWindowStyleMaskFullScreen) &&
-            point.x >= 0 && point.x < self.window.frame.size.width &&
-            point.y >= NSMaxY(self.window.contentLayoutRect) && point.y < self.window.frame.size.height) {
-            [NSApp activateIgnoringOtherApps:YES];
-            [self.window makeKeyAndOrderFront:nil];
-            [self.window makeFirstResponder:self.view];
-            [AsbVmMenuPanel showInWindow:self.window atPoint:screenPoint alignRight:NO
-                                 viewer:(AsbViewerWindow *)self.window toolbar:0 shortcut:0 actions:nil select:nil];
-            return nil;
-        }
-    }
     if (_hotkeysCaptured && !_trackingMenus && NSApp.isActive && self.window.isKeyWindow &&
         event.window == self.window && self.window.firstResponder == self.view && !self.window.attachedSheet &&
         (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged)) {
@@ -1230,15 +1228,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
         @"fragment float4 idd_fmain(VOut in [[stage_in]],\n"
         @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
         @"    return tex.sample(smp, in.uv);\n"
-        @"}\n"
-        @"fragment float4 idd_pq(VOut in [[stage_in]],\n"
-        @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
-        @"    float4 c = tex.sample(smp, in.uv);\n"
-        @"    float3 code = pow(clamp(c.rgb, 0.0, 1.0), 1.0/78.84375);\n"
-        @"    float3 linear = 125.0 * pow(max(code - 0.8359375, 0.0)/(18.8515625 - 18.6875*code), 1.0/0.1593017578125);\n"
-        @"    return float4(dot(linear,float3(1.660491,-0.587641,-0.072850)),\n"
-        @"                  dot(linear,float3(-0.124550,1.132900,-0.008349)),\n"
-        @"                  dot(linear,float3(-0.018151,-0.100579,1.118730)), c.a);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [_mtlDev newLibraryWithSource:src options:nil error:&err];
@@ -1253,8 +1242,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     _mtlHdrPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_mtlHdrPS) NSLog(@"IDD Metal: HDR pipeline unavailable: %@", err);
-    pd.fragmentFunction = [lib newFunctionWithName:@"idd_pq"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
     _mtlPqPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!_mtlPqPS) NSLog(@"IDD Metal: PQ pipeline unavailable: %@", err);
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter    = MTLSamplerMinMagFilterLinear;   /* bilinear, like the D3D11 sampler */
@@ -1337,7 +1327,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (BOOL)gpuFrameIsHDR {
-    int state = _gpuOutputFP16 && !_gpuColorPQ && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
+    int state = _gpuOutputFP16 && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
     return display_frame_is_hdr(state, _gpuOutputFP16, _gpuColorPQ, _gpuOutputRange);
 }
 
@@ -1401,7 +1391,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint64_t session = packet.session;
     _gpuDisplaySession = session;
     _gpuColorPQ = packet.format == 24 && (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
-    _gpuOutputFP16 = _gpuColorPQ || packet.format == 10;
+    _gpuOutputFP16 = packet.format == 10;
     _gpuOutputRange = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
     _confirmGpuPresentation = (packet.reserved & DISPLAY_GPU_CAP_PRESENTED) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
@@ -1463,7 +1453,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     pthread_mutex_lock(&_fbLock);
     uint32_t width = _fbW, height = _fbH;
-    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && _gpuOutputFP16) &&
+    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && (_gpuOutputFP16 || _gpuColorPQ)) &&
         _fbValid && _fbSeq != _renderSeq && _fb && width && height;
     pthread_mutex_unlock(&_fbLock);
     if (!newGpuFrame && !newStreamFrame && !resized && !_needsRedraw) return;
@@ -1508,21 +1498,30 @@ static __weak IddDisplayWindow *g_mouseOwner;
         texture = _surfTex[surface];
     }
     if (!texture && !clear) return;
-    BOOL fp16 = clear ? _metalLayer.pixelFormat == MTLPixelFormatRGBA16Float : _gpuDisplay && _gpuOutputFP16;
     BOOL hdr = gpuFrame && [self gpuFrameIsHDR];
-    MTLPixelFormat outputFormat = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    id<MTLRenderPipelineState> pipeline = _gpuColorPQ ? _mtlPqPS : fp16 ? _mtlHdrPS : _mtlPS;
+    MTLPixelFormat outputFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pipeline = _mtlPS;
+    CFStringRef colorName = NULL;
+    if (gpuFrame && _gpuColorPQ) {
+        outputFormat = MTLPixelFormatBGR10A2Unorm;
+        pipeline = _mtlPqPS;
+        colorName = kCGColorSpaceITUR_2100_PQ;
+    } else if (gpuFrame && _gpuOutputFP16) {
+        outputFormat = MTLPixelFormatRGBA16Float;
+        pipeline = _mtlHdrPS;
+        colorName = kCGColorSpaceExtendedLinearSRGB;
+    }
     if (!pipeline) return;
     CGColorSpaceRef current = _metalLayer.colorspace;
     CFStringRef name = current ? CGColorSpaceGetName(current) : NULL;
-    BOOL colorMismatch = fp16 ? !name || !CFEqual(name, kCGColorSpaceExtendedLinearSRGB) : current != NULL;
+    BOOL colorMismatch = colorName ? !name || !CFEqual(name, colorName) : current != NULL;
     BOOL configure = !clear && (_metalLayer.pixelFormat != outputFormat || colorMismatch ||
         _metalLayer.wantsExtendedDynamicRangeContent != hdr);
     if (configure) {
         _needsRedraw = YES;
         if (_framesInFlight) return;
-        CGColorSpaceRef colorSpace = fp16 ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
-        if (fp16 && !colorSpace) return;
+        CGColorSpaceRef colorSpace = colorName ? CGColorSpaceCreateWithName(colorName) : NULL;
+        if (colorName && !colorSpace) return;
         _metalLayer.pixelFormat = outputFormat;
         _metalLayer.colorspace = colorSpace;
         _metalLayer.wantsExtendedDynamicRangeContent = hdr;

@@ -27,6 +27,7 @@ ASB_API HINSTANCE ui_get_instance(void);
 
 #define WM_EXIT_VIEWER_GRID (WM_APP + 33)
 #define WM_GRID_OPTIONS (WM_APP + 35)
+#define WM_VIEWER_POWER (WM_APP + 36)
 BOOL ui_make_borderless(HWND hwnd,WINDOWPLACEMENT *placement,LONG_PTR *style);
 void ui_restore_window(HWND hwnd,const WINDOWPLACEMENT *placement,LONG_PTR style);
 BOOL ui_fit_fullscreen(HWND hwnd,HMONITOR target);

@@ -777,29 +777,21 @@ static void fail(HeadlessResult *result,DWORD error,int input_operation)
     result->json=asb_api_error_json(response.code,response.message);
 }
 
-typedef struct { const wchar_t *name;BOOL open,focused; } Presence;
+typedef struct { AsbVmId id; HWND hwnd; } Presence;
 static BOOL CALLBACK find_viewer(HWND hwnd,LPARAM parameter)
 {
     Presence *p=(Presence *)parameter;DWORD pid=0;
     GetWindowThreadProcessId(hwnd,&pid);
-    if (pid!=GetCurrentProcessId()) return TRUE;
-    wchar_t cls[64],title[512];
-    GetClassNameW(hwnd,cls,ARRAYSIZE(cls));GetWindowTextW(hwnd,title,ARRAYSIZE(title));
-    const wchar_t *text=title;
-    if (!wcsncmp(text,L"\U0001F507 ",3)) text+=3;
-    size_t length=wcslen(p->name);
-    if (!wcscmp(cls,L"AppSandboxIddDisplay") && !wcsncmp(text,p->name,length) &&
-        (!wcsncmp(text+length,L" Display ",9) || !wcscmp(text+length,L" - IDD Display"))) {
-        p->open=TRUE;p->focused=GetForegroundWindow()==hwnd;
-    }
-    return TRUE;
+    if (pid!=GetCurrentProcessId() || (UINT_PTR)GetPropW(hwnd,ASB_VIEWER_VM_ID_PROPERTY)!=p->id) return TRUE;
+    p->hwnd=hwnd;
+    return FALSE;
 }
 
 static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s)
 {
     wchar_t json[8192],id[ASB_VM_ID_TEXT_SIZE];JsonBuilder b;
     asb_vm_id_format_w(target->id,id);
-    Presence presence={target->name,FALSE,FALSE};EnumWindows(find_viewer,(LPARAM)&presence);
+    Presence presence={target->id,NULL};EnumWindows(find_viewer,(LPARAM)&presence);
     jb_init(&b,json,ARRAYSIZE(json));jb_object_begin(&b);
     jb_string(&b,L"vmId",id);jb_string(&b,L"vm",target->name);
     jb_string(&b,L"state",s->flags&ASB_STATUS_AGENT_HAS_CONTROL?L"agent":s->flags&ASB_STATUS_USER_PAUSED?L"user":L"available");
@@ -819,7 +811,8 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_append(&b,L",\"gamepads\":");
     jb_append(&b,array);
     free(array);
-    jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
+    jb_bool(&b,L"viewer_open",presence.hwnd!=NULL);
+    jb_bool(&b,L"viewer_focused",presence.hwnd && GetForegroundWindow()==presence.hwnd);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
         jb_string(&b,L"model",s->model);jb_string(&b,L"purpose",s->purpose);

@@ -168,9 +168,9 @@ static void asb_build_edid(struct asb_device *asb, u8 *e, bool hdr)
 
 	if (hdr) {
 		static const u8 cta[] = {
-			0x02, 0x03, 12, 0,
+			0x02, 0x03, 15, 0,
 			0xe3, 0x05, 0x80, 0,
-			0xe3, 0x06, 0x05, 0x01,
+			0xe6, 0x06, 0x05, 0x01, 245, 245, 1,
 		};
 		sum = 0;
 		for (i = 0; i < ARRAY_SIZE(cta); i++)
