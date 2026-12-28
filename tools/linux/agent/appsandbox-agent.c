@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/mount.h>
 #include <sys/inotify.h>
@@ -632,9 +633,31 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
     }
     memcpy(ip,     args,        ip_len);  ip[ip_len]   = '\0';
     memcpy(prefix, slash + 1,   pfx_len); prefix[pfx_len] = '\0';
-    snprintf(gw, sizeof(gw), "%s", colon2 + 1);
+    struct in_addr address;
+    if (snprintf(gw, sizeof(gw), "%s", colon2 + 1) >= (int)sizeof(gw) ||
+        inet_pton(AF_INET, ip, &address) != 1 || inet_pton(AF_INET, gw, &address) != 1 ||
+        !pfx_len || strspn(prefix, "0123456789") != pfx_len || atoi(prefix) > 32) {
+        send_reply(fd, tag, "error:bad_format");
+        return;
+    }
 
-    n = snprintf(cmd, sizeof(cmd),
+    int native_nm = access("/usr/sbin/netplan", X_OK) && access("/usr/bin/netplan", X_OK) &&
+                    !access("/usr/bin/nmcli", X_OK);
+    if (native_nm) {
+        n = snprintf(cmd, sizeof(cmd),
+            "set -e; export LC_ALL=C; "
+            "dev=$(nmcli -t -f DEVICE,TYPE device status | awk -F: '$2==\"ethernet\" {print $1; exit}'); "
+            "test -n \"$dev\"; "
+            "profile=appsandbox-nat-$dev; "
+            "nmcli connection show id \"$profile\" >/dev/null 2>&1 || "
+            "nmcli connection add save no type ethernet ifname \"$dev\" con-name \"$profile\" autoconnect no; "
+            "nmcli connection modify --temporary id \"$profile\" ipv4.method manual "
+            "ipv4.addresses %s/%s ipv4.gateway %s ipv4.dns %s,8.8.8.8 ipv6.method disabled; "
+            "nmcli -w 3 connection up id \"$profile\" ifname \"$dev\"; "
+            "ip -4 -o addr show dev \"$dev\" | grep -Fq ' inet %s/%s '",
+            ip, prefix, gw, gw, ip, prefix);
+    } else {
+        n = snprintf(cmd, sizeof(cmd),
         /* Pick the renderer by probing whether the NetworkManager service
          * is active (Ubuntu Desktop); otherwise default to systemd-networkd
          * (Server). Writing a netplan with the wrong renderer makes the
@@ -704,13 +727,14 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
         "done; "
         "echo 'set_ip: address never appeared'; ip -4 addr show; exit 1",
         ip, prefix, gw, gw, ip);
+    }
     if (n < 0 || n >= (int)sizeof(cmd)) {
         send_reply(fd, tag, "error:cmd_too_long");
         return;
     }
     rc = run_sync(cmd);
     agent_log("set_ip: %s/%s via %s → rc=%d", ip, prefix, gw, rc);
-    send_reply(fd, tag, rc == 0 ? "ok" : "error:netplan_failed");
+    send_reply(fd, tag, rc == 0 ? "ok" : native_nm ? "error:networkmanager_failed" : "error:netplan_failed");
 }
 
 /* ---- SSH proxy: AF_VSOCK :7 ↔ localhost:22 ----
