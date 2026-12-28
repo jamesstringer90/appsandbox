@@ -1228,15 +1228,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
         @"fragment float4 idd_fmain(VOut in [[stage_in]],\n"
         @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
         @"    return tex.sample(smp, in.uv);\n"
-        @"}\n"
-        @"fragment float4 idd_pq(VOut in [[stage_in]],\n"
-        @"        texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
-        @"    float4 c = tex.sample(smp, in.uv);\n"
-        @"    float3 code = pow(clamp(c.rgb, 0.0, 1.0), 1.0/78.84375);\n"
-        @"    float3 linear = 125.0 * pow(max(code - 0.8359375, 0.0)/(18.8515625 - 18.6875*code), 1.0/0.1593017578125);\n"
-        @"    return float4(dot(linear,float3(1.660491,-0.587641,-0.072850)),\n"
-        @"                  dot(linear,float3(-0.124550,1.132900,-0.008349)),\n"
-        @"                  dot(linear,float3(-0.018151,-0.100579,1.118730)), c.a);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [_mtlDev newLibraryWithSource:src options:nil error:&err];
@@ -1251,8 +1242,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     _mtlHdrPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_mtlHdrPS) NSLog(@"IDD Metal: HDR pipeline unavailable: %@", err);
-    pd.fragmentFunction = [lib newFunctionWithName:@"idd_pq"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
     _mtlPqPS = [_mtlDev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!_mtlPqPS) NSLog(@"IDD Metal: PQ pipeline unavailable: %@", err);
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter    = MTLSamplerMinMagFilterLinear;   /* bilinear, like the D3D11 sampler */
@@ -1335,7 +1327,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 }
 
 - (BOOL)gpuFrameIsHDR {
-    int state = _gpuOutputFP16 && !_gpuColorPQ && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
+    int state = _gpuOutputFP16 && !_gpuOutputRange ? asb_mac_vm_display_hdr_state(self.vmId) : -1;
     return display_frame_is_hdr(state, _gpuOutputFP16, _gpuColorPQ, _gpuOutputRange);
 }
 
@@ -1399,7 +1391,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint64_t session = packet.session;
     _gpuDisplaySession = session;
     _gpuColorPQ = packet.format == 24 && (packet.reserved & DISPLAY_GPU_COLOR_PQ) != 0;
-    _gpuOutputFP16 = _gpuColorPQ || packet.format == 10;
+    _gpuOutputFP16 = packet.format == 10;
     _gpuOutputRange = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
     _confirmGpuPresentation = (packet.reserved & DISPLAY_GPU_CAP_PRESENTED) != 0;
     _gpuDisplay = [[AsbGpuDisplay alloc] initWithSocketPath:_gpuSocketPath device:_mtlDev
@@ -1461,7 +1453,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     }
     pthread_mutex_lock(&_fbLock);
     uint32_t width = _fbW, height = _fbH;
-    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && _gpuOutputFP16) &&
+    BOOL newStreamFrame = !gpuFrame && !(_gpuDisplay && (_gpuOutputFP16 || _gpuColorPQ)) &&
         _fbValid && _fbSeq != _renderSeq && _fb && width && height;
     pthread_mutex_unlock(&_fbLock);
     if (!newGpuFrame && !newStreamFrame && !resized && !_needsRedraw) return;
@@ -1506,21 +1498,30 @@ static __weak IddDisplayWindow *g_mouseOwner;
         texture = _surfTex[surface];
     }
     if (!texture && !clear) return;
-    BOOL fp16 = clear ? _metalLayer.pixelFormat == MTLPixelFormatRGBA16Float : _gpuDisplay && _gpuOutputFP16;
     BOOL hdr = gpuFrame && [self gpuFrameIsHDR];
-    MTLPixelFormat outputFormat = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    id<MTLRenderPipelineState> pipeline = _gpuColorPQ ? _mtlPqPS : fp16 ? _mtlHdrPS : _mtlPS;
+    MTLPixelFormat outputFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pipeline = _mtlPS;
+    CFStringRef colorName = NULL;
+    if (gpuFrame && _gpuColorPQ) {
+        outputFormat = MTLPixelFormatBGR10A2Unorm;
+        pipeline = _mtlPqPS;
+        colorName = kCGColorSpaceITUR_2100_PQ;
+    } else if (gpuFrame && _gpuOutputFP16) {
+        outputFormat = MTLPixelFormatRGBA16Float;
+        pipeline = _mtlHdrPS;
+        colorName = kCGColorSpaceExtendedLinearSRGB;
+    }
     if (!pipeline) return;
     CGColorSpaceRef current = _metalLayer.colorspace;
     CFStringRef name = current ? CGColorSpaceGetName(current) : NULL;
-    BOOL colorMismatch = fp16 ? !name || !CFEqual(name, kCGColorSpaceExtendedLinearSRGB) : current != NULL;
+    BOOL colorMismatch = colorName ? !name || !CFEqual(name, colorName) : current != NULL;
     BOOL configure = !clear && (_metalLayer.pixelFormat != outputFormat || colorMismatch ||
         _metalLayer.wantsExtendedDynamicRangeContent != hdr);
     if (configure) {
         _needsRedraw = YES;
         if (_framesInFlight) return;
-        CGColorSpaceRef colorSpace = fp16 ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
-        if (fp16 && !colorSpace) return;
+        CGColorSpaceRef colorSpace = colorName ? CGColorSpaceCreateWithName(colorName) : NULL;
+        if (colorName && !colorSpace) return;
         _metalLayer.pixelFormat = outputFormat;
         _metalLayer.colorspace = colorSpace;
         _metalLayer.wantsExtendedDynamicRangeContent = hdr;
