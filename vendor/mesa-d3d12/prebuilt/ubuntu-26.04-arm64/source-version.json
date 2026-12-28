@@ -5,6 +5,6 @@
   "revision": "4fdf2dce0f23e8c484e64776cfbd24e42733d8a6",
   "target": "ubuntu-26.04-arm64",
   "archive": "prebuilt/ubuntu-26.04-arm64/wsl-mesa.tar.zst",
-  "archiveSha256": "6298064108d13595bfc03c3fbf71375a75ec7dda6e6a834bf726f96989feb661",
+  "archiveSha256": "3f49d1af8288530f56c9d91fca2152da1a60e1fffdcab88bf1e56400ac8e5724",
   "asbDrmInterfaceVersion": 2
 }
