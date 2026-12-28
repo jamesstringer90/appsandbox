@@ -836,6 +836,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
     clock_gettime(CLOCK_MONOTONIC, &next);
     while (!g_stop) {
         if (display_config_expire(drm_fd, config, shared && resize ? client_fd : -1, session) && shared) break;
+        int reconnecting = config->reconnect_until && display_time_ms() - connected < 1000;
         if (!shared && *gpu && !display_gpu_healthy(*gpu)) {
             display_gpu_destroy(*gpu);
             *gpu = NULL;
@@ -865,7 +866,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
                 uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
                     ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
                 int result = display_gpu_connect(*gpu, client_fd, &query, &width, &height, resize, size_mode,
-                                             config->current.refresh);
+                                                 config->current.refresh, reconnecting);
                 if (result == -2) {
                     struct pollfd wait = {.fd = display_gpu_event(*gpu), .events = POLLIN};
                     poll(&wait, 1, 16);
@@ -914,7 +915,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
                     config->resize_until = 0;
             }
         } else {
-            if (config->reconnect_until && display_time_ms() - connected >= 1000)
+            if (config->reconnect_until && !reconnecting)
                 display_config_fallback(drm_fd, config);
             const void *pixels = NULL;
             struct capture_ctx fallback = {.fd = drm_fd, .dma_fd = -1};

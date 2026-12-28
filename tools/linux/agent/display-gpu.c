@@ -391,7 +391,7 @@ static DXGI_FORMAT gpu_frame_format(const struct drm_asb_gpu_acquire *frame)
 
 int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
                         const DisplayGpuPacket *query, uint32_t *out_width, uint32_t *out_height,
-                        int resize, uint32_t size_mode, uint32_t refresh)
+                        int resize, uint32_t size_mode, uint32_t refresh, int reconnecting)
 {
     if (!gpu || query->magic != DISPLAY_GPU_MAGIC || query->version != DISPLAY_GPU_VERSION ||
         query->type != DISPLAY_GPU_QUERY || !(query->reserved & (DISPLAY_GPU_CAP_FENCE | DISPLAY_GPU_CAP_IVSHMEM))) return 0;
@@ -406,6 +406,7 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
     uint32_t width = frame.width, height = frame.height;
     DXGI_FORMAT format = gpu_frame_format(&frame);
     bool pq = (frame.flags & ASB_DRM_GPU_SCANOUT_PQ) != 0;
+    if (reconnecting && pq && format == DXGI_FORMAT_B8G8R8A8_UNORM) return -2;
     if (format == DXGI_FORMAT_UNKNOWN || !width || !height ||
         width > DISPLAY_MAX_WIDTH || height > DISPLAY_MAX_HEIGHT ||
         (format == DXGI_FORMAT_R10G10B10A2_UNORM &&
