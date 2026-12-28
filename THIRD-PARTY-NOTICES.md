@@ -49,15 +49,15 @@ The index covers both platforms, including components fetched during VM creation
 - **Copyright:** Mesa contributors include Brian Paul, Microsoft Corporation,
   Advanced Micro Devices, Inc., VMware, Inc., Thomas Balling Sørensen, Orasanu
   Lucian, Younes Manton and Felix Kuehling. See the individual source files
-  and the [Mesa license directory](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-14/licenses).
-- **Source:** [asb-mesa, 2026-12-14](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-14),
+  and the [Mesa license directory](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-27/licenses).
+- **Source:** [asb-mesa, 2026-12-27](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-27),
   based on Mesa 26.2.6 with AppSandbox D3D12 display integration. The source
   revision and archive checksum are recorded in
   [`vendor/mesa-d3d12/source-version.json`](vendor/mesa-d3d12/source-version.json).
   The prebuilt archive is cached under `vendor/mesa-d3d12/prebuilt/` or downloaded
   from the release selected by [`src/core/linux_deps.h`](src/core/linux_deps.h).
   LLVM is an external guest package dependency, not bundled in that archive.
-  The Windows OpenGL and Vulkan build uses the same tag. Its source pin is in
+  The Windows OpenGL and Vulkan build uses [asb-mesa, 2026-12-14](https://github.com/jamesstringer90/asb-mesa/tree/2026-12-14). Its source pin is in
   [the Windows Mesa manifest](tools/win-mesa-gl/source-version.json).
   The [Ubuntu ARM64 manifest](vendor/mesa-d3d12/prebuilt/ubuntu-26.04-arm64/source-version.json)
   identifies the separate ARM64 archive.
