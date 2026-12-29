@@ -1450,11 +1450,17 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
     return hr;
 }
 
+static HRESULT hcs_update_gpu(VmInstance *instance, const wchar_t *json)
+{
+    HCS_OPERATION op = pfnCreateOp(NULL, NULL);
+    if (!op) return E_OUTOFMEMORY;
+    return hcs_exec_and_wait(pfnModify(instance->handle, op, json, NULL), op);
+}
+
 /* Apply GPU-PV via HcsModifyComputeSystem AFTER VM start.
    Sequence: Create → Start → ModifyGpu. */
 static HRESULT hcs_apply_gpu(VmInstance *instance)
 {
-    HCS_OPERATION op;
     HRESULT hr = E_FAIL;
     wchar_t modify_json[2048];
     wchar_t gpu_id_esc[1024];
@@ -1497,10 +1503,16 @@ static HRESULT hcs_apply_gpu(VmInstance *instance)
                 L"}");
         }
 
-        op = pfnCreateOp(NULL, NULL);
-        if (!op) return E_OUTOFMEMORY;
-        hr = pfnModify(instance->handle, op, modify_json, NULL);
-        hr = hcs_exec_and_wait(hr, op);
+        hr = hcs_update_gpu(instance, modify_json);
+        if (attempt == 0 && hr == (HRESULT)0x80041001L) {
+            ui_log(L"GPU-PV assignment failed for \"%s\". Clearing and retrying in 500 ms.", instance->name);
+            Sleep(500);
+            hr = hcs_update_gpu(instance,
+                L"{\"ResourcePath\":\"VirtualMachine/ComputeTopology/Gpu\","
+                L"\"RequestType\":\"Update\",\"Settings\":{\"AssignmentMode\":\"Disabled\"}}");
+            if (SUCCEEDED(hr))
+                hr = hcs_update_gpu(instance, modify_json);
+        }
         if (SUCCEEDED(hr) || !instance->gpu_id[0] || gpu_is_available(instance->gpu_id))
             break;
         instance->gpu_id[0] = L'\0';
