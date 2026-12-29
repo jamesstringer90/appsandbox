@@ -206,10 +206,6 @@ typedef struct {
     ULONGLONG screenshot_yielded;
 } IddSharedSlot;
 
-/* A single snapshot governs both latency and Present for a frame. */
-#define IDD_PRESENT_SYNC  1L
-#define IDD_PRESENT_EXTRA 2L
-
 struct VmDisplayIdd {
     AsbInputSession *input;
     UINT64       vm_id;
@@ -244,6 +240,7 @@ struct VmDisplayIdd {
     UINT                    swap_flags;
     BOOL                    prefer_three_buffers;
     volatile LONG           present_options;
+    IDXGISwapChain2         *latency_control;
     UINT                    swap_queue;   /* renderer's last successful limit */
     volatile LONG           fixed_queue;  /* 0 if adjustable, otherwise the enforced limit */
     HANDLE                  present_event;
@@ -771,7 +768,7 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d,\"hostVSync\":%d,\"twoQueuedFrames\":%d}\n",
                  d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
                  d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0,
-                 (d->present_options & IDD_PRESENT_SYNC) != 0, (d->present_options & IDD_PRESENT_EXTRA) != 0) > 0;
+                 (d->present_options & ASB_VIEWER_HOST_SYNC) != 0, (d->present_options & ASB_VIEWER_EXTRA_BUFFER) != 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -817,12 +814,12 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
             api_json_get_int(buf, L"showFullscreenMenuHint", &value))
             d->fullscreen_hint = value != 0;
         if (api_json_get_bool(buf, L"hostVSync", &value) || api_json_get_int(buf, L"hostVSync", &value)) {
-            if (value) d->present_options |= IDD_PRESENT_SYNC;
-            else d->present_options &= ~IDD_PRESENT_SYNC;
+            if (value) d->present_options |= ASB_VIEWER_HOST_SYNC;
+            else d->present_options &= ~ASB_VIEWER_HOST_SYNC;
         }
         if (api_json_get_bool(buf, L"twoQueuedFrames", &value) || api_json_get_int(buf, L"twoQueuedFrames", &value)) {
-            if (value) d->present_options |= IDD_PRESENT_EXTRA;
-            else d->present_options &= ~IDD_PRESENT_EXTRA;
+            if (value) d->present_options |= ASB_VIEWER_EXTRA_BUFFER;
+            else d->present_options &= ~ASB_VIEWER_EXTRA_BUFFER;
         }
     }
     fclose(f);
@@ -2422,12 +2419,12 @@ static void d3d_release_composition(VmDisplayIdd *d)
 
 static BOOL idd_present_sync(UINT flags, LONG options)
 {
-    return !(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || (options & IDD_PRESENT_SYNC);
+    return !(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || (options & ASB_VIEWER_HOST_SYNC);
 }
 
 static UINT idd_queue_depth(BOOL sync, LONG options)
 {
-    return sync && (options & IDD_PRESENT_EXTRA) ? 2u : 1u;
+    return sync && (options & ASB_VIEWER_EXTRA_BUFFER) ? 2u : 1u;
 }
 
 /* Called by the rendering thread. A rejected limit stays disabled for the
@@ -2435,12 +2432,7 @@ static UINT idd_queue_depth(BOOL sync, LONG options)
 static void idd_apply_queue(VmDisplayIdd *d, UINT depth)
 {
     if (depth == d->swap_queue || InterlockedCompareExchange(&d->fixed_queue, 0, 0)) return;
-    IDXGISwapChain2 *swap = NULL;
-    HRESULT hr = IDXGISwapChain_QueryInterface(d->swap_chain, &IID_IDXGISwapChain2, (void **)&swap);
-    if (SUCCEEDED(hr)) {
-        hr = swap->lpVtbl->SetMaximumFrameLatency(swap, depth);
-        swap->lpVtbl->Release(swap);
-    }
+    HRESULT hr = IDXGISwapChain2_SetMaximumFrameLatency(d->latency_control, depth);
     if (SUCCEEDED(hr)) {
         d->swap_queue = depth;
     } else {
@@ -2595,7 +2587,7 @@ static BOOL d3d_init(VmDisplayIdd *d)
                 hr = swap->lpVtbl->SetMaximumFrameLatency(swap, 1);
             }
             if (SUCCEEDED(hr)) d->present_event = swap->lpVtbl->GetFrameLatencyWaitableObject(swap);
-            swap->lpVtbl->Release(swap);
+            d->latency_control = swap;
         }
         if (FAILED(hr) || !d->present_event) return FALSE;
     }
@@ -2927,6 +2919,7 @@ static void d3d_cleanup(VmDisplayIdd *d)
     if (d->present_event) CloseHandle(d->present_event);
     d->present_event = NULL;
     d->swap_flags = 0;
+    if (d->latency_control) { IDXGISwapChain2_Release(d->latency_control); d->latency_control = NULL; }
     d->swap_queue = 0;
     d->fixed_queue = 0;
     d->present_ready = FALSE;
@@ -4032,16 +4025,14 @@ static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
    The caller holds frame_cs, while the renderer publishes queue fallback atomically. */
 static void idd_display_options(VmDisplayIdd *d, UINT *enabled, UINT *checked)
 {
-    if (d->in_grid) return;
-    if (d->swap_chain) {
-        LONG options = InterlockedCompareExchange(&d->present_options, 0, 0);
-        LONG fixed = InterlockedCompareExchange(&d->fixed_queue, 0, 0);
-        BOOL sync = idd_present_sync(d->swap_flags, options);
-        if (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) *enabled |= ASB_VIEWER_HOST_SYNC;
-        if (sync) *checked |= ASB_VIEWER_HOST_SYNC;
-        if (!fixed && sync) *enabled |= ASB_VIEWER_EXTRA_BUFFER;
-        if (fixed ? fixed == 2 : idd_queue_depth(sync, options) == 2) *checked |= ASB_VIEWER_EXTRA_BUFFER;
-    }
+    if (d->in_grid || !d->swap_chain) return;
+    LONG options = InterlockedCompareExchange(&d->present_options, 0, 0);
+    LONG fixed = InterlockedCompareExchange(&d->fixed_queue, 0, 0);
+    BOOL sync = idd_present_sync(d->swap_flags, options);
+    if (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) *enabled |= ASB_VIEWER_HOST_SYNC;
+    if (sync) *checked |= ASB_VIEWER_HOST_SYNC;
+    if (!fixed && sync) *enabled |= ASB_VIEWER_EXTRA_BUFFER;
+    if ((fixed ? fixed : idd_queue_depth(sync, options)) == 2) *checked |= ASB_VIEWER_EXTRA_BUFFER;
 }
 
 static void idd_toggle_display_option(VmDisplayIdd *d, UINT command)
@@ -4049,8 +4040,7 @@ static void idd_toggle_display_option(VmDisplayIdd *d, UINT command)
     UINT enabled = 0, checked = 0;
     EnterCriticalSection(&d->frame_cs);
     idd_display_options(d, &enabled, &checked);
-    LONG option = command == IDM_HOST_SYNC && (enabled & ASB_VIEWER_HOST_SYNC) ? IDD_PRESENT_SYNC :
-                  command == IDM_EXTRA_BUFFER && (enabled & ASB_VIEWER_EXTRA_BUFFER) ? IDD_PRESENT_EXTRA : 0;
+    LONG option = enabled & (command == IDM_HOST_SYNC ? ASB_VIEWER_HOST_SYNC : ASB_VIEWER_EXTRA_BUFFER);
     if (option) InterlockedXor(&d->present_options, option);
     LeaveCriticalSection(&d->frame_cs);
     if (!option) return;
@@ -5141,7 +5131,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->grid_only = d->grid_requested = grid != NULL;
     if (grid) d->grid = *grid;
     d->prefer_three_buffers = !grid && vm->gpu_mode == GPU_DEFAULT && !_wcsicmp(d->os_type, L"Windows");
-    if (d->prefer_three_buffers) d->present_options = IDD_PRESENT_SYNC | IDD_PRESENT_EXTRA;
+    if (d->prefer_three_buffers) d->present_options = ASB_VIEWER_HOST_SYNC | ASB_VIEWER_EXTRA_BUFFER;
     d->open         = TRUE;
     d->max_refresh  = DISPLAY_MAX_WINDOWS_REFRESH;
     d->stop         = FALSE;
