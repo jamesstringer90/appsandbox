@@ -206,6 +206,10 @@ typedef struct {
     ULONGLONG screenshot_yielded;
 } IddSharedSlot;
 
+/* A single snapshot governs both latency and Present for a frame. */
+#define IDD_PRESENT_SYNC  1L
+#define IDD_PRESENT_EXTRA 2L
+
 struct VmDisplayIdd {
     AsbInputSession *input;
     UINT64       vm_id;
@@ -238,6 +242,10 @@ struct VmDisplayIdd {
     AsbDCompDevice          *composition;
     AsbDCompTarget          *target;
     UINT                    swap_flags;
+    BOOL                    prefer_three_buffers;
+    volatile LONG           present_options;
+    UINT                    swap_queue;   /* renderer's last successful limit */
+    volatile LONG           fixed_queue;  /* 0 if adjustable, otherwise the enforced limit */
     HANDLE                  present_event;
     BOOL                    present_ready;
     BOOL                    render_pending;
@@ -288,6 +296,7 @@ struct VmDisplayIdd {
     UINT                    guest_size_mode;
     UINT                    size_mode;
     BOOL                    match_window_preferred;
+    BOOL                    half_rate; /* guarded by frame_cs */
     UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
@@ -408,14 +417,20 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define FULLSCREEN_HINT_INDEX 16
 #define SHUTDOWN_INDEX 17
 #define FORCE_STOP_INDEX 18
+#define IDM_HOST_SYNC      0x6000
+#define IDM_HALF_RATE      0x6010
+#define IDM_EXTRA_BUFFER   0x6020
 #define IDM_MIC_OFF        0x1100
 #define IDM_MIC_FIRST      0x1110
 #define IDM_USB_FIRST      0x2200
 #define IDM_USB_AVAILABLE  (IDM_USB_FIRST + ASB_USB_PORTS * 16)
 #define IDM_USB_END        (IDM_USB_AVAILABLE + 64 * 16)
+/* Both x64 and ARM64 viewers pass enabled and checked masks in one result. */
+C_ASSERT(sizeof(DWORD_PTR) >= sizeof(UINT64));
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
     IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,
-    [ASB_VIEWER_USB_INDEX]=IDM_USB,[FULLSCREEN_HINT_INDEX]=IDM_FULLSCREEN_HINT};
+    [ASB_VIEWER_USB_INDEX]=IDM_USB,[FULLSCREEN_HINT_INDEX]=IDM_FULLSCREEN_HINT, [ASB_VIEWER_HOST_SYNC_INDEX]=IDM_HOST_SYNC,
+    [ASB_VIEWER_HALF_RATE_INDEX]=IDM_HALF_RATE, [ASB_VIEWER_EXTRA_BUFFER_INDEX]=IDM_EXTRA_BUFFER};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -755,9 +770,11 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d}\n",
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d,\"hostVSync\":%d,\"twoQueuedFrames\":%d,\"halfRefreshRate\":%d}\n",
                  d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
-                 d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0) > 0;
+                 d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0,
+                 (d->present_options & IDD_PRESENT_SYNC) != 0, (d->present_options & IDD_PRESENT_EXTRA) != 0,
+                 d->half_rate ? 1 : 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -802,6 +819,16 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"showFullscreenMenuHint", &value) ||
             api_json_get_int(buf, L"showFullscreenMenuHint", &value))
             d->fullscreen_hint = value != 0;
+        if (api_json_get_bool(buf, L"hostVSync", &value) || api_json_get_int(buf, L"hostVSync", &value)) {
+            if (value) d->present_options |= IDD_PRESENT_SYNC;
+            else d->present_options &= ~IDD_PRESENT_SYNC;
+        }
+        if (api_json_get_bool(buf, L"twoQueuedFrames", &value) || api_json_get_int(buf, L"twoQueuedFrames", &value)) {
+            if (value) d->present_options |= IDD_PRESENT_EXTRA;
+            else d->present_options &= ~IDD_PRESENT_EXTRA;
+        }
+        if (api_json_get_bool(buf, L"halfRefreshRate", &value) || api_json_get_int(buf, L"halfRefreshRate", &value))
+            d->half_rate = value != 0;
     }
     fclose(f);
 }
@@ -2025,18 +2052,20 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
     return !packet.type || idd_wr_full(s, &packet, sizeof(packet));
 }
 
-static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
+static UINT idd_monitor_refresh(VmDisplayIdd *d)
 {
     MONITORINFOEXW monitor = {0};
     DEVMODEW settings = {0};
     UINT refresh = 60;
     monitor.cbSize = sizeof(monitor);
     settings.dmSize = sizeof(settings);
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&monitor))
+    if (!GetMonitorInfoW(MonitorFromWindow(d->hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&monitor))
         return refresh;
     if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &settings))
         refresh = settings.dmDisplayFrequency;
-    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
+    if (d->half_rate && !d->in_grid && refresh >= 2 * DISPLAY_MIN_REFRESH)
+        refresh = (refresh + 1) / 2;
+    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, d->max_refresh) : 60;
 }
 
 static BOOL idd_window_controls_size(VmDisplayIdd *d)
@@ -2185,7 +2214,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             LeaveCriticalSection(&d->frame_cs);
             return;
         }
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
+        if (d->shared_refresh) refresh = idd_monitor_refresh(d);
     } else if (d->size_follow_pending) {
         resize_window = TRUE;
     }
@@ -2398,6 +2427,35 @@ static void d3d_release_composition(VmDisplayIdd *d)
     }
 }
 
+static BOOL idd_present_sync(UINT flags, LONG options)
+{
+    return !(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || (options & IDD_PRESENT_SYNC);
+}
+
+static UINT idd_queue_depth(BOOL sync, LONG options)
+{
+    return sync && (options & IDD_PRESENT_EXTRA) ? 2u : 1u;
+}
+
+/* Called by the rendering thread. A rejected limit stays disabled for the
+   life of this chain, even if the request came from switching off VSync. */
+static void idd_apply_queue(VmDisplayIdd *d, UINT depth)
+{
+    if (depth == d->swap_queue || InterlockedCompareExchange(&d->fixed_queue, 0, 0)) return;
+    IDXGISwapChain2 *swap = NULL;
+    HRESULT hr = IDXGISwapChain_QueryInterface(d->swap_chain, &IID_IDXGISwapChain2, (void **)&swap);
+    if (SUCCEEDED(hr)) {
+        hr = swap->lpVtbl->SetMaximumFrameLatency(swap, depth);
+        swap->lpVtbl->Release(swap);
+    }
+    if (SUCCEEDED(hr)) {
+        d->swap_queue = depth;
+    } else {
+        InterlockedExchange(&d->fixed_queue, (LONG)d->swap_queue);
+        ui_log(L"IDD: DXGI queue %u rejected (0x%08X), keeping %u", depth, hr, d->swap_queue);
+    }
+}
+
 static BOOL d3d_init(VmDisplayIdd *d)
 {
     DXGI_SWAP_CHAIN_DESC scd;
@@ -2476,10 +2534,19 @@ static BOOL d3d_init(VmDisplayIdd *d)
                     scd.BufferDesc.Format = info.Format;
                 }
             } else {
-                hr = D3D11CreateDeviceAndSwapChain(
-                    adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
-                    NULL, 0, D3D11_SDK_VERSION,
-                    &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+                if (d->prefer_three_buffers && !d->in_grid) scd.BufferCount = 3;
+                for (;;) {
+                    hr = D3D11CreateDeviceAndSwapChain(
+                        adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                        NULL, 0, D3D11_SDK_VERSION,
+                        &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+                    if (SUCCEEDED(hr) || scd.BufferCount == 2) break;
+                    /* Retry on the same adapter before falling back to raw display. */
+                    scd.BufferCount = 2;
+                    if (d->swap_chain) { d->swap_chain->lpVtbl->Release(d->swap_chain); d->swap_chain = NULL; }
+                    if (d->ctx) { d->ctx->lpVtbl->Release(d->ctx); d->ctx = NULL; }
+                    if (d->device) { d->device->lpVtbl->Release(d->device); d->device = NULL; }
+                }
             }
             adapter->lpVtbl->Release(adapter);
             if (FAILED(hr)) {
@@ -2523,7 +2590,17 @@ static BOOL d3d_init(VmDisplayIdd *d)
         hr = d->swap_chain->lpVtbl->QueryInterface(d->swap_chain, &IID_IDXGISwapChain2,
             (void **)&swap);
         if (SUCCEEDED(hr)) {
-            hr = swap->lpVtbl->SetMaximumFrameLatency(swap, 1);
+            LONG options = d->in_grid ? 0 : InterlockedCompareExchange(&d->present_options, 0, 0);
+            BOOL sync = idd_present_sync(d->swap_flags, options);
+            d->fixed_queue = scd.BufferCount < 3 ? 1 : 0;
+            d->swap_queue = d->fixed_queue ? 1u : idd_queue_depth(sync, options);
+            hr = swap->lpVtbl->SetMaximumFrameLatency(swap, d->swap_queue);
+            if (FAILED(hr) && d->swap_queue == 2) {
+                ui_log(L"IDD: DXGI queue 2 rejected (0x%08X), retrying with 1", hr);
+                d->fixed_queue = 1;
+                d->swap_queue = 1;
+                hr = swap->lpVtbl->SetMaximumFrameLatency(swap, 1);
+            }
             if (SUCCEEDED(hr)) d->present_event = swap->lpVtbl->GetFrameLatencyWaitableObject(swap);
             swap->lpVtbl->Release(swap);
         }
@@ -2606,6 +2683,14 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
     ID3D11Texture2D *back_buf = NULL;
 
     if (!d->swap_chain || !GetClientRect(d->render_hwnd, &rc)) return FALSE;
+    /* Duplicate WM_SIZE notifications need no new render target. A format
+       change or a real resize must still reach ResizeBuffers. */
+    if (!d->composition && d->rtv && format == DXGI_FORMAT_UNKNOWN && rc.right > 0 && rc.bottom > 0) {
+        DXGI_SWAP_CHAIN_DESC desc;
+        if (SUCCEEDED(IDXGISwapChain_GetDesc(d->swap_chain, &desc)) &&
+            desc.BufferDesc.Width == (UINT)rc.right && desc.BufferDesc.Height == (UINT)rc.bottom)
+            return TRUE;
+    }
     if (d->composition && rc.right > 0 && rc.bottom > 0) {
         DXGI_SWAP_CHAIN_DESC desc;
         if (SUCCEEDED(IDXGISwapChain_GetDesc(d->swap_chain, &desc)) &&
@@ -2682,6 +2767,9 @@ static void d3d_render_frame(VmDisplayIdd *d)
     }
     if (!d->rtv) return;
 
+    LONG options = d->in_grid ? 0 : InterlockedCompareExchange(&d->present_options, 0, 0);
+    BOOL sync = idd_present_sync(d->swap_flags, options);
+    idd_apply_queue(d, idd_queue_depth(sync, options));
     if (d->present_event && !d->present_ready) {
         DWORD wait = WaitForSingleObject(d->present_event, 0);
         if (wait == WAIT_TIMEOUT) {
@@ -2829,9 +2917,8 @@ static void d3d_render_frame(VmDisplayIdd *d)
     }
 
     LeaveCriticalSection(&d->frame_cs);
-    hr = d->swap_chain->lpVtbl->Present(d->swap_chain,
-        (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 0 : 1,
-        (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    hr = d->swap_chain->lpVtbl->Present(d->swap_chain, sync ? 1 : 0,
+        sync ? 0 : DXGI_PRESENT_ALLOW_TEARING);
     if (FAILED(hr)) d3d_recover(d);
     return;
 
@@ -2847,6 +2934,8 @@ static void d3d_cleanup(VmDisplayIdd *d)
     if (d->present_event) CloseHandle(d->present_event);
     d->present_event = NULL;
     d->swap_flags = 0;
+    d->swap_queue = 0;
+    d->fixed_queue = 0;
     d->present_ready = FALSE;
     d->render_pending = FALSE;
     idd_shared_release(d);
@@ -3238,7 +3327,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                        idd_window_size(d, &query.width, &query.height, &clamped) && !clamped) {
                 query.reserved |= DISPLAY_GPU_CAP_INITIAL_SIZE;
                 query.slot = DISPLAY_SIZE_WINDOW;
-                query.handle = idd_monitor_refresh(d->hwnd, d->max_refresh);
+                query.handle = idd_monitor_refresh(d);
             }
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
@@ -3621,6 +3710,11 @@ static void idd_append_options(HMENU menu,BOOL windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
     AppendMenuW(menu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HOST_SYNC, L"Host VSync");
+    if (windowsGuest) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_EXTRA_BUFFER, L"Allow 2 queued frames");
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HALF_RATE, L"Use half the monitor refresh rate");
+    }
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
     if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
@@ -3867,12 +3961,12 @@ static void idd_apply_grid(VmDisplayIdd *d)
         if (d->fullscreen && !idd_set_fullscreen(d,FALSE)) return;
         if (!ui_make_borderless(d->hwnd,&d->windowed_placement,&d->windowed_style)) return;
         SetWindowLongPtrW(d->hwnd,GWLP_HWNDPARENT,(LONG_PTR)d->main_hwnd);
-        d->in_grid=TRUE;
-        agent_overlay_cancel_input(d->agent_overlay);
-        idd_update_frame(d);
         EnterCriticalSection(&d->frame_cs);
+        d->in_grid=TRUE;
         d->size_mode=DISPLAY_SIZE_WINDOW;
         LeaveCriticalSection(&d->frame_cs);
+        agent_overlay_cancel_input(d->agent_overlay);
+        idd_update_frame(d);
     }
     d->input_sizing=TRUE;
     idd_update_relative_mouse(d);
@@ -3943,6 +4037,51 @@ static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
         agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
 
+/* Both menus and WM_SYSCOMMAND use the same capability checks.
+   The caller holds frame_cs, while the renderer publishes queue fallback atomically. */
+static void idd_display_options(VmDisplayIdd *d, UINT *enabled, UINT *checked)
+{
+    if (d->in_grid) return;
+    if (d->swap_chain) {
+        LONG options = InterlockedCompareExchange(&d->present_options, 0, 0);
+        LONG fixed = InterlockedCompareExchange(&d->fixed_queue, 0, 0);
+        BOOL sync = idd_present_sync(d->swap_flags, options);
+        if (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) *enabled |= ASB_VIEWER_HOST_SYNC;
+        if (sync) *checked |= ASB_VIEWER_HOST_SYNC;
+        if (!fixed && sync) *enabled |= ASB_VIEWER_EXTRA_BUFFER;
+        if (fixed ? fixed == 2 : idd_queue_depth(sync, options) == 2) *checked |= ASB_VIEWER_EXTRA_BUFFER;
+    }
+    if (!idd_can_match_window(d) || d->size_mode != DISPLAY_SIZE_WINDOW ||
+        _wcsicmp(d->os_type, L"Windows")) return;
+    if (d->shared_refresh) {
+        *enabled |= ASB_VIEWER_HALF_RATE;
+        if (d->half_rate) *checked |= ASB_VIEWER_HALF_RATE;
+    }
+}
+
+static void idd_toggle_display_option(VmDisplayIdd *d, UINT command)
+{
+    UINT enabled = 0, checked = 0;
+    BOOL resize = FALSE, render = FALSE;
+    EnterCriticalSection(&d->frame_cs);
+    idd_display_options(d, &enabled, &checked);
+    if (command == IDM_HOST_SYNC && (enabled & ASB_VIEWER_HOST_SYNC)) {
+        InterlockedXor(&d->present_options, IDD_PRESENT_SYNC);
+        render = TRUE;
+    } else if (command == IDM_EXTRA_BUFFER && (enabled & ASB_VIEWER_EXTRA_BUFFER)) {
+        InterlockedXor(&d->present_options, IDD_PRESENT_EXTRA);
+        render = TRUE;
+    } else if (command == IDM_HALF_RATE && (enabled & ASB_VIEWER_HALF_RATE)) {
+        d->half_rate = !d->half_rate;
+        resize = TRUE;
+    }
+    LeaveCriticalSection(&d->frame_cs);
+    if (resize) idd_update_display_size(d, FALSE);
+    if (render) idd_request_render(d, FALSE);
+    if ((render || resize) && !idd_display_settings_save(d))
+        idd_log(d, L"Could not save viewer settings.");
+}
+
 static BOOL idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked,BOOL polling)
 {
     VmInstance *inst=asb_find_vm_by_id(d->vm_id);
@@ -3954,10 +4093,12 @@ static BOOL idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked,
     hdr=idd_frame_hdr_state(d,hdr);
     BOOL match=idd_can_match_window(d);
     BOOL matching=match && d->size_mode==DISPLAY_SIZE_WINDOW;
+    UINT display_enabled=0,display_checked=0;
+    idd_display_options(d,&display_enabled,&display_checked);
     LeaveCriticalSection(&d->frame_cs);
     DWORD sharing=idd_sharing_state(d,asb_mic_status(d->vm_id));
-    *enabled=LOWORD(sharing)|ASB_VIEWER_HOTKEYS;
-    *checked=HIWORD(sharing);
+    *enabled=LOWORD(sharing)|ASB_VIEWER_HOTKEYS|display_enabled;
+    *checked=HIWORD(sharing)|display_checked;
     if (d->main_hwnd && !d->in_grid && inst && inst->running && !inst->is_template && !inst->starting && !inst->building_vhdx) {
         *enabled|=1u<<FORCE_STOP_INDEX;
         if (!inst->shutdown_requested) *enabled|=1u<<SHUTDOWN_INDEX;
@@ -4085,7 +4226,7 @@ HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar, UINT shor
     DWORD_PTR state=0;
     if (!vm_display_idd_is_open(display) ||
         !SendMessageTimeoutW(display->hwnd,WM_IDD_OPTION_STATE,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,&state) ||
-        !state || (shortcut && (shortcut != ASB_VIEWER_USB || !(LOWORD(state) & shortcut)))) return NULL;
+        !state || (shortcut && (shortcut != ASB_VIEWER_USB || !((UINT)state & shortcut)))) return NULL;
     HMENU menu=CreatePopupMenu();
     if (!menu) return NULL;
     if (shortcut == ASB_VIEWER_USB) {
@@ -4093,8 +4234,8 @@ HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar, UINT shor
         return menu;
     }
     idd_append_options(menu,!_wcsicmp(display->os_type,L"Windows"));
-    idd_update_options(menu,LOWORD(state),HIWORD(state));
-    if ((LOWORD(state) & ASB_VIEWER_USB) && !(toolbar & ASB_VIEWER_USB)) {
+    idd_update_options(menu,(UINT)state,(UINT)((UINT64)state >> 32));
+    if (((UINT)state & ASB_VIEWER_USB) && !(toolbar & ASB_VIEWER_USB)) {
         HMENU usb = idd_submenu(menu, IDM_USB);
         if (usb) usb_menu(usb, display->vm_id);
         else EnableMenuItem(menu, IDM_USB, MF_BYCOMMAND | MF_GRAYED);
@@ -4302,7 +4443,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && !d->stop) {
             UINT enabled,checked;
             idd_viewer_option_state(d,&enabled,&checked,FALSE);
-            return MAKELRESULT(enabled,checked);
+            return (LRESULT)(((UINT64)checked << 32) | enabled);
         }
         return 0;
     case WM_IDD_VIEWER_OPTIONS:
@@ -4425,6 +4566,11 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!idd_display_settings_save(d))
                 idd_log(d, L"Could not save viewer settings.");
             idd_log(d, d->share_clipboard ? L"Clipboard sharing: ON." : L"Clipboard sharing: OFF.");
+            return 0;
+        }
+        if (d && ((wp & 0xFFF0) == IDM_HOST_SYNC || (wp & 0xFFF0) == IDM_EXTRA_BUFFER ||
+                  (wp & 0xFFF0) == IDM_HALF_RATE)) {
+            idd_toggle_display_option(d, (UINT)(wp & 0xFFF0));
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_MATCH_WINDOW) {
@@ -5018,6 +5164,8 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     InitializeSRWLock(&d->grid_lock);
     d->grid_only = d->grid_requested = grid != NULL;
     if (grid) d->grid = *grid;
+    d->prefer_three_buffers = !grid && vm->gpu_mode == GPU_DEFAULT && !_wcsicmp(d->os_type, L"Windows");
+    if (d->prefer_three_buffers) d->present_options = IDD_PRESENT_SYNC | IDD_PRESENT_EXTRA;
     d->open         = TRUE;
     d->max_refresh  = DISPLAY_MAX_WINDOWS_REFRESH;
     d->stop         = FALSE;
