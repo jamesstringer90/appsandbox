@@ -19,7 +19,7 @@
 ## What can I do with App Sandbox?
 
 - **Run a second desktop.** Download Windows 11 Home or Ubuntu directly in App Sandbox. Your VM keeps its apps and files between sessions.
-- **Use your USB devices.** Connect a controller or work with files on an external drive in a Windows or Ubuntu VM.
+- **Use your USB devices.** Connect a yubikey, controller or work with files on an external drive in a Windows or Ubuntu VM.
 - **Join a call or talk to your AI agent** Share your microphone with one Windows, Ubuntu or macOS VM at a time.
 - **Play games on Windows 11 Home.** Share one GPU without dedicated passthrough. Play DirectX 12 games with DLSS on compatible NVIDIA RTX hardware.
 - **Keep your mouse and keyboard free.** Run ChatGPT Skydive inside a Windows VM if available, or connect Codex CLI or Claude Code from your computer over MCP.
@@ -75,9 +75,7 @@ Click **New Sandbox**, choose an OS and name your VM. Leave **Download automatic
 
 <p align="center"><img src="docs/new-sandbox.png" width="640" alt="New Sandbox with Windows 11, Ubuntu and macOS on a Mac"></p>
 
-App Sandbox gets **Windows 11 Home** from Microsoft, **Ubuntu 26.04 LTS Desktop** from Canonical and, on Apple silicon, **macOS 27** from Apple. For Windows or Ubuntu, select **Choose ISO** if you already have an installer.
-
-Creating another VM? Select **Use cached image** to reuse a download. Hover over the download percentage in List or Swarm Manager to see the speed and time remaining.
+App Sandbox automatically downloads **Windows 11 Home**, **Ubuntu 26.04 LTS Desktop** and, on Apple silicon, **macOS 27** from Apple. 
 
 > **Default VM login** — Username `user` · Password `test123`<br>
 > You can change both under **Guest access** during setup.
@@ -151,7 +149,7 @@ Give your test build its own VM. Your agent can click, type and take screenshots
 
 **For ChatGPT Skydive**, install and sign in to ChatGPT inside the Windows VM. If Skydive is available there, start it in that window. Its clicks and typing stay on the guest desktop while you work on your own PC. This path uses the copy of ChatGPT in the VM and needs no host MCP connection.
 
-### Playtest a Windows game while you edit
+### Playtest a Windows game while you build
 
 [Transfer the build](tools/headless-api/README.md#file-transfers) to a Windows VM. For example, export your Godot project for Windows and copy the entire export folder. Start the game in the guest or let your agent launch it over [SSH](tools/headless-api/README.md#streaming-ssh-sessions) if you enabled it during setup. Give the agent a save point and a specific failure to look for.
 
