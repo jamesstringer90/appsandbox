@@ -6,23 +6,25 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download for Windows x64"></a>
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download for Apple silicon"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.20/AppSandbox-0.1.20-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download for Windows x64"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.20/AppSandbox-0.1.20-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download for Apple silicon"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.20/AppSandbox-0.1.20-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
 </p>
 
 [![Codex testing Orbit Studio across three VMs](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
 
 ## What can I do with App Sandbox?
 
-- **Run a second desktop.** Windows and Ubuntu VMs keep your apps and files between sessions.
+- **Run a second desktop.** Download Windows 11 Home or Ubuntu directly in App Sandbox. Your VM keeps its apps and files between sessions.
+- **Use your USB devices.** Connect a controller or work with files on an external drive in a Windows or Ubuntu VM.
+- **Join a call or dictate text.** Share your microphone with one Windows, Ubuntu or macOS VM at a time.
 - **Play games on Windows 11 Home.** Share one GPU without dedicated passthrough. Play DirectX 12 games with DLSS on compatible NVIDIA RTX hardware.
 - **Keep your mouse and keyboard free.** Run ChatGPT Skydive inside a Windows VM if available, or connect Codex CLI or Claude Code from your computer over MCP.
 - **Playtest while you work.** Let an agent play your game with a virtual controller while you edit.
-- **Test in parallel.** Watch Windows, Ubuntu and macOS VMs on a second monitor with Swarm Manager on Mac.
+- **Test in parallel.** Watch Windows and Ubuntu side by side in Swarm Manager on a PC or Mac. On Apple silicon, add a macOS VM too.
 
 ## Share your GPU across virtual machines on your PC or Mac
 
@@ -47,6 +49,7 @@ GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its ins
 - **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12) in Windows, plus Vulkan and OpenGL in Windows and Ubuntu.
 - **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
+- **GPU monitoring** — Run `nvidia-smi` in an x64 Windows VM when the host NVIDIA driver includes it.
 
 ### GPU acceleration on Apple silicon
 
@@ -68,32 +71,34 @@ Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windo
 
 ### Create a virtual machine
 
-Click **New Sandbox**, choose an OS and select its installer. Click **Create Sandbox** to install and boot it automatically.
+Click **New Sandbox**, choose an OS and name your VM. Leave **Download automatically** selected and click **Create Sandbox**. App Sandbox downloads the right image for your computer, installs the OS and starts the VM.
 
 <p align="center"><img src="docs/new-sandbox.png" width="640" alt="New Sandbox with Windows 11, Ubuntu and macOS on a Mac"></p>
 
-- **Windows 11** — [Intel or AMD ISO](https://www.microsoft.com/software-download/windows11) or [ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64) for Macs and Windows on Arm.
-- **Ubuntu** — [26.04 LTS Desktop ISO](https://ubuntu.com/download/desktop) for your processor.
-- **macOS** — App Sandbox downloads the installer from Apple on your Mac.
+App Sandbox gets **Windows 11 Home** from Microsoft, **Ubuntu 26.04 LTS Desktop** from Canonical and, on Apple silicon, **macOS 27** from Apple. For Windows or Ubuntu, select **Choose ISO** if you already have an installer.
+
+Creating another VM? Select **Use cached image** to reuse a download. Hover over the download percentage in List or Swarm Manager to see the speed and time remaining.
 
 > **Default VM login** — Username `user` · Password `test123`<br>
 > You can change both under **Guest access** during setup.
 
 ## Quick tips
 
-**Right-click the VM window’s title bar** to open the viewer menu. In Windows and Ubuntu VMs, you can mute audio, toggle clipboard sharing and use these controls.
+Use the **viewer toolbar** at the top of the VM window. If a control doesn't fit, open **Window options**. In fullscreen, move the pointer to the top edge on Windows or use the menu bar on Mac.
 
-- **Transmit Keyboard Hotkeys** sends shortcuts to the VM.
-- **Match window size** adjusts the VM’s resolution as you resize the window.
-- **File transfer** copies files and folders without networking or clipboard sharing. It never overwrites existing files.
-- **Borderless fullscreen** is available on Windows. To exit, move the pointer to the very top center of the screen and click **Exit fullscreen** when it appears.
+- **Share microphone** lets you choose an input for calls, recording or dictation. Sharing is off by default. It pauses when you switch away unless you enable background sharing.
+- **USB devices** lets you connect up to 12 supported devices per Windows or Ubuntu VM without a restart. A drive and all its partitions go to one VM at a time. Choose **Eject and disconnect** and wait for the drive to return to the host before stopping the VM.
+- **File transfer** copies files and folders in either direction without networking or clipboard sharing. It never overwrites existing files.
+- **Match window size** adjusts the resolution of a Windows or Ubuntu VM as you resize it. **Transmit Keyboard Hotkeys** sends shortcuts to the guest. Use **Send Ctrl+Alt+Del** for the Windows security screen.
+
+USB passthrough is unavailable in macOS VMs and excludes hubs and network adapters.
 
 **Using a gamepad?** Connect it to your computer, click inside a Windows or Ubuntu VM and press a face button (A, B, X, Y or equivalent). Repeat for up to four controllers.
 
 <details>
 <summary><strong>Upgrade an App Sandbox VM</strong></summary>
 
-**Windows and macOS VMs** — Save your work first. The upgrade restarts the VM automatically.
+**Windows and macOS VMs** — Run VM Upgrade for microphone support and, on Windows, USB controls and safe eject. Save your work first. The upgrade restarts the VM automatically.
 
 1. [Download App Sandbox](https://github.com/jamesstringer90/appsandbox/releases) for your computer. Extract it, open the new version and start your VM.
 2. Copy the downloaded ZIP into the VM. **For a Windows VM on a Mac**, use the **Windows Arm64 ZIP** from the same release instead.
@@ -102,7 +107,7 @@ Click **New Sandbox**, choose an OS and select its installer. Click **Create San
    - **Windows** — Run `appsandbox-upgrade.exe`, approve the prompt and press **Y** to install.
    - **macOS** — Open `AppSandbox VM Upgrade.app`, click **Install and restart** and approve the prompt.
 
-**Ubuntu VMs** — Create a new VM for the latest guest components, or ask your AI assistant to help update your existing VM manually.
+**Ubuntu VMs** — Create a new VM for microphone sharing, USB controls, safe eject and the latest display and video fixes.
 
 </details>
 
@@ -166,11 +171,15 @@ Use one VM per agent. On a Windows PC, test Windows and Ubuntu side by side. On 
 
 **Compare two builds.** Put the original and recompiled builds in separate Windows VMs. Use your replay tools to pause both at the same checkpoint. Capture [native-resolution PNGs](tools/headless-api/README.md#viewers-and-screenshots) and compare the lighting, textures or layout.
 
+**Test voice input.** Open the viewer and leave live microphone sharing off. Use MCP or the HTTP API to play up to 60 seconds of prerecorded audio through the VM’s microphone. Repeat the same dictation in both builds and compare the transcripts. Only the viewer can enable live microphone sharing.
+
 ### App Sandbox Swarm Manager
 
 For an AI agent swarm, use your AI client to assign one agent to each VM and handle retries. Open [Swarm Manager](tools/headless-api/README.md#swarm-manager) in the desktop app to watch all your VMs in one window or full screen on a second monitor. Minimize it to keep the tests running out of sight.
 
 [![Swarm Manager demo showing three agents working in parallel on a headphone design in Windows 11, Ubuntu and macOS](docs/swarm-second-display.webp)](docs/swarm-second-display.webp)
+
+Use **Start VMs** to launch several desktops together. Choose a grid or give one desktop more room and stack the others beside it. Drag a VM’s title onto another pane to swap them. Each pane has its own controls for audio, microphone, clipboard and file transfer. Windows and Ubuntu panes also have **USB devices**.
 
 Choose **Enlarge viewer** on one VM and [**Take control**](tools/headless-api/README.md#desktop-input-and-user-control) to try a step yourself. **Return control** hands input back to the agent. **Show all viewers** restores the layout. The other VMs keep working throughout.
 
@@ -203,6 +212,8 @@ Choose **Enlarge viewer** on one VM and [**Take control**](tools/headless-api/RE
 **Persistent desktops.** [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/) discards changes on close. App Sandbox keeps each VM’s disk. On Windows hosts, [branch a snapshot](src/backend_win/snapshot.c) to test changes without copying the entire disk.
 
 **Full MCP support and headless automation.** The built-in [MCP server](src/core/mcp_server.c) exposes the [HTTP API’s VM operations](src/core/api_operations.c). Create VMs, transfer files and run commands over SSH from your AI client or the [Python SDK](tools/headless-api/asb.py). Both work in [headless mode](tools/headless-api/README.md#start-appsandbox).
+
+**Automate setup and USB testing.** Omit `imagePath` in `vm_create` to download Windows 11 Home or Ubuntu automatically. Check `host_status` for cached images. Use `usb_status`, `usb_connect` and `usb_disconnect` to test how your app handles a device arriving and leaving.
 
 **AI computer use in parallel.** Give each AI agent its own desktop. Agents can take screenshots and send mouse and keyboard input with viewers closed. Watch them in [Swarm Manager](tools/headless-api/README.md#swarm-manager) or [take over one VM](tools/headless-api/README.md#desktop-input-and-user-control) while the others keep working.
 
