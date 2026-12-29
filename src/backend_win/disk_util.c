@@ -964,14 +964,17 @@ static HRESULT create_iso_staging(const wchar_t *iso_path, wchar_t *temp, wchar_
     return S_OK;
 }
 
-static HRESULT finish_iso_staging(const wchar_t *iso_path, const wchar_t *temp, const wchar_t *staging)
+static HRESULT finish_iso_staging(const wchar_t *iso_path, const wchar_t *temp, const wchar_t *staging, BOOL ready)
 {
-    HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    HRESULT hr = FAILED(init) && init != RPC_E_CHANGED_MODE ? init : create_iso_from_dir(temp, staging, L"APPSETUP");
-    if (SUCCEEDED(init)) CoUninitialize();
-    if (SUCCEEDED(hr) && !MoveFileExW(temp, iso_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        hr = HRESULT_FROM_WIN32(GetLastError());
-    DeleteFileW(temp);
+    HRESULT hr = E_FAIL;
+    if (ready) {
+        HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        hr = FAILED(init) && init != RPC_E_CHANGED_MODE ? init : create_iso_from_dir(temp, staging, L"APPSETUP");
+        if (SUCCEEDED(init)) CoUninitialize();
+        if (SUCCEEDED(hr) && !MoveFileExW(temp, iso_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (FAILED(hr)) DeleteFileW(temp);
     remove_staging_dir(staging);
     return hr;
 }
@@ -1087,25 +1090,16 @@ HRESULT iso_create_resources(const wchar_t *iso_path,
     SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
 
     hr = create_iso_staging(iso_path, temp, staging);
-    if (FAILED(hr)) {
-        SecureZeroMemory(b64_pass, sizeof(b64_pass));
-        return hr;
+    BOOL ready = FALSE;
+    if (SUCCEEDED(hr)) {
+        ui_log(L"Creating resources ISO...");
+        swprintf_s(file_path, MAX_PATH, L"%s\\autounattend.xml", staging);
+        ready = generate_autounattend(file_path, vm_name, admin_user, b64_pass, is_template, test_mode, lang);
     }
-
-    ui_log(L"Creating resources ISO...");
-
-    /* autounattend.xml */
-    swprintf_s(file_path, MAX_PATH, L"%s\\autounattend.xml", staging);
-    if (!generate_autounattend(file_path, vm_name, admin_user, b64_pass, is_template, test_mode, lang) ||
-        !stage_agent_and_setup(staging, res_dir, ssh_enabled, nat_network)) {
-        DeleteFileW(temp);
-        remove_staging_dir(staging);
-        SecureZeroMemory(b64_pass, sizeof(b64_pass));
-        return E_FAIL;
-    }
-
-    hr = finish_iso_staging(iso_path, temp, staging);
     SecureZeroMemory(b64_pass, sizeof(b64_pass));
+    if (SUCCEEDED(hr))
+        hr = finish_iso_staging(iso_path, temp, staging,
+            ready && stage_agent_and_setup(staging, res_dir, ssh_enabled, nat_network));
 
     if (SUCCEEDED(hr))
         ui_log(L"Resources ISO created: %s", iso_path);
@@ -1292,16 +1286,13 @@ static BOOL stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir
 
     swprintf_s(file_path, MAX_PATH, L"%s\\setup.cmd", staging);
     FILE *cmd;
-    if (_wfopen_s(&cmd, file_path, L"wb") == 0 && cmd) {
-        int rc = asb_provision_setup_cmd(cmd, nat_network, 1);
-        if (fclose(cmd) != 0 || rc != 0) return FALSE;
-    } else return FALSE;
+    if (_wfopen_s(&cmd, file_path, L"wb") != 0) return FALSE;
+    int rc = asb_provision_setup_cmd(cmd, nat_network, 1);
+    if (fclose(cmd) != 0 || rc != 0) return FALSE;
     swprintf_s(file_path, MAX_PATH, L"%s\\SetupComplete.cmd", staging);
-    FILE *sc;
-    if (_wfopen_s(&sc, file_path, L"wb") == 0 && sc) {
-        int rc = asb_provision_setupcomplete(sc, ssh_enabled ? SSH_MSI_NAME_A : NULL, 1);
-        return fclose(sc) == 0 && rc == 0;
-    } else return FALSE;
+    if (_wfopen_s(&cmd, file_path, L"wb") != 0) return FALSE;
+    rc = asb_provision_setupcomplete(cmd, ssh_enabled ? SSH_MSI_NAME_A : NULL, 1);
+    return fclose(cmd) == 0 && rc == 0;
 }
 
 
@@ -1324,32 +1315,17 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
         return E_INVALIDARG;
 
     hr = create_iso_staging(iso_path, temp, staging);
-    if (FAILED(hr)) {
-        SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
-        return hr;
+    BOOL ready = FALSE;
+    if (SUCCEEDED(hr)) {
+        ui_log(L"Creating instance resources ISO...");
+        swprintf_s(file_path, MAX_PATH, L"%s\\unattend.xml", staging);
+        ready = generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang, input_locale);
+        if (!ready) ui_log(L"Error: failed to write instance unattend.xml");
     }
-
-    ui_log(L"Creating instance resources ISO...");
-
-    /* unattend.xml (NOT autounattend.xml — post-sysprep mini-setup uses this name) */
-    swprintf_s(file_path, MAX_PATH, L"%s\\unattend.xml", staging);
-    if (!generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang, input_locale)) {
-        ui_log(L"Error: failed to write instance unattend.xml");
-        SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
-        DeleteFileW(temp);
-        remove_staging_dir(staging);
-        return E_FAIL;
-    }
-
     SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
-
-    /* Agent exe + setup.cmd + SSH MSI */
-    if (!stage_agent_and_setup(staging, res_dir, ssh_enabled, nat_network)) {
-        DeleteFileW(temp);
-        remove_staging_dir(staging);
-        return E_FAIL;
-    }
-    hr = finish_iso_staging(iso_path, temp, staging);
+    if (SUCCEEDED(hr))
+        hr = finish_iso_staging(iso_path, temp, staging,
+            ready && stage_agent_and_setup(staging, res_dir, ssh_enabled, nat_network));
 
     if (SUCCEEDED(hr))
         ui_log(L"Instance resources ISO created: %s", iso_path);
