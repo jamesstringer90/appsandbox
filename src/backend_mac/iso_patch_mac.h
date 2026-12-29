@@ -18,7 +18,8 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 
 + (NSString *)currentKeyboardSourceID;
 
-+ (void)buildUbuntuDiskWithISO:(nullable NSURL *)isoURL
++ (void)buildLinuxDiskWithISO:(nullable NSURL *)isoURL
+                       omarchy:(BOOL)omarchy
                        outDisk:(NSURL *)diskURL
                         vmName:(NSString *)name
                      adminUser:(NSString *)user

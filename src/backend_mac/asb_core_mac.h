@@ -93,6 +93,7 @@ AsbVmMac    *asb_mac_vm_find_by_id(AsbVmId vm_id);
 AsbUsbPort  *asb_mac_vm_usb(AsbVmId vm_id);
 BOOL         asb_mac_usb_storage(AsbVmId vm_id);
 BOOL asb_mac_vm_is_building(const AsbVmMac *vm);
+BOOL asb_mac_vm_display_ready(const AsbVmMac *vm);
 const char *asb_mac_vm_state(const AsbVmMac *vm);
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm);
 NSDictionary *asb_mac_template_snapshot(const AsbVmMac *vm);

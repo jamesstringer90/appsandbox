@@ -137,14 +137,14 @@ int ubuntu_run_windows_command(wchar_t *command)
     return code == 0 ? 0 : -1;
 }
 
-int ubuntu_windows_tar(const wchar_t *archive, const wchar_t *directory, int strip_root)
+int ubuntu_windows_tar(const wchar_t *archive, const wchar_t *directory, int strip_root, const char *member)
 {
-    wchar_t system[UBUNTU_ARCHIVE_PATH], command[3 * UBUNTU_ARCHIVE_PATH + 64];
+    wchar_t system[UBUNTU_ARCHIVE_PATH], command[4 * UBUNTU_ARCHIVE_PATH + 64];
     UINT n = GetSystemDirectoryW(system, UBUNTU_ARCHIVE_PATH);
     if (!n || n >= UBUNTU_ARCHIVE_PATH ||
         swprintf_s(command, sizeof(command) / sizeof(command[0]),
-                   L"\"%ls\\tar.exe\" -xf \"%ls\" -C \"%ls\"%ls", system, archive, directory,
-                   strip_root ? L" --strip-components=1" : L"") < 0) return -1;
+                   L"\"%ls\\tar.exe\" -xf \"%ls\" -C \"%ls\"%ls %hs", system, archive, directory,
+                   strip_root ? L" --strip-components=1" : L"", member ? member : "") < 0) return -1;
     return ubuntu_run_windows_command(command);
 }
 #else
@@ -190,6 +190,10 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         UBUNTU_CLIENT_SOURCES(CLIENT_SOURCE)
         UBUNTU_CLIENT_UNITS(CLIENT_SOURCE)
         UBUNTU_CLIENT_CONFIG_FILES(CLIENT_SOURCE)
+    }, session[] = {
+        UBUNTU_CLIENT_SESSION_FILES(CLIENT_SOURCE)
+    }, omarchy[] = {
+        UBUNTU_CLIENT_OMARCHY_FILES(CLIENT_SOURCE)
     }, gamepad[] = {
         UBUNTU_CLIENT_GAMEPAD_FILES(CLIENT_SOURCE)
     }, usb[] = {
@@ -206,19 +210,23 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         UBUNTU_CLIENT_IVSHMEM_FILES(CLIENT_SOURCE)
     }, microphone[] = {
         UBUNTU_CLIENT_MICROPHONE_FILES(CLIENT_SOURCE)
+    }, gnome[] = {
+        UBUNTU_CLIENT_GNOME_FILES(CLIENT_SOURCE)
     }, pointer[] = {
         UBUNTU_CLIENT_POINTER_FILES(CLIENT_SOURCE)
 #undef CLIENT_SOURCE
     };
     static const struct { const struct client_file *files; size_t count; } groups[] = {
 #define SOURCE_GROUP(files) { files, sizeof(files) / sizeof(*files) }
-        SOURCE_GROUP(required), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
+        SOURCE_GROUP(required), SOURCE_GROUP(session), SOURCE_GROUP(omarchy), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
         SOURCE_GROUP(clipboard), SOURCE_GROUP(transfer), SOURCE_GROUP(ivshmem),
-        SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad), SOURCE_GROUP(microphone), SOURCE_GROUP(usb),
+        SOURCE_GROUP(gnome), SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad), SOURCE_GROUP(microphone), SOURCE_GROUP(usb),
 #undef SOURCE_GROUP
     };
     sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
     for (size_t i = 0; i < sizeof(groups) / sizeof(*groups); ++i) {
+        if (groups[i].files == omarchy && !(policy & UBUNTU_SOURCE_OMARCHY)) continue;
+        if ((policy & UBUNTU_SOURCE_OMARCHY) && (groups[i].files == gnome || groups[i].files == pointer)) continue;
         size_t found = 0;
         for (size_t j = 0; j < groups[i].count; ++j) {
             const struct client_file *entry = &groups[i].files[j];
@@ -228,7 +236,8 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
             ++found;
         }
         if (found == groups[i].count) continue;
-        if (found || groups[i].files == required) return -1;
+        if (found || groups[i].files == required || groups[i].files == gnome || (policy & UBUNTU_SOURCE_OMARCHY)) return -1;
+        if (groups[i].files == session) continue;
         if ((policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES) &&
             groups[i].files != gamepad && groups[i].files != microphone && groups[i].files != usb) return -1;
     }
@@ -281,7 +290,7 @@ int ubuntu_fetch_source(ubuntu_source_t source, const char *tag, const sqfs_path
     const char *repo = repository_name(source);
     if (archive_file(cached)) {
         if (!archive_mkdir(directory)) return -1;
-        if (archive_copy(cached, archive) && tar(archive, directory, 1) == 0 &&
+        if (archive_copy(cached, archive) && tar(archive, directory, 1, NULL) == 0 &&
             valid_source(source, directory, policy)) {
             LOG_I("using cached %s tag %s", repo, tag);
             return 0;
@@ -301,7 +310,7 @@ int ubuntu_fetch_source(ubuntu_source_t source, const char *tag, const sqfs_path
         status = download(url, archive);
         pinned = 0;
     }
-    if (status != 0 || !archive_mkdir(directory) || tar(archive, directory, 1) != 0 ||
+    if (status != 0 || !archive_mkdir(directory) || tar(archive, directory, 1, NULL) != 0 ||
         !valid_source(source, directory, policy)) {
         LOG_E("could not prepare source for %s tag %s", repo, tag);
         return -1;
@@ -374,7 +383,7 @@ int ubuntu_extract_deb(const sqfs_path_char *iso_root, const char *pool, const c
         LOG_E("Ubuntu ISO must contain one %s package in %s", prefix, pool);
         return -1;
     }
-    if (!archive_mkdir(directory) || tar(package, directory, 0) != 0) {
+    if (!archive_mkdir(directory) || tar(package, directory, 0, NULL) != 0) {
         LOG_E("could not unpack Ubuntu package %s", prefix);
         return -1;
     }
@@ -382,7 +391,7 @@ int ubuntu_extract_deb(const sqfs_path_char *iso_root, const char *pool, const c
                                     "data.tar.bz2", "data.tar.lzma", "data.tar" };
     for (size_t i = 0; i < sizeof(payloads) / sizeof(*payloads); ++i) {
         if (ubuntu_archive_join(package, directory, payloads[i]) != 0) return -1;
-        if (archive_file(package) && tar(package, directory, 0) == 0) return 0;
+        if (archive_file(package) && tar(package, directory, 0, NULL) == 0) return 0;
     }
     LOG_E("could not unpack the Ubuntu package payload for %s", prefix);
     return -1;

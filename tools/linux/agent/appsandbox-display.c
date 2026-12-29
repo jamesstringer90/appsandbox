@@ -836,6 +836,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
     clock_gettime(CLOCK_MONOTONIC, &next);
     while (!g_stop) {
         if (display_config_expire(drm_fd, config, shared && resize ? client_fd : -1, session) && shared) break;
+        int reconnecting = config->reconnect_until && display_time_ms() - connected < 1000;
         if (!shared && *gpu && !display_gpu_healthy(*gpu)) {
             display_gpu_destroy(*gpu);
             *gpu = NULL;
@@ -865,7 +866,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
                 uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
                     ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
                 int result = display_gpu_connect(*gpu, client_fd, &query, &width, &height, resize, size_mode,
-                                             config->current.refresh);
+                                                 config->current.refresh, reconnecting);
                 if (result == -2) {
                     struct pollfd wait = {.fd = display_gpu_event(*gpu), .events = POLLIN};
                     poll(&wait, 1, 16);
@@ -914,7 +915,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
                     config->resize_until = 0;
             }
         } else {
-            if (config->reconnect_until && display_time_ms() - connected >= 1000)
+            if (config->reconnect_until && !reconnecting)
                 display_config_fallback(drm_fd, config);
             const void *pixels = NULL;
             struct capture_ctx fallback = {.fd = drm_fd, .dma_fd = -1};
@@ -1026,6 +1027,18 @@ static void display_wait_runtime(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--session")) return display_session(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--mode")) {
+        struct drm_asb_display_config mode = { .operation = ASB_DRM_DISPLAY_GET };
+        int fd = capture_open();
+        if (fd < 0) return 1;
+        int result = drmIoctl(fd, DRM_IOCTL_ASB_DISPLAY_CONFIG, &mode);
+        close(fd);
+        if (result < 0) return 1;
+        if (mode.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
+            printf("%ux%u@%u\n", mode.width, mode.height, mode.refresh);
+        if (mode.flags & ASB_DRM_DISPLAY_HDR) puts("hdr");
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     /* Install SIGINT/SIGTERM WITHOUT SA_RESTART so a blocking accept()
      * returns EINTR on signal (the loop below checks for it) instead of

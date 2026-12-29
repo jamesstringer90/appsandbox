@@ -2717,6 +2717,7 @@ int wmain(int argc, wchar_t *argv[])
         wprintf(L"      CreateVirtualDisk converts to VHDX. Emits STATUS / PROGRESS /\n");
         wprintf(L"      DEBUG / ERROR / DONE lines like the other modes.\n\n");
         wprintf(L"  iso-patch.exe --ubuntu-to-vhdx <ubuntu.iso> --output <vhdx> [options]\n");
+        wprintf(L"  iso-patch.exe --ubuntu-to-vhdx --omarchy [<omarchy.iso>] --output <vhdx> --stage <manifest> --extras <dir> [--size-gb <gb>]\n");
         wprintf(L"      Convert an Ubuntu desktop ISO directly to a fully-installed\n");
         wprintf(L"      bootable VHDX (no subiquity, no user interaction). Streams\n");
         wprintf(L"      casper/minimal.squashfs into a freshly-built ext4 partition.\n");
@@ -2777,8 +2778,10 @@ int wmain(int argc, wchar_t *argv[])
     if (_wcsicmp(argv[1], L"--prefetch-repo") == 0) {
         const wchar_t *tag = NULL, *mesa_tag = NULL, *dxgkrnl_tag = NULL, *out_dir = NULL;
         const wchar_t *cache_dir = NULL;
+        int omarchy = 0;
         for (int i = 2; i < argc; i++) {
-            if (_wcsicmp(argv[i], L"--tag") == 0 && i + 1 < argc) tag = argv[++i];
+            if (_wcsicmp(argv[i], L"--omarchy") == 0) omarchy = 1;
+            else if (_wcsicmp(argv[i], L"--tag") == 0 && i + 1 < argc) tag = argv[++i];
             else if (_wcsicmp(argv[i], L"--mesa-tag") == 0 && i + 1 < argc) mesa_tag = argv[++i];
             else if (_wcsicmp(argv[i], L"--dxgkrnl-tag") == 0 && i + 1 < argc) dxgkrnl_tag = argv[++i];
             else if (_wcsicmp(argv[i], L"--cache-dir") == 0 && i + 1 < argc) cache_dir = argv[++i];
@@ -2788,7 +2791,7 @@ int wmain(int argc, wchar_t *argv[])
             log_err(L"--prefetch-repo requires --tag, --mesa-tag, --dxgkrnl-tag, and --out-dir");
             return 1;
         }
-        int rc = do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir);
+        int rc = do_prefetch_repo(tag, mesa_tag, dxgkrnl_tag, cache_dir, out_dir, omarchy);
         if (rc == 0) log_done(out_dir);
         return rc;
     }
@@ -2845,7 +2848,7 @@ int wmain(int argc, wchar_t *argv[])
         const wchar_t *output = NULL;
         const wchar_t *manifest = NULL;
         const wchar_t *extras = NULL;
-        int size_gb = 16;
+        int size_gb = 0, omarchy = 0;
         for (int i = 2; i < argc; i++) {
             if (_wcsicmp(argv[i], L"--output") == 0) {
                 if (i + 1 < argc) { output = argv[++i]; }
@@ -2859,15 +2862,27 @@ int wmain(int argc, wchar_t *argv[])
             } else if (_wcsicmp(argv[i], L"--size-gb") == 0) {
                 if (i + 1 < argc) { size_gb = _wtoi(argv[++i]); }
                 else { log_err(L"--size-gb requires a number"); return 1; }
+            } else if (_wcsicmp(argv[i], L"--omarchy") == 0) {
+                omarchy = 1;
             } else if (!iso) {
                 iso = argv[i];
             }
         }
-        if (!iso || !output) {
+        if (omarchy) {
+            if (!output || !manifest || !extras) {
+                log_err(L"Omarchy requires --output, --stage and --extras");
+                return 1;
+            }
+            if (!size_gb) size_gb = 40;
+            if (size_gb < 40) {
+                log_err(L"Omarchy requires at least 40 GB");
+                return 1;
+            }
+        } else if (!iso || !output) {
             log_err(L"--ubuntu-to-vhdx requires <ubuntu.iso> and --output <vhdx>");
             return 1;
         }
-        return do_ubuntu_to_vhdx(iso, output, size_gb, manifest, extras);
+        return do_ubuntu_to_vhdx(iso, output, size_gb, manifest, extras, omarchy);
     }
 
     if (_wcsicmp(argv[1], L"--to-vhdx") == 0) {
