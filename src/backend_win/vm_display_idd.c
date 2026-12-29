@@ -160,15 +160,15 @@ static const char g_ps_hlsl[] =
 
 /* Used only while the fullscreen WebView is detached and its hint is shown. */
 static const char g_hint_ps_hlsl[] =
-    "cbuffer Hint { float center, scale, visible, unused; };\n"
+    "cbuffer Hint { float center, scale; };\n"
     "Texture2D tex : register(t0);\n"
     "SamplerState samp : register(s0);\n"
     "float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {\n"
     "    float4 c = tex.Sample(samp, uv);\n"
-    "    [branch] if (!visible || pos.y > 12 * scale) return c;\n"
+    "    [branch] if (pos.y > 12 * scale) return c;\n"
     "    float2 p = float2(pos.x - center, pos.y) / scale;\n"
-    "    float2 q = abs(p - float2(0, 5)) - float2(35, 0);\n"
-    "    float dist = length(max(q, 0)) + min(max(q.x, q.y), 0) - 2;\n"
+    "    float2 q = float2(max(abs(p.x) - 35, 0), p.y - 5);\n"
+    "    float dist = length(q) - 2;\n"
     "    float shadow = saturate((4 - dist) / 5) * 0.20;\n"
     "    c.rgb = lerp(c.rgb, float3(12, 32, 56) / 255, shadow);\n"
     "    c.rgb = lerp(c.rgb, float3(248, 251, 255) / 255, saturate(0.5 - dist * scale) * (237.0 / 255));\n"
@@ -282,7 +282,7 @@ struct VmDisplayIdd {
     ID3D11PixelShader       *hint_ps;
     ID3D11SamplerState      *sampler;
     ID3D11Buffer            *hint_buffer;
-    volatile LONG           hint_supported, hint_state;
+    volatile LONG           hint_supported, hint_dpi;
     LONG                    hint_uploaded, hint_width;
     AgentOverlay           *agent_overlay;
     UINT                    pending_agent_command;
@@ -2604,8 +2604,6 @@ static BOOL d3d_init(VmDisplayIdd *d)
     /* A missing hint shader or buffer leaves the WebView attached. */
     if (!d->composition && !d->software_renderer) {
         D3D11_BUFFER_DESC cb = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER };
-        const float initial[4] = {0};
-        D3D11_SUBRESOURCE_DATA data = { initial, 0, 0 };
         ID3DBlob *hint_blob = NULL;
         if (d3d_compile_shader(g_hint_ps_hlsl, "main", "ps_4_0", &hint_blob)) {
             hr = d->device->lpVtbl->CreatePixelShader(d->device,
@@ -2613,7 +2611,7 @@ static BOOL d3d_init(VmDisplayIdd *d)
                 NULL, &d->hint_ps);
             hint_blob->lpVtbl->Release(hint_blob);
         }
-        if (d->hint_ps && SUCCEEDED(ID3D11Device_CreateBuffer(d->device, &cb, &data, &d->hint_buffer))) {
+        if (d->hint_ps && SUCCEEDED(ID3D11Device_CreateBuffer(d->device, &cb, NULL, &d->hint_buffer))) {
             ID3D11DeviceContext_PSSetConstantBuffers(d->ctx, 0, 1, &d->hint_buffer);
             d->hint_uploaded = -1;
         }
@@ -2845,13 +2843,13 @@ static void d3d_render_frame(VmDisplayIdd *d)
     if (d->hint_buffer) {
         BOOL supported = shared && format == DXGI_FORMAT_B8G8R8A8_UNORM &&
             vp.TopLeftX < 0.5f && vp.TopLeftY < 0.5f;
-        InterlockedExchange(&d->hint_supported, supported);
-        LONG state = supported ? InterlockedCompareExchange(&d->hint_state, 0, 0) : 0;
-        draw_hint = LOWORD(state) != 0;
-        if (state != d->hint_uploaded || rc.right != d->hint_width) {
-            float data[] = { rc.right * 0.5f, HIWORD(state) / 96.0f, LOWORD(state) ? 1.0f : 0.0f, 0 };
+        if (d->hint_supported != supported) InterlockedExchange(&d->hint_supported, supported);
+        LONG dpi = supported && d->fullscreen ? InterlockedCompareExchange(&d->hint_dpi, 0, 0) : 0;
+        draw_hint = dpi > 0;
+        if (draw_hint && (dpi != d->hint_uploaded || rc.right != d->hint_width)) {
+            float data[] = { rc.right * 0.5f, dpi / 96.0f, 0, 0 };
             ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)d->hint_buffer, 0, NULL, data, 0, 0);
-            d->hint_uploaded = state;
+            d->hint_uploaded = dpi;
             d->hint_width = rc.right;
         }
     }
@@ -4802,8 +4800,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             BOOL detached = agent_overlay_detach_fullscreen(d->agent_overlay,
                 InterlockedCompareExchange(&d->hint_supported, 0, 0));
-            LONG hint = detached && d->fullscreen_hint ? MAKELONG(1, GetDpiForWindow(hwnd)) : 0;
-            if (InterlockedExchange(&d->hint_state, hint) != hint ||
+            LONG hint = detached && d->fullscreen_hint ? (LONG)GetDpiForWindow(hwnd) : 0;
+            if (InterlockedExchange(&d->hint_dpi, hint) != hint ||
                 (!d->shared_ready && d->frame_dirty) || !d->device ||
                 (!d->rtv && !IsIconic(hwnd)))
                 idd_request_render(d, FALSE);
