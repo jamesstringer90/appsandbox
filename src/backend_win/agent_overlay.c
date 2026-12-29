@@ -25,6 +25,8 @@ struct AgentOverlay {
     HWND render,notify;
     UINT take_message,options_message;
     BOOL fullscreen,light;
+    BOOL fullscreen_layout_ready, detached, detach_failed;
+    ULONGLONG reattach_at;
     int fullscreen_zone,bar_height,submenu_option;
     UINT enabled,checked;
     wchar_t url[MAX_PATH*3];
@@ -212,6 +214,7 @@ static void layout(AgentOverlay *s,const wchar_t *json)
         layout_rect(s,json,L"fx",L"fy",L"fw",L"fh",&s->toolbar_bounds);
         layout_rect(s,json,L"ox",L"oy",L"ow",L"oh",&s->options_bounds);
         layout_rect(s,json,L"sx",L"sy",L"sw",L"sh",&s->submenu_bounds);
+        if (s->fullscreen) s->fullscreen_layout_ready=TRUE;
     }
 }
 
@@ -506,12 +509,42 @@ BOOL agent_overlay_light(AgentOverlay *s)
     return s && s->light;
 }
 
+/* Keep WebView responsible for all controls and input. Only its hidden
+ * fullscreen toolbar can be removed from DirectComposition. */
+BOOL agent_overlay_detach_fullscreen(AgentOverlay *s,BOOL supported)
+{
+    if (!agent_overlay_is_ready(s)) return FALSE;
+    BOOL detach=supported && s->fullscreen && s->fullscreen_layout_ready &&
+        s->finished && !s->waiting && !s->detach_failed &&
+        IsRectEmpty(&s->toolbar_bounds) && IsRectEmpty(&s->options_bounds) &&
+        IsRectEmpty(&s->submenu_bounds);
+    if (detach!=s->detached) {
+        ULONGLONG now=GetTickCount64();
+        if (!detach && now<s->reattach_at) return FALSE;
+        HRESULT hr=s->target->lpVtbl->SetRoot(s->target,detach?NULL:s->visual);
+        if (SUCCEEDED(hr)) hr=s->device->lpVtbl->Commit(s->device);
+        if (FAILED(hr)) {
+            if (!s->detach_failed) overlay_error(s,L"fullscreen visual",hr);
+            s->detach_failed=TRUE;
+            /* A failed Commit may still have queued SetRoot. Restore on the
+             * next pass and keep retrying while the visual is unavailable. */
+            s->detached=TRUE;
+            s->reattach_at=now+250;
+            return FALSE;
+        }
+        s->detached=detach;
+        s->reattach_at=0;
+    }
+    return s->detached;
+}
+
 void agent_overlay_set_layout(AgentOverlay *s,BOOL fullscreen,int height,int inset,int caption)
 {
     wchar_t name[300],json[2048];
     JsonBuilder jb;
     if (!agent_overlay_is_ready(s)) return;
     s->fullscreen=fullscreen;
+    s->fullscreen_layout_ready=FALSE;
     s->fullscreen_zone=0;
     s->bar_height=height;
     s->submenu_option=0;
