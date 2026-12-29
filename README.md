@@ -20,7 +20,7 @@
 
 - **Run a second desktop.** Download Windows 11 Home or Ubuntu directly in App Sandbox. Your VM keeps its apps and files between sessions.
 - **Use your USB devices.** Connect a controller or work with files on an external drive in a Windows or Ubuntu VM.
-- **Join a call or dictate text.** Share your microphone with one Windows, Ubuntu or macOS VM at a time.
+- **Join a call or talk to your AI agent** Share your microphone with one Windows, Ubuntu or macOS VM at a time.
 - **Play games on Windows 11 Home.** Share one GPU without dedicated passthrough. Play DirectX 12 games with DLSS on compatible NVIDIA RTX hardware.
 - **Keep your mouse and keyboard free.** Run ChatGPT Skydive inside a Windows VM if available, or connect Codex CLI or Claude Code from your computer over MCP.
 - **Playtest while you work.** Let an agent play your game with a virtual controller while you edit.
