@@ -64,13 +64,45 @@ static BOOL initialize_dpi_awareness(void)
 
 /* ---- Desktop switching ---- */
 
+/* Only the connection thread injects input. The original desktop belongs
+ * to Windows. Keep at most one handle acquired by this thread, even across
+ * reconnects. A desktop handle cannot be closed while the thread uses it. */
+static HDESK original_desktop;
+static HDESK owned_desktop;
+
+static BOOL desktop_receives_input(HDESK desk)
+{
+    BOOL active = FALSE;
+    return desk && GetUserObjectInformationW(desk, UOI_IO, &active, sizeof(active), NULL) && active;
+}
+
 static void switch_to_input_desktop(void)
 {
-    HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-    if (desk) {
-        SetThreadDesktop(desk);
-        CloseDesktop(desk);
+    HDESK next, previous;
+    if (!original_desktop)
+        original_desktop = GetThreadDesktop(GetCurrentThreadId());
+
+    /* Recheck every event so desktop changes are observed without a timeout. */
+    if (desktop_receives_input(owned_desktop ? owned_desktop : original_desktop))
+        return;
+
+    if (owned_desktop && desktop_receives_input(original_desktop)) {
+        if (SetThreadDesktop(original_desktop)) {
+            CloseDesktop(owned_desktop);
+            owned_desktop = NULL;
+        }
+        return;
     }
+
+    next = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    if (!next) return;
+    if (!SetThreadDesktop(next)) {
+        CloseDesktop(next);
+        return;
+    }
+    previous = owned_desktop;
+    owned_desktop = next;
+    if (previous) CloseDesktop(previous);
 }
 
 /* ---- Input injection ---- */
