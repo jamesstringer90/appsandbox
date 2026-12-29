@@ -4,6 +4,7 @@
 #import <Virtualization/Virtualization.h>
 #include <strings.h>               /* strcasecmp */
 #import "asb_core_mac.h"
+#import "usb_device.h"
 #import "vz_display.h"              /* VzDisplayWindow.userClosed (displayOpen status) */
 #import "host_info.h"
 #import "vm_dir.h"
@@ -14,6 +15,7 @@
 #include "asb_types.h"
 #include "asb_events.h"
 #include "api_contract.h"
+#include "audio_session.h"
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"
@@ -312,12 +314,6 @@ static void delete_discovery(void) {
     [[NSFileManager defaultManager] removeItemAtPath:asb_api_discovery_path() error:nil];
 }
 
-/* ---- Create-input validation ----
- * Mirrors web/app.js validateVmName/validateUsername/validatePassword exactly
- * as they apply on a macOS host. osType may be "macOS" or "Windows" (anything
- * else is rejected; Windows additionally requires an ISO and disallows
- * templates), plus the numeric rules the Windows daemon enforces, so the API
- * rejects exactly what the UI would. Returns an English error (nil = valid). */
 static NSString *validate_create_mac(NSString *name, NSString *os,
                                      id user, id password,
                                      int ram_mb, int hdd_gb, int cpu_cores,
@@ -865,6 +861,44 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         snprintf(ssh,sizeof(ssh),"ssh-%016llx",(unsigned long long)session);
         *result=@{@"vmId":@(vm),@"sshSessionId":@(ssh),@"closed":@((BOOL)!strcmp(operation,"ssh_close"))};return 0;
     }
+    if (!strncmp(operation,"usb_",4)) {
+        __block AsbUsbPort *port=nil;
+        __block BOOL active=NO;
+        on_main(^{
+            AsbVmMac *machine=asb_mac_vm_find_by_id(target->id);
+            active=machine && machine->running && !machine->shutting_down && machine->run_id==target->run_id;
+            if (active) port=asb_mac_vm_usb(target->id);
+        });
+        if (!active) return ASB_USB_SESSION_ENDED;
+        if (strcmp(operation,"usb_status")) {
+            if (!port) return ASB_NOT_IMPLEMENTED;
+            BOOL attach=!strcmp(operation,"usb_connect");
+            uint32_t error=[port setDevice:body[@"deviceId"] connected:attach force:[body[@"force"] boolValue]];
+            if (error==ASB_BUSY || error==ASB_NOT_READY) return ASB_USB_NOT_READY;
+            if (error) return error;
+            on_main(^{ active=asb_mac_vm_usb(target->id)==port; });
+            if (!active) return ASB_USB_SESSION_ENDED;
+        }
+        *result=port.status ?: @{@"supported":@NO,@"capacity":@0,@"connected":@[],@"available":@[]};
+        return 0;
+    }
+    if (!strncmp(operation,"microphone_",11)) {
+        if (!strcasecmp(target->os_type,"macOS") && strcmp(operation,"microphone_status") &&
+            !asb_mic_status(target->id).supported) return ASB_NOT_IMPLEMENTED;
+        unsigned error=0;
+        if (!strcmp(operation,"microphone_cancel")) {
+            error=asb_mic_cancel(target->id);
+        } else if (!strcmp(operation,"microphone_inject")) {
+            NSData *pcm=[[NSData alloc] initWithBase64EncodedString:body[@"pcmBase64"] options:0];
+            error=asb_mic_inject(target->id,pcm.bytes,(unsigned)pcm.length,[body[@"offsetFrames"] unsignedIntValue],
+                                 [body[@"final"] ?: @YES boolValue]);
+        }
+        if (error) return error;
+        char *json=asb_mic_status_json(target->id);
+        if (!json) return ASB_MEMORY;
+        *result=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:YES] options:0 error:nil];
+        return *result ? 0 : ASB_INVALID;
+    }
     if (!strcmp(operation,"screenshot")) {
         unsigned char *pixels=NULL;AsbScreenshotReply reply;uint64_t start=asb_mac_milliseconds();
         uint32_t error=asb_mac_capture(target,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:5000,&reply,&pixels);
@@ -1003,7 +1037,7 @@ static void *service_thread(void *context)
         else {
             id result=nil;uint32_t error=service_execute(call,body,&result);
             if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
-            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
+            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4) && strncmp(call->operation,"microphone_",11) && strncmp(call->operation,"usb_",4));
             else {
                 int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
                 send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
@@ -1134,6 +1168,7 @@ static int handle_request(int fd, HttpReq *r) {
     }
 
     if (isGET && [path isEqualToString:@"/v1/host"]) {
+        NSDictionary *images = [HostInfo cachedImages];
         __block NSDictionary *info = nil;
         on_main(^{
             int vmCores = 0, vmRamMb = 0, vmHddGb = 0;
@@ -1144,7 +1179,7 @@ static int handle_request(int fd, HttpReq *r) {
                 if (v->running) { vmCores += v->cpu_cores; vmRamMb += v->ram_mb; }
                 vmHddGb += v->hdd_gb;
             }
-            info = @{ @"hostCores": @([HostInfo hostCores]),
+            info = @{ @"hostCores": @([HostInfo hostCores]), @"cachedImages": images,
                       @"hostRamMb": @([HostInfo hostRamMb]),
                       @"freeGb":    @([HostInfo freeGb]),
                       @"defaultDiskDirectory": [VmDir vmsRootDirectory].path,
@@ -1157,8 +1192,9 @@ static int handle_request(int fd, HttpReq *r) {
 
     if (isGET && [path isEqualToString:@"/v1/templates"]) {
         __block NSArray *templates;
-        on_main(^{ templates = asb_mac_templates(); });
-        send_json(fd, 200, "OK", json_str(@{ @"templates": templates }));
+        NSMutableArray *building = [NSMutableArray array];
+        on_main(^{ templates = asb_mac_templates(building); });
+        send_json(fd, 200, "OK", json_str(@{ @"templates": templates, @"buildingTemplates": building }));
         return 0;
     }
     if ([path hasPrefix:@"/v1/templates/"] || [path hasPrefix:@"/v1/template-ids/"]) {
@@ -1174,12 +1210,7 @@ static int handle_request(int fd, HttpReq *r) {
             if (vm && vm->is_template) {
                 identity = vm->unique_id;
                 name=@(vm->name);
-                char id[ASB_TEMPLATE_ID_TEXT_SIZE];asb_template_id_format(identity,id);
-                const AsbApiGuestOs *guest=asb_api_guest_os_utf8(vm->os_type);
-                info=@{@"id":@(id),@"name":name,@"osType":guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
-                    @"osName":guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),@"hddGb":@(vm->hdd_gb),
-                    @"ready":@((BOOL)vm->template_ready),@"state":vm->template_ready?@"ready":@"building",
-                    @"building":@((BOOL)!vm->template_ready),@"progress":@(vm->template_ready?100:vm->install_progress)};
+                info = asb_mac_template_snapshot(vm);
                 if (!strcmp(r->method,"DELETE")) rc=asb_mac_template_delete(identity);
             }
         });
@@ -1267,11 +1298,6 @@ static int handle_request(int fd, HttpReq *r) {
             });
             if (verr) {
                 send_err(fd, 400, "Bad Request", @"invalid_arg", verr);
-                return 0;
-            }
-            if ([os.lowercaseString isEqualToString:@"windows"] && img.length == 0 && !templateName.length && !templateIdentity) {
-                send_err(fd, 400, "Bad Request", @"invalid_arg",
-                         @"A Windows ISO (imagePath) is required to create a Windows VM.");
                 return 0;
             }
 

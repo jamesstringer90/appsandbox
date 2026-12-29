@@ -688,6 +688,17 @@ done:
     return result;
 }
 
+static BOOL wait_gpu_ready(GpuCopyState *state, BOOL check_runtime)
+{
+    BOOL ready;
+    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+        check_gpu_error43(NULL, &ready);
+        if (ready && (!check_runtime || gpu_graphics_driver_ready())) return TRUE;
+        Sleep(500);
+    }
+    return FALSE;
+}
+
 static BOOL metal_gpu_ready(GpuCopyState *state, BOOL activate)
 {
     BOOL present = FALSE, ready = FALSE;
@@ -700,12 +711,7 @@ static BOOL metal_gpu_ready(GpuCopyState *state, BOOL activate)
         }
         Sleep(500);
     }
-    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
-        check_gpu_error43(NULL, &ready);
-        if (ready) return TRUE;
-        Sleep(500);
-    }
-    return FALSE;
+    return wait_gpu_ready(state, FALSE);
 }
 
 static BOOL disable_metal_gpu_runtimes(void)
@@ -799,11 +805,14 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
                 FALSE, NULL, "appsandbox-nvidia-vk-gl-shim.dll;appsandbox-nvidia-vk-gl-shim32.dll;"
                              "appsandbox-nvidia-dlss-shim.dll;appsandbox-nvidia-cuda-shim.dll;"
                              "appsandbox-nvidia-opencl-shim.dll",
-                NULL, NULL, commit_default, gpu_copy_cancelled, state
+                NULL, NULL, nvidia_shim_commit_copy, gpu_copy_cancelled, state
             };
-            rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
-                                 si->filter[0] ? si->filter : NULL,
-                                 &options, &files);
+            if (!nvidia_shim_repair_filter(dest_wide, options.refresh_filter, si->filter, sizeof(si->filter)))
+                rc = P9_ERR_IO;
+            else
+                rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
+                                     si->filter[0] ? si->filter : NULL,
+                                     &options, &files);
         } else if (strncmp(si->share_name, "AppSandbox.Drv.", 15) == 0) {
             const P9CopyOptions options = {
                 FALSE, NULL, NULL, nvidia_opencl_copy_target, nvidia_opencl_commit_copy,
@@ -851,10 +860,17 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
         agent_log("GPU driver package preparation failed (%lu).", GetLastError());
         failed_shares++;
     }
-    if (failed_shares == 0 && (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()) &&
+    if (failed_shares == 0 && !metal_dir[0] && !gpu_copy_cancelled(state) &&
+        total_files > 0 && check_gpu_error43(NULL, NULL)) {
+        agent_log("GPU drivers copied and error 43 detected - attempting device restart.");
+        if (!cycle_gpu_devices(state->notify_sock, TRUE) || !wait_gpu_ready(state, native_dir[0] != 0))
+            failed_shares++;
+    }
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) &&
+        (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()) &&
         !gl_provision(gl_dir, native_dir, FALSE))
         failed_shares++;
-    if (failed_shares == 0 && !gpu_copy_cancelled(state) && !nvidia_runtime_provision(native_dir))
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) && !nvidia_runtime_provision(native_dir, agent_log))
         failed_shares++;
 
     if (failed_shares == 0 && !gpu_copy_cancelled(state) && metal_dir[0]) {
@@ -862,10 +878,6 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
             state->activation_pending = FALSE;
         else
             failed_shares++;
-    } else if (failed_shares == 0 && !gpu_copy_cancelled(state) &&
-               total_files > 0 && check_gpu_error43(NULL, NULL)) {
-        agent_log("GPU drivers copied and error 43 detected - attempting device restart.");
-        if (!cycle_gpu_devices(state->notify_sock, TRUE)) failed_shares++;
     }
 
     if (failed_shares == 0 && video_dir[0] && !gpu_copy_cancelled(state)) {
@@ -1187,37 +1199,7 @@ static void stop_input_monitor(void)
     }
 }
 
-/* ---- Clipboard helper process (same pattern as input helper) ---- */
-
-/* Protects the clipboard helper/reader process globals below.  Both the SCM
-   control handler thread (SESSIONCHANGE LOGON/UNLOCK) and the clipboard
-   monitor threads mutate these globals (kill/spawn plus the test-then-close),
-   so without serialization the same HANDLE can be closed twice. */
-static CRITICAL_SECTION g_clip_proc_cs;
-
-static HANDLE g_clipboard_process = NULL;
-static DWORD  g_clipboard_session = 0xFFFFFFFF;
-static volatile BOOL g_clipboard_monitor_running = FALSE;
-static HANDLE g_clipboard_monitor_thread = NULL;
-
-static void kill_clipboard_helper(void)
-{
-    HANDLE proc;
-
-    EnterCriticalSection(&g_clip_proc_cs);
-    proc = g_clipboard_process;
-    g_clipboard_process = NULL;
-    g_clipboard_session = 0xFFFFFFFF;
-    LeaveCriticalSection(&g_clip_proc_cs);
-
-    if (proc) {
-        TerminateProcess(proc, 0);
-        WaitForSingleObject(proc, 3000);
-        CloseHandle(proc);
-    }
-}
-
-static BOOL spawn_clipboard_in_session(DWORD session_id)
+static HANDLE spawn_clipboard_in_session(const wchar_t *name, DWORD session_id)
 {
     HANDLE user_token = NULL;
     STARTUPINFOW si;
@@ -1229,21 +1211,20 @@ static BOOL spawn_clipboard_in_session(DWORD session_id)
     GetModuleFileNameW(NULL, exe_path, MAX_PATH);
     slash = wcsrchr(exe_path, L'\\');
     if (slash) *(slash + 1) = L'\0';
-    wcscat_s(exe_path, MAX_PATH, L"appsandbox-clipboard.exe");
+    wcscat_s(exe_path, MAX_PATH, name);
 
     if (GetFileAttributesW(exe_path) == INVALID_FILE_ATTRIBUTES) {
-        agent_log("Clipboard helper: %ls not found.", exe_path);
-        return FALSE;
+        agent_log("Clipboard: %ls not found.", exe_path);
+        return NULL;
     }
 
     if (!WTSQueryUserToken(session_id, &user_token)) {
-        agent_log("Clipboard helper: WTSQueryUserToken(session=%lu) failed (%lu).",
-                   session_id, GetLastError());
-        return FALSE;
+        agent_log("%ls: WTSQueryUserToken(session=%lu) failed (%lu).", name, session_id, GetLastError());
+        return NULL;
     }
 
     if (!CreateEnvironmentBlock(&env, user_token, FALSE)) {
-        agent_log("Clipboard helper: CreateEnvironmentBlock failed (%lu).", GetLastError());
+        agent_log("%ls: CreateEnvironmentBlock failed (%lu).", name, GetLastError());
         env = NULL;
     }
 
@@ -1256,242 +1237,66 @@ static BOOL spawn_clipboard_in_session(DWORD session_id)
                                FALSE,
                                CREATE_NO_WINDOW | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
                                env, NULL, &si, &pi)) {
-        agent_log("Clipboard helper: CreateProcessAsUserW failed (%lu).", GetLastError());
+        agent_log("%ls: CreateProcessAsUserW failed (%lu).", name, GetLastError());
         if (env) DestroyEnvironmentBlock(env);
         CloseHandle(user_token);
-        return FALSE;
+        return NULL;
     }
 
-    agent_log("Clipboard helper: spawned PID %lu in session %lu (as user).",
-               pi.dwProcessId, session_id);
-    EnterCriticalSection(&g_clip_proc_cs);
-    g_clipboard_process = pi.hProcess;
-    g_clipboard_session = session_id;
-    LeaveCriticalSection(&g_clip_proc_cs);
+    agent_log("%ls: spawned PID %lu in session %lu.", name, pi.dwProcessId, session_id);
     CloseHandle(pi.hThread);
     if (env) DestroyEnvironmentBlock(env);
     CloseHandle(user_token);
-    return TRUE;
+    return pi.hProcess;
+}
+
+static void refresh_clipboard_helpers(DWORD session, BOOL restart)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static struct {
+        const wchar_t *name;
+        HANDLE process;
+        DWORD session;
+    } helpers[] = {
+        { L"appsandbox-clipboard.exe" },
+        { L"appsandbox-clipboard-reader.exe" }
+    };
+
+    AcquireSRWLockExclusive(&lock);
+    if (WaitForSingleObject(g_stop_event, 0) != WAIT_TIMEOUT) session = 0xFFFFFFFF;
+    for (size_t i = 0; i < ARRAYSIZE(helpers); ++i) {
+        HANDLE process = helpers[i].process;
+        if (process) {
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                if (!restart && helpers[i].session == session) continue;
+                TerminateProcess(process, 0);
+                if (WaitForSingleObject(process, 3000) != WAIT_OBJECT_0) {
+                    agent_log("%ls: timed out waiting for exit.", helpers[i].name);
+                    continue;
+                }
+            }
+            CloseHandle(process);
+            helpers[i].process = NULL;
+        }
+        if (session != 0xFFFFFFFF) {
+            helpers[i].process = spawn_clipboard_in_session(helpers[i].name, session);
+            helpers[i].session = session;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
 }
 
 static DWORD WINAPI clipboard_monitor_thread(LPVOID param)
 {
     (void)param;
     agent_log("Clipboard monitor: started.");
-
-    while (g_clipboard_monitor_running) {
-        DWORD cur_session = WTSGetActiveConsoleSessionId();
-
-        if (cur_session != 0xFFFFFFFF) {
-            HANDLE proc_snap;
-            DWORD  sess_snap;
-            BOOL helper_alive;
-
-            EnterCriticalSection(&g_clip_proc_cs);
-            proc_snap = g_clipboard_process;
-            sess_snap = g_clipboard_session;
-            LeaveCriticalSection(&g_clip_proc_cs);
-
-            helper_alive = proc_snap &&
-                WaitForSingleObject(proc_snap, 0) != WAIT_OBJECT_0;
-
-            if (cur_session != sess_snap) {
-                if (helper_alive) {
-                    agent_log("Clipboard monitor: console session changed %lu -> %lu, respawning.",
-                               sess_snap, cur_session);
-                    kill_clipboard_helper();
-                }
-                spawn_clipboard_in_session(cur_session);
-            } else if (!helper_alive) {
-                HANDLE dead;
-                EnterCriticalSection(&g_clip_proc_cs);
-                dead = g_clipboard_process;
-                g_clipboard_process = NULL;
-                LeaveCriticalSection(&g_clip_proc_cs);
-                if (dead) CloseHandle(dead);
-                agent_log("Clipboard monitor: helper died, respawning in session %lu.", cur_session);
-                spawn_clipboard_in_session(cur_session);
-            }
-        }
-
-        {
-            int i;
-            for (i = 0; i < 6 && g_clipboard_monitor_running; i++)
-                Sleep(500);
-        }
-    }
-
-    kill_clipboard_helper();
+    do {
+        DWORD session = WTSGetActiveConsoleSessionId();
+        if (session != 0xFFFFFFFF) refresh_clipboard_helpers(session, FALSE);
+    } while (WaitForSingleObject(g_stop_event, 3000) == WAIT_TIMEOUT);
+    refresh_clipboard_helpers(0xFFFFFFFF, TRUE);
     agent_log("Clipboard monitor: stopped.");
     return 0;
-}
-
-static void start_clipboard_monitor(void)
-{
-    g_clipboard_monitor_running = TRUE;
-    g_clipboard_monitor_thread = CreateThread(NULL, 0, clipboard_monitor_thread, NULL, 0, NULL);
-}
-
-static void stop_clipboard_monitor(void)
-{
-    g_clipboard_monitor_running = FALSE;
-    if (g_clipboard_monitor_thread) {
-        WaitForSingleObject(g_clipboard_monitor_thread, 5000);
-        CloseHandle(g_clipboard_monitor_thread);
-        g_clipboard_monitor_thread = NULL;
-    }
-}
-
-/* ---- Clipboard reader process (runs as USER, :0006) ---- */
-
-static HANDLE g_clipboard_reader_process = NULL;
-static DWORD  g_clipboard_reader_session = 0xFFFFFFFF;
-static volatile BOOL g_clipboard_reader_monitor_running = FALSE;
-static HANDLE g_clipboard_reader_monitor_thread = NULL;
-
-static void kill_clipboard_reader(void)
-{
-    HANDLE proc;
-
-    EnterCriticalSection(&g_clip_proc_cs);
-    proc = g_clipboard_reader_process;
-    g_clipboard_reader_process = NULL;
-    g_clipboard_reader_session = 0xFFFFFFFF;
-    LeaveCriticalSection(&g_clip_proc_cs);
-
-    if (proc) {
-        TerminateProcess(proc, 0);
-        WaitForSingleObject(proc, 3000);
-        CloseHandle(proc);
-    }
-}
-
-static BOOL spawn_clipboard_reader_in_session(DWORD session_id)
-{
-    HANDLE user_token = NULL;
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    wchar_t exe_path[MAX_PATH];
-    wchar_t *slash;
-    LPVOID env = NULL;
-
-    GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    slash = wcsrchr(exe_path, L'\\');
-    if (slash) *(slash + 1) = L'\0';
-    wcscat_s(exe_path, MAX_PATH, L"appsandbox-clipboard-reader.exe");
-
-    if (GetFileAttributesW(exe_path) == INVALID_FILE_ATTRIBUTES) {
-        agent_log("Clipboard reader: %ls not found.", exe_path);
-        return FALSE;
-    }
-
-    /* Get the logged-in user's token — this runs the process as the user,
-       which allows it to read the user's clipboard. */
-    if (!WTSQueryUserToken(session_id, &user_token)) {
-        agent_log("Clipboard reader: WTSQueryUserToken(session=%lu) failed (%lu).",
-                   session_id, GetLastError());
-        return FALSE;
-    }
-
-    /* Create environment block for the user */
-    if (!CreateEnvironmentBlock(&env, user_token, FALSE)) {
-        agent_log("Clipboard reader: CreateEnvironmentBlock failed (%lu).", GetLastError());
-        env = NULL;  /* proceed without it */
-    }
-
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.lpDesktop = L"WinSta0\\Default";
-    ZeroMemory(&pi, sizeof(pi));
-
-    if (!CreateProcessAsUserW(user_token, exe_path, NULL, NULL, NULL,
-                               FALSE,
-                               CREATE_NO_WINDOW | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
-                               env, NULL, &si, &pi)) {
-        agent_log("Clipboard reader: CreateProcessAsUserW failed (%lu).", GetLastError());
-        if (env) DestroyEnvironmentBlock(env);
-        CloseHandle(user_token);
-        return FALSE;
-    }
-
-    agent_log("Clipboard reader: spawned PID %lu in session %lu (as user).",
-               pi.dwProcessId, session_id);
-    EnterCriticalSection(&g_clip_proc_cs);
-    g_clipboard_reader_process = pi.hProcess;
-    g_clipboard_reader_session = session_id;
-    LeaveCriticalSection(&g_clip_proc_cs);
-    CloseHandle(pi.hThread);
-    if (env) DestroyEnvironmentBlock(env);
-    CloseHandle(user_token);
-    return TRUE;
-}
-
-static DWORD WINAPI clipboard_reader_monitor_thread(LPVOID param)
-{
-    (void)param;
-    agent_log("Clipboard reader monitor: started.");
-
-    while (g_clipboard_reader_monitor_running) {
-        DWORD cur_session = WTSGetActiveConsoleSessionId();
-
-        if (cur_session != 0xFFFFFFFF) {
-            HANDLE proc_snap;
-            DWORD  sess_snap;
-            BOOL helper_alive;
-
-            EnterCriticalSection(&g_clip_proc_cs);
-            proc_snap = g_clipboard_reader_process;
-            sess_snap = g_clipboard_reader_session;
-            LeaveCriticalSection(&g_clip_proc_cs);
-
-            helper_alive = proc_snap &&
-                WaitForSingleObject(proc_snap, 0) != WAIT_OBJECT_0;
-
-            if (cur_session != sess_snap) {
-                if (helper_alive) {
-                    agent_log("Clipboard reader monitor: console session changed %lu -> %lu, respawning.",
-                               sess_snap, cur_session);
-                    kill_clipboard_reader();
-                }
-                spawn_clipboard_reader_in_session(cur_session);
-            } else if (!helper_alive) {
-                HANDLE dead;
-                EnterCriticalSection(&g_clip_proc_cs);
-                dead = g_clipboard_reader_process;
-                g_clipboard_reader_process = NULL;
-                LeaveCriticalSection(&g_clip_proc_cs);
-                if (dead) CloseHandle(dead);
-                agent_log("Clipboard reader monitor: helper died, respawning in session %lu.", cur_session);
-                spawn_clipboard_reader_in_session(cur_session);
-            }
-        }
-
-        {
-            int i;
-            for (i = 0; i < 6 && g_clipboard_reader_monitor_running; i++)
-                Sleep(500);
-        }
-    }
-
-    kill_clipboard_reader();
-    agent_log("Clipboard reader monitor: stopped.");
-    return 0;
-}
-
-static void start_clipboard_reader_monitor(void)
-{
-    g_clipboard_reader_monitor_running = TRUE;
-    g_clipboard_reader_monitor_thread = CreateThread(NULL, 0, clipboard_reader_monitor_thread, NULL, 0, NULL);
-}
-
-static void stop_clipboard_reader_monitor(void)
-{
-    g_clipboard_reader_monitor_running = FALSE;
-    if (g_clipboard_reader_monitor_thread) {
-        WaitForSingleObject(g_clipboard_reader_monitor_thread, 5000);
-        CloseHandle(g_clipboard_reader_monitor_thread);
-        g_clipboard_reader_monitor_thread = NULL;
-    }
 }
 
 /* ---- Audio capture helper process (SYSTEM in console session, :0004) ---- */
@@ -1984,18 +1789,7 @@ static void handle_idd_connect(AsbConn *client, const char *tag)
     }
     ReleaseSRWLockExclusive(&g_input_process_lock);
 
-    /* Kill and respawn clipboard helper (SYSTEM, :0005) in the console session */
-    kill_clipboard_helper();
-    agent_log("idd_connect: respawning clipboard helper in session %lu.", new_console);
-    if (new_console != 0xFFFFFFFF)
-        spawn_clipboard_in_session(new_console);
-
-    /* Kill and respawn clipboard reader (user, :0006) in the console session */
-    kill_clipboard_reader();
-    agent_log("idd_connect: respawning clipboard reader in session %lu.", new_console);
-    if (new_console != 0xFFFFFFFF)
-        spawn_clipboard_reader_in_session(new_console);
-
+    refresh_clipboard_helpers(new_console, TRUE);
     send_reply(client, tag, "ok");
 }
 
@@ -2082,6 +1876,71 @@ done:
     return result;
 }
 
+static BOOL usb_has_disk(DEVINST node)
+{
+    DEVINST child;
+    if (CM_Get_Child(&child, node, 0) != CR_SUCCESS) return FALSE;
+    do {
+        wchar_t name[64];
+        ULONG size = sizeof(name);
+        if (CM_Get_DevNode_Registry_PropertyW(child, CM_DRP_CLASS, NULL, name, &size, 0) == CR_SUCCESS &&
+            !_wcsicmp(name, L"DiskDrive")) return TRUE;
+        if (usb_has_disk(child)) return TRUE;
+    } while (CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
+    return FALSE;
+}
+
+typedef struct {
+    HDEVINFO devices;
+    DEVINST node;
+} UsbDisk;
+
+#include "../transport/asb_usb_storage.h"
+
+static void usb_disk_close(UsbDisk *disk)
+{
+    if (disk->devices && disk->devices != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(disk->devices);
+    disk->devices = NULL;
+    disk->node = 0;
+}
+
+static UsbStorageState usb_disk_check(UsbDisk *disk, UsbStorageKey key, int eject)
+{
+    if (!disk->node || eject) {
+        usb_disk_close(disk);
+        wchar_t prefix[32], id[MAX_DEVICE_ID_LEN];
+        swprintf_s(prefix, ARRAYSIZE(prefix), L"USB\\VID_%04X&PID_%04X\\", key.vendor, key.product);
+        disk->devices = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (disk->devices == INVALID_HANDLE_VALUE) return eject ? USB_STORAGE_FAILED : USB_STORAGE_CONNECTED;
+        SP_DEVINFO_DATA item = {sizeof(item)};
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(disk->devices, i, &item); ++i) {
+            if (!SetupDiGetDeviceInstanceIdW(disk->devices, &item, id, ARRAYSIZE(id), NULL) ||
+                _wcsnicmp(id, prefix, wcslen(prefix))) continue;
+            if (disk->node) {
+                usb_disk_close(disk);
+                return USB_STORAGE_MANUAL;
+            }
+            disk->node = item.DevInst;
+        }
+    }
+    ULONG flags, problem, caps, size = sizeof(caps);
+    if (!disk->node || CM_Get_DevNode_Status(&flags, &problem, disk->node, 0) != CR_SUCCESS) {
+        usb_disk_close(disk);
+        return eject ? USB_STORAGE_FAILED : USB_STORAGE_CONNECTED;
+    }
+    if (problem == CM_PROB_HELD_FOR_EJECT) return USB_STORAGE_EJECTED;
+    if (!eject) return USB_STORAGE_CONNECTED;
+    if (problem || !usb_has_disk(disk->node) ||
+        CM_Get_DevNode_Registry_PropertyW(disk->node, CM_DRP_CAPABILITIES, NULL, &caps, &size, 0) != CR_SUCCESS ||
+        !(caps & CM_DEVCAP_REMOVABLE)) return USB_STORAGE_MANUAL;
+    PNP_VETO_TYPE veto;
+    wchar_t name[MAX_PATH];
+    if (!usb_storage_current(key)) return USB_STORAGE_FAILED;
+    CONFIGRET result = CM_Request_Device_EjectW(disk->node, &veto, name, ARRAYSIZE(name), 0);
+    if (result == CR_SUCCESS) return USB_STORAGE_EJECTED;
+    return result == CR_REMOVE_VETOED ? USB_STORAGE_BUSY : USB_STORAGE_FAILED;
+}
+
 static void handle_client(AsbConn *client)
 {
     char buf[256];
@@ -2102,6 +1961,7 @@ static void handle_client(AsbConn *client)
     if (send_line(client, "hello") <= 0 ||
         send_line(client, "agent_version:v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
         send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        send_line(client, USB_EJECT_CAPABILITY) <= 0 ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         asb_close(client);
@@ -2140,7 +2000,12 @@ static void handle_client(AsbConn *client)
             if (send_line(client, display_hdr_report(hdr)) <= 0) break;
             last_hdr = hdr;
         }
-        ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
+        char reports[ASB_USB_PORTS][USB_REPORT_SIZE];
+        int count;
+        int watching = usb_storage_reports(reports, &count);
+        for (int i = 0; i < count; ++i)
+            if (send_line(client, reports[i]) <= 0) goto disconnected;
+        ret = asb_poll(client, watching ? 200 : 1000);
         if (ret < 0) break;
 
         /* Send heartbeat if interval elapsed */
@@ -2192,6 +2057,7 @@ static void handle_client(AsbConn *client)
                 }
             }
 
+        if (usb_storage_command(cmd)) continue;
         agent_log("Command: %s", buf);
 
         /* Helper macro: send response with tag prefix */
@@ -2380,6 +2246,8 @@ static void handle_client(AsbConn *client)
         }
     }
 
+disconnected:
+    usb_storage_command(USB_WATCH);
     if (g_gpu_copy.thread) {
         InterlockedExchange(&g_gpu_copy.cancelled, TRUE);
         agent_log("Waiting for GPU copy thread to finish...");
@@ -2763,12 +2631,7 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
             DWORD sid = sn ? sn->dwSessionId : WTSGetActiveConsoleSessionId();
             agent_log("Session %s detected (session %lu), respawning clipboard helpers.",
                        event_type == WTS_SESSION_LOGON ? "logon" : "unlock", sid);
-            kill_clipboard_helper();
-            if (sid != 0xFFFFFFFF)
-                spawn_clipboard_in_session(sid);
-            kill_clipboard_reader();
-            if (sid != 0xFFFFFFFF)
-                spawn_clipboard_reader_in_session(sid);
+            refresh_clipboard_helpers(sid, TRUE);
         }
         return NO_ERROR;
     }
@@ -2878,10 +2741,6 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     g_status_handle = RegisterServiceCtrlHandlerExA(SERVICE_NAME, service_ctrl_ex, NULL);
     if (!g_status_handle) return;
 
-    /* Init before accepting SESSIONCHANGE so the control handler and the
-       clipboard monitor threads share this lock for the helper-process globals. */
-    InitializeCriticalSection(&g_clip_proc_cs);
-
     g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
     set_service_status(SERVICE_START_PENDING, 0);
@@ -2907,11 +2766,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     /* Start input helper monitor (spawns/respawns in console session as SYSTEM) */
     start_input_monitor();
 
-    /* Start clipboard helper monitor (SYSTEM, :0005) */
-    start_clipboard_monitor();
-
-    /* Start clipboard reader monitor (user, :0006) */
-    start_clipboard_reader_monitor();
+    HANDLE clipboard_thread = CreateThread(NULL, 0, clipboard_monitor_thread, NULL, 0, NULL);
 
     /* Start audio capture monitor (SYSTEM, :0004) */
     start_audio_monitor();
@@ -2939,12 +2794,10 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     agent_log("Stopping audio monitor...");
     stop_audio_monitor();
     agent_log("Audio monitor stopped.");
-    agent_log("Stopping clipboard reader monitor...");
-    stop_clipboard_reader_monitor();
-    agent_log("Clipboard reader monitor stopped.");
-    agent_log("Stopping clipboard monitor...");
-    stop_clipboard_monitor();
-    agent_log("Clipboard monitor stopped.");
+    if (clipboard_thread) {
+        WaitForSingleObject(clipboard_thread, 10000);
+        CloseHandle(clipboard_thread);
+    }
     agent_log("Stopping input monitor...");
     stop_input_monitor();
     agent_log("Input monitor stopped.");
@@ -2963,7 +2816,6 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     }
     if (file_thread) CloseHandle(file_thread);
     CloseHandle(g_stop_event);
-    DeleteCriticalSection(&g_clip_proc_cs);
     DeleteCriticalSection(&g_send_cs);
 
     agent_log("Service stopped.");
@@ -3099,11 +2951,9 @@ int main(int argc, char *argv[])
             printf("Running in console mode (Ctrl+C to stop)...\n");
             p9_set_log(p9copy_log);
             InitializeCriticalSection(&g_send_cs);
-            InitializeCriticalSection(&g_clip_proc_cs);
             g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
             listener_thread(NULL);
             CloseHandle(g_stop_event);
-            DeleteCriticalSection(&g_clip_proc_cs);
             DeleteCriticalSection(&g_send_cs);
         }
     }

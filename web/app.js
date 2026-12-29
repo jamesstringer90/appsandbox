@@ -15,6 +15,7 @@ let lastRowsHeight = 0;
 let lastMaxRowsHeight = 0;
 let lastHostInfo = null;
 let diskSpaceInfo = null;
+let cachedImages = {};
 let diskSpaceRequestId = 0;
 let diskSpaceTimer = null;
 let diskSpacePending = false;
@@ -55,7 +56,7 @@ function sendCmd(action, data) {
 }
 
 if (hostBridge.isMac) {
-    var hide = document.querySelectorAll('.win-only, .windows-host-only, .needs-linux-version');
+    var hide = document.querySelectorAll('.win-only, .windows-host-only');
     for (var i = 0; i < hide.length; i++) hide[i].style.display = 'none';
 }
 
@@ -68,22 +69,62 @@ function selectedOsType() {
     return document.querySelector('#os-type input:checked').value;
 }
 
+var installMedia = {
+    windows11: { name: 'Windows 11 Home from Microsoft', extensions: /\.(iso|esd)$/i },
+    ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', extensions: /\.iso$/i },
+    macos27: { name: 'macOS 27 from Apple' }
+};
+
+function installSource() {
+    return document.querySelector('#install-source input:checked').value;
+}
+
+function updateDownloadChoice() {
+    var osType = selectedOsType();
+    var cached = cachedImages[osType];
+    document.getElementById('download-choice').textContent = cached ? 'Use cached image' : 'Download automatically';
+    let info = (cached ? '' : 'Downloads ') + installMedia[osType].name;
+    if (cached && cachedImages.directory) {
+        info += ' · Downloaded ' + new Date(cached * 1000).toLocaleDateString() + '\n' + cachedImages.directory;
+    }
+    document.getElementById('download-info').textContent = info;
+}
+
+function applyInstallSource() {
+    var source = installSource();
+    var fromTemplate = source === 'template';
+    var available = document.getElementById('template-dropdown-list').childElementCount > 0;
+    document.getElementById('download-info').hidden = source !== 'auto';
+    document.querySelector('.image-row').hidden = source !== 'file';
+    document.getElementById('template-dropdown').hidden = !fromTemplate || !available;
+    document.getElementById('no-templates').hidden = !fromTemplate || available;
+    document.getElementById('btn-create-template').hidden = fromTemplate || selectedOsType() === 'ubuntu2604lts';
+    if (!fromTemplate) selectedTemplate = null;
+    document.getElementById('template-dropdown-selected').textContent = selectedTemplate
+        ? templateLabel(selectedTemplate) : 'Choose a template';
+    closeTemplateDropdown();
+    updateDiskMinimum();
+    updateMacCreateGpu();
+    updateCreateButtons();
+}
+
 function applyOsTypeUI() {
     var modal = document.getElementById('create-vm-overlay');
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
-    var selected = currentTemplates.find(function(t) { return t.name === document.getElementById('template-select').value; });
-    if (selected && selected.osType !== osType) selectTemplate('', templateDefaultLabel());
-    modal.querySelectorAll('.templates-supported').forEach(function(el) {
-        el.style.display = (isWindows || osType === 'macos27') ? '' : 'none';
-    });
+    document.getElementById('image-path').value = '';
+    updateDownloadChoice();
+    const sources = document.getElementById('install-source');
+    for (const option of sources.querySelectorAll('input')) {
+        option.disabled = (option.value === 'file' && !installMedia[osType].extensions) ||
+            (option.value === 'template' && isLinux);
+        option.parentElement.hidden = option.disabled;
+        if (option.disabled && option.checked) sources.querySelector('input[value="auto"]').checked = true;
+    }
     populateTemplates(currentTemplates);
-    updateDiskMinimum();
     var winOnly = modal.querySelectorAll('.win-only');
-    var needsIso = modal.querySelectorAll('.needs-iso');
     var needsWindows = modal.querySelectorAll('.needs-windows');
-    var needsLinuxVersion = modal.querySelectorAll('.needs-linux-version');
     /* .win-only = template/snapshot features that exist only on a Windows *host*;
        never shown on a Mac host, even for a Windows guest. */
     for (var i = 0; i < winOnly.length; i++)
@@ -91,13 +132,6 @@ function applyOsTypeUI() {
     /* .needs-windows = Windows-*guest* options (Test Mode); shown for a Windows
        guest on EITHER host (a Windows-on-Mac VM uses it too), hidden otherwise. */
     for (var w = 0; w < needsWindows.length; w++) needsWindows[w].style.display = isWindows ? '' : 'none';
-    /* ISO picker shows for both Windows and Linux now. */
-    for (var j = 0; j < needsIso.length; j++) needsIso[j].style.display = (isWindows || isLinux) ? '' : 'none';
-    document.getElementById('macos-image-source').style.display = osType === 'macos27' ? '' : 'none';
-    /* Linux distribution dropdown is dormant — kept in the DOM but always
-       hidden so the cloud-image code path can be revived without
-       re-adding the markup. */
-    for (var k = 0; k < needsLinuxVersion.length; k++) needsLinuxVersion[k].style.display = 'none';
     /* Swap the default VM name between OS conventions, but only when the
        field still holds the *other* OS's untouched default — never clobber a
        name the user typed. Linux hostnames must be lowercase. */
@@ -107,8 +141,6 @@ function applyOsTypeUI() {
     revalidateVmName();
     revalidateUsername();
     revalidatePassword();
-    updateMacCreateGpu();
-    updateCreateButtons();
 }
 
 /* Unified dispatch. Native code on either platform calls
@@ -139,6 +171,13 @@ window.onHostMessage = function(msg) {
             break;
         }
         case 'gridMonitors': showGridMonitors(msg.monitors); break;
+        case 'gridOptions': {
+            const entry = rowCache[msg.vmId];
+            if (!entry || !gridMode) break;
+            entry.gridOptions = msg;
+            updateViewerControls(entry, entry.gridOptions);
+            break;
+        }
         case 'gridOpen':
             if (msg.vmId && !gridMode) break;
             if (msg.expandedVmId) expandedVm = msg.expandedVmId === 'all' ? null : msg.expandedVmId;
@@ -171,10 +210,12 @@ window.onHostMessage = function(msg) {
             }
             break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
-        case 'forceStopCheck': onForceStopCheck(msg); break;
+        case 'stopCheck': onStopCheck(msg); break;
         case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
         case 'adapters':      populateAdapters(msg); break;
-        case 'templates':     populateTemplates(msg.templates); break;
+        case 'templates':
+            if (JSON.stringify(msg.templates) !== JSON.stringify(currentTemplates)) populateTemplates(msg.templates);
+            break;
         case 'alert':
             if (pendingConfirm) appendLog(msg.message);
             else showModal('Error', msg.message, 'OK');
@@ -549,7 +590,7 @@ function updateMacCreateGpu() {
     var isWindows = osType === 'windows11';
     var isLinux = osType === 'ubuntu2604lts';
     var select = document.getElementById('gpu-mode');
-    document.getElementById('template-gpu-hint').hidden = !isWindows || !!document.getElementById('template-select').value;
+    document.getElementById('template-gpu-hint').hidden = !isWindows || installSource() === 'template';
     select.options[0].hidden = isWindows;
     select.options[0].disabled = isWindows;
     select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
@@ -619,6 +660,8 @@ function refreshDiskSpaceInfo(keepPrevious) {
 function onDiskSpace(msg) {
     if (msg.requestId !== diskSpaceRequestId || msg.path !== selectedDiskDirectory()) return;
     diskSpacePending = false;
+    cachedImages = msg.cachedImages || {};
+    updateDownloadChoice();
     diskSpaceInfo = {
         path: msg.path,
         freeGb: typeof msg.freeGb === 'number' && Number.isFinite(msg.freeGb) ? msg.freeGb : -1
@@ -660,39 +703,28 @@ function setEditAdapter(target) {
 /* ---- Templates ---- */
 
 var currentTemplates = [];
-var selectedTemplateId = null;
+var selectedTemplate = null;
 
-function templatesForSelectedOS() {
-    var osType = selectedOsType();
-    return currentTemplates.filter(function(t) { return t.osType === osType; });
-}
-
-function templateDefaultLabel() {
-    var n = templatesForSelectedOS().length;
-    if (n === 0) return '(None)';
-    return '(' + n + ' template' + (n === 1 ? '' : 's') + ' available)';
+function templateLabel(template) {
+    return template.name + ' [' + (template.osName || template.osType) + ']';
 }
 
 function populateTemplates(templates) {
     currentTemplates = templates || [];
+    var osType = selectedOsType();
     var list = document.getElementById('template-dropdown-list');
-    var hidden = document.getElementById('template-select');
     list.innerHTML = '';
-
-    /* Default (None) item — always shows "None" inside the list */
-    var noneItem = document.createElement('button');
-    noneItem.className = 'template-dropdown-item';
-    noneItem.innerHTML = '<span class="tpl-name">(None)</span>';
-    noneItem.addEventListener('click', function() { selectTemplate('', templateDefaultLabel()); });
-    list.appendChild(noneItem);
-
-    templatesForSelectedOS().forEach(function(t) {
+    var selected = null;
+    currentTemplates.forEach(function(t) {
+        if (t.osType !== osType) return;
+        if (selectedTemplate && (selectedTemplate.id ? t.id === selectedTemplate.id : t.name === selectedTemplate.name))
+            selected = t;
         var item = document.createElement('div');
         item.className = 'template-dropdown-item';
 
         var nameSpan = document.createElement('button');
         nameSpan.className = 'tpl-name';
-        nameSpan.textContent = t.name + ' [' + (t.osName || t.osType) + ']';
+        nameSpan.textContent = templateLabel(t);
         item.appendChild(nameSpan);
 
         var delBtn = document.createElement('button');
@@ -708,41 +740,20 @@ function populateTemplates(templates) {
         item.appendChild(delBtn);
 
         item.addEventListener('click', function() {
-            selectTemplate(t.name, t.name + ' [' + (t.osName || t.osType) + ']');
+            selectedTemplate = t;
+            applyInstallSource();
         });
         list.appendChild(item);
     });
 
-    /* If the currently selected template was deleted, reset */
-    if (hidden.value !== '') {
-        var found = currentTemplates.some(function(t) {
-            return selectedTemplateId ? t.id === selectedTemplateId : t.name === hidden.value;
-        });
-        if (!found) selectTemplate('', templateDefaultLabel());
-    } else {
-        /* No template selected — update default label in case count changed */
-        document.getElementById('template-dropdown-selected').textContent = templateDefaultLabel();
-    }
+    selectedTemplate = selected;
+    applyInstallSource();
     revalidateVmName();
-}
-
-function selectTemplate(value, label) {
-    document.getElementById('template-select').value = value;
-    document.getElementById('template-dropdown-selected').textContent = label;
-    closeTemplateDropdown();
-    if (value !== '') {
-        document.getElementById('image-path').value = '';
-    }
-    var template = currentTemplates.find(function(t) { return t.name === value; });
-    selectedTemplateId = template ? template.id || null : null;
-    updateDiskMinimum();
-    updateMacCreateGpu();
-    updateCreateButtons();
 }
 
 function updateDiskMinimum() {
     var minimum = selectedOsType() === 'ubuntu2604lts' ? 40 : 64;
-    var template = currentTemplates.find(function(t) { return t.id === selectedTemplateId; });
+    var template = selectedTemplate;
     if (template && template.hddGb) minimum = Math.max(minimum, template.hddGb);
     var disk = document.getElementById('hdd-size');
     if (Number(disk.value) === Number(disk.min)) disk.value = minimum;
@@ -781,9 +792,8 @@ function onDeleteTemplate(name, id) {
 /* ---- Browse result ---- */
 
 function onBrowseResult(path) {
-    if (path) {
+    if (path && installSource() === 'file') {
         document.getElementById('image-path').value = path;
-        selectTemplate('', templateDefaultLabel());
         updateCreateButtons();
     }
 }
@@ -879,6 +889,13 @@ function createGpu(isTemplate) {
     return selectedGpu('gpu-mode');
 }
 
+function imagePathError() {
+    if (installSource() !== 'file') return null;
+    var media = installMedia[selectedOsType()];
+    var path = document.getElementById('image-path').value.trim();
+    return media.extensions?.test(path) ? null : 'Choose an ISO file.';
+}
+
 function createValidationError(isTemplate) {
     var osType = selectedOsType();
     if (hostBridge.isMac && createGpu(isTemplate).gpuId === metalGpuId) {
@@ -887,8 +904,8 @@ function createValidationError(isTemplate) {
     }
     if (isTemplate && osType !== 'windows11' && osType !== 'macos27')
         return 'Templates require a Windows or macOS guest.';
-    if (isTemplate && document.getElementById('template-select').value)
-        return 'Select an OS image to build a new template.';
+    if (installSource() === 'template' && (isTemplate || !selectedTemplate))
+        return 'Choose a template.';
     var unattend = selectedUnattendPath();
     if (unattend && isTemplate)
         return 'A custom answer file cannot be used to build a template.';
@@ -896,7 +913,7 @@ function createValidationError(isTemplate) {
         return 'A custom answer file needs a Windows ISO.';
     /* With a custom answer file the account comes from that file, so the
        username/password fields are optional (used only for SSH login). */
-    var error = validateVmName(document.getElementById('vm-name').value.trim()) ||
+    var error = imagePathError() || validateVmName(document.getElementById('vm-name').value.trim()) ||
         validateDiskDirectory(document.getElementById('disk-directory').value.trim()) ||
         (unattend ? null : validateUsername(document.getElementById('admin-user').value.trim(), isTemplate)) ||
         (unattend ? null : validatePassword(document.getElementById('admin-pass').value));
@@ -919,15 +936,12 @@ function createValidationError(isTemplate) {
     if (diskKnown && diskSpaceInfo.freeGb < 0) return 'Disk folder is unavailable.';
     if (diskSpacePending && !diskKnown) return 'Checking disk folder...';
 
-    var hasImage = document.getElementById('image-path').value.trim() !== '';
-    var hasTemplate = (osType === 'windows11' || osType === 'macos27') &&
-        document.getElementById('template-select').value !== '';
-    if (osType !== 'macos27' && !hasImage && (isTemplate || !hasTemplate))
-        return 'Select an OS image or an available template.';
     return null;
 }
 
 function updateCreateButtons() {
+    document.getElementById('image-warn').textContent = document.getElementById('image-path').value.trim()
+        ? imagePathError() || '' : '';
     document.getElementById('btn-create').disabled = !!createValidationError(false);
     document.getElementById('btn-create-template').disabled = !!createValidationError(true);
 }
@@ -935,12 +949,6 @@ function updateCreateButtons() {
 /* Wire up change events */
 document.getElementById('create-vm-overlay').addEventListener('input', updateCreateButtons);
 document.getElementById('create-vm-overlay').addEventListener('change', updateCreateButtons);
-document.getElementById('image-path').addEventListener('input', function() {
-    if (this.value.trim() !== '') {
-        selectTemplate('', templateDefaultLabel());
-    }
-    updateCreateButtons();
-});
 
 /* RAM must be 2 MB-aligned: snap an odd entry down by 1 when the field is committed. */
 document.getElementById('ram-size').addEventListener('change', function() {
@@ -1018,9 +1026,7 @@ onNetModeChange();
 function gatherConfig(isTemplate) {
     var osType = selectedOsType();
     var gpu = createGpu(isTemplate);
-    /* Same ISO-picker path for Windows and Linux. The cloud-image
-       Linux-version dropdown is dormant (see applyOsTypeUI). */
-    var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
+    var imagePath = installSource() === 'file' ? document.getElementById('image-path').value.trim() : undefined;
     return {
         name:        document.getElementById('vm-name').value.trim(),
         osType:      osType,
@@ -1028,8 +1034,8 @@ function gatherConfig(isTemplate) {
         diskDirectory: document.getElementById('disk-directory').value.trim() ===
             (lastHostInfo && lastHostInfo.defaultDiskDirectory) ? '' :
             document.getElementById('disk-directory').value.trim(),
-        templateName: selectedTemplateId ? undefined : document.getElementById('template-select').value,
-        templateId: selectedTemplateId || undefined,
+        templateName: selectedTemplate && !selectedTemplate.id ? selectedTemplate.name : undefined,
+        templateId: selectedTemplate?.id || undefined,
         hddGb:       document.getElementById('hdd-size').valueAsNumber,
         ramMb:       alignRamMb(document.getElementById('ram-size').valueAsNumber),
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
@@ -1055,12 +1061,6 @@ function onSshToggle() {
     var dep = document.getElementById('ssh-deploy-key');
     dep.disabled = !ssh;
     if (!ssh) dep.checked = false;
-}
-
-function clearCreateForm() {
-    document.getElementById('image-path').value = '';
-    selectTemplate('', templateDefaultLabel());
-    updateCreateButtons();
 }
 
 function validateVmName(name) {
@@ -1174,7 +1174,6 @@ function onCreateVm() {
     var cfg = gatherConfig();
     if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
-    clearCreateForm();
     closeCreateModal();
 }
 
@@ -1185,7 +1184,6 @@ function onCreateTemplate() {
     cfg.isTemplate = true;
     if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
-    clearCreateForm();
     closeCreateModal();
 }
 
@@ -1195,11 +1193,10 @@ function openCreateModal() {
     closeDiskLocationModal(false);
     /* Reset to defaults every time the modal opens */
     document.getElementById('vm-name').value = 'MyAppSandbox';
-    document.getElementById('image-path').value = '';
+    document.querySelector('#install-source input[value="auto"]').checked = true;
     document.getElementById('unattend-path').value = '';
     document.getElementById('disk-directory').value = (lastHostInfo && lastHostInfo.defaultDiskDirectory) || '';
     revalidateDiskDirectory();
-    selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
     createGpuAutomatic = true;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
@@ -1343,6 +1340,15 @@ document.addEventListener('keydown', function(e) {
     }
 });
 
+function downloadDetails(vm) {
+    if (!vm.downloadKbps) return 'Estimating download speed and time remaining…';
+    const seconds = vm.downloadEta;
+    const minutes = Math.floor(seconds / 60);
+    const eta = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' :
+        minutes ? minutes + 'm ' + seconds % 60 + 's' : seconds ? seconds + 's' : '<1s';
+    return (vm.downloadKbps / 1000).toFixed(vm.downloadKbps < 100 ? 3 : 1) + ' Mbps · ETA ' + eta;
+}
+
 function updateStatusCell(td, vm) {
     var needsSpinner = false;
     var label = '';
@@ -1354,8 +1360,14 @@ function updateStatusCell(td, vm) {
         className = 'status-building';
     } else if (vm.buildingVhdx) {
         needsSpinner = true;
-        label = vm.vhdxStaging ? 'Staging files…' :
-            (vm.isTemplate ? 'Building Template' : 'Building Disk') + ' (' + (vm.vhdxProgress || 0) + '%)';
+        const percent = ' (' + (vm.vhdxProgress || 0) + '%)';
+        if (vm.imageStage === 'downloading') label = 'Downloading' + percent;
+        else if (vm.imageStage === 'queued') label = 'Waiting for download';
+        else if (vm.imageStage === 'reconnecting') label = 'Reconnecting…';
+        else if (vm.imageStage === 'checking') label = 'Checking image…';
+        else if (vm.imageStage === 'verifying') label = 'Verifying image…';
+        else label = vm.vhdxStaging ? 'Staging files…' :
+            (vm.isTemplate ? 'Building Template' : 'Building Disk') + percent;
         className = 'status-building';
     } else if (vm.running && vm.shuttingDown) {
         className = 'status-shutting-down';
@@ -1366,13 +1378,7 @@ function updateStatusCell(td, vm) {
         className = 'status-building';
     } else if (vm.running && !vm.installComplete && !vm.isTemplate) {
         needsSpinner = true;
-        var defaultLabel;
-        if (vm.osType === 'macos27')      defaultLabel = 'Installing macOS 27 ';
-        else if (vm.osType === 'ubuntu2604lts') defaultLabel = 'Installing Ubuntu 26.04 LTS ';
-        else                            defaultLabel = 'Installing Windows 11 ';
-        label = (vm.installStatus && vm.installStatus.length > 0)
-            ? (vm.installStatus + ' ')
-            : defaultLabel;
+        label = 'Installing ' + (vm.osName || 'guest');
         className = 'status-building';
     } else if (gridMode && vm.running && !vm.displayOpen) {
         needsSpinner = true;
@@ -1388,9 +1394,18 @@ function updateStatusCell(td, vm) {
     }
 
     const statusClass = 'vm-status ' + className;
-    if (td.title === label && td.className === statusClass) return;
+    const downloading = vm.buildingVhdx && vm.imageStage === 'downloading';
+    if (downloading) {
+        td.dataset.download = downloadDetails(vm);
+        if (td === downloadTrigger) downloadStats.textContent = td.dataset.download;
+    } else if (td.dataset.download) {
+        if (td === downloadTrigger) hideSpecs();
+        delete td.dataset.download;
+    }
+    const title = downloading ? '' : label;
+    if (td.title === title && td.firstChild?.nodeValue === label && td.className === statusClass) return;
     td.className = statusClass;
-    td.title = label;
+    td.title = title;
     if (needsSpinner && td.lastElementChild) {
         td.firstChild.nodeValue = label;
         return;
@@ -1401,28 +1416,6 @@ function updateStatusCell(td, vm) {
         spin.className = 'spinner';
         td.appendChild(spin);
     }
-}
-
-function vmIcon(name) {
-    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    var use = document.createElementNS(svg.namespaceURI, 'use');
-    use.setAttribute('href', '#i-' + name);
-    svg.setAttribute('aria-hidden', 'true');
-    svg.appendChild(use);
-    return svg;
-}
-
-function vmAction(action, label, enabled, handler, title) {
-    var button = document.createElement('button');
-    button.className = action;
-    button.dataset.vmAction = action;
-    button.dataset.menuLabel = label;
-    button.setAttribute('aria-label', label);
-    button.title = title || label;
-    button.disabled = !enabled;
-    button.appendChild(vmIcon(action));
-    button.onclick = handler;
-    return button;
 }
 
 function updateSpecs(entry, vm) {
@@ -1475,7 +1468,15 @@ function updateRow(entry, vm, snapshotLabel) {
         : vmAction('start', 'Start', canStartVm(vm), function() { onStartVm(vmIndexById(vm.id)); }, 'Start the VM');
     primary.append(vm.running ? 'Open' : 'Start');
     actions.replaceChildren(primary);
+    if (!gridMode || !vm.displayOpen) entry.gridOptions = null;
     if (gridMode && hasViewer(vm)) {
+        if (vm.displayOpen) {
+            for (const shortcut of viewerShortcuts) {
+                if (shortcut[0] === 'usb' && vm.osType === 'macos27') continue;
+                actions.appendChild(viewerShortcut(shortcut, button => showWindowOptions(button, vm.id)));
+            }
+            updateViewerControls(entry, entry.gridOptions);
+        }
         var zoom = vm.id === expandedVm;
         actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? 'Show all viewers' : 'Enlarge viewer', true, function() {
             expandedVm = expandedVm === vm.id ? null : vm.id;
@@ -1506,25 +1507,34 @@ function updateRow(entry, vm, snapshotLabel) {
 }
 
 const grid = document.getElementById('vm-grid');
+const downloadStats = document.getElementById('download-stats');
+let downloadTrigger = null;
 let visibleSpecs = null;
 
 function hideSpecs() {
+    downloadTrigger = null;
     visibleSpecs?.classList.remove('revealed');
     visibleSpecs = null;
 }
 
 function revealSpecs(event) {
-    if (gridMode) return;
-    const trigger = event.target.closest('.vm-info, .os-mark');
-    if (!trigger) return;
+    const trigger = event.target.closest('.vm-info, .os-mark, .vm-status[data-download]');
+    if (!trigger || (gridMode && !trigger.dataset.download)) return;
     const entry = trigger.closest('.vm-entry');
-    const name = entry.querySelector('h2');
-    const specs = entry.querySelector('.resources');
+    const specs = trigger.dataset.download ? downloadStats : entry.querySelector('.resources');
+    if (specs === downloadStats) specs.textContent = trigger.dataset.download;
     const height = specs.offsetHeight;
-    name.title = !height && name.scrollWidth > name.clientWidth ? name.textContent : '';
-    if (!height) return;
+    if (!height) {
+        const name = entry.querySelector('h2');
+        name.title = name.scrollWidth > name.clientWidth ? name.textContent : '';
+        return;
+    }
     hideSpecs();
-    const row = entry.getBoundingClientRect();
+    const row = (specs === downloadStats ? trigger : entry).getBoundingClientRect();
+    if (specs === downloadStats) {
+        downloadTrigger = trigger;
+        specs.style.left = Math.max(4, Math.min(row.left, innerWidth - specs.offsetWidth - 4)) + 'px';
+    }
     const top = row.bottom + height <= innerHeight ? row.bottom : row.top - height;
     specs.style.setProperty('--spec-top', Math.max(0, top) + 'px');
     specs.classList.add('revealed');
@@ -1656,7 +1666,7 @@ function renderMachines() {
     var ids = new Set(vms.map(function(vm) { return vm.id; }));
     Object.keys(rowCache).forEach(function(id) {
         if (ids.has(id)) return;
-        if (visibleSpecs?.parentElement === rowCache[id]) hideSpecs();
+        if (visibleSpecs?.parentElement === rowCache[id] || rowCache[id].contains(downloadTrigger)) hideSpecs();
         rowCache[id].remove();
         delete rowCache[id];
         if (selectedVm === id) selectedVm = null;
@@ -1701,7 +1711,7 @@ function renderMachines() {
         updateStatusCell(entry.querySelector('.vm-status'), vm);
         entry.classList.toggle('provisioning', !vm.displayOpen || vm.isTemplate);
         const progress = entry.querySelector('progress');
-        progress.hidden = !vm.buildingVhdx || vm.vhdxStaging;
+        progress.hidden = !vm.buildingVhdx || vm.vhdxStaging || !!vm.imageStage && vm.imageStage !== 'downloading';
         if (!progress.hidden) progress.value = vm.vhdxProgress || 0;
         const snapshotLabel = !hostBridge.isMac && (vm.hasSnapshots
             ? snapshotPath(vm, selectedSnap.get(vm.id) || 'current') : 'No snapshots');
@@ -2011,7 +2021,7 @@ function paneRects(mode, count, bounds) {
             var score = 0;
             for (var r = 0; r < n; r++) {
                 var cols = Math.floor(count / n) + (r < count % n ? 1 : 0);
-                var aspect = Math.max(1, width / cols - 2) / Math.max(1, height / n - 18);
+                var aspect = Math.max(1, width / cols - 2) / Math.max(1, height / n - 24);
                 score += cols * Math.abs(Math.log(aspect * 9 / 16));
             }
             if (score < best) { rows = n; best = score; }
@@ -2110,16 +2120,16 @@ function layoutViewers() {
         style.setProperty('--height', height * 100 + '%');
         let titleInset = 0, actionsInset = 0;
         const headerTop = bounds.top + top * bounds.height;
-        if (gridOverlay && headerTop < gridOverlay.bottom && headerTop + 17 > gridOverlay.top) {
+        if (gridOverlay && headerTop < gridOverlay.bottom && headerTop + 23 > gridOverlay.top) {
             const start = bounds.left + left * bounds.width;
             const end = start + width * bounds.width;
             const leftSpace = gridOverlay.left - start;
             const rightSpace = end - gridOverlay.right;
             if (end > gridOverlay.left && start < gridOverlay.right) {
-                if (rightSpace < 190 && leftSpace > rightSpace)
-                    actionsInset = Math.min(end - gridOverlay.left, Math.max(0, end - start - 200));
+                if (rightSpace < 240 && leftSpace > rightSpace)
+                    actionsInset = Math.min(end - gridOverlay.left, Math.max(0, end - start - 280));
                 else if (leftSpace < 130 && rightSpace > leftSpace)
-                    titleInset = Math.min(gridOverlay.right - start, Math.max(0, end - start - 200));
+                    titleInset = Math.min(gridOverlay.right - start, Math.max(0, end - start - 280));
             }
         }
         style.setProperty('--title-inset', titleInset + 'px');
@@ -2198,9 +2208,13 @@ function closeLog() {
 
 function showWindowOptions(button, id) {
     const rect = button.getBoundingClientRect();
+    let toolbar = 0;
+    for (const item of button.parentElement.querySelectorAll('[data-shortcut]'))
+        if (item.offsetWidth) toolbar |= Number(item.dataset.shortcut);
     sendCmd('vmContextMenu', {
-        vmId: id, items: [{action: button.dataset.vmAction, label: button.dataset.menuLabel}],
-        x: Math.round(hostBridge.isMac ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
+        vmId: id, items: [{action: 'window-options', label: 'Window Options'}],
+        shortcut: Number(button.dataset.shortcut || 0), toolbar,
+        x: Math.round(hostBridge.isMac && !button.dataset.shortcut ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
         width: innerWidth, height: innerHeight
     });
 }
@@ -2525,38 +2539,28 @@ function onStopVm(idx) {
     }
 }
 
-function onForceStopCheck(msg) {
-    var idx = vmIndexById(msg.vmId);
-    var vm = vms[idx];
+async function onStopCheck(msg) {
+    var vm = vms[vmIndexById(msg.vmId)];
     if (!vm || !vm.running || pendingConfirm) return;
-    if (msg.transfersPending || localStorage.getItem('suppress_force_stop_warn') !== '1') {
-        showForceStopModal(idx, !!msg.transfersPending);
-    } else {
+    var required = msg.transfersPending || msg.usbStorage;
+    if (msg.force && !required && localStorage.getItem('suppress_force_stop_warn') === '1') {
         sendCmd('stopVm', { vmId: vm.id });
+        return;
     }
-}
-
-function showForceStopModal(idx, transfersPending) {
-    var vm = vms[idx];
-    if (!vm) return;
-    document.getElementById('modal-title').textContent = 'Force Stop';
-    document.getElementById('modal-message').textContent =
-        (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
-        'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
-        (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
-    document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
-
+    var action = msg.force ? 'Force Stop' : 'Shut Down';
+    var warnings = msg.warning ? [msg.warning] : [];
+    if (msg.force) warnings.push('Force Stop immediately powers off the VM and can corrupt its data.');
+    var decision = showModal(action + ' "' + vm.name + '"?', warnings.join('\n\n'), action);
     var cb = document.getElementById('modal-dont-show');
-    if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
-
-    document.getElementById('modal-overlay').classList.add('active');
-    pendingConfirm = { resolve: function(confirmed) {
-        if (confirmed) {
-            if (!transfersPending && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
-            sendCmd('stopVm', { vmId: vm.id, fileTransfersConfirmed: transfersPending });
-        }
-        if (cb) cb.parentElement.style.display = 'none';
-    }};
+    if (cb) { cb.checked = false; cb.parentElement.style.display = required ? 'none' : ''; }
+    document.getElementById('modal-cancel-btn').focus();
+    var confirmed = await decision;
+    if (cb) cb.parentElement.style.display = 'none';
+    if (!confirmed) return;
+    if (!required && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
+    sendCmd(msg.force ? 'stopVm' : 'shutdownVm', {
+        vmId: vm.id, fileTransfersConfirmed: msg.transfersPending, usbStorageConfirmed: msg.usbStorage
+    });
 }
 
 /* ---- Delete VM ---- */
@@ -2989,7 +2993,7 @@ async function modalResolve(result) {
 
 /* ---- Minimum size reporting ---- */
 
-const fittedDialogs = ':is(#mcp-overlay, #create-vm-overlay)';
+const fittedDialogs = ':is(#mcp-overlay, #create-vm-overlay, #edit-vm-overlay)';
 let lastDialogHeight = 0;
 const dialogSizer = new ResizeObserver(() => {
     const dialog = document.querySelector(fittedDialogs + '.active .modal');
@@ -3011,7 +3015,7 @@ function reportMinSize() {
     if (hostBridge.isWebView2) {
         if (!grid.childElementCount) height = 240;
         if (gridLaunch.matches(':popover-open')) height = Math.max(height, 240);
-        if (document.querySelector('.modal-overlay.active:not(#mcp-overlay, #create-vm-overlay)')) {
+        if (document.querySelector('.modal-overlay.active:not(' + fittedDialogs + ')')) {
             height = Math.max(height, 460);
             maxHeight = 0;
         }

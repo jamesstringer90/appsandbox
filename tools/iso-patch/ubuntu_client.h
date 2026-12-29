@@ -17,6 +17,9 @@
 #define UBUNTU_CLIENT_GAMEPAD_FILES(X) \
     X("tools/transport/asb_gamepad_worker.h", "agent-src/transport/asb_gamepad_worker.h")
 
+#define UBUNTU_CLIENT_USB_FILES(X) \
+    X("tools/transport/asb_usb_storage.h", "agent-src/transport/asb_usb_storage.h")
+
 #define UBUNTU_CLIENT_DISPLAY_GPU_FILES(X) \
     X("tools/linux/agent/display-gpu.c", "agent-src/display-gpu.c") \
     X("tools/linux/agent/display-gpu.h", "agent-src/display-gpu.h")
@@ -31,6 +34,10 @@
 #define UBUNTU_CLIENT_CLIPBOARD_FILES(X) \
     X("tools/transport/asb_clipboard_temp.c", "agent-src/transport/asb_clipboard_temp.c") \
     X("tools/transport/asb_clipboard_temp.h", "agent-src/transport/asb_clipboard_temp.h")
+
+#define UBUNTU_CLIENT_MICROPHONE_FILES(X) \
+    X("tools/transport/asb_audio.h", "agent-src/transport/asb_audio.h") \
+    X("tools/transport/asb_microphone.c", "agent-src/transport/asb_microphone.c")
 
 #define UBUNTU_CLIENT_IVSHMEM_FILES(X) \
     X("tools/transport/asb_transport.c", "agent-src/transport/asb_transport.c") \

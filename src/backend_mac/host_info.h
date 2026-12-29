@@ -21,6 +21,7 @@ typedef struct {
 
 /* Free bytes on the volume that backs the VMs root directory, as GB. */
 + (int)freeGb;
++ (NSDictionary *)cachedImages;
 
 /* Empty selects the default VM root; invalid or unavailable paths return -1. */
 + (int)freeGbForDirectory:(NSString *)directory;

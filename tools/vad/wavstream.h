@@ -28,13 +28,15 @@ class CVadWaveStream :
     public IDrmAudioStream,
     public IMiniportWaveRTStreamNotification,
     public IMiniportWaveRTOutputStream,
+    public IMiniportWaveRTInputStream,
     public CUnknown
 {
 protected:
     PPORTWAVERTSTREAM           m_pPortStream;
     LIST_ENTRY                  m_NotificationList;
+    ULONG64                     m_PacketStart;
     PEX_TIMER                   m_pNotificationTimer;
-    ULONG                       m_ulNotificationIntervalMs;
+    ULONGLONG                   m_hnsNotificationInterval;
     ULONG                       m_ulCurrentWritePosition;
     LONG                        m_IsCurrentWritePositionUpdated;
 
@@ -46,6 +48,7 @@ public:
     IMP_IMiniportWaveRTStream;
     IMP_IMiniportWaveRTStreamNotification;
     IMP_IMiniportWaveRTOutputStream;
+    IMP_IMiniportWaveRTInputStream;
     IMP_IDrmAudioStream;
 
     NTSTATUS Init
@@ -124,7 +127,8 @@ private:
 
     VOID UpdatePosition
     (
-        _In_ LARGE_INTEGER ilQPC
+        _In_ LARGE_INTEGER ilQPC,
+        _In_ BOOLEAN notification = FALSE
     );
 
     NTSTATUS SetCurrentWritePositionInternal

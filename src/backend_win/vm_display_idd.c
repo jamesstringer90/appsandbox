@@ -17,6 +17,7 @@
 #define COBJMACROS
 #include <initguid.h>
 #include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <audioclient.h>
 #include <ksmedia.h>
 
@@ -37,6 +38,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 
+#include "viewer_options.h"
+#include "idd_io.h"
 #include "vm_display_idd.h"
 #include "asb_core.h"
 #include "../core/input_router.h"
@@ -45,6 +48,9 @@
 #include "vm_clipboard.h"
 #include "vm_agent.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
+#include "api_operations.h"
+#include <commctrl.h>
 #include "ui.h"
 #include "resource.h"
 #include "gpu_broker.h"
@@ -62,6 +68,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "comctl32.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -94,25 +101,6 @@ static const GUID INPUT_SERVICE_GUID =
 static const GUID AUDIO_SERVICE_GUID =
     { 0xa5b0cafe, 0x0004, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 } };
 
-/* ---- Audio wire protocol (mirror of tools/agent/appsandbox-audio.c) ---- */
-
-#define AUDIO_HEADER_MAGIC  0x31415341  /* 'ASA1' */
-
-#pragma pack(push, 1)
-typedef struct AudioHeader {
-    UINT32 magic;
-    UINT32 sample_rate;
-    UINT16 channels;
-    UINT16 bits_per_sample;
-    UINT16 format_tag;      /* 1=PCM, 3=IEEE_FLOAT */
-    UINT16 block_align;
-} AudioHeader;
-
-typedef struct AudioFrameHeader {
-    UINT32 bytes;
-} AudioFrameHeader;
-#pragma pack(pop)
-
 /* Clipboard reader-apply message (posted by vm_clipboard.c to our wndproc) */
 #define WM_CLIP_READER_APPLY (WM_APP + 11)
 
@@ -129,8 +117,9 @@ typedef struct AudioFrameHeader {
 #define WM_VM_DISPLAY_CLOSED    (WM_APP + 5)
 #define WM_IDD_GRID             (WM_USER + 111)
 #define WM_IDD_OPTION_STATE     (WM_USER + 112)
+#define WM_IDD_USB_RESULT       (WM_USER + 113)
+#define WM_IDD_USB_SELECT       (WM_USER + 114)
 #define WM_IDD_FRAME_READY      (WM_USER + 100)
-#define WM_IDD_TITLE_CHANGED    (WM_USER + 110)
 #define WM_IDD_FOCUS            (WM_USER + 101)
 #define WM_IDD_INPUT_READY      (WM_USER + 102)
 #define WM_IDD_CURSOR_CHANGED   (WM_USER + 103)
@@ -232,6 +221,8 @@ struct VmDisplayIdd {
     volatile BOOL stop;
     volatile LONG fullscreen;
     BOOL grid_only, grid_requested, grid_pending, in_grid;
+    DWORD grid_options;
+    ULONGLONG options_due;
     SRWLOCK grid_lock;
     VmDisplayGrid grid;
     BOOL grid_dragging, grid_clipped, grid_panel;
@@ -255,7 +246,17 @@ struct VmDisplayIdd {
     volatile LONG           gpu_refresh_requested;
     CONDITION_VARIABLE      gpu_refresh_done;
     volatile LONG           rendered_size;
-    BOOL                    title_muted;
+    int                     bar_height;
+    int                     bar_inset;
+    int                     caption_width;
+    UINT                    caption_hover, caption_pressed;
+    HICON                   bar_icon;
+    HFONT                   caption_font;
+    BOOL                    fullscreen_hint;
+    BOOL                    mic_background, mic_focused;
+    HMENU                   mic_menu, usb_menu;
+    UINT64                  usb_session;
+    BOOL                    usb_changing;
     ID3D11RenderTargetView  *rtv;
     ID3D11Texture2D         *frame_tex;
     ID3D11ShaderResourceView *frame_srv;
@@ -400,8 +401,21 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define IDM_FULLSCREEN     0x1070
 #define IDM_FILE_TRANSFER  0x1080
 #define IDM_USE_HDR        0x1090
+#define IDM_MICROPHONE     0x10A0
+#define IDM_MIC_BACKGROUND 0x10B0
+#define IDM_USB            0x10C0
+#define IDM_FULLSCREEN_HINT 0x10D0
+#define FULLSCREEN_HINT_INDEX 16
+#define SHUTDOWN_INDEX 17
+#define FORCE_STOP_INDEX 18
+#define IDM_MIC_OFF        0x1100
+#define IDM_MIC_FIRST      0x1110
+#define IDM_USB_FIRST      0x2200
+#define IDM_USB_AVAILABLE  (IDM_USB_FIRST + ASB_USB_PORTS * 16)
+#define IDM_USB_END        (IDM_USB_AVAILABLE + 64 * 16)
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
-    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG};
+    IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,
+    [ASB_VIEWER_USB_INDEX]=IDM_USB,[FULLSCREEN_HINT_INDEX]=IDM_FULLSCREEN_HINT};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -513,7 +527,11 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+        POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+        MapWindowPoints(hwnd,GetParent(hwnd),&pt,1);
+        return SendMessageW(GetParent(hwnd),msg,wp,MAKELPARAM(pt.x,pt.y));
+    }
     case WM_MOUSEWHEEL:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
@@ -737,9 +755,9 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d}\n",
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d}\n",
                  d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
-                 d->match_window_preferred ? 1 : 0) > 0;
+                 d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -758,6 +776,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
     d->match_window_preferred = TRUE;
+    d->fullscreen_hint = TRUE;
     if (!d->vhdx_path[0]) return;
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
@@ -777,6 +796,12 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"matchWindowSize", &value) ||
             api_json_get_int(buf, L"matchWindowSize", &value))
             d->match_window_preferred = value != 0;
+        if (api_json_get_bool(buf, L"microphoneInBackground", &value) ||
+            api_json_get_int(buf, L"microphoneInBackground", &value))
+            d->mic_background = value == 1;
+        if (api_json_get_bool(buf, L"showFullscreenMenuHint", &value) ||
+            api_json_get_int(buf, L"showFullscreenMenuHint", &value))
+            d->fullscreen_hint = value != 0;
     }
     fclose(f);
 }
@@ -1106,7 +1131,6 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     d->agent_waiting=waiting;d->agent_finished=finished;
     if (InterlockedExchange(&d->agent_control,state)!=state) {
         changed=TRUE;
-        PostMessageW(d->hwnd,WM_IDD_TITLE_CHANGED,0,0);
         PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
     }
     if (InterlockedExchange(&d->agent_x,(LONG)status.x)!=(LONG)status.x) changed=TRUE;
@@ -1287,6 +1311,138 @@ static const IID AUDIO_IID_IAudioClient =
 static const IID AUDIO_IID_IAudioRenderClient =
     { 0xF294ACFC, 0x3146, 0x4483, { 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2 } };
 
+typedef struct {
+    AsbMicrophone *mic;
+    IAudioClient *client;
+    IAudioCaptureClient *capture;
+} MicCapture;
+
+void asb_mic_capture_stop(void *context)
+{
+    MicCapture *source = context;
+    if (source->capture) IAudioCaptureClient_Release(source->capture);
+    if (source->client) {
+        IAudioClient_Stop(source->client);
+        IAudioClient_Release(source->client);
+    }
+    free(source);
+}
+
+static void clear_microphones(HMENU menu)
+{
+    while (GetMenuItemCount(menu) > 0) {
+        MENUITEMINFOW item = {sizeof(item)};
+        item.fMask = MIIM_DATA;
+        if (!GetMenuItemInfoW(menu, 0, TRUE, &item)) break;
+        if (!DeleteMenu(menu, 0, MF_BYPOSITION)) break;
+        free((void *)item.dwItemData);
+    }
+}
+
+static void idd_microphone_focus(VmDisplayIdd *d, HWND hwnd, BOOL setting_changed)
+{
+    BOOL focused = !d->stop && d->input_focused && GetForegroundWindow() == hwnd &&
+                   IsWindowVisible(hwnd) && !IsIconic(hwnd);
+    if (focused == d->mic_focused && !setting_changed) return;
+    d->mic_focused = focused;
+    asb_mic_viewer_focus(d->vm_id, focused, !d->stop && d->mic_background);
+}
+
+static void microphone_menu(VmDisplayIdd *d)
+{
+    HMENU menu = d->mic_menu;
+    if (!menu) return;
+    clear_microphones(menu);
+    AsbMicrophoneStatus mic = asb_mic_status(d->vm_id);
+    AppendMenuW(menu, MF_STRING | (mic.authorized ? 0 : MF_CHECKED), IDM_MIC_OFF, L"Off");
+    IMMDeviceEnumerator *devices = NULL;
+    IMMDeviceCollection *inputs = NULL;
+    UINT count = 0;
+    if (SUCCEEDED(CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                   &AUDIO_IID_IMMDeviceEnumerator, (void **)&devices)) &&
+        SUCCEEDED(IMMDeviceEnumerator_EnumAudioEndpoints(devices, eCapture, DEVICE_STATE_ACTIVE, &inputs)))
+        IMMDeviceCollection_GetCount(inputs, &count);
+    for (UINT i = 0; i < count && i < 256; ++i) {
+        IMMDevice *input = NULL;
+        IPropertyStore *props = NULL;
+        PROPVARIANT name = {0};
+        LPWSTR id = NULL;
+        char endpoint[ASB_MIC_DEVICE_SIZE];
+        if (SUCCEEDED(IMMDeviceCollection_Item(inputs, i, &input)) &&
+            SUCCEEDED(IMMDevice_OpenPropertyStore(input, STGM_READ, &props)) &&
+            SUCCEEDED(props->lpVtbl->GetValue(props, &PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR &&
+            SUCCEEDED(IMMDevice_GetId(input, &id)) &&
+            WideCharToMultiByte(CP_UTF8, 0, id, -1, endpoint, sizeof(endpoint), NULL, NULL)) {
+            MENUITEMINFOW item = {sizeof(item)};
+            item.fMask = MIIM_STRING | MIIM_DATA | MIIM_ID | MIIM_STATE;
+            item.dwTypeData = name.pwszVal;
+            item.dwItemData = (ULONG_PTR)_strdup(endpoint);
+            item.wID = IDM_MIC_FIRST + i * 16;
+            item.fState = asb_mic_selected(d->vm_id, endpoint) ? MFS_CHECKED : MFS_UNCHECKED;
+            if (item.dwItemData && !InsertMenuItemW(menu, (UINT)-1, TRUE, &item)) free((void *)item.dwItemData);
+        }
+        CoTaskMemFree(id);
+        PropVariantClear(&name);
+        if (props) props->lpVtbl->Release(props);
+        if (input) IMMDevice_Release(input);
+    }
+    if (GetMenuItemCount(menu) == 1) AppendMenuW(menu, MF_GRAYED, 0, L"No microphone available");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (d->mic_background ? MF_CHECKED : 0), IDM_MIC_BACKGROUND,
+                L"Send microphone audio when this VM is in the background");
+    if (inputs) IMMDeviceCollection_Release(inputs);
+    if (devices) IMMDeviceEnumerator_Release(devices);
+}
+
+void *asb_mic_capture_start(AsbMicrophone *mic, const char *endpoint)
+{
+    static const IID capture_iid = { 0xC8ADBD64, 0xE71E, 0x48a0, { 0xA4,0xDE,0x18,0x5C,0x39,0x5C,0xD3,0x17 } };
+    MicCapture *source = calloc(1, sizeof(*source));
+    if (!source) return NULL;
+    source->mic = mic;
+    IMMDeviceEnumerator *devices = NULL;
+    IMMDevice *device = NULL;
+    WAVEFORMATEX fmt = { WAVE_FORMAT_PCM, 1, ASB_MIC_RATE, ASB_MIC_RATE * 2, 2, 16, 0 };
+    HRESULT hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &AUDIO_IID_IMMDeviceEnumerator, (void **)&devices);
+    WCHAR id[ASB_MIC_DEVICE_SIZE];
+    if (SUCCEEDED(hr) && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, endpoint, -1, id, ARRAYSIZE(id))) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDevice(devices, id, &device);
+    if (SUCCEEDED(hr)) hr = IMMDevice_Activate(device, &AUDIO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&source->client);
+    if (device) IMMDevice_Release(device);
+    if (devices) IMMDeviceEnumerator_Release(devices);
+    if (SUCCEEDED(hr)) hr = IAudioClient_Initialize(source->client, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1000000, 0, &fmt, NULL);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(source->client, &capture_iid, (void **)&source->capture);
+    if (SUCCEEDED(hr)) hr = IAudioClient_Start(source->client);
+    if (FAILED(hr)) {
+        ui_log(L"Microphone capture failed (0x%08X)", hr);
+        asb_mic_capture_stop(source);
+        return NULL;
+    }
+    return source;
+}
+
+int asb_mic_capture_poll(void *context)
+{
+    MicCapture *source = context;
+    for (;;) {
+        BYTE *pcm;
+        UINT32 frames;
+        DWORD flags;
+        HRESULT hr = IAudioCaptureClient_GetBuffer(source->capture, &pcm, &frames, &flags, NULL, NULL);
+        if (hr == AUDCLNT_S_BUFFER_EMPTY) return 1;
+        if (FAILED(hr)) return 0;
+        asb_mic_samples(source->mic, flags & AUDCLNT_BUFFERFLAGS_SILENT ? NULL : (int16_t *)pcm, frames);
+        if (FAILED(IAudioCaptureClient_ReleaseBuffer(source->capture, frames))) return 0;
+    }
+}
+
+int asb_audio_read(AsbAudioSession *session, void *data, int size, int idle)
+{
+    return recv_exact(session->context, (SOCKET)session->socket, data, size, idle ? RECV_AUDIO : RECV_PAYLOAD);
+}
+
 static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -1297,14 +1453,13 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
     IAudioClient *pAC = NULL;
     IAudioRenderClient *pRC = NULL;
     WAVEFORMATEX *renderfmt = NULL;
-    BYTE *scratch = NULL;
-    UINT32 scratch_cap = 0;
     UINT32 buf_frames = 0;
     UINT32 render_block_align = 0;
     HANDLE render_event = NULL;
     HANDLE audio_task = NULL;
     DWORD audio_task_index = 0;
-    AudioHeader hdr;
+    AsbAudioSession session;
+    const AudioHeader *hdr = &session.format;
     BOOL stream_started = FALSE;
     BOOL session_logged = FALSE;
     int  header_misses = 0;
@@ -1329,7 +1484,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
            The guest closes without sending a header when the VAD endpoint
            isn't ready yet (e.g. before user login / audio stack init).
            Log only the first miss per run so we don't spam. */
-        if (!recv_exact(d, s, &hdr, sizeof(hdr), RECV_PAYLOAD) || hdr.magic != AUDIO_HEADER_MAGIC) {
+        if (!asb_audio_open(&session, d->vm_id, s, d)) {
             if (header_misses == 0)
                 idd_log(d, L"Audio header bad/absent - guest not ready, retrying quietly.");
             header_misses++;
@@ -1341,7 +1496,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         header_misses = 0;
 
         idd_log(d, L"Audio header: %lu Hz, %u ch, %u bits, tag=%u.",
-                 hdr.sample_rate, hdr.channels, hdr.bits_per_sample, hdr.format_tag);
+                 hdr->sample_rate, hdr->channels, hdr->bits_per_sample, hdr->format_tag);
 
         /* Set up WASAPI render on the default endpoint */
         hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL,
@@ -1365,12 +1520,11 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         renderfmt = (WAVEFORMATEX *)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
         if (!renderfmt) goto session_cleanup;
         ZeroMemory(renderfmt, sizeof(WAVEFORMATEX));
-        renderfmt->wFormatTag      = hdr.format_tag;
-        renderfmt->nChannels       = hdr.channels;
-        renderfmt->nSamplesPerSec  = hdr.sample_rate;
-        renderfmt->wBitsPerSample  = hdr.bits_per_sample;
-        renderfmt->nBlockAlign     = hdr.block_align ? hdr.block_align
-                                     : (WORD)((hdr.channels * hdr.bits_per_sample) / 8);
+        renderfmt->wFormatTag      = hdr->format_tag;
+        renderfmt->nChannels       = hdr->channels;
+        renderfmt->nSamplesPerSec  = hdr->sample_rate;
+        renderfmt->wBitsPerSample  = hdr->bits_per_sample;
+        renderfmt->nBlockAlign     = hdr->block_align;
         renderfmt->nAvgBytesPerSec = renderfmt->nSamplesPerSec * renderfmt->nBlockAlign;
         renderfmt->cbSize          = 0;
         render_block_align         = renderfmt->nBlockAlign;
@@ -1400,30 +1554,9 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 
         /* Receive loop */
         while (!d->stop) {
-            AudioFrameHeader fh;
-            UINT32 frames_in_payload;
+            UINT32 frames_in_payload = asb_audio_receive(&session);
             UINT32 frame_offset = 0;
-
-            if (!recv_exact(d, s, &fh, sizeof(fh), RECV_AUDIO)) break;
-            if (fh.bytes == 0 || fh.bytes > 4 * 1024 * 1024 ||
-                !render_block_align || fh.bytes % render_block_align) break;
-
-            if (fh.bytes > scratch_cap) {
-                BYTE *nb = scratch
-                    ? (BYTE *)HeapReAlloc(GetProcessHeap(), 0, scratch, fh.bytes)
-                    : (BYTE *)HeapAlloc(GetProcessHeap(), 0, fh.bytes);
-                if (!nb) break;
-                scratch = nb;
-                scratch_cap = fh.bytes;
-            }
-            if (!recv_exact(d, s, scratch, (int)fh.bytes, RECV_PAYLOAD)) break;
-
-            /* Host-side mute: keep draining the socket but don't push to WASAPI */
-            if (d->audio_muted) continue;
-
-            frames_in_payload = fh.bytes / render_block_align;
-            if (frames_in_payload == 0) continue;
-
+            if (!frames_in_payload) break;
             while (frame_offset < frames_in_payload && !d->stop && !d->audio_muted) {
                 UINT32 padding, free_frames, frames_to_write;
                 BYTE *dst;
@@ -1447,7 +1580,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
                 if (frames_to_write > free_frames) frames_to_write = free_frames;
                 hr = IAudioRenderClient_GetBuffer(pRC, frames_to_write, &dst);
                 if (FAILED(hr)) goto session_cleanup;
-                memcpy(dst, scratch + (size_t)frame_offset * render_block_align,
+                memcpy(dst, session.pcm + (size_t)frame_offset * render_block_align,
                     (size_t)frames_to_write * render_block_align);
                 hr = IAudioRenderClient_ReleaseBuffer(pRC, frames_to_write, 0);
                 if (FAILED(hr)) goto session_cleanup;
@@ -1462,6 +1595,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         }
 
 session_cleanup:
+        asb_audio_close(&session);
         if (stream_started && pAC) {
             IAudioClient_Stop(pAC);
             stream_started = FALSE;
@@ -1488,7 +1622,6 @@ session_cleanup:
         }
     }
 
-    if (scratch) HeapFree(GetProcessHeap(), 0, scratch);
     if (audio_task) AvRevertMmThreadCharacteristics(audio_task);
     if (com_ok)  CoUninitialize();
     return 0;
@@ -1754,19 +1887,6 @@ static void idd_request_render(VmDisplayIdd *d, BOOL resize)
     if (d->shared_wake) SetEvent(d->shared_wake);
 }
 
-static BOOL idd_send_gpu(SOCKET s, const DisplayGpuPacket *packet)
-{
-    const char *bytes = (const char *)packet;
-    int remaining = sizeof(*packet);
-    while (remaining) {
-        int sent = send(s, bytes, remaining, 0);
-        if (sent <= 0) return FALSE;
-        bytes += sent;
-        remaining -= sent;
-    }
-    return TRUE;
-}
-
 static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
                                     const DisplayGpuPacket *caps, AsbGpuBroker **broker)
 {
@@ -1822,7 +1942,7 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
     if (device) ID3D11Device5_Release(device);
     if (adapter) IDXGIAdapter_Release(adapter);
     if (dxgi) IDXGIDevice_Release(dxgi);
-    return idd_send_gpu(socket, &reply);
+    return idd_wr_full(socket, &reply, sizeof(reply));
 }
 
 static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
@@ -1881,7 +2001,7 @@ static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
     if (fence) ID3D11Fence_Release(fence);
     if (device) ID3D11Device5_Release(device);
     reply.status = (UINT32)hr;
-    BOOL sent = idd_send_gpu(socket, &reply);
+    BOOL sent = idd_wr_full(socket, &reply, sizeof(reply));
     return sent && SUCCEEDED(hr);
 }
 
@@ -1902,7 +2022,7 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
         d->size_reconnect_until = GetTickCount64() + 10000;
     }
     LeaveCriticalSection(&d->frame_cs);
-    return !packet.type || idd_send_gpu(s, &packet);
+    return !packet.type || idd_wr_full(s, &packet, sizeof(packet));
 }
 
 static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
@@ -1925,10 +2045,114 @@ static BOOL idd_window_controls_size(VmDisplayIdd *d)
         (d->shared_resize || (!d->shared_ready && GetTickCount64() < d->size_reconnect_until));
 }
 
+static RECT idd_window_frame(UINT dpi, BOOL toolbar)
+{
+    RECT frame = {0};
+    AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    if (toolbar) frame.top = -MulDiv(40, dpi, 96);
+    return frame;
+}
+
+static const struct {
+    UINT hit, index;
+    WCHAR glyph;
+} caption_buttons[] = {{HTMINBUTTON, 2, L'\xe921'}, {HTMAXBUTTON, 3, L'\xe922'}, {HTCLOSE, 5, L'\xe8bb'}};
+
+static RECT idd_caption_rect(VmDisplayIdd *d, int right, int button)
+{
+    int width = d->caption_width / ARRAYSIZE(caption_buttons);
+    int left = right - d->caption_width + button * width;
+    RECT rect = {left, d->bar_inset, left + width, d->bar_height};
+    return rect;
+}
+
+static UINT idd_caption_hit(VmDisplayIdd *d, int right, POINT point)
+{
+    for (int i = 0; i < ARRAYSIZE(caption_buttons); i++) {
+        RECT rect = idd_caption_rect(d, right, i);
+        if (PtInRect(&rect, point)) return caption_buttons[i].hit;
+    }
+    return 0;
+}
+
+static void idd_caption_state(VmDisplayIdd *d, UINT hover, UINT pressed)
+{
+    if (d->caption_hover == hover && d->caption_pressed == pressed) return;
+    d->caption_hover = hover;
+    d->caption_pressed = pressed;
+    RECT buttons;
+    GetClientRect(d->hwnd, &buttons);
+    buttons.left = buttons.right - d->caption_width;
+    buttons.bottom = d->bar_height;
+    InvalidateRect(d->hwnd, &buttons, FALSE);
+    if (hover && !pressed) {
+        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE | TME_NONCLIENT, d->hwnd, 0};
+        TrackMouseEvent(&track);
+    }
+}
+
+static void idd_update_frame(VmDisplayIdd *d)
+{
+    UINT dpi = GetDpiForWindow(d->hwnd);
+    RECT frame = {0};
+    if (d->caption_pressed && GetCapture() == d->hwnd) ReleaseCapture();
+    if (d->bar_icon) DestroyIcon(d->bar_icon);
+    if (d->caption_font) DeleteObject(d->caption_font);
+    d->bar_icon = NULL;
+    d->caption_font = NULL;
+    d->caption_hover = d->caption_pressed = 0;
+    d->caption_width = 0;
+    if (!d->in_grid && !d->fullscreen && agent_overlay_is_ready(d->agent_overlay)) {
+        frame = idd_window_frame(dpi, TRUE);
+        d->caption_width = (int)ARRAYSIZE(caption_buttons) * MulDiv(46, dpi, 96);
+        d->caption_font = CreateFontW(-MulDiv(10, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
+        LoadIconWithScaleDown(d->hInstance, MAKEINTRESOURCEW(IDI_APPSANDBOX),
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), &d->bar_icon);
+    }
+    d->bar_inset = IsZoomed(d->hwnd) ? frame.bottom : 0;
+    d->bar_height = d->bar_inset - frame.top;
+    agent_overlay_set_layout(d->agent_overlay,d->fullscreen,d->bar_height,d->bar_inset,d->caption_width);
+}
+
+static void idd_paint_title(VmDisplayIdd *d, HDC dc)
+{
+    BOOL light = agent_overlay_light(d->agent_overlay);
+    RECT bar;
+    GetClientRect(d->hwnd, &bar);
+    bar.bottom = d->bar_height;
+    SetDCBrushColor(dc, light ? RGB(243,243,243) : RGB(35,37,42));
+    FillRect(dc, &bar, GetStockObject(DC_BRUSH));
+    if (d->bar_icon) {
+        UINT dpi = GetDpiForWindow(d->hwnd);
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        DrawIconEx(dc, MulDiv(13,dpi,96), (d->bar_height+d->bar_inset-size)/2, d->bar_icon, size, size, 0, NULL, DI_NORMAL);
+    }
+    HGDIOBJ prior = SelectObject(dc, d->caption_font);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < ARRAYSIZE(caption_buttons); i++) {
+        RECT rect = idd_caption_rect(d, bar.right, i);
+        UINT hit = caption_buttons[i].hit;
+        WCHAR glyph = hit == HTMAXBUTTON && IsZoomed(d->hwnd) ? L'\xe923' : caption_buttons[i].glyph;
+        BOOL hot = d->caption_hover == hit;
+        if (hot) {
+            BOOL pressed = d->caption_pressed == hit;
+            COLORREF fill = light ? (pressed ? RGB(212,212,212) : RGB(226,226,226)) :
+                                    (pressed ? RGB(69,71,76) : RGB(54,56,61));
+            if (hit == HTCLOSE) fill = pressed ? RGB(167,37,25) : RGB(196,43,28);
+            SetDCBrushColor(dc, fill);
+            FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+        }
+        SetTextColor(dc, light && !(hot && hit == HTCLOSE) ? RGB(25,27,32) : RGB(244,246,250));
+        DrawTextW(dc, &glyph, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SelectObject(dc, prior);
+}
+
 static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *clamped)
 {
     RECT rc;
-    if (!GetClientRect(d->hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
+    if (!d->render_hwnd || !GetClientRect(d->render_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
     BOOL windows = !_wcsicmp(d->os_type, L"Windows");
     DisplayWindowSize minimum = display_window_minimum(windows, d->shared_small_modes);
     DisplayWindowSize size = display_window_size((UINT)rc.right, (UINT)rc.bottom, minimum,
@@ -1941,7 +2165,6 @@ static BOOL idd_window_size(VmDisplayIdd *d, UINT *width, UINT *height, BOOL *cl
 
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 {
-    RECT rc;
     UINT width, height, mode, refresh;
     BOOL active, resize_window = FALSE;
     if (!d || !d->hwnd) return;
@@ -1987,12 +2210,8 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             if (d->size_mode == DISPLAY_SIZE_WINDOW) return;
             ShowWindow(d->hwnd, SW_RESTORE);
         }
-        rc.left = rc.top = 0;
-        rc.right = (LONG)width;
-        rc.bottom = (LONG)height;
-        AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
-            FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd));
-        SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+        RECT frame = idd_window_frame(GetDpiForWindow(d->hwnd), d->bar_height != 0);
+        SetWindowPos(d->hwnd, NULL, 0, 0, (LONG)width + frame.right - frame.left, (LONG)height + frame.bottom - frame.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
@@ -2094,7 +2313,7 @@ done:
     if (texture) texture->lpVtbl->Release(texture);
     offer.status = (UINT32)hr;
     LeaveCriticalSection(&d->frame_cs);
-    return idd_send_gpu(s, &offer);
+    return idd_wr_full(s, &offer, sizeof(offer));
 }
 
 static IDXGIAdapter *idd_gpu_adapter(const wchar_t *device_path)
@@ -2585,11 +2804,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
 
     if (frame_uploaded && d->hwnd) {
         LONG size = MAKELONG(d->frame_width, d->frame_height);
-        if (InterlockedExchange(&d->rendered_size, size) != size ||
-            d->title_muted != d->audio_muted) {
-            d->title_muted = d->audio_muted;
-            PostMessageW(d->hwnd, WM_IDD_TITLE_CHANGED, 0, 0);
-        }
+        InterlockedExchange(&d->rendered_size, size);
     }
     d->ctx->lpVtbl->OMSetRenderTargets(d->ctx, 1, &d->rtv, NULL);
     d->ctx->lpVtbl->RSSetViewports(d->ctx, 1, &vp);
@@ -3033,7 +3248,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         if (query.session) {
             DWORD send_timeout = 1000;
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_timeout, sizeof(send_timeout));
-            if (!idd_send_gpu(s, &query)) shutdown(s, SD_BOTH);
+            if (!idd_wr_full(s, &query, sizeof(query))) shutdown(s, SD_BOTH);
         }
 
         idd_log(d, L"Frame channel connected.");
@@ -3129,7 +3344,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     }
                     LeaveCriticalSection(&d->frame_cs);
                     packet.status = status;
-                    if (!idd_send_gpu(s, &packet)) break;
+                    if (!idd_wr_full(s, &packet, sizeof(packet))) break;
                 } else if (packet.type == DISPLAY_GPU_RESIZED) {
                     if ((packet.status == (UINT32)E_INVALIDARG || packet.status == EINVAL) &&
                         packet.slot == DISPLAY_SIZE_WINDOW && packet.handle > DISPLAY_MAX_REFRESH) {
@@ -3396,43 +3611,52 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
 
 static void idd_append_options(HMENU menu,BOOL windowsGuest)
 {
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MICROPHONE, L"Share microphone");
     AppendMenuW(menu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
-    AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USB, L"USB devices");
     AppendMenuW(menu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
+    AppendMenuW(menu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
+    if (windowsGuest)
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
     AppendMenuW(menu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
     if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
                     L"Automatically disable non AppSandbox displays");
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
-    if (windowsGuest)
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
     AppendMenuW(menu, MF_STRING, IDM_SHOW_LOG, L"Show Viewer Log");
+}
+
+static HMENU idd_submenu(HMENU menu, UINT command)
+{
+    MENUITEMINFOW item = {sizeof(item)};
+    item.fMask = MIIM_SUBMENU;
+    item.hSubMenu = CreatePopupMenu();
+    if (!item.hSubMenu) return NULL;
+    if (SetMenuItemInfoW(menu, command, FALSE, &item)) return item.hSubMenu;
+    DestroyMenu(item.hSubMenu);
+    return NULL;
 }
 
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
-    wchar_t title[300];
     MSG msg;
     HRESULT apartment = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     ensure_idd_class(d->hInstance);
 
-    swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
-
     /* Compute outer window size so the client area is exactly 1920x1080 */
     {
         DWORD style   = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | (d->grid_only ? 0 : WS_VISIBLE);
         DWORD exstyle = 0;
-        RECT wr = { 0, 0, 1920, 1080 };
-        AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+        RECT frame = idd_window_frame(GetDpiForSystem(), TRUE);
 
         d->hwnd = CreateWindowExW(
-            exstyle, IDD_DISPLAY_CLASS, title, style,
+            exstyle, IDD_DISPLAY_CLASS, d->vm_name, style,
             CW_USEDEFAULT, CW_USEDEFAULT,
-            wr.right - wr.left, wr.bottom - wr.top,
+            DEFAULT_WIDTH + frame.right - frame.left, DEFAULT_HEIGHT + frame.bottom - frame.top,
             NULL, NULL, d->hInstance, d);
     }
 
@@ -3449,18 +3673,8 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     }
 
-    /* Add options to the system menu (right-click title bar) */
-    {
-        HMENU sysmenu = GetSystemMenu(d->hwnd, FALSE);
-        if (sysmenu) {
-            AppendMenuW(sysmenu, MF_SEPARATOR, 0, NULL);
-            idd_append_options(sysmenu,!_wcsicmp(d->os_type,L"Windows"));
-            CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                          MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
-        }
-    }
+    d->mic_menu = CreatePopupMenu();
+    d->usb_menu = CreatePopupMenu();
 
     /* Bring the display window to the foreground on open */
     if (!d->grid_only) {
@@ -3532,7 +3746,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->render_retry_at = GetTickCount64() + 1000;
     }
     if (SUCCEEDED(apartment))
-        d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
+        d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_VIEWER_OPTIONS,d->vm_id);
 
     SendMessageW(d->hwnd,WM_IDD_GRID,0,0);
 
@@ -3605,11 +3819,14 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
     idd_update_relative_mouse(d);
     agent_overlay_cancel_input(d->agent_overlay);
     InterlockedExchange(&d->fullscreen,enabled);
+    idd_update_frame(d);
     if (enabled && !ui_fit_fullscreen(d->hwnd,MonitorFromWindow(d->hwnd,MONITOR_DEFAULTTONEAREST)))
         InterlockedExchange(&d->fullscreen,FALSE);
-    if (!d->fullscreen) ui_restore_window(d->hwnd,&d->windowed_placement,d->windowed_style);
+    if (!d->fullscreen) {
+        if (enabled) idd_update_frame(d);
+        ui_restore_window(d->hwnd,&d->windowed_placement,d->windowed_style);
+    }
     d->input_sizing=FALSE;
-    agent_overlay_set_fullscreen(d->agent_overlay,d->fullscreen);
     idd_update_display_size(d,FALSE);
     idd_update_relative_mouse(d);
     asb_events_changed();
@@ -3651,6 +3868,8 @@ static void idd_apply_grid(VmDisplayIdd *d)
         if (!ui_make_borderless(d->hwnd,&d->windowed_placement,&d->windowed_style)) return;
         SetWindowLongPtrW(d->hwnd,GWLP_HWNDPARENT,(LONG_PTR)d->main_hwnd);
         d->in_grid=TRUE;
+        agent_overlay_cancel_input(d->agent_overlay);
+        idd_update_frame(d);
         EnterCriticalSection(&d->frame_cs);
         d->size_mode=DISPLAY_SIZE_WINDOW;
         LeaveCriticalSection(&d->frame_cs);
@@ -3705,76 +3924,279 @@ static void idd_apply_grid(VmDisplayIdd *d)
     idd_update_relative_mouse(d);
 }
 
-static int idd_viewer_hdr_state(VmDisplayIdd *d, AsbVm vm)
+static int idd_frame_hdr_state(VmDisplayIdd *d, int state)
 {
-    int state = asb_vm_display_hdr_state(vm);
     if (state < 0) return -1;
-    EnterCriticalSection(&d->frame_cs);
     BOOL ready = d->shared_ready && !d->shared_disabled && d->shared_front >= 0;
     state = display_hdr_frame_state(state, d->shared_format == DXGI_FORMAT_R16G16B16A16_FLOAT,
         d->shared_format == DXGI_FORMAT_R10G10B10A2_UNORM && (d->shared_color_flags & DISPLAY_GPU_COLOR_PQ),
         d->shared_color_flags);
-    LeaveCriticalSection(&d->frame_cs);
     return ready ? state : -1;
 }
 
-static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
+static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
 {
-    AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-    int hdr = idd_viewer_hdr_state(d, vm);
-    *enabled=28;*checked=0;
-    if (!d->in_grid && agent_overlay_is_ready(d->agent_overlay)) *enabled|=128;
-    if (d->fullscreen) *checked|=128;
+    if (!d->mic_menu) mic.supported = 0;
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    int usb = vm && vm->usb_eject_supported && d->usb_menu && !d->usb_changing ? hcs_get_usb(vm, NULL, NULL) : -1;
+    return asb_viewer_sharing_state(mic, TRUE, d->audio_muted, d->share_clipboard,
+        agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
+}
+
+static BOOL idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked,BOOL polling)
+{
+    VmInstance *inst=asb_find_vm_by_id(d->vm_id);
+    AsbVm vm=(AsbVm)inst;
+    int hdr=asb_vm_display_hdr_state(vm);
+    if (polling) {
+        if (!TryEnterCriticalSection(&d->frame_cs)) return FALSE;
+    } else EnterCriticalSection(&d->frame_cs);
+    hdr=idd_frame_hdr_state(d,hdr);
+    BOOL match=idd_can_match_window(d);
+    BOOL matching=match && d->size_mode==DISPLAY_SIZE_WINDOW;
+    LeaveCriticalSection(&d->frame_cs);
+    DWORD sharing=idd_sharing_state(d,asb_mic_status(d->vm_id));
+    *enabled=LOWORD(sharing)|ASB_VIEWER_HOTKEYS;
+    *checked=HIWORD(sharing);
+    if (d->main_hwnd && !d->in_grid && inst && inst->running && !inst->is_template && !inst->starting && !inst->building_vhdx) {
+        *enabled|=1u<<FORCE_STOP_INDEX;
+        if (!inst->shutdown_requested) *enabled|=1u<<SHUTDOWN_INDEX;
+    }
+    *enabled|=1u<<FULLSCREEN_HINT_INDEX;
+    if (d->fullscreen_hint) *checked|=1u<<FULLSCREEN_HINT_INDEX;
+    if (!d->in_grid && agent_overlay_is_ready(d->agent_overlay)) *enabled|=ASB_VIEWER_FULLSCREEN;
+    if (d->fullscreen) *checked|=ASB_VIEWER_FULLSCREEN;
     if (!_wcsicmp(d->os_type,L"Windows")) {
         int state=asb_vm_display_monitor_state(vm);
-        if (state>=0) *enabled|=256;
-        if (state>0) *checked|=256;
+        if (state>=0) *enabled|=ASB_VIEWER_AUTO_DISPLAYS;
+        if (state>0) *checked|=ASB_VIEWER_AUTO_DISPLAYS;
     }
-    *enabled|=512;
-    if (hdr >= 0) *enabled|=64;
-    if (hdr > 0) *checked|=64;
-    if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=32;
-    if (asb_vm_sas_supported(vm)) *enabled|=1;
-    EnterCriticalSection(&d->frame_cs);
-    if (idd_can_match_window(d)) {
-        if (!d->in_grid) *enabled|=2;
-        if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
-    }
-    LeaveCriticalSection(&d->frame_cs);
-    if (d->share_clipboard) *checked|=4;
-    if (d->transmit_hotkeys) *checked|=8;
-    if (d->audio_muted) *checked|=16;
+    *enabled|=ASB_VIEWER_LOG;
+    if (hdr >= 0) *enabled|=ASB_VIEWER_HDR;
+    if (hdr > 0) *checked|=ASB_VIEWER_HDR;
+    if (asb_vm_sas_supported(vm)) *enabled|=ASB_VIEWER_SAS;
+    if (match && !d->in_grid) *enabled|=ASB_VIEWER_MATCH;
+    if (matching) *checked|=ASB_VIEWER_MATCH;
+    if (d->transmit_hotkeys) *checked|=ASB_VIEWER_HOTKEYS;
+    return TRUE;
 }
 
 static void idd_update_options(HMENU menu,UINT enabled,UINT checked)
 {
     for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
+        if (!g_viewer_commands[i]) continue;
         EnableMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((enabled&(1u<<i))?MF_ENABLED:MF_GRAYED));
         CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
     }
 }
 
-HMENU vm_display_idd_options_menu(VmDisplayIdd *display)
+static void usb_action(const UsbSelection *device, UINT *state, wchar_t *text, size_t capacity)
+{
+    int disabled = 0;
+    const char *storage = device && device->storage ? asb_usb_storage_state(device->state) : NULL;
+    const char *action = !device ? "Disconnected" : device->restore_failed ?
+        "Retry host driver restore" : asb_usb_action(storage, &disabled);
+    *state = device ? MFS_CHECKED : MFS_DISABLED;
+    if (disabled) *state |= MFS_DISABLED;
+    swprintf_s(text, capacity, L"\t%hs", action);
+}
+
+static const UsbSelection *usb_menu_device(const UsbSelection *devices, int count, UINT64 key)
+{
+    for (int i = 0; i < count; ++i)
+        if (_wcstoui64(devices[i].device_id + 4, NULL, 16) == key) return &devices[i];
+    return NULL;
+}
+
+BOOL vm_display_idd_refresh_usb(HMENU menu, UINT64 vm_id)
+{
+    if (GetMenuState(menu, IDM_USB_FIRST, MF_BYCOMMAND) == (UINT)-1) return FALSE;
+    UsbSelection devices[ASB_USB_PORTS];
+    int count = hcs_get_usb(asb_find_vm_by_id(vm_id), devices, NULL);
+    if (count < 0) return FALSE;
+    BOOL changed = FALSE;
+    for (UINT id = IDM_USB_FIRST; id < IDM_USB_AVAILABLE; id += 16) {
+        MENUITEMINFOW item = {sizeof(item)};
+        wchar_t label[540];
+        item.fMask = MIIM_STRING | MIIM_DATA;
+        item.dwTypeData = label;
+        item.cch = ARRAYSIZE(label);
+        if (!GetMenuItemInfoW(menu, id, FALSE, &item)) break;
+        wchar_t *action = wcschr(label, L'\t');
+        if (!action) continue;
+        wchar_t next[32];
+        usb_action(usb_menu_device(devices, count, item.dwItemData), &item.fState, next, ARRAYSIZE(next));
+        if (!wcscmp(action, next)) continue;
+        wcscpy_s(action, ARRAYSIZE(label) - (action - label), next);
+        item.fMask = MIIM_STRING | MIIM_STATE;
+        if (SetMenuItemInfoW(menu, id, FALSE, &item)) changed = TRUE;
+    }
+    return changed;
+}
+
+static void usb_menu(HMENU menu, UINT64 vm_id)
+{
+    while (GetMenuItemCount(menu) > 0)
+        if (!DeleteMenu(menu, 0, MF_BYPOSITION)) return;
+    UsbSelection devices[64];
+    VmInstance *vm = asb_find_vm_by_id(vm_id);
+    int connected = vm && vm->usb_eject_supported ? hcs_get_usb(vm, devices, NULL) : -1;
+    if (connected < 0) {
+        AppendMenuW(menu, MF_GRAYED, 0, L"USB devices are unavailable");
+        return;
+    }
+    for (int available = 0; available <= 1; ++available) {
+        if (available && connected) AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        if (available && connected == ASB_USB_PORTS) {
+            AppendMenuW(menu, MF_GRAYED, 0, L"All USB ports are in use");
+            break;
+        }
+        UINT count = available ? usb_device_list(devices, ARRAYSIZE(devices), NULL) : (UINT)connected;
+        if (!count) {
+            if (available) AppendMenuW(menu, MF_GRAYED, 0, L"No USB devices available");
+            continue;
+        }
+        AppendMenuW(menu, MF_GRAYED, 0, available ? L"Available" : L"Connected to this VM");
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t label[540], *out = label;
+            for (const wchar_t *p = devices[i].name; *p; ++p) {
+                if (*p == L'&') *out++ = L'&';
+                *out++ = *p < L' ' ? L' ' : *p;
+            }
+            MENUITEMINFOW item = {sizeof(item)};
+            size_t remaining = ARRAYSIZE(label) - (out - label);
+            if (available) wcscpy_s(out, remaining, L"\tConnect");
+            else usb_action(&devices[i], &item.fState, out, remaining);
+            item.fMask = MIIM_STRING | MIIM_DATA | MIIM_ID | MIIM_STATE;
+            item.dwTypeData = label;
+            item.dwItemData = _wcstoui64(devices[i].device_id + 4, NULL, 16);
+            item.wID = (available ? IDM_USB_AVAILABLE : IDM_USB_FIRST) + i * 16;
+            InsertMenuItemW(menu, (UINT)-1, TRUE, &item);
+        }
+        if (available) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, MF_GRAYED, 0, L"Connecting gives this VM exclusive device access.");
+        }
+    }
+}
+
+HMENU vm_display_idd_options_menu(VmDisplayIdd *display, UINT toolbar, UINT shortcut)
 {
     DWORD_PTR state=0;
     if (!vm_display_idd_is_open(display) ||
         !SendMessageTimeoutW(display->hwnd,WM_IDD_OPTION_STATE,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,&state) ||
-        !state) return NULL;
+        !state || (shortcut && (shortcut != ASB_VIEWER_USB || !(LOWORD(state) & shortcut)))) return NULL;
     HMENU menu=CreatePopupMenu();
     if (!menu) return NULL;
+    if (shortcut == ASB_VIEWER_USB) {
+        usb_menu(menu, display->vm_id);
+        return menu;
+    }
     idd_append_options(menu,!_wcsicmp(display->os_type,L"Windows"));
     idd_update_options(menu,LOWORD(state),HIWORD(state));
+    if ((LOWORD(state) & ASB_VIEWER_USB) && !(toolbar & ASB_VIEWER_USB)) {
+        HMENU usb = idd_submenu(menu, IDM_USB);
+        if (usb) usb_menu(usb, display->vm_id);
+        else EnableMenuItem(menu, IDM_USB, MF_BYCOMMAND | MF_GRAYED);
+    }
+    for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i)
+        if (toolbar & ASB_VIEWER_TOOLBAR & (1u<<i)) DeleteMenu(menu,g_viewer_commands[i],MF_BYCOMMAND);
     return menu;
 }
 
-void vm_display_idd_select_option(VmDisplayIdd *display,UINT command)
+void vm_display_idd_select_option(VmDisplayIdd *display,HMENU menu,UINT command,UINT shortcut)
 {
     if (!vm_display_idd_is_open(display)) return;
+    if (menu && command >= IDM_USB_FIRST && command < IDM_USB_END) {
+        MENUITEMINFOW item = {sizeof(item)};
+        item.fMask = MIIM_DATA | MIIM_STATE;
+        if (GetMenuItemInfoW(menu, command, FALSE, &item) && !(item.fState & MFS_DISABLED))
+            PostMessageW(display->hwnd, WM_IDD_USB_SELECT, (display->token << 1) | (command >= IDM_USB_AVAILABLE),
+                         (LPARAM)item.dwItemData);
+        return;
+    }
     for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
-        if (g_viewer_commands[i]==command) {
+        if (!g_viewer_commands[i]) continue;
+        if (g_viewer_commands[i]==command || (shortcut==(1u<<i) && (shortcut & ASB_VIEWER_TOOLBAR))) {
             PostMessageW(display->hwnd,WM_IDD_VIEWER_OPTIONS,i,1);
             return;
         }
+    }
+}
+
+typedef struct {
+    UINT64 id, session;
+    HWND viewer;
+    UINT_PTR token;
+    wchar_t device_id[21];
+    BOOL connect, force;
+} UsbChange;
+
+static DWORD WINAPI change_usb(void *arg)
+{
+    UsbChange *job = arg;
+    VmInstance *vm = asb_find_vm_by_id(job->id);
+    HRESULT hr = vm ? hcs_set_usb(vm, job->session, job->connect, job->device_id, job->force) : E_NOT_VALID_STATE;
+    PostMessageW(job->viewer, WM_IDD_USB_RESULT, (job->token << 1) | job->connect, (LPARAM)hr);
+    free(job);
+    return 0;
+}
+
+static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
+{
+    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
+    if (!vm || !vm->usb_eject_supported) return;
+    UsbSelection devices[ASB_USB_PORTS];
+    const UsbSelection *device = NULL;
+    if (!connect) {
+        int count = hcs_get_usb(vm, devices, NULL);
+        device = usb_menu_device(devices, count, key);
+        if (!device) {
+            MessageBoxW(d->hwnd, L"This device is no longer available. Reopen USB devices to refresh the list.",
+                        L"USB devices", MB_ICONWARNING);
+            return;
+        }
+        if (asb_usb_returning(device->state)) return;
+    }
+    BOOL force = FALSE;
+    int retry = 0;
+    const char *warning = device && device->storage && !device->restore_failed ?
+        asb_usb_eject_warning(asb_usb_storage_state(device->state), asb_file_pending(d->vm_id), &retry) : NULL;
+    if (warning) {
+        wchar_t message[256];
+        if (!MultiByteToWideChar(CP_UTF8, 0, warning, -1, message, ARRAYSIZE(message))) return;
+        TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Eject safely"}, {IDYES, L"Disconnect anyway"}};
+        TASKDIALOGCONFIG dialog = { sizeof(dialog) };
+        wchar_t title[288];
+        swprintf_s(title, ARRAYSIZE(title), L"Disconnect %s?", device->name);
+        dialog.hwndParent = d->hwnd;
+        dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        dialog.pszWindowTitle = L"USB devices";
+        dialog.pszMainIcon = TD_WARNING_ICON;
+        dialog.pszMainInstruction = title;
+        dialog.pszContent = message;
+        dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        dialog.nDefaultButton = IDCANCEL;
+        dialog.cButtons = retry ? 2 : 1;
+        dialog.pButtons = retry ? buttons : buttons + 1;
+        int confirmed = 0;
+        if (FAILED(TaskDialogIndirect(&dialog, &confirmed, NULL, NULL)) || d->stop) return;
+        force = confirmed == IDYES;
+        if (!force && (!retry || confirmed != IDOK)) return;
+    }
+    UsbChange *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->id = d->vm_id;
+    job->session = d->usb_session;
+    job->viewer = d->hwnd;
+    job->token = d->token;
+    job->connect = connect;
+    job->force = force;
+    swprintf_s(job->device_id, ARRAYSIZE(job->device_id), L"usb-%016llx", key);
+    d->usb_changing = TRUE;
+    if (!QueueUserWorkItem(change_usb, job, WT_EXECUTELONGFUNCTION)) {
+        d->usb_changing = FALSE;
+        free(job);
     }
 }
 
@@ -3784,6 +4206,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     if (msg == WM_CREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        VmDisplayIdd *viewer = cs->lpCreateParams;
+        if (!SetPropW(hwnd, ASB_VIEWER_VM_ID_PROPERTY, (HANDLE)(UINT_PTR)viewer->vm_id)) return -1;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
         AddClipboardFormatListener(hwnd);
         return 0;
@@ -3791,9 +4215,84 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     d = (VmDisplayIdd *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
+    if ((msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP || msg == WM_NCRBUTTONDBLCLK) && wp == HTCAPTION)
+        return 0;
+
+    if (d && d->bar_height) {
+        if (msg==WM_NCCALCSIZE && wp) {
+            RECT *client=&((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
+            LONG top=client->top;
+            DefWindowProcW(hwnd,msg,wp,lp);
+            client->top=top;
+            return 0;
+        }
+        if (msg==WM_GETTITLEBARINFOEX && lp) {
+            TITLEBARINFOEX *info=(TITLEBARINFOEX *)lp;
+            LRESULT result=DefWindowProcW(hwnd,msg,wp,lp);
+            if (info->cbSize!=sizeof(*info)) return result;
+            RECT bar;
+            GetClientRect(hwnd,&bar);
+            bar.top=d->bar_inset;
+            bar.bottom=d->bar_height;
+            MapWindowPoints(hwnd,NULL,(POINT *)&bar,2);
+            info->rcTitleBar=bar;
+            for (int i=0;i<ARRAYSIZE(caption_buttons);i++) {
+                RECT rect=idd_caption_rect(d,bar.right,i);
+                OffsetRect(&rect,0,bar.top-d->bar_inset);
+                info->rgrect[caption_buttons[i].index]=rect;
+            }
+            return result;
+        }
+        if (msg==WM_NCHITTEST) {
+            POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+            ScreenToClient(hwnd,&pt);
+            if (pt.y<d->bar_inset || pt.y>=d->bar_height) return DefWindowProcW(hwnd,msg,wp,lp);
+            RECT client;
+            GetClientRect(hwnd,&client);
+            if (pt.x<0 || pt.x>=client.right) return DefWindowProcW(hwnd,msg,wp,lp);
+            UINT button=idd_caption_hit(d,client.right,pt);
+            if (button) return button;
+            int edge=GetSystemMetricsForDpi(SM_CYSIZEFRAME,GetDpiForWindow(hwnd));
+            if (!IsZoomed(hwnd) && pt.y<edge) return HTTOP;
+            if (pt.x<d->bar_height-d->bar_inset) return HTSYSMENU;
+            return agent_overlay_hit_test(d->agent_overlay,pt)?HTCLIENT:HTCAPTION;
+        }
+        if (msg==WM_NCMOUSEMOVE || msg==WM_NCLBUTTONDOWN) {
+            UINT button=wp==HTMINBUTTON || wp==HTMAXBUTTON || wp==HTCLOSE ? (UINT)wp : 0;
+            if (msg==WM_NCLBUTTONDOWN && button) {
+                SetCapture(hwnd);
+                if (GetCapture()==hwnd) idd_caption_state(d,button,button);
+                return 0;
+            }
+            idd_caption_state(d,button,0);
+        } else if (msg==WM_CAPTURECHANGED || (msg==WM_NCMOUSELEAVE && !d->caption_pressed)) {
+            idd_caption_state(d,0,0);
+        } else if (d->caption_pressed && (msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)) {
+            POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
+            RECT client;
+            GetClientRect(hwnd,&client);
+            UINT pressed=d->caption_pressed;
+            BOOL over=idd_caption_hit(d,client.right,pt)==pressed;
+            if (msg==WM_MOUSEMOVE) idd_caption_state(d,over?pressed:0,pressed);
+            else {
+                ReleaseCapture();
+                if (over) {
+                    UINT command=pressed==HTCLOSE?SC_CLOSE:pressed==HTMINBUTTON?SC_MINIMIZE:IsZoomed(hwnd)?SC_RESTORE:SC_MAXIMIZE;
+                    ClientToScreen(hwnd,&pt);
+                    PostMessageW(hwnd,WM_SYSCOMMAND,command,MAKELPARAM(pt.x,pt.y));
+                }
+            }
+            return 0;
+        }
+    }
     if (d && d->grid_panel && msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) return 0;
     if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
     if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
+    if (d && d->bar_height && msg>=WM_MOUSEMOVE && msg<=WM_MBUTTONDBLCLK) {
+        int y=(SHORT)HIWORD(lp)-d->bar_height;
+        if (y<0 && !d->mouse_buttons) return 0;
+        lp=MAKELPARAM(LOWORD(lp),y);
+    }
 
     switch (msg) {
     case WM_IDD_GRID:
@@ -3802,18 +4301,44 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_IDD_OPTION_STATE:
         if (d && !d->stop) {
             UINT enabled,checked;
-            idd_viewer_option_state(d,&enabled,&checked);
+            idd_viewer_option_state(d,&enabled,&checked,FALSE);
             return MAKELRESULT(enabled,checked);
         }
         return 0;
     case WM_IDD_VIEWER_OPTIONS:
-        if (d && !d->stop && (lp || d->fullscreen)) {
+        if (d && !d->stop && (lp || !d->in_grid)) {
+            if (wp==(WPARAM)-1 && !d->fullscreen && !d->bar_height) {
+                idd_update_frame(d);
+                SetWindowPos(hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+            }
             UINT enabled=0,checked=0;
-            idd_viewer_option_state(d,&enabled,&checked);
-            if (wp<ARRAYSIZE(g_viewer_commands) && (enabled&(1u<<wp))) {
+            idd_viewer_option_state(d,&enabled,&checked,FALSE);
+            if (!lp && (wp==SHUTDOWN_INDEX || wp==FORCE_STOP_INDEX) && (enabled&(1u<<wp))) {
+                PostMessageW(d->main_hwnd,WM_VIEWER_POWER,(d->token<<1)|(wp==FORCE_STOP_INDEX),(LPARAM)hwnd);
+                return 0;
+            }
+            if (!lp && wp >= IDM_USB_FIRST && wp < IDM_USB_END) {
+                vm_display_idd_select_option(d, d->usb_menu, (UINT)wp, 0);
+                return 0;
+            }
+            if (!lp && (enabled&ASB_VIEWER_MICROPHONE) &&
+                (wp==IDM_MIC_OFF || wp==IDM_MIC_BACKGROUND || (wp>=IDM_MIC_FIRST && wp<IDM_MIC_FIRST+256*16)) &&
+                GetMenuState(d->mic_menu,(UINT)wp,MF_BYCOMMAND)!=(UINT)-1) {
+                SendMessageW(hwnd,WM_SYSCOMMAND,wp,0);
+            } else if (wp<ARRAYSIZE(g_viewer_commands) && g_viewer_commands[wp] && (enabled&(1u<<wp))) {
+                if (!lp && g_viewer_commands[wp] == IDM_USB) {
+                    usb_menu(d->usb_menu, d->vm_id);
+                    agent_overlay_submenu(d->agent_overlay, (UINT)wp, d->usb_menu);
+                    return 0;
+                }
+                if (!lp && g_viewer_commands[wp] == IDM_MICROPHONE) {
+                    microphone_menu(d);
+                    agent_overlay_submenu(d->agent_overlay, (UINT)wp, d->mic_menu);
+                    return 0;
+                }
                 SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
                 if (lp) return 0;
-                idd_viewer_option_state(d,&enabled,&checked);
+                idd_viewer_option_state(d,&enabled,&checked,FALSE);
             }
             if (!lp) agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
         }
@@ -3828,14 +4353,26 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         }
         return 0;
-    case WM_INITMENU:
-        if (d) {
-            UINT enabled,checked;
-            HMENU menu = GetSystemMenu(hwnd, FALSE);
-            idd_viewer_option_state(d,&enabled,&checked);
-            idd_update_options(menu,enabled,checked);
+    case WM_IDD_USB_SELECT:
+        if (d && !d->stop && (wp >> 1) == d->token && !d->usb_changing) select_usb(d, wp & 1, (UINT64)lp);
+        return 0;
+    case WM_IDD_USB_RESULT:
+        if (d && !d->stop && (wp >> 1) == d->token) {
+            d->usb_changing = FALSE;
+            if (FAILED((HRESULT)lp)) {
+                wchar_t message[320];
+                swprintf_s(message, ARRAYSIZE(message), L"Could not %s the USB device (0x%08X).",
+                           wp & 1 ? L"connect" : L"release", (HRESULT)lp);
+                MessageBoxW(hwnd, (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE) ?
+                    TEXT(ASB_USB_AGENT_REQUIRED_MESSAGE) :
+                    (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ?
+                    TEXT(ASB_USB_DRIVE_BUSY_MESSAGE) :
+                    (HRESULT)lp == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ?
+                    L"This device is no longer available. Reopen USB devices to refresh the list." : message,
+                    L"USB devices", MB_ICONWARNING);
+            }
         }
-        break;
+        return 0;
     case WM_SYSCOMMAND:
         if (d && d->in_grid && (wp & 0xFFF0)==SC_CLOSE) {
             PostMessageW(d->main_hwnd,WM_EXIT_VIEWER_GRID,0,0);
@@ -3861,7 +4398,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (d && (wp & 0xFFF0) == IDM_USE_HDR) {
             AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-            int state = idd_viewer_hdr_state(d, vm);
+            int state = asb_vm_display_hdr_state(vm);
+            EnterCriticalSection(&d->frame_cs);
+            state = idd_frame_hdr_state(d,state);
+            LeaveCriticalSection(&d->frame_cs);
             if (state >= 0 && FAILED(asb_vm_set_display_hdr_enabled(vm, !state)))
                 idd_log(d, L"Could not queue the HDR setting.");
             return 0;
@@ -3873,11 +4413,14 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 idd_log(d, L"Could not queue the display watcher setting.");
             return 0;
         }
+        if (d && (wp & 0xFFF0) == IDM_FULLSCREEN_HINT) {
+            d->fullscreen_hint = !d->fullscreen_hint;
+            if (!idd_display_settings_save(d))
+                idd_log(d, L"Could not save viewer settings.");
+            return 0;
+        }
         if (d && (wp & 0xFFF0) == IDM_SHARE_CLIPBOARD) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
             d->share_clipboard = !d->share_clipboard;
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
             SendMessageW(hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
             if (!idd_display_settings_save(d))
                 idd_log(d, L"Could not save viewer settings.");
@@ -3898,29 +4441,40 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 idd_log(d, L"Could not save viewer settings.");
             return 0;
         }
+        if (d && (wp & 0xFFF0) == IDM_MICROPHONE) {
+            if (!d->mic_menu) return 0;
+            POINT pt;
+            GetCursorPos(&pt);
+            microphone_menu(d);
+            UINT choice = TrackPopupMenu(d->mic_menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL);
+            if (choice) SendMessageW(hwnd, WM_SYSCOMMAND, choice, 0);
+            return 0;
+        }
+        if (d && (wp & 0xFFF0) == IDM_MIC_BACKGROUND) {
+            d->mic_background = !d->mic_background;
+            idd_microphone_focus(d, hwnd, TRUE);
+            if (!idd_display_settings_save(d))
+                idd_log(d, L"Could not save viewer settings.");
+            return 0;
+        }
+        if (d && (wp & 0xFFF0) == IDM_MIC_OFF) {
+            asb_mic_configure(d->vm_id, FALSE, "");
+            return 0;
+        }
+        if (d && wp >= IDM_MIC_FIRST && wp < IDM_MIC_FIRST + 256 * 16) {
+            MENUITEMINFOW item = {sizeof(item)};
+            item.fMask = MIIM_DATA;
+            if (GetMenuItemInfoW(d->mic_menu, (UINT)wp & 0xFFF0, FALSE, &item) && item.dwItemData)
+                asb_mic_configure(d->vm_id, TRUE, (const char *)item.dwItemData);
+            return 0;
+        }
         if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
-            wchar_t title[300];
             d->audio_muted = !d->audio_muted;
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_AUDIO_MUTE,
-                              MF_BYCOMMAND | (d->audio_muted ? MF_CHECKED : MF_UNCHECKED));
-            }
-            if (d->audio_muted)
-                swprintf_s(title, 300, L"\U0001F507 %s - IDD Display", d->vm_name);
-            else
-                swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
-            SetWindowTextW(hwnd, title);
             idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_XMIT_HOTKEYS) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
             d->transmit_hotkeys = !d->transmit_hotkeys;
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                              MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            }
             if (!d->transmit_hotkeys) {
                 /* Release anything the guest may be holding from this mode. */
                 idd_flush_held_keys(d);
@@ -3963,6 +4517,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             /* Stop recv threads */
             d->stop = TRUE;
+            asb_mic_viewer_focus(d->vm_id, FALSE, FALSE);
             idd_update_relative_mouse(d);
             if (d->shared_wake) SetEvent(d->shared_wake);
             if (d->shared_thread) {
@@ -4026,7 +4581,19 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        RemovePropW(hwnd, ASB_VIEWER_VM_ID_PROPERTY);
         KillTimer(hwnd, IDT_PRESENT);
+        if (d && d->bar_icon) DestroyIcon(d->bar_icon);
+        if (d && d->caption_font) DeleteObject(d->caption_font);
+        if (d && d->mic_menu) {
+            clear_microphones(d->mic_menu);
+            DestroyMenu(d->mic_menu);
+            d->mic_menu = NULL;
+        }
+        if (d && d->usb_menu) {
+            DestroyMenu(d->usb_menu);
+            d->usb_menu = NULL;
+        }
         if (d) idd_remove_kbd_hook(d);  /* safety net if WM_CLOSE was bypassed */
         if (d) {
             agent_overlay_destroy(d->agent_overlay);
@@ -4042,28 +4609,22 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
         if (d && (d->fullscreen || d->in_grid)) return 0;
-        DWORD style   = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
-        DWORD exstyle = (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE);
-        RECT wr;
+        RECT frame = idd_window_frame(GetDpiForWindow(hwnd), d && d->bar_height);
+        LONG border_width = frame.right - frame.left;
+        LONG border_height = frame.bottom - frame.top;
         BOOL match_window = d && idd_window_controls_size(d);
-        wr.left = 0; wr.top = 0;
-        wr.right = 320;
-        wr.bottom = 180;
+        LONG min_width = d && d->bar_height ? MulDiv(320, GetDpiForWindow(hwnd), 96) : 320;
+        LONG min_height = 180;
         if (match_window) {
             DisplayWindowSize minimum = display_window_minimum(!_wcsicmp(d->os_type, L"Windows"), d->shared_small_modes);
-            wr.right = max(wr.right, (LONG)minimum.width);
-            wr.bottom = max(wr.bottom, (LONG)minimum.height);
+            min_width = max(min_width, (LONG)minimum.width);
+            min_height = max(min_height, (LONG)minimum.height);
         }
-        AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
-        mmi->ptMinTrackSize.x = wr.right - wr.left;
-        mmi->ptMinTrackSize.y = wr.bottom - wr.top;
+        mmi->ptMinTrackSize.x = min_width + border_width;
+        mmi->ptMinTrackSize.y = min_height + border_height;
         if (d && d->frame_width > 0 && d->frame_height > 0) {
-            wr.left = 0; wr.top = 0;
-            wr.right = (LONG)(match_window ? DISPLAY_MAX_WIDTH : d->frame_width);
-            wr.bottom = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : d->frame_height);
-            AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
-            mmi->ptMaxTrackSize.x = wr.right - wr.left;
-            mmi->ptMaxTrackSize.y = wr.bottom - wr.top;
+            mmi->ptMaxTrackSize.x = (LONG)(match_window ? DISPLAY_MAX_WIDTH : d->frame_width) + border_width;
+            mmi->ptMaxTrackSize.y = (LONG)(match_window ? DISPLAY_MAX_HEIGHT : d->frame_height) + border_height;
         }
         return 0;
     }
@@ -4071,9 +4632,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (d) {
             RECT rc;
+            if (d->bar_height && ((wp==SIZE_MAXIMIZED && !d->bar_inset) || (wp==SIZE_RESTORED && d->bar_inset)))
+                idd_update_frame(d);
+            idd_microphone_focus(d, hwnd, FALSE);
             GetClientRect(hwnd, &rc);
             if (d->render_hwnd)
-                MoveWindow(d->render_hwnd, 0, 0, rc.right, rc.bottom, TRUE);
+                MoveWindow(d->render_hwnd, 0, d->bar_height, rc.right, max(0,rc.bottom-d->bar_height), TRUE);
             agent_overlay_resize(d->agent_overlay);
             idd_request_render(d, TRUE);
             if (d->size_mode == DISPLAY_SIZE_WINDOW) idd_update_display_size(d, FALSE);
@@ -4090,6 +4654,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && d->fullscreen) {
             ui_fit_fullscreen(d->hwnd,MonitorFromRect((RECT *)lp,MONITOR_DEFAULTTONEAREST));
             agent_overlay_resize(d->agent_overlay);
+            return 0;
+        }
+        if (d && !d->in_grid) {
+            RECT *target=(RECT *)lp;
+            idd_update_frame(d);
+            SetWindowPos(hwnd,NULL,target->left,target->top,target->right-target->left,target->bottom-target->top,
+                SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
             return 0;
         }
         break;
@@ -4137,14 +4708,32 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        if (d) idd_request_render(d, FALSE);
+        HDC dc=BeginPaint(hwnd, &ps);
+        if (d && d->bar_height) idd_paint_title(d,dc);
+        if (d && ps.rcPaint.bottom > d->bar_height) idd_request_render(d, FALSE);
         EndPaint(hwnd, &ps);
         return 0;
     }
 
     case WM_TIMER:
         if (wp == IDT_PRESENT && d) {
+            idd_microphone_focus(d, hwnd, FALSE);
+            ULONGLONG now = GetTickCount64();
+            if (now >= d->options_due) {
+                d->options_due = now + 250;
+                if (agent_overlay_submenu_open(d->agent_overlay, ASB_VIEWER_USB_INDEX) &&
+                    vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
+                    agent_overlay_submenu(d->agent_overlay, ASB_VIEWER_USB_INDEX, d->usb_menu);
+                if (d->in_grid) {
+                    DWORD options = idd_sharing_state(d, asb_mic_status(d->vm_id));
+                    if (options != d->grid_options && PostMessageW(d->main_hwnd,WM_GRID_OPTIONS,d->token,options))
+                        d->grid_options = options;
+                } else if (agent_overlay_is_ready(d->agent_overlay) && !IsIconic(hwnd)) {
+                    UINT enabled,checked;
+                    if (idd_viewer_option_state(d,&enabled,&checked,TRUE))
+                        agent_overlay_viewer_options(d->agent_overlay,enabled,checked,!_wcsicmp(d->os_type,L"Windows"));
+                }
+            }
             if (d->grid_dragging) idd_move_grid_preview(d);
             if (d->size_update_pending && !d->input_sizing && !IsIconic(hwnd))
                 idd_update_display_size(d, FALSE);
@@ -4162,17 +4751,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_IDD_FRAME_READY:
         if (d) idd_request_render(d, FALSE);
-        return 0;
-
-    case WM_IDD_TITLE_CHANGED:
-        if (d) {
-            wchar_t title[300];
-            UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-            swprintf_s(title, ARRAYSIZE(title), L"%s%s Display %ux%u",
-                d->audio_muted ? L"\U0001F507 " : L"",
-                d->vm_name, (UINT)LOWORD(size), (UINT)HIWORD(size));
-            SetWindowTextW(hwnd, title);
-        }
         return 0;
 
     case WM_CLIPBOARDUPDATE:
@@ -4253,6 +4831,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ACTIVATE:
         if (d) {
             d->input_focused = (LOWORD(wp) != WA_INACTIVE);
+            idd_microphone_focus(d, hwnd, FALSE);
             if (d->clipboard)
                 vm_clipboard_set_sync_enabled(d->clipboard, d->share_clipboard && d->input_focused && !IsIconic(hwnd));
             if (!d->input_focused) {
@@ -4333,11 +4912,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            POINT point;
-            BOOL menu = d && GetCursorPos(&point) && ScreenToClient(d->render_hwnd, &point) &&
-                agent_overlay_hit_test(d->agent_overlay, point);
-            if (menu)
+            POINT point={0};
+            BOOL positioned = d && GetCursorPos(&point) && ScreenToClient(hwnd, &point);
+            if (positioned && agent_overlay_hit_test(d->agent_overlay, point))
                 SetCursor(LoadCursorW(NULL, IDC_HAND));
+            else if (positioned && point.y < d->bar_height)
+                SetCursor(LoadCursorW(NULL, IDC_ARROW));
             else if (d && d->agent_control == ASB_CONTROL_AGENT)
                 SetCursor(LoadCursorW(NULL, IDC_ARROW));
             else if (d && (!d->cursor_visible || d->mouse_sync_pending))
@@ -4430,6 +5010,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     wcscpy_s(d->vm_name, 256, vm->name);
     wcscpy_s(d->vhdx_path, MAX_PATH, vm->vhdx_path);
     d->runtime_id   = vm->runtime_id;
+    d->usb_session  = vm->usb_session;
     wcscpy_s(d->os_type, 32, vm->os_type);
     wcscpy_s(d->gpu_id, 512, vm->gpu_id);
     d->hInstance    = hInstance;
@@ -4498,6 +5079,7 @@ void vm_display_idd_request_close(VmDisplayIdd *display)
 {
     if (!display || display->stop) return;
     display->stop = TRUE;
+    asb_mic_viewer_focus(display->vm_id, FALSE, FALSE);
     display->open = FALSE;
     if (display->shared_wake) SetEvent(display->shared_wake);
     if (display->hwnd) PostMessageW(display->hwnd, WM_CLOSE, 0, 0);

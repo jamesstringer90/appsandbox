@@ -15,7 +15,7 @@ int main(int argc,char**argv){
     for(int i=0;i<16;i++){ g.disk_guid[i]=0xD0+i; g.esp_part_guid[i]=0xE0+i; g.win_part_guid[i]=0x10+i; }
 
     uint8_t *ob; size_t ol;
-    int rc=bcd_build(tpl,(size_t)n,&g,&ob,&ol);
+    int rc=bcd_build(tpl,(size_t)n,&g,NULL,&ob,&ol);
     printf("bcd_build rc=%d  out_len=%zu  (template=%ld)\n",rc,ol,n);
     if(rc) return 1;
     FILE *o=fopen(tout,"wb"); fwrite(ob,1,ol,o); fclose(o);

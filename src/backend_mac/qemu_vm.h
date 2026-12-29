@@ -16,7 +16,7 @@
  */
 #import <Foundation/Foundation.h>
 
-@class AsbIvshmemTransport;
+@class AsbIvshmemTransport, AsbUsbPort;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -58,6 +58,7 @@ typedef NS_ENUM(int, QemuStorageController) {
 /* The shared-memory transport, available once the VM is Running. The core hands this to
  * VmAgentMac / VmSshProxyMac / VmClipboardMac (the ivshmem path). nil before start / after stop. */
 @property (nonatomic, strong, readonly, nullable) AsbIvshmemTransport *transport;
+@property (nonatomic, strong, readonly, nullable) AsbUsbPort *usb;
 @property (nonatomic, copy, readonly, nullable) NSString *gpuPayloadDirectory;
 @property (nonatomic, assign, readonly) int metalMemoryMb;
 @property (nonatomic, readonly) BOOL metalWorkerReady;

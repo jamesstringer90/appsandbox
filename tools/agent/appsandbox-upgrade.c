@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <wintrust.h>
@@ -17,8 +18,10 @@
 enum { AGENT_FILE_COUNT = 6, DEVCON_FILE = AGENT_FILE_COUNT, PAD_DRIVER = 2, SHM_DRIVER = 3, DRIVER_FILE_COUNT = 3 };
 #if defined(_M_ARM64)
 #define GUEST_MACHINE IMAGE_FILE_MACHINE_ARM64
+#define DEVCON_PUBLISHER L"Microsoft Windows Kits Publisher"
 #else
 #define GUEST_MACHINE IMAGE_FILE_MACHINE_AMD64
+#define DEVCON_PUBLISHER L"Microsoft Corporation"
 #endif
 
 static const wchar_t *files[] = {
@@ -344,6 +347,29 @@ static BOOL request_restart(BOOL force)
     return ok;
 }
 
+static void stop_leftover_helpers(const wchar_t *live)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W entry = {sizeof(entry)};
+    for (BOOL found = Process32FirstW(snapshot, &entry); found; found = Process32NextW(snapshot, &entry)) {
+        size_t i = 1;
+        while (i < AGENT_FILE_COUNT && _wcsicmp(entry.szExeFile, files[i])) ++i;
+        if (i == AGENT_FILE_COUNT) continue;
+        const wchar_t *name = files[i];
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                                     FALSE, entry.th32ProcessID);
+        if (!process) continue;
+        wchar_t image[PATH_CAP], path[PATH_CAP];
+        DWORD size = COUNT(image);
+        if (path_join(path, live, name) && QueryFullProcessImageNameW(process, 0, image, &size) &&
+            !_wcsicmp(image, path) && TerminateProcess(process, 0) && WaitForSingleObject(process, 3000) == WAIT_OBJECT_0)
+            report(L"Stopped leftover %ls (PID %lu).", name, entry.th32ProcessID);
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+}
+
 static BOOL replace_named(const wchar_t *src, const wchar_t *dst, const wchar_t *name, const wchar_t *suffix)
 {
     wchar_t from[PATH_CAP], to[PATH_CAP], temp[PATH_CAP];
@@ -351,7 +377,9 @@ static BOOL replace_named(const wchar_t *src, const wchar_t *dst, const wchar_t 
         swprintf_s(temp, COUNT(temp), L"%ls.%ls", to, suffix) < 0 ||
         !CopyFileW(from, temp, TRUE)) return FALSE;
     if (MoveFileExW(temp, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return TRUE;
+    DWORD error = GetLastError();
     DeleteFileW(temp);
+    SetLastError(error);
     return FALSE;
 }
 
@@ -512,7 +540,7 @@ int wmain(int argc, wchar_t **argv)
             report(L"Invalid agent payload: %ls", files[i]);
             goto done;
         }
-        if (i == DEVCON_FILE && (!signed_by(path, L"Microsoft Corporation") || !native_binary(path))) goto done;
+        if (i == DEVCON_FILE && (!signed_by(path, DEVCON_PUBLISHER) || !native_binary(path))) goto done;
         if (i > DEVCON_FILE && wcsstr(files[i], L".cat") &&
             !signed_by(path, L"Microsoft Windows Hardware Compatibility Publisher")) goto done;
         if (!path_join(path, live, files[i])) goto done;
@@ -554,6 +582,7 @@ int wmain(int argc, wchar_t **argv)
         goto done;
     }
     stopped = TRUE;
+    stop_leftover_helpers(live);
     for (size_t i = 0; i < COUNT(files); ++i) {
         if (i > DEVCON_FILE && (i - DEVCON_FILE - 1) / DRIVER_FILE_COUNT == SHM_DRIVER &&
             !drivers[SHM_DRIVER].present) continue;

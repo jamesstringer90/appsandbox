@@ -29,6 +29,9 @@
 #include <wincrypt.h>
 #include <string.h>
 #include "api_json.h"
+#include "audio_session.h"
+#include "usb_device.h"
+#include "../../tools/iso-patch/image_cache.h"
 #include "api_operations.h"
 #include "api_contract.h"
 #include "mcp_server.h"
@@ -267,6 +270,14 @@ static const char *derive_state(VmInstance *v)
     return "online";
 }
 
+static int append_build_json(char *out, int cap, int pos, const VmInstance *v)
+{
+    return pos + sprintf_s(out + pos, cap - pos,
+        ",\"imageStage\":\"%ls\",\"progress\":%d,\"downloadKbps\":%d,\"downloadEta\":%d,\"vhdxStaging\":%s",
+        v ? asb_api_image_stage(v->building_vhdx, v->vhdx_step) : L"", v ? v->vhdx_progress : 100,
+        v ? v->download_kbps : 0, v ? v->download_eta : 0, v && v->building_vhdx && v->vhdx_staging ? "true" : "false");
+}
+
 /* Cheap per-VM status object (no disk I/O -- snapshot tree is a separate route). */
 static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
@@ -284,15 +295,15 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     asb_vm_disk_directory((AsbVm)v, disk_directory, MAX_PATH);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskDirectory\":");
     pos = append_wstr(out, cap, pos, disk_directory);
+    pos = append_build_json(out, cap, pos, v);
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
-        "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
+        "\"building\":%s,\"sshState\":%d,\"sshPort\":%lu,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
         "\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
         v->install_complete ? "true" : "false", v->building_vhdx ? "true" : "false",
-        v->vhdx_progress,
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
@@ -321,9 +332,10 @@ static int append_template_json(char *out,int cap,int pos,AsbTemplateId id)
     pos=append_wstr(out,cap,pos,asb_api_guest_os_type(index>=0?asb_template_os_type(index):builder->os_type));
     pos+=sprintf_s(out+pos,cap-pos,",\"osName\":");
     pos=append_wstr(out,cap,pos,asb_api_guest_os_name(index>=0?asb_template_os_type(index):builder->os_type));
-    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s,\"progress\":%d}",
+    pos=append_build_json(out,cap,pos,builder);
+    pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s}",
         index>=0?asb_template_hdd_gb(index):builder->hdd_gb,index>=0?"true":"false",
-        index>=0?"ready":"building",index>=0?"false":"true",index>=0?100:builder->vhdx_progress);
+        index>=0?"ready":"building",index>=0?"false":"true");
     return pos;
 }
 
@@ -373,7 +385,43 @@ void asb_api_append_network_choices(JsonBuilder *json)
     jb_array_end(json);
 }
 
-static int build_host_info(char *buf, int cap)
+static CachedImages cached_images(wchar_t *directory)
+{
+    CachedImages images = {0};
+    wchar_t pattern[MAX_PATH + 2];
+    WIN32_FIND_DATAW file;
+    if (image_cache_path(directory)) { directory[0] = 0; return images; }
+    swprintf_s(pattern, ARRAYSIZE(pattern), L"%s\\*", directory);
+    HANDLE search = FindFirstFileW(pattern, &file);
+    if (search == INVALID_HANDLE_VALUE) return images;
+    do {
+        if ((file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !(file.nFileSizeHigh || file.nFileSizeLow)) continue;
+        char name[MAX_PATH];
+        if (WideCharToMultiByte(CP_UTF8, 0, file.cFileName, -1, name, sizeof(name), NULL, NULL)) {
+            ULARGE_INTEGER modified;
+            modified.LowPart = file.ftLastWriteTime.dwLowDateTime;
+            modified.HighPart = file.ftLastWriteTime.dwHighDateTime;
+            image_cache_entry(&images, name, (int64_t)(modified.QuadPart / 10000000) - 11644473600LL);
+        }
+    } while (FindNextFileW(search, &file));
+    FindClose(search);
+    return images;
+}
+
+void asb_api_append_cached_images(JsonBuilder *json)
+{
+    wchar_t directory[MAX_PATH], dates[96];
+    CachedImages images = cached_images(directory);
+    jb_append(json, L",\"cachedImages\":");
+    jb_object_begin(json);
+    jb_string(json, L"directory", directory);
+    swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld", images.windows, images.ubuntu);
+    jb_append(json, dates);
+    jb_object_end(json);
+}
+
+static int build_host_info(char *buf, int cap, const wchar_t *images_json)
 {
     MEMORYSTATUSEX ms; ULARGE_INTEGER freeB;
     const GpuList *gpus = asb_gpu_list();
@@ -414,6 +462,8 @@ static int build_host_info(char *buf, int cap)
     JsonBuilder json;
     jb_init(&json, choices, ARRAYSIZE(choices));
     json.count = 1;
+    if (images_json) jb_append(&json, images_json);
+    else asb_api_append_cached_images(&json);
     asb_api_append_network_choices(&json);
     int bytes = WideCharToMultiByte(CP_UTF8, 0, choices, -1, buf + pos, cap - pos - 1, NULL, NULL);
     if (bytes) pos += bytes - 1;
@@ -431,6 +481,7 @@ typedef struct {
     PHTTP_REQUEST request;
     wchar_t body[65536];
     BOOL valid_body;
+    wchar_t cached_images[MAX_PATH * 2 + 128];
     USHORT status;
     char reason[64];
     char *response;
@@ -721,29 +772,21 @@ static void fail(HeadlessResult *result,DWORD error,int input_operation)
     result->json=asb_api_error_json(response.code,response.message);
 }
 
-typedef struct { const wchar_t *name;BOOL open,focused; } Presence;
+typedef struct { AsbVmId id; HWND hwnd; } Presence;
 static BOOL CALLBACK find_viewer(HWND hwnd,LPARAM parameter)
 {
     Presence *p=(Presence *)parameter;DWORD pid=0;
     GetWindowThreadProcessId(hwnd,&pid);
-    if (pid!=GetCurrentProcessId()) return TRUE;
-    wchar_t cls[64],title[512];
-    GetClassNameW(hwnd,cls,ARRAYSIZE(cls));GetWindowTextW(hwnd,title,ARRAYSIZE(title));
-    const wchar_t *text=title;
-    if (!wcsncmp(text,L"\U0001F507 ",3)) text+=3;
-    size_t length=wcslen(p->name);
-    if (!wcscmp(cls,L"AppSandboxIddDisplay") && !wcsncmp(text,p->name,length) &&
-        (!wcsncmp(text+length,L" Display ",9) || !wcscmp(text+length,L" - IDD Display"))) {
-        p->open=TRUE;p->focused=GetForegroundWindow()==hwnd;
-    }
-    return TRUE;
+    if (pid!=GetCurrentProcessId() || (UINT_PTR)GetPropW(hwnd,ASB_VIEWER_VM_ID_PROPERTY)!=p->id) return TRUE;
+    p->hwnd=hwnd;
+    return FALSE;
 }
 
 static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s)
 {
     wchar_t json[8192],id[ASB_VM_ID_TEXT_SIZE];JsonBuilder b;
     asb_vm_id_format_w(target->id,id);
-    Presence presence={target->name,FALSE,FALSE};EnumWindows(find_viewer,(LPARAM)&presence);
+    Presence presence={target->id,NULL};EnumWindows(find_viewer,(LPARAM)&presence);
     jb_init(&b,json,ARRAYSIZE(json));jb_object_begin(&b);
     jb_string(&b,L"vmId",id);jb_string(&b,L"vm",target->name);
     jb_string(&b,L"state",s->flags&ASB_STATUS_AGENT_HAS_CONTROL?L"agent":s->flags&ASB_STATUS_USER_PAUSED?L"user":L"available");
@@ -763,7 +806,8 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_append(&b,L",\"gamepads\":");
     jb_append(&b,array);
     free(array);
-    jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
+    jb_bool(&b,L"viewer_open",presence.hwnd!=NULL);
+    jb_bool(&b,L"viewer_focused",presence.hwnd && GetForegroundWindow()==presence.hwnd);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
         jb_string(&b,L"model",s->model);jb_string(&b,L"purpose",s->purpose);
@@ -787,6 +831,16 @@ static char *base64(const BYTE *data,DWORD bytes)
     char *result=malloc(size);
     if (result && !CryptBinaryToStringA(data,bytes,CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF,result,&size)) { free(result);return NULL; }
     return result;
+}
+
+static DWORD decode_base64(const wchar_t *text,BYTE **bytes,DWORD *size)
+{
+    if (!*text) return 0;
+    DWORD flags=CRYPT_STRING_BASE64|CRYPT_STRING_STRICT;
+    if (!CryptStringToBinaryW(text,0,flags,NULL,size,NULL,NULL)) return ERROR_INVALID_PARAMETER;
+    *bytes=malloc(*size);
+    if (!*bytes) return ERROR_NOT_ENOUGH_MEMORY;
+    return CryptStringToBinaryW(text,0,flags,*bytes,size,NULL,NULL)?0:ERROR_INVALID_PARAMETER;
 }
 
 static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *json,HeadlessResult *result)
@@ -836,12 +890,7 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
                 char *text=utf8(value);
                 if (!text) error=ERROR_INVALID_PARAMETER;
                 else { bytes=(BYTE *)text;size=(DWORD)strlen(text); }
-            } else if (value[0] && (!CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,NULL,&size,NULL,NULL) || size>65536)) error=ERROR_INVALID_PARAMETER;
-            else {
-                bytes=malloc(size?size:1);
-                if (!bytes) error=ERROR_NOT_ENOUGH_MEMORY;
-                else if (size && !CryptStringToBinaryW(value,0,CRYPT_STRING_BASE64|CRYPT_STRING_STRICT,bytes,&size,NULL,NULL)) error=ERROR_INVALID_PARAMETER;
-            }
+            } else error=decode_base64(value,&bytes,&size);
         }
         if (!error) error=asb_ssh_write(target->id,session,bytes,size,close_stdin);
         free(value);free(bytes);
@@ -995,6 +1044,92 @@ static DWORD png(const AsbCapture *capture,char **encoded)
     return SUCCEEDED(hr)?0:(DWORD)hr;
 }
 
+static void usb_json(ApiJsonBuffer *json,const UsbSelection *device,BOOL connected)
+{
+    char *id=utf8(device->device_id),*name=utf8(device->name);
+    if (!id || !name) json->failed=1;
+    else {
+        api_json_text(json,"{\"deviceId\":");api_json_quote(json,id);
+        api_json_text(json,",\"name\":");api_json_quote(json,name);
+        if (connected) api_json_text(json,device->storage?",\"storage\":true":",\"storage\":false");
+        if (connected && device->storage) {
+            api_json_text(json,",\"storageState\":");
+            api_json_quote(json,asb_usb_storage_state(device->state));
+            if (device->restore_failed) api_json_text(json,",\"hostRestoreFailed\":true");
+        }
+        api_json_text(json,"}");
+    }
+    free(id);free(name);
+}
+
+static void usb_operation(const AsbHeadlessTarget *target,const wchar_t *operation,const ApiJson *args,HeadlessResult *result)
+{
+    VmInstance *vm=asb_find_vm_by_id(target->id);
+    UsbSelection devices[64];
+    if (!vm || vm->usb_session!=target->usb_session) { fail(result,ASB_USB_SESSION_ENDED,0);return; }
+    HRESULT hr=S_OK;
+    BOOL attach=!wcscmp(operation,L"usb_connect");
+    wchar_t id[21]={0};
+    int field=api_json_field(args,0,L"deviceId");
+    if ((attach || field!=-1) && !api_json_string(args,field,id,ARRAYSIZE(id))) {
+        fail(result,ERROR_INVALID_PARAMETER,0);return;
+    }
+    if (attach) {
+        hr=hcs_set_usb(vm,target->usb_session,TRUE,id,FALSE);
+    } else if (!wcscmp(operation,L"usb_disconnect")) {
+        int force=0,flag=api_json_field(args,0,L"force");
+        if (flag!=-1 && !api_json_bool(args,flag,&force)) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
+        hr=hcs_set_usb(vm,target->usb_session,FALSE,*id?id:NULL,force);
+    }
+    if (FAILED(hr)) {
+        if (hr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) {
+            fail(result,ASB_USB_UNAVAILABLE,0);return;
+        }
+        if (hr==E_INVALIDARG) { fail(result,ERROR_INVALID_PARAMETER,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE)) { fail(result,ASB_USB_DRIVE_BUSY,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE)) { fail(result,ASB_USB_AGENT_REQUIRED,0);return; }
+        if (!attach && hr==HRESULT_FROM_WIN32(ERROR_UNABLE_TO_UNLOAD_MEDIA)) { fail(result,ASB_USB_MANUAL_EJECT,0);return; }
+        if (hr==E_NOT_VALID_STATE) { fail(result,ASB_USB_SESSION_ENDED,0);return; }
+        if (hr==HRESULT_FROM_WIN32(ERROR_BUSY) || hr==HRESULT_FROM_WIN32(ERROR_NOT_READY)) {
+            fail(result,ASB_USB_NOT_READY,0);return;
+        }
+        if (hr==E_NOTIMPL) { fail(result,ASB_NOT_IMPLEMENTED,0);return; }
+        char message[180];
+        sprintf_s(message,sizeof(message),"The host could not %s the USB device (0x%08X).",
+            attach?"connect":"disconnect",hr);
+        result->status=hr==E_ACCESSDENIED?403:409;
+        result->json=asb_api_error_json("usb_failed",message);
+        return;
+    }
+    int connected=hcs_get_usb(vm,devices,NULL);
+    if (!vm->running || vm->unique_id!=target->id || vm->usb_session!=target->usb_session) {
+        fail(result,ASB_USB_SESSION_ENDED,0);return;
+    }
+    if (connected==-2) {
+        result->json=_strdup("{\"supported\":false,\"capacity\":0,\"connected\":[],\"available\":[]}");
+        if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+        return;
+    }
+    if (connected<0) { fail(result,ASB_USB_NOT_READY,0);return; }
+    ApiJsonBuffer json={0};
+    char status[80];
+    sprintf_s(status,sizeof(status),"{\"supported\":true,\"capacity\":%u,\"connected\":[",ASB_USB_PORTS);
+    api_json_text(&json,status);
+    for (int i=0;i<connected;i++) {
+        if (i) api_json_text(&json,",");
+        usb_json(&json,&devices[i],TRUE);
+    }
+    api_json_text(&json,"],\"available\":[");
+    UINT count=usb_device_list(devices,ARRAYSIZE(devices),NULL);
+    for (UINT i=0;i<count;i++) {
+        if (i) api_json_text(&json,",");
+        usb_json(&json,&devices[i],FALSE);
+    }
+    api_json_text(&json,"]}");
+    result->json=api_json_finish(&json);
+    if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+}
+
 static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
@@ -1014,6 +1149,29 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
     if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
+    if (!wcsncmp(operation,L"usb_",4)) {
+        usb_operation(target,operation,&json,result);
+        goto done;
+    }
+    if (!wcsncmp(operation,L"microphone_",11)) {
+        if (!wcscmp(operation,L"microphone_cancel")) {
+            error=asb_mic_cancel(target->id);
+        } else if (!wcscmp(operation,L"microphone_inject")) {
+            int offset=0,final=1,flag=api_json_field(&json,0,L"final");
+            wchar_t *text=calloc(ASB_MIC_CHUNK_BASE64 + 1,sizeof(*text));
+            BYTE *pcm=NULL;DWORD size=0;
+            if (!text) error=ERROR_NOT_ENOUGH_MEMORY;
+            else if (!integer(&json,0,L"offsetFrames",&offset,0,FALSE) ||
+                (flag!=-1 && !api_json_bool(&json,flag,&final)) ||
+                !api_json_string(&json,api_json_field(&json,0,L"pcmBase64"),text,ASB_MIC_CHUNK_BASE64 + 1))
+                error=ERROR_INVALID_PARAMETER;
+            else error=decode_base64(text,&pcm,&size);
+            if (!error) error=asb_mic_inject(target->id,pcm,size,(unsigned)offset,final);
+            free(text);free(pcm);
+        }
+        if (!error && !(result->json=asb_mic_status_json(target->id))) error=ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
     if (!wcscmp(operation,L"screenshot")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
         AsbCapture capture;
@@ -1080,7 +1238,7 @@ done:
     if (session) asb_input_release(session);
     for (int i=0;i<count;++i) free(actions[i].text);
     free(tokens);
-    if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4)); }
+    if (error) { free(result->json);result->json=NULL;fail(result,error,wcscmp(operation,L"screenshot") && wcsncmp(operation,L"ssh_",4) && wcsncmp(operation,L"microphone_",11)); }
 }
 
 typedef struct {
@@ -1118,7 +1276,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
         free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid or oversized request body.");return;
     }
     if (!call->body[0]) wcscpy_s(call->body,ARRAYSIZE(call->body),L"{}");
-    call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;
+    call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;call->target.usb_session=vm->usb_session;
     wcscpy_s(call->target.name,ARRAYSIZE(call->target.name),vm->name);
     wcscpy_s(call->target.os_type,ARRAYSIZE(call->target.os_type),vm->os_type);
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);
@@ -1250,7 +1408,7 @@ static const wchar_t *read_gpu_selection(const wchar_t *body, int *mode,
 }
 
 static const char *validate_create(const wchar_t *name, const wchar_t *os,
-                                   const wchar_t *tpl, const wchar_t *img,
+                                   const wchar_t *tpl,
                                    BOOL is_template, int ram_mb, int hdd_gb,
                                    int cpu_cores, int gpu_mode, int net_mode)
 {
@@ -1285,8 +1443,6 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
         if (tn && _wcsicmp(tn, name) == 0) return "A template with this name already exists.";
     }
 
-    /* image-or-template required; template constraints */
-    if (!from_template && (!img || !img[0])) return "An image (ISO) or template is required.";
     if (is_template && from_template)        return "Cannot create a template from another template.";
     if (is_template && !is_win)              return "Templates are only supported for Windows.";
 
@@ -1523,7 +1679,7 @@ static int handle_request(PHTTP_REQUEST req)
     }
 
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/host") == 0) {
-        build_host_info(buf, sizeof(buf));
+        build_host_info(buf, sizeof(buf), g_gui_call ? g_gui_call->cached_images : NULL);
         send_json(req->RequestId, 200, "OK", buf);
         return 0;
     }
@@ -1535,6 +1691,14 @@ static int handle_request(PHTTP_REQUEST req)
         for (i = 0; i < count; i++) {
             if (i) pos += sprintf_s(buf + pos, sizeof(buf) - pos, ",");
             pos=append_template_json(buf,sizeof(buf),pos,asb_template_id(i));
+        }
+        pos += sprintf_s(buf + pos, sizeof(buf) - pos, "],\"buildingTemplates\":[");
+        int emitted = 0;
+        for (i = 0; i < asb_vm_count(); i++) {
+            VmInstance *v = asb_vm_instance(asb_vm_get(i));
+            if (!v || !v->is_template) continue;
+            if (emitted++) pos += sprintf_s(buf + pos, sizeof(buf) - pos, ",");
+            pos = append_template_json(buf, sizeof(buf), pos, v->unique_id);
         }
         sprintf_s(buf + pos, sizeof(buf) - pos, "]}");
         send_json(req->RequestId, 200, "OK", buf);
@@ -1710,7 +1874,7 @@ static int handle_request(PHTTP_REQUEST req)
                 }
             }
             {
-                const char *verr = validate_create(name, os, tpl, img,
+                const char *verr = validate_create(name, os, tpl,
                     cfg.is_template, (int)cfg.ram_mb, (int)cfg.hdd_gb, (int)cfg.cpu_cores,
                     cfg.gpu_mode, cfg.network_mode);
                 if (verr) {
@@ -2489,6 +2653,11 @@ static DWORD WINAPI api_thread(LPVOID unused)
                 stop=handle_request(req);
                 g_request_body=NULL;
                 continue;
+            }
+            if (req->Verb == HttpVerbGET && path && !wcscmp(path, L"/v1/host")) {
+                JsonBuilder images;
+                jb_init(&images, call.cached_images, ARRAYSIZE(call.cached_images));
+                asb_api_append_cached_images(&images);
             }
             call.done = CreateEventW(NULL, TRUE, FALSE, NULL);
             if (!call.done) break;

@@ -14,6 +14,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#define ASB_RESTORE_IMAGE_NAME @"restore-macos27.ipsw"
+
 @interface VmDir : NSObject
 
 + (uid_t)ownerUID;

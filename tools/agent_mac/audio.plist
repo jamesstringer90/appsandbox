@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleName</key>
+    <string>App Sandbox Audio</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>9E6D50A7-5D3A-45B5-A179-5B6DAE8CE13D</key>
+        <string>AsbAudioFactory</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array>
+            <string>9E6D50A7-5D3A-45B5-A179-5B6DAE8CE13D</string>
+        </array>
+    </dict>
+    <key>AudioServerPlugIn_MachServices</key>
+    <array>
+        <string>com.appsandbox.agent.audio</string>
+    </array>
+</dict>
+</plist>
