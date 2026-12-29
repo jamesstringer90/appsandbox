@@ -1252,7 +1252,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio, enum LinuxDistributi
         "    }\n"
         "    {\n"
         "        matches = [ { node.name = \"~alsa_input.platform-snd_aloop.*\" } ]\n"
-        "        actions = { update-props = { node.description = \"App Sandbox Virtual Microphone\" } }\n"
+        "        actions = { update-props = { node.description = \"App Sandbox Virtual Microphone\" node.pause-on-idle = true } }\n"
         "    }\n"
         "]\n"
         "APPSANDBOX_AUDIO\n"
