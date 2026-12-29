@@ -17,8 +17,10 @@
 enum { AGENT_FILE_COUNT = 6, DEVCON_FILE = AGENT_FILE_COUNT, PAD_DRIVER = 2, SHM_DRIVER = 3, DRIVER_FILE_COUNT = 3 };
 #if defined(_M_ARM64)
 #define GUEST_MACHINE IMAGE_FILE_MACHINE_ARM64
+#define DEVCON_PUBLISHER L"Microsoft Windows Kits Publisher"
 #else
 #define GUEST_MACHINE IMAGE_FILE_MACHINE_AMD64
+#define DEVCON_PUBLISHER L"Microsoft Corporation"
 #endif
 
 static const wchar_t *files[] = {
@@ -512,7 +514,7 @@ int wmain(int argc, wchar_t **argv)
             report(L"Invalid agent payload: %ls", files[i]);
             goto done;
         }
-        if (i == DEVCON_FILE && (!signed_by(path, L"Microsoft Corporation") || !native_binary(path))) goto done;
+        if (i == DEVCON_FILE && (!signed_by(path, DEVCON_PUBLISHER) || !native_binary(path))) goto done;
         if (i > DEVCON_FILE && wcsstr(files[i], L".cat") &&
             !signed_by(path, L"Microsoft Windows Hardware Compatibility Publisher")) goto done;
         if (!path_join(path, live, files[i])) goto done;
