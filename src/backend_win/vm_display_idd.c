@@ -296,7 +296,6 @@ struct VmDisplayIdd {
     UINT                    guest_size_mode;
     UINT                    size_mode;
     BOOL                    match_window_preferred;
-    BOOL                    half_rate; /* guarded by frame_cs */
     UINT                    max_refresh;
     DisplayGpuPacket        size_request;
     ULONGLONG               size_reconnect_until;
@@ -418,7 +417,6 @@ static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 #define SHUTDOWN_INDEX 17
 #define FORCE_STOP_INDEX 18
 #define IDM_HOST_SYNC      0x6000
-#define IDM_HALF_RATE      0x6010
 #define IDM_EXTRA_BUFFER   0x6020
 #define IDM_MIC_OFF        0x1100
 #define IDM_MIC_FIRST      0x1110
@@ -430,7 +428,7 @@ C_ASSERT(sizeof(DWORD_PTR) >= sizeof(UINT64));
 static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,
     IDM_AUDIO_MUTE,IDM_FILE_TRANSFER,IDM_USE_HDR,IDM_FULLSCREEN,IDM_AUTO_DISPLAYS,IDM_SHOW_LOG,IDM_MICROPHONE,
     [ASB_VIEWER_USB_INDEX]=IDM_USB,[FULLSCREEN_HINT_INDEX]=IDM_FULLSCREEN_HINT, [ASB_VIEWER_HOST_SYNC_INDEX]=IDM_HOST_SYNC,
-    [ASB_VIEWER_HALF_RATE_INDEX]=IDM_HALF_RATE, [ASB_VIEWER_EXTRA_BUFFER_INDEX]=IDM_EXTRA_BUFFER};
+    [ASB_VIEWER_EXTRA_BUFFER_INDEX]=IDM_EXTRA_BUFFER};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -770,11 +768,10 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d,\"hostVSync\":%d,\"twoQueuedFrames\":%d,\"halfRefreshRate\":%d}\n",
+    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,\"microphoneInBackground\":%d,\"showFullscreenMenuHint\":%d,\"hostVSync\":%d,\"twoQueuedFrames\":%d}\n",
                  d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
                  d->match_window_preferred ? 1 : 0, d->mic_background ? 1 : 0, d->fullscreen_hint ? 1 : 0,
-                 (d->present_options & IDD_PRESENT_SYNC) != 0, (d->present_options & IDD_PRESENT_EXTRA) != 0,
-                 d->half_rate ? 1 : 0) > 0;
+                 (d->present_options & IDD_PRESENT_SYNC) != 0, (d->present_options & IDD_PRESENT_EXTRA) != 0) > 0;
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -827,8 +824,6 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
             if (value) d->present_options |= IDD_PRESENT_EXTRA;
             else d->present_options &= ~IDD_PRESENT_EXTRA;
         }
-        if (api_json_get_bool(buf, L"halfRefreshRate", &value) || api_json_get_int(buf, L"halfRefreshRate", &value))
-            d->half_rate = value != 0;
     }
     fclose(f);
 }
@@ -2052,20 +2047,18 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
     return !packet.type || idd_wr_full(s, &packet, sizeof(packet));
 }
 
-static UINT idd_monitor_refresh(VmDisplayIdd *d)
+static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
 {
     MONITORINFOEXW monitor = {0};
     DEVMODEW settings = {0};
     UINT refresh = 60;
     monitor.cbSize = sizeof(monitor);
     settings.dmSize = sizeof(settings);
-    if (!GetMonitorInfoW(MonitorFromWindow(d->hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&monitor))
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&monitor))
         return refresh;
     if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &settings))
         refresh = settings.dmDisplayFrequency;
-    if (d->half_rate && !d->in_grid && refresh >= 2 * DISPLAY_MIN_REFRESH)
-        refresh = (refresh + 1) / 2;
-    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, d->max_refresh) : 60;
+    return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
 }
 
 static BOOL idd_window_controls_size(VmDisplayIdd *d)
@@ -2214,7 +2207,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             LeaveCriticalSection(&d->frame_cs);
             return;
         }
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d);
+        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
     } else if (d->size_follow_pending) {
         resize_window = TRUE;
     }
@@ -3327,7 +3320,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                        idd_window_size(d, &query.width, &query.height, &clamped) && !clamped) {
                 query.reserved |= DISPLAY_GPU_CAP_INITIAL_SIZE;
                 query.slot = DISPLAY_SIZE_WINDOW;
-                query.handle = idd_monitor_refresh(d);
+                query.handle = idd_monitor_refresh(d->hwnd, d->max_refresh);
             }
             query.session = ((UINT64)GetCurrentProcessId() << 32) |
                             (UINT32)InterlockedIncrement(&gpu_session_id);
@@ -3711,10 +3704,8 @@ static void idd_append_options(HMENU menu,BOOL windowsGuest)
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
     AppendMenuW(menu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HOST_SYNC, L"Host VSync");
-    if (windowsGuest) {
+    if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_EXTRA_BUFFER, L"Allow 2 queued frames");
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HALF_RATE, L"Use half the monitor refresh rate");
-    }
     AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_USE_HDR, L"Use HDR");
     if (windowsGuest)
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
@@ -4051,34 +4042,20 @@ static void idd_display_options(VmDisplayIdd *d, UINT *enabled, UINT *checked)
         if (!fixed && sync) *enabled |= ASB_VIEWER_EXTRA_BUFFER;
         if (fixed ? fixed == 2 : idd_queue_depth(sync, options) == 2) *checked |= ASB_VIEWER_EXTRA_BUFFER;
     }
-    if (!idd_can_match_window(d) || d->size_mode != DISPLAY_SIZE_WINDOW ||
-        _wcsicmp(d->os_type, L"Windows")) return;
-    if (d->shared_refresh) {
-        *enabled |= ASB_VIEWER_HALF_RATE;
-        if (d->half_rate) *checked |= ASB_VIEWER_HALF_RATE;
-    }
 }
 
 static void idd_toggle_display_option(VmDisplayIdd *d, UINT command)
 {
     UINT enabled = 0, checked = 0;
-    BOOL resize = FALSE, render = FALSE;
     EnterCriticalSection(&d->frame_cs);
     idd_display_options(d, &enabled, &checked);
-    if (command == IDM_HOST_SYNC && (enabled & ASB_VIEWER_HOST_SYNC)) {
-        InterlockedXor(&d->present_options, IDD_PRESENT_SYNC);
-        render = TRUE;
-    } else if (command == IDM_EXTRA_BUFFER && (enabled & ASB_VIEWER_EXTRA_BUFFER)) {
-        InterlockedXor(&d->present_options, IDD_PRESENT_EXTRA);
-        render = TRUE;
-    } else if (command == IDM_HALF_RATE && (enabled & ASB_VIEWER_HALF_RATE)) {
-        d->half_rate = !d->half_rate;
-        resize = TRUE;
-    }
+    LONG option = command == IDM_HOST_SYNC && (enabled & ASB_VIEWER_HOST_SYNC) ? IDD_PRESENT_SYNC :
+                  command == IDM_EXTRA_BUFFER && (enabled & ASB_VIEWER_EXTRA_BUFFER) ? IDD_PRESENT_EXTRA : 0;
+    if (option) InterlockedXor(&d->present_options, option);
     LeaveCriticalSection(&d->frame_cs);
-    if (resize) idd_update_display_size(d, FALSE);
-    if (render) idd_request_render(d, FALSE);
-    if ((render || resize) && !idd_display_settings_save(d))
+    if (!option) return;
+    idd_request_render(d, FALSE);
+    if (!idd_display_settings_save(d))
         idd_log(d, L"Could not save viewer settings.");
 }
 
@@ -4568,8 +4545,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             idd_log(d, d->share_clipboard ? L"Clipboard sharing: ON." : L"Clipboard sharing: OFF.");
             return 0;
         }
-        if (d && ((wp & 0xFFF0) == IDM_HOST_SYNC || (wp & 0xFFF0) == IDM_EXTRA_BUFFER ||
-                  (wp & 0xFFF0) == IDM_HALF_RATE)) {
+        if (d && ((wp & 0xFFF0) == IDM_HOST_SYNC || (wp & 0xFFF0) == IDM_EXTRA_BUFFER)) {
             idd_toggle_display_option(d, (UINT)(wp & 0xFFF0));
             return 0;
         }

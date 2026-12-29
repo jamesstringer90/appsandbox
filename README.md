@@ -88,7 +88,7 @@ Use the **viewer toolbar** at the top of the VM window. If a control doesn't fit
 - **USB devices** lets you connect up to 12 supported devices per Windows or Ubuntu VM without a restart. A drive and all its partitions go to one VM at a time. Choose **Eject and disconnect** and wait for the drive to return to the host before stopping the VM.
 - **File transfer** copies files and folders in either direction without networking or clipboard sharing. It never overwrites existing files.
 - **Match window size** adjusts the resolution of a Windows or Ubuntu VM as you resize it. **Transmit Keyboard Hotkeys** sends shortcuts to the guest. Use **Send Ctrl+Alt+Del** for the Windows security screen.
-- **Host VSync** synchronizes presentation in the Windows viewer. With VSync on, **Allow 2 queued frames** lets the viewer queue an extra frame when supported. For a Windows guest with **Match window size** enabled, choose **Use half the monitor refresh rate** to reduce the guest refresh rate. These options are saved per VM.
+- **Host VSync** synchronizes presentation in the Windows viewer. With VSync on, **Allow 2 queued frames** lets the viewer queue an extra frame when supported. These options are saved per VM.
 
 USB passthrough is unavailable in macOS VMs and excludes hubs and network adapters.
 
