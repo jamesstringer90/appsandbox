@@ -41,7 +41,9 @@
  *        -lxcb -lxcb-xfixes -o appsandbox-clipboard
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +65,12 @@
 
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
+#ifdef ASB_WAYLAND
+#include <poll.h>
+#include <systemd/sd-bus.h>
+#include <wayland-client.h>
+#include "ext-data-control.h"
+#endif
 #include "asb_clipboard_temp.h"
 
 /* ============================================================
@@ -107,6 +115,7 @@ struct ClipFileInfo {
 #define CF_UNICODETEXT  13u
 #define CF_HDROP        15u
 #define CF_DIBV5        17u
+#define CF_HTML         0xC010u
 
 /* Threshold above which we send an X selection reply via the INCR
  * incremental-transfer protocol instead of a single property write.
@@ -415,47 +424,32 @@ static uint8_t *bmp_to_cf_dib(const uint8_t *in, size_t in_len, size_t *out_len)
  *   ...actual HTML fragment...
  *   <!--EndFragment-->
  *   </body></html>
- *
- * The five offset values are zero-padded to 10 digits (recursive — the
- * offsets count themselves). We pick a fixed header length and
- * back-fill so offsets are deterministic. */
-
-static const char *kCfHtmlPrefix =
-    "Version:0.9\r\n"
-    "StartHTML:0000000105\r\n"
-    "EndHTML:0000000000\r\n"
-    "StartFragment:0000000141\r\n"
-    "EndFragment:0000000000\r\n"
-    "<html><body>\r\n"
-    "<!--StartFragment-->";
-static const char *kCfHtmlSuffix =
-    "<!--EndFragment-->\r\n"
-    "</body></html>";
+ */
 
 static uint8_t *html_to_cf_html(const uint8_t *in, size_t in_len, size_t *out_len)
 {
+    static const char header[] =
+        "Version:0.9\r\n"
+        "StartHTML:%010zu\r\n"
+        "EndHTML:%010zu\r\n"
+        "StartFragment:%010zu\r\n"
+        "EndFragment:%010zu\r\n";
+    static const char prefix[] = "<html><body>\r\n<!--StartFragment-->";
+    static const char suffix[] = "<!--EndFragment-->\r\n</body></html>";
+
     *out_len = 0;
-    size_t prefix_len = strlen(kCfHtmlPrefix);
-    size_t suffix_len = strlen(kCfHtmlSuffix);
-    size_t total = prefix_len + in_len + suffix_len + 1;
-    uint8_t *out = malloc(total);
+    size_t start = snprintf(NULL, 0, header, (size_t)0, (size_t)0, (size_t)0, (size_t)0);
+    size_t fragment = start + sizeof(prefix) - 1;
+    size_t end = fragment + in_len;
+    size_t total = end + sizeof(suffix) - 1;
+    if (total > CLIP_MAX_PAYLOAD) return NULL;
+    uint8_t *out = malloc(total + 1);
     if (!out) return NULL;
-    memcpy(out, kCfHtmlPrefix, prefix_len);
-    memcpy(out + prefix_len, in, in_len);
-    memcpy(out + prefix_len + in_len, kCfHtmlSuffix, suffix_len);
-    out[total - 1] = 0;
-
-    /* Patch EndHTML and EndFragment offsets. The format is fixed-width
-     * 10-digit decimal; find by ASCII scan. */
-    char num[11];
-    snprintf(num, sizeof(num), "%010zu", prefix_len + in_len + suffix_len);
-    char *end_html = strstr((char *)out, "EndHTML:");
-    if (end_html) memcpy(end_html + 8, num, 10);
-    snprintf(num, sizeof(num), "%010zu", prefix_len + in_len);
-    char *end_fragment = strstr((char *)out, "EndFragment:");
-    if (end_fragment) memcpy(end_fragment + 12, num, 10);
-
-    *out_len = total - 1;
+    snprintf((char *)out, start + 1, header, start, total, fragment, end);
+    memcpy(out + start, prefix, sizeof(prefix) - 1);
+    memcpy(out + fragment, in, in_len);
+    memcpy(out + end, suffix, sizeof(suffix));
+    *out_len = total;
     return out;
 }
 
@@ -596,6 +590,8 @@ static const struct fmt_entry kFormats[] = {
     { CF_TEXT,        "TEXT",   CONV_CP1252 },
     { CF_TEXT,        "STRING", CONV_CP1252 },
 
+    { CF_HTML,        "text/html", CONV_HTML },
+
     /* Image. */
     { CF_DIB,         "image/bmp", CONV_DIB_BMP },
     { CF_DIBV5,       "image/bmp", CONV_DIB_BMP },
@@ -608,13 +604,15 @@ static const struct fmt_entry kFormats[] = {
 };
 #define N_FORMATS (sizeof(kFormats) / sizeof(kFormats[0]))
 
-/* Registered-format CF_HTML maps to text/html. Resolved at startup
- * since the CF_HTML id is assigned dynamically. */
-static uint32_t g_cf_html_id = 0;        /* host sends this in the format id */
+static uint32_t g_cf_html_id;
+
+static uint32_t host_format(uint32_t cf)
+{
+    return cf == CF_HTML ? g_cf_html_id : cf;
+}
 
 /* X atom resolution cache, populated at startup. */
 static xcb_atom_t g_x_atom[N_FORMATS];
-static xcb_atom_t g_x_atom_html = XCB_ATOM_NONE;
 static struct {
     uint32_t cf;
     xcb_atom_t target;
@@ -748,7 +746,6 @@ static int xcb_setup(void)
     /* Per-format atoms. */
     for (size_t i = 0; i < N_FORMATS; i++)
         g_x_atom[i] = intern_atom(kFormats[i].xname);
-    g_x_atom_html = intern_atom("text/html");
 
     /* Watch CLIPBOARD owner changes. We need all three event flavors —
      * Mutter selects the same combination on its own selection window
@@ -775,7 +772,6 @@ static int xcb_setup(void)
  * we'd ship over the wire. Returns 0 if not supported. */
 static uint32_t target_to_cf(xcb_atom_t target)
 {
-    if (target == g_x_atom_html && g_cf_html_id) return g_cf_html_id;
     for (size_t i = 0; i < N_FORMATS; i++)
         if (g_x_atom[i] == target) return kFormats[i].cf;
     return 0;
@@ -784,7 +780,6 @@ static uint32_t target_to_cf(xcb_atom_t target)
 static xcb_atom_t cf_to_offered_target(uint32_t cf, const xcb_atom_t *atoms,
                                       uint32_t count)
 {
-    if (cf == g_cf_html_id && g_x_atom_html) return g_x_atom_html;
     for (size_t i = 0; i < N_FORMATS; i++) {
         if (kFormats[i].cf != cf) continue;
         for (uint32_t j = 0; j < count; j++)
@@ -1178,7 +1173,8 @@ static void hdrop_add_uri(const char *uri)
         g_hdrop.uris = nv;
         g_hdrop.cap_uris = nc;
     }
-    g_hdrop.uris[g_hdrop.n_uris++] = strdup(uri);
+    char *copy = strdup(uri);
+    if (copy) g_hdrop.uris[g_hdrop.n_uris++] = copy;
 }
 
 static void hdrop_collect_clear(void)
@@ -1194,48 +1190,50 @@ static void hdrop_collect_clear(void)
     g_hdrop.tmp_dir[0] = 0;
 }
 
-static void hdrop_clipboard_changed(void)
-{
-    if (++g_clipboard_token == 0) ++g_clipboard_token;
-    asb_clipboard_temp_changed(g_clipboard_token);
-    hdrop_collect_clear();
-}
-
-/* Pending X SelectionRequest waiting on a host roundtrip. We only
- * service one at a time — sufficient because vm_clipboard.c is also
- * one-in-flight. If a second request arrives while one is pending,
- * we reject it with a None property reply (X11 convention for "no").
- *
- * If the converted payload exceeds X_INCR_THRESHOLD we keep the bytes
- * in incr_buf and drive the X11 INCR protocol from the PropertyNotify
- * (state=PropertyDelete) events that the requestor sends us as it
- * consumes each chunk. We had to set PropertyChangeMask on the
- * requestor's window first — see deliver_host_data_to_x. */
-struct pending_x_req {
-    bool         active;
-    xcb_window_t requestor;
-    xcb_atom_t   property;
-    xcb_atom_t   target;
-    xcb_atom_t   selection;
-    xcb_timestamp_t time;
-    uint32_t     cf;          /* host format we requested */
-    /* INCR state */
-    bool         incr;
-    uint8_t     *incr_buf;
-    size_t       incr_len;
-    size_t       incr_off;
-    bool         incr_eof_sent;
+struct paste_request {
+    uint32_t cf;
+    bool gnome;
+    int fd;
+    xcb_selection_request_event_t x;
 };
-static struct pending_x_req g_pending_x;
+static struct paste_request paste_requests[64];
+static size_t paste_count;
+static uint32_t fetch_cf;
+static uint64_t fetch_token;
 
-static void finish_pending_x(void)
+static struct {
+    xcb_selection_request_event_t x;
+    uint8_t *data;
+    size_t len;
+    size_t off;
+} incr;
+
+#ifdef ASB_WAYLAND
+static struct wl_display *display;
+static struct wl_seat *seat;
+static struct ext_data_control_manager_v1 *manager;
+static struct ext_data_control_device_v1 *device;
+static struct ext_data_control_source_v1 *source;
+static struct ext_data_control_offer_v1 *selection;
+static void wayland_publish(void);
+
+static bool wayland_write(int fd, const void *data, size_t len)
 {
-    if (g_hdrop.active) hdrop_collect_clear();
-    free(g_pending_x.incr_buf);
-    memset(&g_pending_x, 0, sizeof(g_pending_x));
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return false;
+    while (len) {
+        int ready = poll(&p, 1, 5000);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || !(p.revents & POLLOUT)) return false;
+        ssize_t n = write(fd, data, len);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) break;
+        data = (const uint8_t *)data + n;
+        len -= (size_t)n;
+    }
+    return len == 0;
 }
-
-static void deliver_hdrop_to_x(void);
+#endif
 
 /* Pending host FORMAT_DATA_REQ waiting on an X SelectionNotify reader. */
 struct pending_host_req {
@@ -1273,12 +1271,8 @@ static size_t build_targets_atom_list(xcb_atom_t *out, size_t cap)
 
     for (int i = 0; i < g_host_format_count && n < cap; i++) {
         uint32_t cf = g_host_formats[i];
-        if (cf == g_cf_html_id && g_x_atom_html) {
-            out[n++] = g_x_atom_html;
-            continue;
-        }
         for (size_t j = 0; j < N_FORMATS && n < cap; j++) {
-            if (kFormats[j].cf == cf) out[n++] = g_x_atom[j];
+            if (cf && host_format(kFormats[j].cf) == cf) out[n++] = g_x_atom[j];
         }
     }
     return n;
@@ -1313,218 +1307,163 @@ static void serve_targets(xcb_window_t requestor, xcb_atom_t selection,
     send_selection_notify(requestor, selection, a_TARGETS, property, time);
 }
 
-/* When a host FORMAT_DATA_RESP arrives, complete the pending X selection
- * request by writing the converted bytes to the requestor's property.
- *
- * For payloads >X_INCR_THRESHOLD we follow the X11 INCR protocol:
- *   1. Set property to type=INCR, format=32, value=byte count
- *   2. Send SelectionNotify
- *   3. Requestor reads INCR property and deletes it
- *   4. We see PropertyNotify (state=Delete) → write next chunk with
- *      PROP_MODE_REPLACE (the property is gone, so no type collision)
- *   5. Repeat until done; final write is zero-length to signal EOF
- *
- * Crucially: we must select PropertyChangeMask on the requestor's
- * window or we never see the delete events. Mutter does the same
- * (meta-x11-selection-output-stream.c:236). */
-static void send_next_incr_chunk(void);
-
-static void deliver_host_data_to_x(const uint8_t *cf_bytes, size_t cf_len)
+static void reject_paste(const struct paste_request *req)
 {
-    if (!g_pending_x.active) return;
-
-    size_t x_len = 0;
-    uint8_t *x_bytes = convert_cf_to_x(g_pending_x.cf, cf_bytes, cf_len, &x_len);
-    if (!x_bytes) {
-        clip_log("convert CF %u → X failed, returning None", g_pending_x.cf);
-        send_selection_notify(g_pending_x.requestor, g_pending_x.selection,
-                              g_pending_x.target, XCB_ATOM_NONE,
-                              g_pending_x.time);
-        finish_pending_x();
-        return;
-    }
-
-    if (x_len <= X_INCR_THRESHOLD) {
-        xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE,
-                            g_pending_x.requestor, g_pending_x.property,
-                            g_pending_x.target, 8,
-                            (uint32_t)x_len, x_bytes);
-        send_selection_notify(g_pending_x.requestor, g_pending_x.selection,
-                              g_pending_x.target, g_pending_x.property,
-                              g_pending_x.time);
-        xcb_flush(g_xcb);
-        clip_log("served CF %u → X target %u (%zu bytes)",
-                 g_pending_x.cf, g_pending_x.target, x_len);
-        free(x_bytes);
-        finish_pending_x();
-        return;
-    }
-
-    /* INCR path. Buffer the data, prime PropertyChangeMask on the
-     * requestor (preserving any other events they had selected), write
-     * the INCR header, then wait for PropertyDelete to pump chunks. */
-    g_pending_x.incr = true;
-    g_pending_x.incr_buf = x_bytes;
-    g_pending_x.incr_len = x_len;
-    g_pending_x.incr_off = 0;
-    g_pending_x.incr_eof_sent = false;
-
-    xcb_get_window_attributes_cookie_t ac =
-        xcb_get_window_attributes(g_xcb, g_pending_x.requestor);
-    xcb_get_window_attributes_reply_t *ar =
-        xcb_get_window_attributes_reply(g_xcb, ac, NULL);
-    uint32_t event_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
-    if (ar) {
-        event_mask |= ar->your_event_mask;
-        free(ar);
-    }
-    xcb_change_window_attributes(g_xcb, g_pending_x.requestor,
-                                 XCB_CW_EVENT_MASK, &event_mask);
-
-    uint32_t total = (uint32_t)x_len;
-    xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE,
-                        g_pending_x.requestor, g_pending_x.property,
-                        a_INCR, 32, 1, &total);
-    send_selection_notify(g_pending_x.requestor, g_pending_x.selection,
-                          g_pending_x.target, g_pending_x.property,
-                          g_pending_x.time);
-    xcb_flush(g_xcb);
-    clip_log("INCR start CF %u → X target %u, total %zu bytes",
-             g_pending_x.cf, g_pending_x.target, x_len);
+    if (req->fd >= 0) close(req->fd);
+    else send_selection_notify(req->x.requestor, req->x.selection, req->x.target,
+                               XCB_ATOM_NONE, req->x.time);
 }
 
-/* Called from PropertyNotify(state=Delete) on the requestor window. */
+static void clipboard_changed(void)
+{
+    while (paste_count) reject_paste(&paste_requests[--paste_count]);
+    if (++g_clipboard_token == 0) ++g_clipboard_token;
+    asb_clipboard_temp_changed(g_clipboard_token);
+    hdrop_collect_clear();
+}
+
+static void queue_paste(struct paste_request req)
+{
+    if (!req.cf || !g_sync_enabled || !g_we_own_clipboard || g_writer_fd < 0 ||
+        paste_count == sizeof(paste_requests) / sizeof(paste_requests[0])) {
+        reject_paste(&req);
+        return;
+    }
+    paste_requests[paste_count++] = req;
+}
+
 static void send_next_incr_chunk(void)
 {
-    if (!g_pending_x.active || !g_pending_x.incr) return;
-
-    if (g_pending_x.incr_eof_sent) {
-        /* Final empty chunk was already written and now consumed —
-         * transfer complete. */
-        clip_log("INCR done CF %u (%zu bytes)",
-                 g_pending_x.cf, g_pending_x.incr_len);
-        finish_pending_x();
-        return;
-    }
-
-    size_t remaining = g_pending_x.incr_len - g_pending_x.incr_off;
+    size_t remaining = incr.len - incr.off;
     size_t chunk = remaining > X_INCR_CHUNK ? X_INCR_CHUNK : remaining;
-
     xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE,
-                        g_pending_x.requestor, g_pending_x.property,
-                        g_pending_x.target, 8,
-                        (uint32_t)chunk,
-                        g_pending_x.incr_buf + g_pending_x.incr_off);
+                        incr.x.requestor, incr.x.property, incr.x.target, 8,
+                        (uint32_t)chunk, incr.data + incr.off);
     xcb_flush(g_xcb);
-    g_pending_x.incr_off += chunk;
-
-    if (chunk == 0) {
-        /* That was the EOF marker — wait for one more delete then we're
-         * done. */
-        g_pending_x.incr_eof_sent = true;
-    } else if (g_pending_x.incr_off == g_pending_x.incr_len) {
-        /* Need a zero-length chunk to signal EOF; the requestor will
-         * delete this real chunk first, then we send the EOF on the
-         * next delete. Setting the size to incr_len == incr_off makes
-         * the next call's chunk == 0. */
+    incr.off += chunk;
+    if (!chunk) {
+        free(incr.data);
+        incr.data = NULL;
     }
 }
 
-/* Complete a pending CF_HDROP SelectionRequest. Builds the per-target
- * body (text/uri-list or x-special/gnome-copied-files) from the URIs
- * we accumulated during the FILE_DATA stream, writes it to the
- * requestor's property, and sends SelectionNotify. */
-static void deliver_hdrop_to_x(void)
+static void deliver_to_x(const xcb_selection_request_event_t *ev, uint8_t *data, size_t len)
 {
-    if (!g_pending_x.active) return;
-
-    /* Decide output flavor by target atom name. */
-    bool gnome_format = false;
-    xcb_get_atom_name_cookie_t nc =
-        xcb_get_atom_name(g_xcb, g_pending_x.target);
-    xcb_get_atom_name_reply_t *nr = xcb_get_atom_name_reply(g_xcb, nc, NULL);
-    if (nr) {
-        int len = xcb_get_atom_name_name_length(nr);
-        const char *name = xcb_get_atom_name_name(nr);
-        if (len == (int)strlen("x-special/gnome-copied-files") &&
-            memcmp(name, "x-special/gnome-copied-files", len) == 0)
-            gnome_format = true;
-        free(nr);
+    if (len <= X_INCR_THRESHOLD) {
+        xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE, ev->requestor,
+                            ev->property, ev->target, 8, (uint32_t)len, data);
+    } else {
+        uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+        xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
+            g_xcb, xcb_get_window_attributes(g_xcb, ev->requestor), NULL);
+        if (!attrs) return;
+        mask |= attrs->your_event_mask;
+        free(attrs);
+        xcb_change_window_attributes(g_xcb, ev->requestor, XCB_CW_EVENT_MASK, &mask);
+        incr.x = *ev;
+        incr.data = data;
+        incr.len = len;
+        incr.off = 0;
+        uint32_t total = (uint32_t)len;
+        xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE, ev->requestor,
+                            ev->property, a_INCR, 32, 1, &total);
     }
+    send_selection_notify(ev->requestor, ev->selection, ev->target, ev->property, ev->time);
+}
 
-    if (g_hdrop.n_uris == 0) {
-        clip_log("hdrop: no URIs collected — returning None");
-        send_selection_notify(g_pending_x.requestor, g_pending_x.selection,
-                              g_pending_x.target, XCB_ATOM_NONE,
-                              g_pending_x.time);
-        xcb_flush(g_xcb);
-        finish_pending_x();
-        return;
-    }
-
-    size_t cap = 1024;
-    char *body = malloc(cap);
-    if (!body) {
-        finish_pending_x();
-        return;
-    }
+static char *hdrop_body(bool gnome, size_t *len)
+{
+    size_t size = 5;
+    for (size_t i = 0; i < g_hdrop.n_uris; i++)
+        size += strlen(g_hdrop.uris[i]) + 2;
+    char *body = malloc(size);
+    if (!body) return NULL;
     size_t off = 0;
-
-    if (gnome_format) {
-        /* "copy\n" prefix tells Nautilus this is a copy, not a cut. */
-        const char *act = "copy\n";
-        size_t al = strlen(act);
-        memcpy(body + off, act, al); off += al;
+    if (gnome) {
+        memcpy(body, "copy\n", 5);
+        off = 5;
     }
-
     for (size_t i = 0; i < g_hdrop.n_uris; i++) {
-        const char *uri = g_hdrop.uris[i];
-        size_t ul = strlen(uri);
-        size_t need = ul + 2;
-        while (off + need >= cap) {
-            cap *= 2;
-            char *nb = realloc(body, cap);
-            if (!nb) { free(body); finish_pending_x(); return; }
-            body = nb;
+        size_t n = strlen(g_hdrop.uris[i]);
+        memcpy(body + off, g_hdrop.uris[i], n);
+        off += n;
+        if (!gnome) body[off++] = '\r';
+        if (!gnome || i + 1 < g_hdrop.n_uris) body[off++] = '\n';
+    }
+    *len = off;
+    return body;
+}
+
+static void deliver_pastes(uint32_t cf, const uint8_t *bytes, size_t len)
+{
+    uint8_t *data[2] = {0};
+    size_t sizes[2] = {0};
+#ifdef ASB_WAYLAND
+    bool retry = false;
+#endif
+    if (cf == CF_HDROP) {
+        if (g_hdrop.active && !g_hdrop.n_uris) hdrop_collect_clear();
+        if (g_hdrop.temp) {
+            asb_clipboard_temp_publish(g_hdrop.temp, &g_hdrop, g_clipboard_token);
+            g_hdrop.temp = NULL;
+            g_hdrop.active = false;
         }
-        memcpy(body + off, uri, ul); off += ul;
-        bool last = (i + 1 == g_hdrop.n_uris);
-        if (gnome_format) {
-            /* Nautilus parses x-special/gnome-copied-files line-by-line
-             * via g_strsplit("\n") — a trailing newline produces an
-             * empty entry it interprets as a second (unknown) URI and
-             * shows "error getting information about unknown" before
-             * processing the real one. RFC 2483 doesn't apply here
-             * (gnome-copied-files isn't text/uri-list) so leave the
-             * separator OFF after the last URI. */
-            if (!last) body[off++] = '\n';
-        } else {
-            /* text/uri-list per RFC 2483: every line, including last,
-             * ends with CRLF. */
-            body[off++] = '\r';
-            body[off++] = '\n';
-        }
+    } else {
+        data[0] = convert_cf_to_x(cf, bytes, len, &sizes[0]);
     }
 
-    if (g_hdrop.temp) {
-        asb_clipboard_temp_publish(g_hdrop.temp, &g_hdrop, g_clipboard_token);
-        g_hdrop.temp = NULL;
+    size_t waiting = 0;
+    for (size_t i = 0; i < paste_count; i++) {
+        struct paste_request *req = &paste_requests[i];
+        if (req->cf != cf || incr.data) {
+            paste_requests[waiting++] = *req;
+            continue;
+        }
+        bool gnome = req->gnome;
+        if (cf == CF_HDROP && g_hdrop.n_uris && !data[gnome])
+            data[gnome] = (uint8_t *)hdrop_body(gnome, &sizes[gnome]);
+        if (!data[gnome]) {
+            reject_paste(req);
+            continue;
+        }
+#ifdef ASB_WAYLAND
+        if (display) {
+            if (!wayland_write(req->fd, data[gnome], sizes[gnome])) retry = true;
+            close(req->fd);
+            continue;
+        }
+#endif
+        deliver_to_x(&req->x, data[gnome], sizes[gnome]);
+        if (incr.data) data[gnome] = NULL;
     }
-    xcb_change_property(g_xcb, XCB_PROP_MODE_REPLACE,
-                        g_pending_x.requestor, g_pending_x.property,
-                        g_pending_x.target, 8,
-                        (uint32_t)off, body);
-    send_selection_notify(g_pending_x.requestor, g_pending_x.selection,
-                          g_pending_x.target, g_pending_x.property,
-                          g_pending_x.time);
-    xcb_flush(g_xcb);
+    paste_count = waiting;
+    free(data[0]);
+    free(data[1]);
+#ifdef ASB_WAYLAND
+    if (retry && fetch_cf == CF_HDROP && wl_display_roundtrip(display) >= 0 &&
+        source && g_hdrop.n_uris)
+        wayland_publish();
+#endif
+}
 
-    clip_log("served CF_HDROP (%zu URIs, %zu bytes, target=%s)",
-             g_hdrop.n_uris, off,
-             gnome_format ? "x-special/gnome-copied-files" : "text/uri-list");
-
-    free(body);
-    finish_pending_x();
+static void dispatch_pastes(void)
+{
+    while (paste_count && !fetch_cf && !incr.data) {
+        uint32_t cf = paste_requests[0].cf;
+        if (cf == CF_HDROP && g_hdrop.n_uris) {
+            deliver_pastes(cf, NULL, 0);
+            continue;
+        }
+        if ((cf != CF_HDROP || hdrop_collect_start()) &&
+            send_clip_msg(g_writer_fd, CLIP_MSG_FORMAT_DATA_REQ, cf, NULL, 0) == 0) {
+            fetch_cf = cf;
+            fetch_token = g_clipboard_token;
+            return;
+        }
+        if (g_hdrop.active) hdrop_collect_clear();
+        reject_paste(&paste_requests[0]);
+        memmove(paste_requests, paste_requests + 1, --paste_count * sizeof(*paste_requests));
+    }
 }
 
 /* Handle SelectionRequest by issuing FORMAT_DATA_REQ to host. */
@@ -1545,46 +1484,45 @@ static void handle_selection_request(xcb_selection_request_event_t *ev)
         return;
     }
 
-    uint32_t cf = target_to_cf(ev->target);
-    if (cf == 0) {
-        send_selection_notify(ev->requestor, ev->selection, ev->target,
-                              XCB_ATOM_NONE, ev->time);
+    uint32_t cf = host_format(target_to_cf(ev->target));
+    if (!ev->property) ev->property = ev->target;
+    queue_paste((struct paste_request){
+        .cf = cf, .x = *ev, .fd = -1,
+        .gnome = cf == CF_HDROP && ev->target == intern_atom("x-special/gnome-copied-files")
+    });
+}
+
+static void send_guest_formats(void)
+{
+    static const char html[] = "HTML Format";
+    uint8_t buf[4 + 8 * CLIP_MAX_FORMATS + sizeof(html)];
+    size_t off = 4;
+    if (!g_guest_format_count || g_reader_fd < 0) return;
+    memcpy(buf, &g_guest_format_count, 4);
+    for (uint32_t i = 0; i < g_guest_format_count; i++) {
+        uint32_t cf = g_guest_formats[i].cf;
+        uint32_t len = cf == CF_HTML ? sizeof(html) - 1 : 0;
+        memcpy(buf + off, &cf, 4);
+        memcpy(buf + off + 4, &len, 4);
+        off += 8;
+        if (len) {
+            memcpy(buf + off, html, len);
+            off += len;
+        }
+    }
+    send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_LIST, 0, buf, (uint32_t)off);
+}
+
+static void deliver_guest_data(uint32_t cf, const uint8_t *val, size_t n)
+{
+    if (cf == CF_HDROP) {
+        deliver_hdrop_to_host(val, n);
         return;
     }
-
-    /* If we already have a pending request, reject the new one. */
-    if (g_pending_x.active || g_writer_fd < 0) {
-        send_selection_notify(ev->requestor, ev->selection, ev->target,
-                              XCB_ATOM_NONE, ev->time);
-        return;
-    }
-
-    memset(&g_pending_x, 0, sizeof(g_pending_x));
-    g_pending_x.active    = true;
-    g_pending_x.requestor = ev->requestor;
-    g_pending_x.property  = ev->property ? ev->property : ev->target;
-    g_pending_x.target    = ev->target;
-    g_pending_x.selection = ev->selection;
-    g_pending_x.time      = ev->time;
-    g_pending_x.cf        = cf;
-
-    /* CF_HDROP needs streaming file collection — start a fresh tmpdir
-     * BEFORE we send the request so we don't miss the first FILE_DATA. */
-    if (cf == CF_HDROP && !hdrop_collect_start()) {
-        send_selection_notify(ev->requestor, ev->selection, ev->target,
-                              XCB_ATOM_NONE, ev->time);
-        finish_pending_x();
-        return;
-    }
-
-    if (send_clip_msg(g_writer_fd, CLIP_MSG_FORMAT_DATA_REQ, cf, NULL, 0) < 0) {
-        clip_log("send FORMAT_DATA_REQ failed");
-        send_selection_notify(ev->requestor, ev->selection, ev->target,
-                              XCB_ATOM_NONE, ev->time);
-        finish_pending_x();
-        return;
-    }
-    clip_log("X SelectionRequest target=%u cf=%u → host", ev->target, cf);
+    size_t len = 0;
+    uint8_t *bytes = convert_x_to_cf(cf, val, n, &len);
+    send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_DATA_RESP, cf, bytes, bytes ? (uint32_t)len : 0);
+    free(bytes);
 }
 
 /* ---- Guest→host path: handle CLIPBOARD owner change ---- */
@@ -1627,6 +1565,7 @@ static void finish_pending_host(bool failed)
 static void handle_xfixes_selection_notify(xcb_xfixes_selection_notify_event_t *ev)
 {
     if (ev->selection != a_CLIPBOARD) return;
+    if (ev->owner == g_selection_owner && ev->selection_timestamp == g_selection_time) return;
     g_selection_owner = ev->owner;
     g_selection_time = ev->selection_timestamp;
     g_guest_format_count = 0;
@@ -1694,28 +1633,14 @@ static void handle_selection_notify(xcb_selection_notify_event_t *ev)
         /* TARGETS arrived — build a FORMAT_LIST and ship. */
         const xcb_atom_t *atoms = (const xcb_atom_t *)val;
         uint32_t n_atoms = n / 4;
-        uint8_t buf[16384];
-        uint32_t count = 0;
-        size_t off = 4;
         g_guest_format_count = 0;
-        for (uint32_t i = 0; i < n_atoms; i++) {
+        for (uint32_t i = 0; i < n_atoms && g_guest_format_count < CLIP_MAX_FORMATS; i++) {
             uint32_t cf = target_to_cf(atoms[i]);
             if (cf == 0 || guest_target_for_cf(cf) != XCB_ATOM_NONE) continue;
-            if (off + 8 > sizeof(buf)) break;
-            g_guest_formats[count].cf = cf;
-            g_guest_formats[count].target = cf_to_offered_target(cf, atoms, n_atoms);
-            g_guest_format_count = count + 1;
-            *(uint32_t *)(buf + off) = cf;       off += 4;
-            *(uint32_t *)(buf + off) = 0;        off += 4;   /* name_len, only used for registered names */
-            count++;
-            if (count >= CLIP_MAX_FORMATS) break;
+            g_guest_formats[g_guest_format_count].cf = cf;
+            g_guest_formats[g_guest_format_count++].target = cf_to_offered_target(cf, atoms, n_atoms);
         }
-        *(uint32_t *)buf = count;
-        if (count > 0 && g_reader_fd >= 0) {
-            send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_LIST, 0,
-                           buf, (uint32_t)off);
-            clip_log("→ host FORMAT_LIST (%u formats)", count);
-        }
+        send_guest_formats();
         free(pr);
         finish_pending_host(false);
         return;
@@ -1732,29 +1657,7 @@ static void handle_selection_notify(xcb_selection_notify_event_t *ev)
         return;
     }
 
-    if (cf == CF_HDROP) {
-        /* The X reply is a URI list. Don't pass through — translate to
-         * the host's FILE_DATA stream so Windows can paste actual
-         * file contents (mirror of appsandbox-clipboard-reader.c
-         * CF_HDROP branch). */
-        deliver_hdrop_to_host((const uint8_t *)val, n);
-        free(pr);
-        finish_pending_host(false);
-        return;
-    }
-
-    /* Convert and reply. */
-    size_t cf_len = 0;
-    uint8_t *cf_bytes = convert_x_to_cf(cf, val, n, &cf_len);
-    if (cf_bytes) {
-        send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_DATA_RESP, cf,
-                       cf_bytes, (uint32_t)cf_len);
-        free(cf_bytes);
-        clip_log("→ host FORMAT_DATA_RESP cf=%u (%zu bytes)", cf, cf_len);
-    } else {
-        send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_DATA_RESP, cf, NULL, 0);
-        clip_log("→ host FORMAT_DATA_RESP cf=%u (empty, convert failed)", cf);
-    }
+    deliver_guest_data(cf, val, n);
     free(pr);
     finish_pending_host(false);
 }
@@ -1767,9 +1670,8 @@ static void handle_selection_notify(xcb_selection_notify_event_t *ev)
 static void handle_property_notify(xcb_property_notify_event_t *ev)
 {
     /* Outbound INCR (host→guest paste): requestor deleted our chunk. */
-    if (g_pending_x.active && g_pending_x.incr &&
-        ev->window == g_pending_x.requestor &&
-        ev->atom   == g_pending_x.property &&
+    if (incr.data && ev->window == incr.x.requestor &&
+        ev->atom == incr.x.property &&
         ev->state  == XCB_PROPERTY_DELETE) {
         send_next_incr_chunk();
         return;
@@ -1802,24 +1704,9 @@ static void handle_property_notify(xcb_property_notify_event_t *ev)
         uint32_t cf = g_pending_host.cf ? g_pending_host.cf
                                         : target_to_cf(g_pending_host.target);
         bool replied = false;
-        if (pending_host_is_current() && cf == CF_HDROP &&
-            g_reader_fd >= 0 && g_pending_host.accum) {
-            deliver_hdrop_to_host(g_pending_host.accum,
-                                  g_pending_host.accum_len);
+        if (pending_host_is_current() && cf && g_reader_fd >= 0 && g_pending_host.accum) {
+            deliver_guest_data(cf, g_pending_host.accum, g_pending_host.accum_len);
             replied = true;
-        } else if (pending_host_is_current() && cf &&
-                   g_reader_fd >= 0 && g_pending_host.accum) {
-            size_t cf_len = 0;
-            uint8_t *cf_bytes = convert_x_to_cf(cf, g_pending_host.accum,
-                                                 g_pending_host.accum_len, &cf_len);
-            if (cf_bytes) {
-                send_clip_msg(g_reader_fd, CLIP_MSG_FORMAT_DATA_RESP, cf,
-                               cf_bytes, (uint32_t)cf_len);
-                free(cf_bytes);
-                clip_log("→ host (INCR) FORMAT_DATA_RESP cf=%u (%zu bytes)",
-                         cf, cf_len);
-                replied = true;
-            }
         }
         free(pr);
         xcb_delete_property(g_xcb, g_window, ev->atom);
@@ -1858,6 +1745,202 @@ static void handle_property_notify(xcb_property_notify_event_t *ev)
     xcb_flush(g_xcb);
 }
 
+#ifdef ASB_WAYLAND
+#define ASB_SOURCE_MIME "application/x-appsandbox-clipboard"
+
+struct wayland_offer {
+    bool own;
+    bool formats[N_FORMATS];
+};
+
+static uint32_t offered_format(const char *mime)
+{
+    for (size_t i = 0; i < N_FORMATS; i++) {
+        if (strcmp(mime, kFormats[i].xname)) continue;
+        for (int j = 0; j < g_host_format_count; j++)
+            if (g_host_formats[j] == host_format(kFormats[i].cf)) return g_host_formats[j];
+    }
+    return 0;
+}
+
+static void source_send(void *, struct ext_data_control_source_v1 *sender,
+                        const char *mime, int fd)
+{
+    queue_paste((struct paste_request){
+        .cf = sender == source ? offered_format(mime) : 0, .fd = fd,
+        .gnome = !strcmp(mime, "x-special/gnome-copied-files")
+    });
+}
+
+static void source_cancelled(void *, struct ext_data_control_source_v1 *sender)
+{
+    if (sender != source) return;
+    ext_data_control_source_v1_destroy(source);
+    source = NULL;
+    g_we_own_clipboard = false;
+    clipboard_changed();
+}
+
+static void wayland_publish(void)
+{
+    static const struct ext_data_control_source_v1_listener listener = {
+        .send = source_send, .cancelled = source_cancelled
+    };
+    if (source) ext_data_control_source_v1_destroy(source);
+    source = ext_data_control_manager_v1_create_data_source(manager);
+    ext_data_control_source_v1_add_listener(source, &listener, NULL);
+    ext_data_control_source_v1_offer(source, ASB_SOURCE_MIME);
+    for (size_t i = 0; i < N_FORMATS; i++) {
+        const char *mime = kFormats[i].xname;
+        uint32_t cf = host_format(kFormats[i].cf);
+        if (cf && strchr(mime, '/') && offered_format(mime) == cf)
+            ext_data_control_source_v1_offer(source, mime);
+    }
+    ext_data_control_device_v1_set_selection(device, source);
+    g_we_own_clipboard = true;
+}
+
+static void offer_type(void *data, struct ext_data_control_offer_v1 *, const char *mime)
+{
+    struct wayland_offer *types = data;
+    if (!strcmp(mime, ASB_SOURCE_MIME)) types->own = true;
+    for (size_t i = 0; i < N_FORMATS; i++)
+        if (!strcmp(mime, kFormats[i].xname)) types->formats[i] = true;
+}
+
+static void new_offer(void *, struct ext_data_control_device_v1 *,
+                      struct ext_data_control_offer_v1 *offer)
+{
+    static const struct ext_data_control_offer_v1_listener listener = { .offer = offer_type };
+    struct wayland_offer *types = calloc(1, sizeof(*types));
+    if (!types) exit(1);
+    ext_data_control_offer_v1_add_listener(offer, &listener, types);
+}
+
+static void drop_offer(void *, struct ext_data_control_device_v1 *,
+                       struct ext_data_control_offer_v1 *offer)
+{
+    if (!offer) return;
+    free(ext_data_control_offer_v1_get_user_data(offer));
+    ext_data_control_offer_v1_destroy(offer);
+}
+
+static const char *selection_mime(uint32_t cf)
+{
+    if (!selection || !cf) return NULL;
+    struct wayland_offer *types = ext_data_control_offer_v1_get_user_data(selection);
+    if (types->own) return NULL;
+    for (size_t i = 0; i < N_FORMATS; i++)
+        if (types->formats[i] && kFormats[i].cf == cf) return kFormats[i].xname;
+    return NULL;
+}
+
+static void selection_changed(void *, struct ext_data_control_device_v1 *dev,
+                              struct ext_data_control_offer_v1 *offer)
+{
+    drop_offer(NULL, dev, selection);
+    selection = offer;
+    if (!g_sync_enabled || g_reader_fd < 0 || !offer) return;
+    g_guest_format_count = 0;
+    for (size_t i = 0; i < N_FORMATS && g_guest_format_count < CLIP_MAX_FORMATS; i++) {
+        uint32_t cf = kFormats[i].cf;
+        const char *mime = selection_mime(cf);
+        if (!mime || strcmp(mime, kFormats[i].xname) || cf == CF_DIBV5) continue;
+        g_guest_formats[g_guest_format_count++].cf = cf;
+    }
+    send_guest_formats();
+}
+
+static void wayland_receive(int fd, uint32_t cf)
+{
+    const char *mime = selection_mime(cf);
+    int fds[2];
+    uint8_t *buf = NULL;
+    size_t len = 0, cap = 0;
+    if (source || !mime || !g_sync_enabled || pipe2(fds, O_CLOEXEC) < 0) goto failed;
+    ext_data_control_offer_v1_receive(selection, mime, fds[1]);
+    close(fds[1]);
+    wl_display_flush(display);
+    struct pollfd p = { .fd = fds[0], .events = POLLIN };
+    while (poll(&p, 1, 5000) > 0) {
+        if (len == cap) {
+            size_t next = cap ? cap * 2 : 65536;
+            if (next > CLIP_MAX_PAYLOAD + 1) next = CLIP_MAX_PAYLOAD + 1;
+            uint8_t *tmp = realloc(buf, next);
+            if (!tmp) break;
+            buf = tmp;
+            cap = next;
+        }
+        ssize_t n = read(fds[0], buf + len, cap - len);
+        if (n < 0) break;
+        if (!n) {
+            close(fds[0]);
+            deliver_guest_data(cf, buf, len);
+            free(buf);
+            return;
+        }
+        len += (size_t)n;
+        if (len > CLIP_MAX_PAYLOAD) break;
+    }
+    close(fds[0]);
+    free(buf);
+failed:
+    send_clip_msg(fd, CLIP_MSG_FORMAT_DATA_RESP, cf, NULL, 0);
+}
+
+static void registry_global(void *, struct wl_registry *registry, uint32_t id,
+                            const char *name, uint32_t)
+{
+    if (!seat && !strcmp(name, wl_seat_interface.name))
+        seat = wl_registry_bind(registry, id, &wl_seat_interface, 1);
+    if (!manager && !strcmp(name, ext_data_control_manager_v1_interface.name))
+        manager = wl_registry_bind(registry, id, &ext_data_control_manager_v1_interface, 1);
+}
+
+static void registry_remove(void *, struct wl_registry *, uint32_t) {}
+static void device_finished(void *, struct ext_data_control_device_v1 *) { g_stop = 1; }
+
+static bool wayland_setup(void)
+{
+    static const struct wl_registry_listener registry_listener = {
+        .global = registry_global, .global_remove = registry_remove
+    };
+    static const struct ext_data_control_device_v1_listener listener = {
+        .data_offer = new_offer, .selection = selection_changed,
+        .primary_selection = drop_offer, .finished = device_finished
+    };
+    sd_bus *bus = NULL;
+    char **env = NULL;
+    if (sd_bus_open_user(&bus) >= 0 &&
+        sd_bus_get_property_strv(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                                 "org.freedesktop.systemd1.Manager", "Environment", NULL, &env) >= 0) {
+        for (char **e = env; *e; e++) {
+            if (!strncmp(*e, "WAYLAND_DISPLAY=", 16)) setenv("WAYLAND_DISPLAY", *e + 16, 1);
+            free(*e);
+        }
+        free(env);
+    }
+    sd_bus_unref(bus);
+    display = wl_display_connect(NULL);
+    if (!display) return false;
+    struct wl_registry *registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &registry_listener, NULL);
+    int rc = wl_display_roundtrip(display);
+    wl_registry_destroy(registry);
+    if (rc < 0 || !seat || !manager) {
+        if (seat) wl_seat_destroy(seat);
+        if (manager) ext_data_control_manager_v1_destroy(manager);
+        wl_display_disconnect(display);
+        display = NULL;
+        return false;
+    }
+    device = ext_data_control_manager_v1_get_data_device(manager, seat);
+    ext_data_control_device_v1_add_listener(device, &listener, NULL);
+    clip_log("Wayland data control connected (%s)", getenv("WAYLAND_DISPLAY"));
+    return true;
+}
+#endif
+
 /* ============================================================
  *   Vsock channel handlers
  * ============================================================ */
@@ -1867,6 +1950,9 @@ static void take_clipboard_ownership(xcb_timestamp_t time)
     g_guest_format_count = 0;
     g_selection_owner = g_window;
     g_selection_time = time;
+#ifdef ASB_WAYLAND
+    if (display) { wayland_publish(); return; }
+#endif
     g_targets_dirty = false;
     xcb_set_selection_owner(g_xcb, g_window, a_CLIPBOARD, time);
     xcb_flush(g_xcb);
@@ -1875,8 +1961,19 @@ static void take_clipboard_ownership(xcb_timestamp_t time)
 
 static void release_clipboard_ownership(void)
 {
+    if (incr.data) {
+        incr.off = incr.len;
+        send_next_incr_chunk();
+    }
     if (!g_we_own_clipboard) return;
-    hdrop_clipboard_changed();
+#ifdef ASB_WAYLAND
+    if (display) {
+        ext_data_control_device_v1_set_selection(device, NULL);
+        source_cancelled(NULL, source);
+        return;
+    }
+#endif
+    clipboard_changed();
     g_guest_format_count = 0;
     g_selection_owner = XCB_NONE;
     g_targets_dirty = false;
@@ -1923,13 +2020,14 @@ static int handle_writer_message(int fd, const struct ClipHeader *h)
         if (recv_exact(fd, buf, h->data_size) < 0) { free(buf); return -1; }
 
         if (!g_sync_enabled) { free(buf); return 0; }
-        hdrop_clipboard_changed();
+        clipboard_changed();
 
         /* Parse: uint32 count; per-format { uint32 fmt_id; uint32 name_len; char name[]; } */
         uint32_t count = *(uint32_t *)buf;
         if (count > CLIP_MAX_FORMATS) count = CLIP_MAX_FORMATS;
         size_t off = 4;
         g_host_format_count = 0;
+        g_cf_html_id = 0;
         for (uint32_t i = 0; i < count && off + 8 <= h->data_size; i++) {
             uint32_t fmt_id   = *(uint32_t *)(buf + off); off += 4;
             uint32_t name_len = *(uint32_t *)(buf + off); off += 4;
@@ -1989,14 +2087,9 @@ static int handle_writer_message(int fd, const struct ClipHeader *h)
             if (!body) return -1;
             if (recv_exact(fd, body, h->data_size) < 0) { free(body); return -1; }
         }
-        /* CF_HDROP: the empty FORMAT_DATA_RESP is the end-of-stream
-         * marker for the preceding FILE_DATA messages. Hand off to the
-         * URI-list builder instead of the generic byte deliverer. */
-        if (cf == CF_HDROP && g_hdrop.active &&
-            g_pending_x.active && g_pending_x.cf == CF_HDROP) {
-            deliver_hdrop_to_x();
-        } else if (g_pending_x.active && g_pending_x.cf == cf) {
-            deliver_host_data_to_x(body, h->data_size);
+        if (fetch_cf && cf == fetch_cf) {
+            if (fetch_token == g_clipboard_token) deliver_pastes(cf, body, h->data_size);
+            fetch_cf = 0;
         }
         free(body);
         return 0;
@@ -2022,9 +2115,7 @@ static int handle_writer_message(int fd, const struct ClipHeader *h)
             }
         }
 
-        bool collect = g_hdrop.active &&
-                       g_pending_x.active &&
-                       g_pending_x.cf == CF_HDROP &&
+        bool collect = g_hdrop.active && fetch_cf == CF_HDROP &&
                        g_hdrop.tmp_dir[0] != '\0';
 
         char *u8 = NULL;
@@ -2183,6 +2274,9 @@ static int handle_reader_message(int fd, const struct ClipHeader *h)
     switch (h->msg_type) {
 
     case CLIP_MSG_FORMAT_DATA_REQ: {
+#ifdef ASB_WAYLAND
+        if (display) { wayland_receive(fd, h->format); return 0; }
+#endif
         if (g_pending_host.active) {
             /* Reject; host expects a reply. */
             send_clip_msg(fd, CLIP_MSG_FORMAT_DATA_RESP, h->format, NULL, 0);
@@ -2257,9 +2351,15 @@ static void process_x_events(void)
         case XCB_PROPERTY_NOTIFY:
             handle_property_notify((xcb_property_notify_event_t *)ev);
             break;
+        case XCB_DESTROY_NOTIFY:
+            if (incr.data && ((xcb_destroy_notify_event_t *)ev)->window == incr.x.requestor) {
+                free(incr.data);
+                incr.data = NULL;
+            }
+            break;
         case XCB_SELECTION_CLEAR:
             /* Another app took CLIPBOARD ownership from us. */
-            if (g_we_own_clipboard) hdrop_clipboard_changed();
+            if (g_we_own_clipboard) clipboard_changed();
             g_we_own_clipboard = false;
             clip_log("SelectionClear — another owner took CLIPBOARD");
             break;
@@ -2285,7 +2385,11 @@ int main(void)
 
     clip_log("appsandbox-clipboard starting (pid=%d)", getpid());
 
+#ifdef ASB_WAYLAND
+    if (!wayland_setup() && xcb_setup() < 0) return 1;
+#else
     if (xcb_setup() < 0) return 1;
+#endif
     asb_clipboard_temp_collect("/var/tmp");
 
     /* Inherit pre-bound listen sockets from the agent if we were
@@ -2314,13 +2418,20 @@ int main(void)
 
     int ep = epoll_create1(EPOLL_CLOEXEC);
     if (ep < 0) { clip_log("epoll_create1: %s", strerror(errno)); return 1; }
-    int xcb_fd = xcb_get_file_descriptor(g_xcb);
+    int xcb_fd = g_xcb ? xcb_get_file_descriptor(g_xcb) : -1;
     epoll_add(ep, listen_writer, EPOLLIN);
     epoll_add(ep, listen_reader, EPOLLIN);
-    epoll_add(ep, xcb_fd, EPOLLIN);
+    if (xcb_fd >= 0) epoll_add(ep, xcb_fd, EPOLLIN);
+#ifdef ASB_WAYLAND
+    if (display) epoll_add(ep, wl_display_get_fd(display), EPOLLIN);
+#endif
 
     while (!g_stop) {
         struct epoll_event evs[8];
+        dispatch_pastes();
+#ifdef ASB_WAYLAND
+        if (display && wl_display_flush(display) < 0 && errno != EAGAIN) break;
+#endif
         int n = epoll_wait(ep, evs, 8, -1);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2333,7 +2444,12 @@ int main(void)
             if (fd == listen_writer) {
                 int c = accept(listen_writer, NULL, NULL);
                 if (c < 0) continue;
-                if (g_writer_fd >= 0) close(g_writer_fd);
+                if (g_writer_fd >= 0) {
+                    close(g_writer_fd);
+                    release_clipboard_ownership();
+                    fetch_cf = 0;
+                    g_sync_enabled = false;
+                }
                 g_writer_fd = c;
                 uint32_t ready = CLIP_READY_MAGIC;
                 send_exact(c, &ready, 4);
@@ -2354,6 +2470,11 @@ int main(void)
                 epoll_add(ep, c, EPOLLIN);
                 clip_log("reader channel accepted");
             }
+#ifdef ASB_WAYLAND
+            else if (display && fd == wl_display_get_fd(display)) {
+                if (wl_display_dispatch(display) < 0) g_stop = 1;
+            }
+#endif
             else if (fd == xcb_fd) {
                 process_x_events();
             }
@@ -2370,17 +2491,7 @@ int main(void)
                     g_sync_enabled = false;
                     g_guest_format_count = 0;
                     g_targets_dirty = false;
-                    /* Abandon any in-flight host roundtrip so SelectionRequests
-                     * don't stay rejected forever. */
-                    if (g_pending_x.active) {
-                        send_selection_notify(g_pending_x.requestor,
-                                              g_pending_x.selection,
-                                              g_pending_x.target,
-                                              XCB_ATOM_NONE,
-                                              g_pending_x.time);
-                        finish_pending_x();
-                        xcb_flush(g_xcb);
-                    }
+                    fetch_cf = 0;
                 }
             }
             else if (fd == g_reader_fd) {
@@ -2402,7 +2513,8 @@ int main(void)
     }
 
     clip_log("shutting down");
-    hdrop_collect_clear();
+    free(incr.data);
+    clipboard_changed();
     asb_clipboard_temp_retire_owner(&g_hdrop);
     asb_clipboard_temp_shutdown();
     if (g_writer_fd >= 0) close(g_writer_fd);

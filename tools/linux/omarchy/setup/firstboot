@@ -82,6 +82,10 @@ if [[ -e /etc/appsandbox-ssh-enabled ]]; then
     ssh-keygen -A
     systemctl enable --now sshd
 fi
+if [[ ! -d /etc/pacman.d/gnupg ]]; then
+    pacman-key --init
+    pacman-key --populate
+fi
 packages=/opt/appsandbox/packages
 mapfile -t targets <"$packages/targets"
 pacman -Sp --needed --print-format '%f %h %g' "${targets[@]}" | while read -r file hash signature; do

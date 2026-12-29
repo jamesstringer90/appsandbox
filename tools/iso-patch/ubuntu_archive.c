@@ -192,6 +192,8 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
         UBUNTU_CLIENT_CONFIG_FILES(CLIENT_SOURCE)
     }, session[] = {
         UBUNTU_CLIENT_SESSION_FILES(CLIENT_SOURCE)
+    }, omarchy[] = {
+        UBUNTU_CLIENT_OMARCHY_FILES(CLIENT_SOURCE)
     }, gamepad[] = {
         UBUNTU_CLIENT_GAMEPAD_FILES(CLIENT_SOURCE)
     }, usb[] = {
@@ -216,13 +218,14 @@ static int visit_client_sources(const sqfs_path_char *directory, int policy,
     };
     static const struct { const struct client_file *files; size_t count; } groups[] = {
 #define SOURCE_GROUP(files) { files, sizeof(files) / sizeof(*files) }
-        SOURCE_GROUP(required), SOURCE_GROUP(session), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
+        SOURCE_GROUP(required), SOURCE_GROUP(session), SOURCE_GROUP(omarchy), SOURCE_GROUP(gpu), SOURCE_GROUP(capture),
         SOURCE_GROUP(clipboard), SOURCE_GROUP(transfer), SOURCE_GROUP(ivshmem),
         SOURCE_GROUP(gnome), SOURCE_GROUP(pointer), SOURCE_GROUP(gamepad), SOURCE_GROUP(microphone), SOURCE_GROUP(usb),
 #undef SOURCE_GROUP
     };
     sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
     for (size_t i = 0; i < sizeof(groups) / sizeof(*groups); ++i) {
+        if (groups[i].files == omarchy && !(policy & UBUNTU_SOURCE_OMARCHY)) continue;
         if ((policy & UBUNTU_SOURCE_OMARCHY) && (groups[i].files == gnome || groups[i].files == pointer)) continue;
         size_t found = 0;
         for (size_t j = 0; j < groups[i].count; ++j) {
@@ -255,16 +258,6 @@ static int valid_source(ubuntu_source_t source, const sqfs_path_char *directory,
     size_t count = sizeof(dxg) / sizeof(*dxg);
     if (source == UBUNTU_SOURCE_CLIENT) {
         if (visit_client_sources(directory, policy, NULL, NULL) != 0) return 0;
-        if (policy & UBUNTU_SOURCE_OMARCHY) {
-            static const char *const scripts[] = {
-                "tools/linux/omarchy/appsandbox-init", "tools/linux/omarchy/hooks/appsandbox",
-                "tools/linux/omarchy/setup/firstboot", "tools/linux/omarchy/setup/hyprland-session",
-                "tools/linux/omarchy/setup/appsandbox-session.service"
-            };
-            sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
-            for (size_t i = 0; i < sizeof(scripts) / sizeof(*scripts); ++i)
-                if (ubuntu_archive_join(path, directory, scripts[i]) || !archive_file(path)) return 0;
-        }
         files = drm;
         count = sizeof(drm) / sizeof(*drm) - !(policy & UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES);
     }
@@ -279,10 +272,6 @@ int ubuntu_stage_guest_sources(const sqfs_path_char *client, const sqfs_path_cha
                                int policy, ubuntu_source_stage_t stage, void *context)
 {
     sqfs_path_char path[UBUNTU_ARCHIVE_PATH];
-    if (policy & UBUNTU_SOURCE_OMARCHY) {
-        if (ubuntu_archive_join(path, client, "tools/linux/omarchy") != 0 ||
-            stage(context, path, "omarchy", 1) != 0) return -1;
-    }
     if (visit_client_sources(client, policy, stage, context) != 0 ||
         ubuntu_archive_join(path, client, "tools/linux/asb_drm") != 0 ||
         stage(context, path, "asb_drm-src", 1) != 0 ||

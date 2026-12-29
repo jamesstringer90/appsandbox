@@ -17,6 +17,15 @@
 #define UBUNTU_CLIENT_SESSION_FILES(X) \
     X("tools/linux/agent/session-socket.h", "agent-src/session-socket.h")
 
+#define UBUNTU_CLIENT_OMARCHY_FILES(X) \
+    X("tools/linux/omarchy/appsandbox-init", "omarchy/appsandbox-init") \
+    X("tools/linux/omarchy/hooks/appsandbox", "omarchy/hooks/appsandbox") \
+    X("tools/linux/omarchy/setup/firstboot", "omarchy/setup/firstboot") \
+    X("tools/linux/omarchy/setup/hyprland-session", "omarchy/setup/hyprland-session") \
+    X("tools/linux/omarchy/setup/appsandbox-session.service", "omarchy/setup/appsandbox-session.service") \
+    X("tools/linux/omarchy/setup/wayland-text.c", "omarchy/setup/wayland-text.c") \
+    X("tools/linux/omarchy/setup/virtual-keyboard.xml", "omarchy/setup/virtual-keyboard.xml")
+
 #define UBUNTU_CLIENT_GAMEPAD_FILES(X) \
     X("tools/transport/asb_gamepad_worker.h", "agent-src/transport/asb_gamepad_worker.h")
 

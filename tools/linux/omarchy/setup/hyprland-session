@@ -8,6 +8,9 @@ import struct
 import subprocess
 
 
+TEN_BIT_FORMATS = ("XBGR2101010", "ABGR2101010")
+
+
 def query(command, timeout=0.08):
     path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr", os.environ["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
@@ -30,14 +33,29 @@ def position():
     return max(0, min(width - 1, x)), max(0, min(height - 1, y)), width, height
 
 
-def commit(scalar):
-    if query("locked")["locked"] or not query("activewindow").get("acceptsInput"):
-        return False
-    if not scalar:
-        return True
-    data = chr(scalar).encode()
-    subprocess.run(["/usr/bin/wtype", "-"], input=data, timeout=0.3, check=True)
-    return True
+def accepts_text():
+    return not query("locked")["locked"] and query("activewindow").get("acceptsInput")
+
+
+async def type_text(reader, writer):
+    keyboard = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/appsandbox-wayland-text", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        while True:
+            data = await reader.readexactly(4)
+            if await asyncio.to_thread(accepts_text):
+                keyboard.stdin.write(data)
+                writer.write(await asyncio.wait_for(keyboard.stdout.readexactly(1), 0.3))
+            else:
+                writer.write(b"\0")
+            await writer.drain()
+    finally:
+        keyboard.stdin.close()
+        try:
+            await asyncio.wait_for(keyboard.wait(), 0.3)
+        except TimeoutError:
+            keyboard.kill()
+            await keyboard.wait()
 
 
 def display_monitor():
@@ -52,7 +70,7 @@ def display_monitor():
 
 def hdr_state(monitor):
     if monitor["colorManagementPreset"] == "hdr":
-        return 1 if monitor["currentFormat"] in ("XBGR2101010", "ABGR2101010") else -1
+        return 1 if monitor["currentFormat"] in TEN_BIT_FORMATS else -1
     return 0
 
 
@@ -61,6 +79,8 @@ class Display:
         self.lock = asyncio.Lock()
         self.mode = None
         self.capable = False
+        self.ten_bit_sdr = (os.environ.get("GALLIUM_DRIVER") == "d3d12" and
+                            subprocess.run(["/usr/bin/systemd-detect-virt", "--vm"], capture_output=True, text=True).stdout.strip() == "microsoft")
 
     def update(self, request):
         mode = self.mode
@@ -79,11 +99,17 @@ class Display:
         hdr = self.capable and (active == 1 if request is None else request == 1)
         current = f'{monitor["width"]}x{monitor["height"]}@{round(monitor["refreshRate"])}'
         reset = self.mode and not mode
-        if not reset and (not mode or mode == current) and active == hdr:
+        depth_ok = not self.ten_bit_sdr or monitor["currentFormat"] in TEN_BIT_FORMATS
+        if not reset and (not mode or mode == current) and active == hdr and depth_ok:
             self.mode = mode
             return active
         target = "preferred" if reset else mode or current
-        color = 'bitdepth=10, cm="hdr", supports_hdr=1, supports_wide_color=1' if hdr else 'bitdepth=8, cm="srgb"'
+        if hdr:
+            color = 'bitdepth=10, cm="hdr", supports_hdr=1, supports_wide_color=1'
+        else:
+            color = f'bitdepth={10 if self.ten_bit_sdr else 8}, cm="srgb"'
+        luminance = 10000 if hdr else -1
+        color += f', max_luminance={luminance}, max_avg_luminance={luminance}'
         rule = f'hl.monitor({{output="{monitor["name"]}", mode="{target}", position="auto", scale="auto", {color}}})'
         subprocess.run(["/usr/bin/hyprctl", "eval", rule], timeout=0.6, check=True)
         self.mode = mode
@@ -109,7 +135,11 @@ async def watch_display():
         events.setblocking(False)
         loop = asyncio.get_running_loop()
         while True:
-            await display.apply()
+            for delay in (0, 0.1, 0.2, 0.4, 0.8, 1.6):
+                if delay:
+                    await asyncio.sleep(delay)
+                if await display.apply() >= 0:
+                    break
             while True:
                 data, (sender, _) = await loop.sock_recvfrom(events, 8192)
                 properties = data.split(b"\0")
@@ -132,11 +162,7 @@ async def accept(reader, writer):
             writer.write(struct.pack("<4i", *await asyncio.to_thread(position)))
             await writer.drain()
         else:
-            while True:
-                scalar, = struct.unpack("<I", await reader.readexactly(4))
-                ok = await asyncio.to_thread(commit, scalar)
-                writer.write(bytes([ok]))
-                await writer.drain()
+            await type_text(reader, writer)
     except (asyncio.IncompleteReadError, OSError, subprocess.SubprocessError, ValueError, KeyError):
         pass
     finally:
