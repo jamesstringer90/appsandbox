@@ -3067,6 +3067,34 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             asb_log(L"Error: Linux cannot be created from a template.");
             return E_INVALIDARG;
         }
+        if (cfg.image_path[0] == L'\0') {
+            asb_log(L"Error: Linux requires an ISO path.");
+            return E_INVALIDARG;
+        }
+    }
+
+    /* Custom answer file: only for a Windows VM installed from an ISO (the
+       VHDX-first path). Templates need AppSandbox's sysprep answer file, and
+       template instances use a post-sysprep file of their own. */
+    if (cfg.unattend_path[0] != L'\0') {
+        const wchar_t *error = NULL;
+        DWORD attrs = GetFileAttributesW(cfg.unattend_path);
+        if (_wcsicmp(cfg.os_type, L"Windows") != 0)
+            error = L"A custom answer file can only be used with a Windows guest.";
+        else if (is_template_create)
+            error = L"A custom answer file cannot be used to build a template.";
+        else if (from_template || cfg.image_path[0] == L'\0')
+            error = L"A custom answer file needs a Windows ISO, not a template.";
+        else if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+            error = L"The answer file was not found.";
+        else if (!unattend_file_looks_valid(cfg.unattend_path))
+            error = L"The answer file is not a Windows unattend XML file.";
+        if (error) {
+            asb_log(L"Error: %s (%s)", error, cfg.unattend_path);
+            asb_alert(error);
+            return E_INVALIDARG;
+        }
+        asb_log(L"Using custom answer file: %s", cfg.unattend_path);
     }
 
     /* Custom answer file: only for a Windows VM installed from an ISO (the
