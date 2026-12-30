@@ -14,6 +14,7 @@
 #import <Virtualization/Virtualization.h>
 
 @class AsbIvshmemTransport;
+@class AsbUsbPort;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -49,6 +50,7 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
  * tagged ssh_enable command and report state transitions via
  * onSshStateChange. */
 @property (nonatomic, assign)             BOOL sshEnabled;
+@property (nonatomic, weak, nullable) AsbUsbPort *usb;
 
 /* Fires on main queue when the guest-reported ssh state changes
  * (synchronous reply to ssh_enable + any async ssh_ready/ssh_failed). */
@@ -67,6 +69,7 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 @property (nonatomic, copy, nullable)     VmAgentIddStatus onIddStatusChange;
 @property (nonatomic, copy, nullable)     VmAgentVersionChange onVersionChange;
 @property (nonatomic, copy, nullable)     dispatch_block_t onDiskResizeSupported;
+@property (nonatomic, copy, nullable)     dispatch_block_t onHalAudio;
 @property (nonatomic, copy, nullable)     dispatch_block_t onFileTransferSupported;
 
 @property (nonatomic, copy, nullable) NSString *gpuPayloadDirectory;

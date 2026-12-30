@@ -1,7 +1,5 @@
 /*
  * resource.c -- read a full WIM resource into memory, decompressing per-chunk.
- * Handles uncompressed and non-solid (XPRESS/LZX) resources; solid (LZMS) is
- * dispatched once lzms.c lands. Chunk-table arithmetic per the verified spec
  * (docs/appsandbox/codecs/WIM.md): cumulative offsets, num_chunks-1 entries,
  * 4-byte if resource < 4 GiB else 8-byte, stored-chunk (csize==usize) memcpy.
  */
@@ -9,6 +7,7 @@
 #include "lzx.h"
 #include "xpress.h"
 #include "lzms.h"
+#include "sha1.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,8 +17,8 @@ static uint64_t entry_at(const uint8_t *tbl, unsigned esz, uint64_t idx) {
     uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8*i); return v;
 }
 
-int wim_read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
-    if (r->flags & WIM_RESHDR_SOLID) return -2;           /* solid/LZMS via lzms path (TODO wiring) */
+static int read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
+    if (r->flags & WIM_RESHDR_SOLID) return wim_solid_read(w, r, out);
     if (!(r->flags & WIM_RESHDR_COMPRESSED))              /* stored uncompressed */
         return wim_pread(w, out, (size_t)r->orig_size, r->offset);
 
@@ -27,11 +26,12 @@ int wim_read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
     uint32_t chunk_size = wim_chunk_size(w);
     uint64_t orig = r->orig_size;
     if (orig == 0) return 0;
-    uint64_t num_chunks = (orig + chunk_size - 1) / chunk_size;
+    uint64_t num_chunks = 1 + (orig - 1) / chunk_size;
     unsigned esz = (orig <= 0xFFFFFFFFull) ? 4 : 8;
     uint64_t num_entries = num_chunks - 1;
     uint64_t table_size = num_entries * esz;
 
+    if (table_size > r->size_in_wim) return -1;
     uint8_t *table = NULL;
     if (table_size) {
         table = malloc((size_t)table_size);
@@ -71,4 +71,14 @@ int wim_read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
     free(table);
     free(cbuf);
     return rc;
+}
+
+int wim_read_resource(const wim_t *w, const wim_resource_t *r, uint8_t *out) {
+    if (read_resource(w, r, out)) return -1;
+    if (wim_compression(w) == WIM_COMP_LZMS) {
+        uint8_t digest[20];
+        sha1(out, r->orig_size, digest);
+        if (memcmp(digest, r->hash, sizeof digest)) return -1;
+    }
+    return 0;
 }

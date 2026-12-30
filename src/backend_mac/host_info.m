@@ -3,6 +3,8 @@
 
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
+#include "../../tools/iso-patch/image_cache.h"
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -58,6 +60,22 @@ static uint32_t gpuPlatformDeviceId(io_registry_entry_t entry) {
 
 + (int)freeGb {
     return MAX(0, [self freeGbForDirectory:@""]);
+}
+
++ (NSDictionary *)cachedImages {
+    NSURL *cache = [VmDir vmsRootDirectory].URLByDeletingLastPathComponent;
+    CachedImages images = {0};
+    int64_t macOS = 0;
+    for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:cache
+            includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        struct stat st;
+        if (lstat(file.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+        NSString *name = file.lastPathComponent;
+        if ([name isEqualToString:ASB_RESTORE_IMAGE_NAME]) macOS = st.st_mtime;
+        else image_cache_entry(&images, name.UTF8String, st.st_mtime);
+    }
+    return @{ @"windows11": @(images.windows), @"ubuntu2604lts": @(images.ubuntu),
+              @"macos27": @(macOS), @"directory": cache.path };
 }
 
 + (int)freeGbForDirectory:(NSString *)directory {

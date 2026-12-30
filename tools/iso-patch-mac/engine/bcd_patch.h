@@ -29,7 +29,7 @@ typedef struct {
 /* Build the patched BCD. `tpl`/`tpl_len` = the raw BCD-Template hive bytes.
  * On success returns 0 and sets *out (malloc'd) / *out_len to the finished hive
  * (write it verbatim to the ESP). Returns non-zero on malformed input. */
-int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g,
+int bcd_build(const uint8_t *tpl, size_t tpl_len, const bcd_guids_t *g, const char *locale,
               uint8_t **out, size_t *out_len);
 
 int windows_boot_vioscsi(const uint8_t *system, size_t system_len,

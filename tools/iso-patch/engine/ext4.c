@@ -22,7 +22,7 @@
 #define BLOCK_SIZE             4096u
 #define INODE_SIZE             256u
 #define BLOCKS_PER_GROUP       32768u
-#define INODES_PER_GROUP       1024u
+#define INODES_PER_BLOCK       (BLOCK_SIZE / INODE_SIZE)
 
 #define EXT4_SUPER_MAGIC       0xEF53u
 
@@ -337,8 +337,7 @@ struct ext4_writer {
     /* Inode allocator: bump pointer through global inode space. */
     uint32_t    next_free_inode;
 
-    /* Inode records (1..total_inodes). Index 0 unused. Allocated lazily. */
-    inode_rec_t **inodes;          /* [total_inodes + 1] */
+    inode_rec_t **inodes;
     uint32_t      n_used_inodes;
 
     /* Directory tree. */
@@ -382,12 +381,15 @@ static int is_backup_group(uint32_t g)
     return 0;
 }
 
+static uint32_t group_bitmap_offset(const ext4_writer_t *w, uint32_t g)
+{
+    return is_backup_group(g) ? 1 + w->gdt_blocks : 0;
+}
+
 /* Compute the first data block within a group (group-relative). */
 static uint32_t group_first_data_block(const ext4_writer_t *w, uint32_t g)
 {
-    uint32_t off = is_backup_group(g) ? (1 + w->gdt_blocks) : 0;
-    off += 2 /* bitmaps */ + w->inode_table_blocks_per_group;
-    return off;
+    return group_bitmap_offset(w, g) + 2 + w->inode_table_blocks_per_group;
 }
 
 /* Direct (unbuffered) write straight to the underlying disk handle. */
@@ -539,7 +541,7 @@ static int split_path(ext4_writer_t *w, const char *path,
 
 static inode_rec_t *alloc_inode_rec(ext4_writer_t *w, uint32_t inode)
 {
-    if (inode >= w->total_inodes + 1) {
+    if (inode >= w->next_free_inode) {
         LOG_E("alloc_inode_rec: out of inode space (req=%u max=%u)",
               inode, w->total_inodes);
         return NULL;
@@ -554,8 +556,16 @@ static inode_rec_t *alloc_inode_rec(ext4_writer_t *w, uint32_t inode)
 
 static uint32_t alloc_next_inode(ext4_writer_t *w)
 {
-    uint32_t n = w->next_free_inode++;
+    uint32_t n = w->next_free_inode;
     if (n > w->total_inodes) { LOG_E("inode space exhausted"); return 0; }
+    if ((n - 1) % w->inodes_per_group == 0) {
+        size_t count = (size_t)n + w->inodes_per_group;
+        inode_rec_t **inodes = realloc(w->inodes, count * sizeof(*inodes));
+        if (!inodes) return 0;
+        w->inodes = inodes;
+    }
+    w->inodes[n] = NULL;
+    w->next_free_inode++;
     return n;
 }
 
@@ -745,6 +755,8 @@ ext4_writer_t *ext4_writer_open(ext4_device_t phys,
                                 uint64_t partition_lba_count,
                                 uint32_t est_inodes)
 {
+    uint64_t blocks = partition_lba_count / (BLOCK_SIZE / 512u);
+    if (!blocks || blocks > UINT32_MAX) return NULL;
     ext4_writer_t *w = (ext4_writer_t *)calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->phys = phys;
@@ -752,29 +764,30 @@ ext4_writer_t *ext4_writer_open(ext4_device_t phys,
     w->part_lba_count = partition_lba_count;
     w->part_bytes = partition_lba_count * 512ULL;
 
-    w->total_blocks      = (uint32_t)(w->part_bytes / BLOCK_SIZE);
-    w->blocks_per_group  = BLOCKS_PER_GROUP;
-    w->inodes_per_group  = INODES_PER_GROUP;
-    w->num_groups = (w->total_blocks + w->blocks_per_group - 1) / w->blocks_per_group;
-
-    /* Inodes per group: scale UP if est_inodes exceeds current default,
-     * never DOWN. Always a multiple of 8 (kernel requirement). */
-    if (est_inodes > w->num_groups * w->inodes_per_group) {
-        uint32_t per = (est_inodes + w->num_groups - 1) / w->num_groups;
-        per = (per + 7) & ~7u;
-        /* A single 4 KiB inode bitmap block addresses at most BLOCK_SIZE*8
-         * inodes; never let inodes_per_group exceed that or write_inode_bitmap
-         * overruns its fixed bm[BLOCK_SIZE] stack buffer. */
-        if (per > BLOCK_SIZE * 8) per = BLOCK_SIZE * 8;
-        w->inodes_per_group = per;
-    }
-    w->total_inodes = w->inodes_per_group * w->num_groups;
-
-    w->inode_table_blocks_per_group =
-        (w->inodes_per_group * INODE_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
+    w->total_blocks = (uint32_t)blocks;
+    w->blocks_per_group = BLOCKS_PER_GROUP;
+    w->num_groups = (w->total_blocks - 1) / w->blocks_per_group + 1;
     w->gdt_blocks = (w->num_groups * (uint32_t)sizeof(ext4_group_desc_t)
                      + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+    uint32_t last = w->num_groups - 1;
+    uint32_t last_blocks = w->total_blocks - last * w->blocks_per_group;
+    uint32_t table_start = group_bitmap_offset(w, last) + 2;
+    if (last_blocks <= table_start) {
+        free(w);
+        return NULL;
+    }
+
+    uint32_t bytes_per_inode = w->part_bytes < (4ULL << 40) ? 16384u : 32768u;
+    uint64_t target = w->part_bytes / bytes_per_inode;
+    if (target < est_inodes) target = est_inodes;
+    uint32_t batch = w->num_groups * INODES_PER_BLOCK;
+    uint32_t table_blocks = (uint32_t)((target + batch - 1) / batch);
+    uint32_t limit = MIN_OF(BLOCK_SIZE * 8 / INODES_PER_BLOCK, UINT32_MAX / batch);
+    limit = MIN_OF(limit, last_blocks - table_start);
+    w->inode_table_blocks_per_group = MIN_OF(table_blocks, limit);
+    w->inodes_per_group = w->inode_table_blocks_per_group * INODES_PER_BLOCK;
+    w->total_inodes = w->inodes_per_group * w->num_groups;
 
     LOG_I("ext4 layout:");
     LOG_I("  partition bytes      : %llu (%.2f GiB)",
@@ -792,7 +805,7 @@ ext4_writer_t *ext4_writer_open(ext4_device_t phys,
 
     w->next_free_block = (uint32_t *)calloc(w->num_groups, sizeof(uint32_t));
     w->blocks_used_in_group = (uint32_t *)calloc(w->num_groups, sizeof(uint32_t));
-    w->inodes = (inode_rec_t **)calloc((size_t)w->total_inodes + 1, sizeof(inode_rec_t *));
+    w->inodes = (inode_rec_t **)calloc((size_t)w->inodes_per_group + 1, sizeof(*w->inodes));
     if (!w->next_free_block || !w->blocks_used_in_group || !w->inodes) {
         free(w->next_free_block); free(w->blocks_used_in_group); free(w->inodes);
         free(w); return NULL;
@@ -1315,20 +1328,18 @@ static int finalize_dirs(ext4_writer_t *w)
 static int write_all_inodes(ext4_writer_t *w)
 {
     LOG_I("writing %u inode bodies across %u groups", w->n_used_inodes, w->num_groups);
-    /* The table is written by whole 4 KiB blocks (inode_table_blocks_per_group),
-     * so the buffer must be block-aligned: inodes_per_group*INODE_SIZE alone is
-     * smaller whenever inodes_per_group is not a multiple of 16, which would make
-     * part_write_block read past tbl. The per-group memset zeroes the padding. */
     size_t table_bytes = (size_t)w->inode_table_blocks_per_group * BLOCK_SIZE;
     uint8_t *tbl = (uint8_t *)calloc(1, table_bytes);
     if (!tbl) return -1;
 
     for (uint32_t g = 0; g < w->num_groups; g++) {
+        uint32_t first = g * w->inodes_per_group + 1;
+        if (first >= w->next_free_inode) break;
         memset(tbl, 0, table_bytes);
         uint32_t any = 0;
         for (uint32_t idx = 0; idx < w->inodes_per_group; idx++) {
-            uint32_t inode_num = g * w->inodes_per_group + idx + 1;
-            if (inode_num > w->total_inodes) break;
+            uint32_t inode_num = first + idx;
+            if (inode_num >= w->next_free_inode) break;
             if (!w->inodes[inode_num]) continue;
             memcpy(tbl + idx * INODE_SIZE,
                    &w->inodes[inode_num]->body,
@@ -1353,8 +1364,7 @@ static int write_all_inodes(ext4_writer_t *w)
         }
         if (!any) continue;
 
-        uint32_t itable_first_block = g * w->blocks_per_group +
-            (is_backup_group(g) ? (1 + w->gdt_blocks) : 0) + 2;
+        uint32_t itable_first_block = g * w->blocks_per_group + group_bitmap_offset(w, g) + 2;
         if (part_write_block(w, itable_first_block, tbl,
                              w->inode_table_blocks_per_group) != 0) {
             LOG_E("inode table write failed for group %u (block %u)",
@@ -1384,8 +1394,7 @@ static int write_block_bitmap(ext4_writer_t *w, uint32_t g)
     for (uint32_t b = group_blocks; b < BLOCKS_PER_GROUP; b++)
         bm[b >> 3] |= (uint8_t)(1u << (b & 7));
 
-    uint32_t bb_block = g * w->blocks_per_group +
-        (is_backup_group(g) ? (1 + w->gdt_blocks) : 0);
+    uint32_t bb_block = g * w->blocks_per_group + group_bitmap_offset(w, g);
     return part_write_block(w, bb_block, bm, 1);
 }
 
@@ -1395,8 +1404,8 @@ static int write_inode_bitmap(ext4_writer_t *w, uint32_t g)
     uint8_t bm[BLOCK_SIZE];
     memset(bm, 0, BLOCK_SIZE);
     uint32_t inode_lo = g * w->inodes_per_group + 1;
-    uint32_t inode_hi = inode_lo + w->inodes_per_group - 1;
-    for (uint32_t i = inode_lo; i <= inode_hi; i++) {
+    uint32_t end = MIN_OF(inode_lo + w->inodes_per_group, w->next_free_inode);
+    for (uint32_t i = inode_lo; i < end; i++) {
         if (w->inodes[i]) {
             uint32_t b = i - inode_lo;
             bm[b >> 3] |= (uint8_t)(1u << (b & 7));
@@ -1414,8 +1423,7 @@ static int write_inode_bitmap(ext4_writer_t *w, uint32_t g)
     for (uint32_t b = w->inodes_per_group; b < BLOCK_SIZE * 8; b++) {
         bm[b >> 3] |= (uint8_t)(1u << (b & 7));
     }
-    uint32_t ib_block = g * w->blocks_per_group +
-        (is_backup_group(g) ? (1 + w->gdt_blocks) : 0) + 1;
+    uint32_t ib_block = g * w->blocks_per_group + group_bitmap_offset(w, g) + 1;
     return part_write_block(w, ib_block, bm, 1);
 }
 
@@ -1434,7 +1442,7 @@ static int write_superblocks_and_gdt(ext4_writer_t *w)
     /* Reserved inodes 1..10 are always considered used by ext4 conventions;
      * root (inode 2) is in that range so we don't double-count. */
     uint32_t allocated_above_reserved = 0;
-    for (uint32_t i = 11; i <= w->total_inodes; i++) {
+    for (uint32_t i = 11; i < w->next_free_inode; i++) {
         if (w->inodes[i]) allocated_above_reserved++;
     }
     uint32_t free_inodes = w->total_inodes - 10 - allocated_above_reserved;
@@ -1495,8 +1503,7 @@ static int write_superblocks_and_gdt(ext4_writer_t *w)
     for (uint32_t g = 0; g < w->num_groups; g++) {
         uint32_t group_blocks = (g == w->num_groups - 1) ?
             (w->total_blocks - g * w->blocks_per_group) : w->blocks_per_group;
-        uint32_t base = g * w->blocks_per_group +
-            (is_backup_group(g) ? (1 + w->gdt_blocks) : 0);
+        uint32_t base = g * w->blocks_per_group + group_bitmap_offset(w, g);
         gd[g].bg_block_bitmap_lo = base;
         gd[g].bg_inode_bitmap_lo = base + 1;
         gd[g].bg_inode_table_lo  = base + 2;
@@ -1510,8 +1517,8 @@ static int write_superblocks_and_gdt(ext4_writer_t *w)
         uint32_t inode_lo = g * w->inodes_per_group + 1;
         uint32_t used_inodes = 0;
         uint32_t dirs = 0;
-        for (uint32_t i = inode_lo; i < inode_lo + w->inodes_per_group; i++) {
-            if (i > w->total_inodes) break;
+        uint32_t end = MIN_OF(inode_lo + w->inodes_per_group, w->next_free_inode);
+        for (uint32_t i = inode_lo; i < end; i++) {
             if (g == 0 && i <= 10) continue;     /* counted below */
             if (!w->inodes[i]) continue;
             used_inodes++;
@@ -1595,7 +1602,7 @@ int ext4_writer_close(ext4_writer_t *w)
     free_disk_buffer(w->gdt_buf);
     free_disk_buffer(w->coal_buf);
     free(w->next_free_block); free(w->blocks_used_in_group);
-    for (uint32_t i = 1; i <= w->total_inodes; i++) {
+    for (uint32_t i = 1; i < w->next_free_inode; i++) {
         if (w->inodes[i]) {
             free(w->inodes[i]->dir_blob);
             free(w->inodes[i]->capability);

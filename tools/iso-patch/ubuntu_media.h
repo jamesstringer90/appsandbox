@@ -24,6 +24,7 @@ typedef struct {
     sqfs_entry_t package_status;
 } ubuntu_media_t;
 
+int ubuntu_fetch_iso(const sqfs_path_char *cache, const sqfs_path_char *temp, sqfs_path_char *path);
 int ubuntu_media_open(const sqfs_path_char *root, const char *arch,
                       ubuntu_media_t *media, const char **error);
 

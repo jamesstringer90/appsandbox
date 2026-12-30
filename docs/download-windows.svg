@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="230" height="40" viewBox="0 0 230 40">
+  <rect width="230" height="40" rx="8" fill="#326fda"/>
+  <g fill="white">
+    <g transform="translate(16 10) scale(.625)"><path d="M1 1h14v14H1zM17 1h14v14H17zM1 17h14v14H1zM17 17h14v14H17z"/></g>
+    <text x="43" y="25.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="550">Download for Windows</text>
+  </g>
+</svg>

@@ -14,6 +14,8 @@
 #import "clipboard_xpc.h"
 #include "asb_agent_build_version.h"
 #include "../transport/asb_files.h"
+#include "../transport/asb_transport.h"
+#include "audio.h"
 #include "../transport/asb_files_posix.h"
 
 #include <sys/socket.h>
@@ -530,7 +532,7 @@ static void spawn_deploy_key(int client, uint64_t gen, const char *tag, const ch
     pthread_detach(t);
 }
 
-static void handle_client(int client) {
+static void handle_client(int client, BOOL audio) {
     char buf[512];
     uint64_t gen = conn_gen_bump();   /* this connection's identity for deploy workers */
 
@@ -544,6 +546,7 @@ static void handle_client(int client) {
     if (send_line(client, "hello") <= 0 ||
         send_line(client, "agent_version:v" ASB_VERSION_STRING) <= 0 ||
         send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        (audio && send_line(client, ASB_AUDIO_CAPABILITY) <= 0) ||
         send_line(client, "disk_resize:supported") <= 0) {
         agent_log("Failed to send handshake.");
         goto done;
@@ -748,6 +751,7 @@ int main(int argc, char *argv[]) {
 
     agent_log("Service starting (pid %d).", getpid());
     asb_files_posix_start(argv[0]);
+    BOOL audio = asb_mac_audio_listen(open_listener(ASB_CH_AUDIO));
 
     /* Clipboard: we (root) own the vsock bind; the user LaunchAgent
      * receives accepted fds over our XPC Mach service and speaks the
@@ -800,7 +804,7 @@ int main(int argc, char *argv[]) {
             if (ret == 0) continue;
             int client = accept(g_listen_sock, NULL, NULL);
             if (client < 0) continue;
-            handle_client(client);
+            handle_client(client, audio);
         }
 
         if (g_listen_sock >= 0) {

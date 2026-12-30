@@ -1,6 +1,8 @@
 #pragma once
 #include "api_json.h"
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include "input_router.h"
 
 typedef struct {
@@ -118,6 +120,41 @@ static inline const wchar_t *asb_api_guest_os_name(const wchar_t *os_type)
     const AsbApiGuestOs *guest=asb_api_guest_os(os_type);
     return guest?guest->name:os_type;
 }
+
+static inline const char *asb_image_progress_step(const char *step, int *kbps, int *eta)
+{
+    int rate, seconds;
+#ifdef _WIN32
+    int fields = sscanf_s(step, "Downloading image:%d:%d", &rate, &seconds);
+#else
+    int fields = sscanf(step, "Downloading image:%d:%d", &rate, &seconds);
+#endif
+    *kbps = fields == 2 ? rate : 0;
+    *eta = fields == 2 ? seconds : 0;
+    return fields == 2 ? "Downloading image" : step;
+}
+
+#ifdef _WIN32
+#define ASB_STAGE_TEXT(s) L##s
+#define ASB_STAGE_MATCH(s) (wcscmp(step, L##s) == 0)
+static inline const wchar_t *asb_api_image_stage(int building, const wchar_t *step)
+#else
+#define ASB_STAGE_TEXT(s) s
+#define ASB_STAGE_MATCH(s) (strcmp(step, s) == 0)
+static inline const char *asb_api_image_stage(int building, const char *step)
+#endif
+{
+    if (building) {
+        if (ASB_STAGE_MATCH("Downloading image") || ASB_STAGE_MATCH("Download resuming")) return ASB_STAGE_TEXT("downloading");
+        if (ASB_STAGE_MATCH("Download queued")) return ASB_STAGE_TEXT("queued");
+        if (ASB_STAGE_MATCH("Download reconnecting")) return ASB_STAGE_TEXT("reconnecting");
+        if (ASB_STAGE_MATCH("Verifying image")) return ASB_STAGE_TEXT("verifying");
+        if (ASB_STAGE_MATCH("Checking image")) return ASB_STAGE_TEXT("checking");
+    }
+    return ASB_STAGE_TEXT("");
+}
+#undef ASB_STAGE_MATCH
+#undef ASB_STAGE_TEXT
 
 int asb_api_validate_body(const wchar_t *body);
 void asb_api_log_endpoints(unsigned port);

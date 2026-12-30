@@ -18,10 +18,14 @@ echo "== booting EDK2 firmware on the vendored fork QEMU (HVF) — watch for the
 "$QEMU" -machine virt,gic-version=3,highmem=on -cpu host -accel hvf -m 2048 -smp 2 \
   -drive if=pflash,format=raw,readonly=on,file="$WORK/code.fd" \
   -drive if=pflash,format=raw,file="$WORK/vars.fd" \
-  -display none -serial stdio -no-reboot &
+  -nic none -display none -serial stdio -no-reboot &
 QPID=$!
 sleep 12
-kill "$QPID" 2>/dev/null || true
+if ! kill "$QPID" 2>/dev/null; then
+  wait "$QPID" || exit $?
+  echo "QEMU exited before the firmware check completed" >&2
+  exit 1
+fi
 wait "$QPID" 2>/dev/null || true
 echo
 echo "== if UEFI/TianoCore output appeared above, the new engine is VALID (HVF + firmware OK) =="

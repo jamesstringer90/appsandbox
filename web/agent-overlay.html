@@ -1,6 +1,6 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
-content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'">
 <style>
 :root { --bg:#1e1e1e; --ctrl-bg:#2d2d2d; --ctrl-border:#3e3e3e; --text:#e6e6e6;
   --text-dim:#888; --accent:#4ea6f5; --warning:#dcc800; --radius:4px; }
@@ -12,8 +12,8 @@ html,body { margin:0; width:100%; height:100%; overflow:hidden; background:trans
 #label { position:absolute; left:25px; top:3px; border:1px solid var(--ctrl-border); border-radius:var(--radius);
   padding:2px 6px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   background:var(--ctrl-bg); font-size:11px; font-weight:600; line-height:15px; color:var(--text); }
-#menu { display:none; position:absolute; box-sizing:border-box; right:16px; top:16px;
-  width:360px; max-width:calc(100% - 32px); max-height:calc(100% - 32px); overflow:auto; padding:20px;
+#menu { display:none; position:absolute; box-sizing:border-box; right:16px; top:calc(16px + var(--bar-height,0px));
+  width:360px; max-width:calc(100% - 32px); max-height:calc(100% - 32px - var(--bar-height,0px)); overflow:auto; padding:20px;
   border:1px solid #555; border-radius:6px; background:#2a2a2a; color:var(--text); pointer-events:none;
   opacity:0.7; transition:opacity 3s ease-out; color-scheme:dark; }
 #menu.appearing { animation:menu-appear 3s ease-out; }
@@ -32,29 +32,68 @@ button { box-sizing:border-box; height:26px; padding:4px 12px; border:1px solid 
 #take.hovered { background:#2a4a6a; }
 #stop { background:#5a1a1a; border-color:#8a2a2a; color:#ff8888; }
 #stop.hovered { background:#6a2a2a; }
-#fullscreen-glow { display:none; position:absolute; left:35%; top:0; width:30%; height:12px;
-  background:linear-gradient(90deg, transparent, #edf6ffd9 15%, #edf6ffd9 85%, transparent)
-    center top / 100% 1px no-repeat,
-    linear-gradient(90deg, transparent, #000a 15%, #000a 85%, transparent)
-    center 1px / 100% 2px no-repeat, radial-gradient(ellipse at 50% 0, #0004, transparent 80%); }
-#fullscreen-controls { display:none; position:absolute; left:calc(50% - 40px); top:8px; width:80px; height:36px; }
-#fullscreen-controls button { position:absolute; top:0; width:36px; height:36px;
-  padding:0; border-radius:50%; border-color:#ffffff38; background:#202020d9;
-  box-shadow:0 2px 10px #0005; color:#eee; }
-#viewer-options { left:0; }
-#exit-fullscreen { right:0; }
-#fullscreen-controls svg { position:absolute; inset:0; margin:auto; width:16px; height:16px; display:block; }
-#fullscreen-controls .hovered { background:#444e; border-color:#ffffff70; }
-#viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:350px;
-  max-width:calc(50% - 30px); padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
-  border-radius:6px; background:#252525f5; box-shadow:0 3px 12px #0006; color:var(--text); }
-#viewer-menu button { display:block; width:100%; min-height:29px; padding:4px 8px 4px 25px;
-  position:relative; text-align:left; border:0; background:transparent; }
-#viewer-menu button[hidden] { display:none; }
-#viewer-menu button::before { position:absolute; left:7px; content:''; }
-#viewer-menu button.checked::before { content:'\2713'; }
-#viewer-menu button.hovered { background:#ffffff16; }
-#viewer-menu button:disabled { opacity:0.4; }
+#hint { position:absolute; left:50%; top:3px; transform:translateX(-50%); width:74px; height:4px; border-radius:5px;
+  background:#f8fbffed; box-shadow:0 1px 5px #0c203873,0 0 0 1px #18294538; }
+#viewer-bar { position:absolute; top:0; left:40px; right:var(--caption-width); color:#f4f6fa; height:var(--bar-height);
+  display:flex; align-items:center; box-sizing:border-box; padding-top:var(--bar-inset,0px); }
+@media (prefers-color-scheme:light) {
+  #viewer-bar:not(.floating) { color:#191b20; --icon:#3f434b; --on:#005fb8; --hover:#0000000e;
+    --danger:#b42318; --divider:#00000024; }
+  #viewer-bar:not(.floating) .mic[data-capture=idle] { --mic-ring:#805500; }
+}
+[hidden] { display:none !important; }
+#vm-name { flex:auto; min-width:0; font-size:13px; font-weight:550; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#actions { height:100%; display:flex; align-items:center; flex:none; gap:1px; padding:0 6px; }
+#actions button { display:flex; align-items:center; justify-content:center; padding:0; height:30px; width:35px;
+  color:var(--icon,#c7cad1); border:0; background:transparent; border-radius:5px; }
+#actions button:disabled { opacity:.32; }
+#actions button.on { color:var(--on,#83b8ff); }
+#actions .shutdown.hovered, #actions .shutdown.expanded { color:var(--danger,#ff8787); background:#f35a5a1a; }
+#actions button.hovered, #actions button.expanded { background:var(--hover,#ffffff1c); }
+#actions svg { width:18px; height:18px; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; fill:none; }
+#actions :is(.hotkeys,.match) svg { width:20px; height:20px; }
+#actions .sas { width:91px; }
+#actions .sas svg { width:82px; height:20px; }
+#actions .sep { width:1px; height:16px; background:var(--divider,#ffffff26); margin:0 7px; }
+#viewer-bar.floating { left:50%; right:auto; top:10px; transform:translateX(-50%); height:44px; width:max-content;
+  max-width:calc(100% - 16px); background:#1b202bf5; border:1px solid #ffffff45; border-radius:15px;
+  box-shadow:0 2px 5px #0002,0 7px 24px #0d17364f; }
+.floating #vm-name { font-weight:600; padding:0 14px; margin-right:2px; border-right:1px solid #fff3; max-width:180px; }
+.floating #actions button { --icon:#dce1e9; border-radius:8px; }
+#tip { position:absolute; max-width:calc(100% - 28px); box-sizing:border-box; padding:5px 9px; background:#24262bfa;
+  border-radius:6px; color:var(--text); box-shadow:0 2px 8px #0003; border:1px solid #fff2; font-size:12px; }
+@media(max-width:780px) {
+  #actions button { width:31px; }
+  #actions .sas { width:84px; }
+  #actions .sep { margin:0 4px; }
+}
+@media(max-width:745px) { #viewer-bar:not(.floating) #actions :is(.clipboard,.files) { display:none; } }
+@media(max-width:660px) { #viewer-bar:not(.floating) #actions :is(.speaker,.expand) { display:none; } }
+@media(max-width:590px) { #viewer-bar:not(.floating) #actions .sas, .floating #vm-name { display:none; } }
+@media(max-width:500px) { #viewer-bar:not(.floating) #actions :is(.hotkeys,.match,.keyboard-sep),.floating #actions :is(.clipboard,.files) { display:none; } }
+@media(max-width:435px) { #viewer-bar:not(.floating) #actions :is(.mic,.usb,.local), .floating #actions .sas { display:none; } }
+.viewer-panel { position:absolute; width:350px; max-width:calc(100% - 16px); max-height:calc(100% - 64px);
+  overflow-y:auto; color-scheme:dark; scrollbar-width:thin; padding:6px; box-sizing:border-box; border:1px solid #ffffff30;
+  border-radius:10px; background:#24262bfa; box-shadow:0 4px 18px #0004; color:var(--text); }
+#viewer-menu.power { width:190px; }
+#viewer-menu.power > :not(.power-item), #viewer-menu:not(.power) .power-item { display:none; }
+#viewer-menu .power-item { padding-left:12px; }
+#viewer-menu .power-item:last-child { color:#ff9898; }
+.viewer-panel button { display:block; width:100%; height:auto; min-height:32px; padding:5px 8px 5px 26px;
+  position:relative; text-align:left; border:0; background:transparent; font-size:13px; }
+.viewer-panel button.checked::before { position:absolute; left:7px; content:'\2713'; color:#88bbff; }
+.viewer-panel button.hovered { background:#ffffff16; }
+.viewer-panel button:disabled { opacity:.4; }
+.viewer-panel button[aria-haspopup]::after { content:'\203a'; position:absolute; right:10px; font-size:18px; line-height:14px; }
+.viewer-panel hr { margin:5px 4px; border:0; height:1px; background:#ffffff20; }
+.viewer-panel div { padding:5px 9px; font-size:12px; line-height:16px; color:#bababa; font-weight:600; }
+#viewer-submenu button { overflow-wrap:anywhere; }
+#viewer-submenu button.device { display:flex; align-items:center; gap:12px; min-height:44px; }
+#viewer-submenu small { display:block; font:11px/16px Consolas,monospace; color:#aaa; }
+#viewer-submenu .action { margin-left:auto; color:#93c7ff; }
+#viewer-submenu .checked .action { color:#ccc; }
+body:has(#viewer-bar.floating:not([hidden])) #menu { top:64px; max-height:calc(100% - 80px); }
+@media(max-width:365px) { .floating #actions :is(.hotkeys,.keyboard-sep,.match) { display:none; } }
 @media(max-width:340px) { #buttons { flex-direction:column; } #stop { width:100%; } }
 </style></head><body inert>
 <div id="cursor" aria-hidden="true"><svg viewBox="0 0 25 34"><path
@@ -65,50 +104,178 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <div id="purpose-label">What the agent is doing:</div><div id="purpose"></div>
 <div id="buttons"><button id="take" tabindex="-1">Take control</button>
 <button id="stop" tabindex="-1">Stop agent</button></div></div>
-<div id="fullscreen-glow" aria-hidden="true"></div>
-<div id="fullscreen-controls"><button id="exit-fullscreen" tabindex="-1" aria-label="Exit fullscreen"><svg viewBox="0 0 16 16" aria-hidden="true">
-<path d="M4 4L12 12M12 4L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-</svg></button>
-<button id="viewer-options" tabindex="-1" aria-label="Viewer options"><svg viewBox="0 0 16 16" aria-hidden="true">
-<path d="M3 4H13M3 8H13M3 12H13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-</svg></button></div>
-<div id="viewer-menu"><button data-option="4" disabled tabindex="-1">Mute audio</button>
-<button data-option="3" disabled tabindex="-1">Transmit Keyboard Hotkeys</button>
-<button data-option="2" disabled tabindex="-1">Share clipboard</button>
-<button data-option="5" disabled tabindex="-1">File transfer</button>
-<button data-option="7" disabled tabindex="-1">Borderless fullscreen</button>
-<button data-option="8" data-windows disabled tabindex="-1">Automatically disable non AppSandbox displays</button>
-<button data-option="1" disabled tabindex="-1">Match window size</button>
-<button data-option="6" disabled tabindex="-1">Use HDR</button>
-<button data-option="0" data-windows disabled tabindex="-1">Send Ctrl+Alt+Del</button>
-<button data-option="9" disabled tabindex="-1">Show Log</button></div>
+<div id="hint" hidden></div>
+<div id="viewer-bar" hidden><span id="vm-name"></span><div id="actions"></div></div>
+<div id="tip" hidden></div>
+<div id="viewer-menu" class="viewer-panel" hidden>
+<hr>
+<div>Display</div>
+<button data-option="6">Use HDR</button>
+<button data-option="8" data-windows>Automatically disable non AppSandbox displays</button>
+<button data-option="16">Show fullscreen menu hint</button>
+<hr>
+<button data-option="9">Show viewer log</button>
+<button class="power-item" data-option="17">Shut Down</button>
+<button class="power-item" data-option="18">Force Stop…</button>
+</div>
+<div id="viewer-submenu" class="viewer-panel" hidden></div>
+<script src="viewer-controls.js"></script>
 <script>
 const cursor=document.getElementById('cursor'), take=document.getElementById('take');
 const menu=document.getElementById('menu'), stop=document.getElementById('stop');
-const glow=document.getElementById('fullscreen-glow'), exit=document.getElementById('exit-fullscreen');
-const controls=document.getElementById('fullscreen-controls'), options=document.getElementById('viewer-options');
-const viewerMenu=document.getElementById('viewer-menu'), viewerItems=Array.from(viewerMenu.querySelectorAll('button'));
-let pressed=null, fadeTimer=0;
-let fullscreen=false, exitVisible=false, dwellTimer=0;
-function showExit(visible) {
-  visible=fullscreen && visible;
-  const showGlow=fullscreen?'block':'none';
-  if(exitVisible===visible && glow.style.display===showGlow) return;
-  exitVisible=visible;
-  glow.style.display=showGlow;
-  controls.style.display=exitVisible?'block':'none';
-  if(!exitVisible) { viewerMenu.style.display='none'; clearInput(); }
+const hint=document.getElementById('hint'), controls=document.getElementById('viewer-bar');
+const actions=document.getElementById('actions'), tip=document.getElementById('tip');
+const lightTheme=matchMedia('(prefers-color-scheme: light)');
+const viewerMenu=document.getElementById('viewer-menu'), submenu=document.getElementById('viewer-submenu');
+let hover=null, pressed=null, anchor=null, source=null, fadeTimer=0, tipTimer=0;
+let fullscreen=false, dwellTimer=0, showHint=true;
+const shortcuts=[];
+const options=vmAction('window-options','Window options',true,()=>activate(options));
+const power=vmAction('shutdown','Power',true,()=>activate(power));
+const divider=viewerMenu.firstElementChild;
+let toolbarState, hasOptions;
+function sendToolbarImages() {
+  if(!shortcuts.length) return;
+  options.hidden=!hasOptions&&shortcuts.every(button=>getComputedStyle(button).display!=='none');
+  function image(button) {
+    const icon=button.querySelector('svg');
+    const style=getComputedStyle(icon), box=getComputedStyle(button);
+    const symbol=document.querySelector(icon.querySelector('use').getAttribute('href'));
+    const svg=document.createElementNS(icon.namespaceURI,'svg');
+    const w=parseFloat(box.width), h=parseFloat(box.height);
+    const iw=parseFloat(style.width), ih=parseFloat(style.height);
+    svg.setAttribute('width',w);
+    svg.setAttribute('height',h);
+    const background=document.createElementNS(icon.namespaceURI,'rect');
+    background.setAttribute('width',w);
+    background.setAttribute('height',h);
+    background.setAttribute('rx',parseFloat(box.borderRadius));
+    background.setAttribute('fill',box.backgroundColor);
+    svg.append(background);
+    const glyph=document.createElementNS(icon.namespaceURI,'svg');
+    glyph.setAttribute('viewBox',symbol.getAttribute('viewBox'));
+    glyph.setAttribute('x',(w-iw)/2);
+    glyph.setAttribute('y',(h-ih)/2);
+    glyph.setAttribute('width',iw);
+    glyph.setAttribute('height',ih);
+    glyph.setAttribute('stroke',style.color);
+    glyph.setAttribute('color',style.color);
+    glyph.setAttribute('stroke-width',parseFloat(style.strokeWidth));
+    glyph.setAttribute('stroke-linecap',style.strokeLinecap);
+    glyph.setAttribute('stroke-linejoin',style.strokeLinejoin);
+    glyph.setAttribute('fill',style.fill);
+    glyph.append(...symbol.cloneNode(true).children);
+    for(const use of glyph.querySelectorAll('use')) {
+      const source=document.querySelector(use.getAttribute('href')).cloneNode(true);
+      use.replaceWith(...source.children);
+    }
+    if(button.dataset.capture) {
+      const dot=glyph.querySelector('circle');
+      icon.append(dot);
+      const {stroke,fill}=getComputedStyle(dot);
+      dot.setAttribute('stroke',stroke);
+      dot.setAttribute('fill',fill);
+      glyph.append(dot);
+    }
+    svg.append(glyph);
+    return new XMLSerializer().serializeToString(svg);
+  }
+  const items=[];
+  const gap=parseFloat(getComputedStyle(actions).gap);
+  let margin=0;
+  for(const button of actions.children) {
+    const style=getComputedStyle(button);
+    if(style.display==='none') continue;
+    if(button.classList.contains('sep')) {
+      items.push({id:button.className,separator:parseFloat(style.height),gap:gap+parseFloat(style.marginLeft)});
+      margin=parseFloat(style.marginRight);
+      continue;
+    }
+    const id=button===power?'power':button===options?'options':button.dataset.shortcut;
+    const normal=image(button);
+    button.classList.add('hovered');
+    const hover=image(button);
+    button.classList.remove('hovered');
+    items.push({id,title:button.title,image:normal,hover,gap:items.length?gap+margin:0});
+    margin=0;
+  }
+  window.chrome.webview.postMessage({toolbar:items,state:toolbarState});
+}
+function buildToolbar(order,windowsGuest) {
+  const commands=[...viewerShortcuts,['hotkeys','Transmit Keyboard Hotkeys',1<<3],['sas','Send Ctrl+Alt+Del',1],
+                  ['match','Match window size',1<<1],['expand','Enter fullscreen',1<<7]];
+  for(const bit of order) {
+    const command=commands.find(c=>c[2]===bit);
+    if(!command||(!windowsGuest&&command[0]==='sas')) continue;
+    const name=command[0];
+    if(name==='hotkeys'||name==='match') {
+      const sep=document.createElement('span');
+      sep.className='sep '+(name==='hotkeys'?'keyboard-sep':'local');
+      actions.append(sep);
+    }
+    const button=viewerShortcut(command,activate);
+    button.dataset.option=Math.log2(bit);
+    shortcuts.push(button);
+    actions.append(button);
+    const item=document.createElement('button');
+    item.dataset.option=button.dataset.option;
+    if(button.hasAttribute('aria-haspopup')) item.setAttribute('aria-haspopup','menu');
+    viewerMenu.insertBefore(item,divider);
+    button.overflowItem=item;
+  }
+  actions.append(options,power);
+}
+function updateMenu() {
+  let count=0;
+  for(const button of shortcuts) {
+    const row=button.overflowItem;
+    row.hidden=button.hidden||!!button.offsetWidth;
+    if(!row.hidden) count++;
+    row.textContent=button.classList.contains('expand')?button.title:button.dataset.menuLabel;
+  }
+  divider.hidden=!count;
+}
+function updateOptions(s) {
+  if(!shortcuts.length&&s.toolbar) buildToolbar(s.toolbar,s.windowsGuest);
+  updateViewerControls(actions,s);
+  if(window.chrome.webview.nativeToolbar) {
+    hasOptions=s.hasOptions;
+    toolbarState=(s.enabled|(s.checked<<16))>>>0;
+    sendToolbarImages();
+    return;
+  }
+  for(const b of document.querySelectorAll('[data-windows]')) b.hidden=!s.windowsGuest;
+  for(const item of viewerMenu.querySelectorAll('button')) {
+    const bit=1<<Number(item.dataset.option);
+    item.disabled=!(s.enabled&bit);
+    item.classList.toggle('checked',!!(s.checked&bit));
+  }
+  power.disabled=!(s.enabled&((1<<17)|(1<<18)));
+  showHint=!!(s.checked&(1<<16));
+  hint.hidden=!fullscreen||!controls.hidden||!showHint;
+  if(source?.disabled) closePanels();
+  updateMenu();
+  layout();
+}
+function closePanels() {
+  anchor?.classList.remove('expanded');
+  anchor=source=null;
+  viewerMenu.hidden=submenu.hidden=true;
+  clearInput();
+}
+function showBar(visible) {
+  controls.hidden=!visible;
+  hint.hidden=!fullscreen||visible||!showHint;
+  if(!visible) closePanels();
   layout();
 }
 function cancelDwell() { clearTimeout(dwellTimer); dwellTimer=0; }
 function fullscreenPointer(s) {
   if(!fullscreen) return;
-  if(!s.zone) {
-    cancelDwell(); showExit(false); return;
-  }
-  if(exitVisible) return;
+  if(!s.zone) { cancelDwell(); if(!anchor) showBar(false); return; }
+  if(!controls.hidden) return;
   if(s.zone!==2) { cancelDwell(); return; }
-  if(!dwellTimer) dwellTimer=setTimeout(()=>{ dwellTimer=0; showExit(true); },500);
+  if(!dwellTimer) dwellTimer=setTimeout(()=>{ dwellTimer=0; showBar(true); },500);
 }
 function resetAppearance() {
   clearTimeout(fadeTimer);
@@ -127,66 +294,130 @@ function pointerActivity() {
 }
 function clearInput() {
   pressed=null;
-  take.classList.remove('hovered');
-  stop.classList.remove('hovered');
-  exit.classList.remove('hovered');
-  options.classList.remove('hovered');
-  for(const item of viewerItems) item.classList.remove('hovered');
+  clearTimeout(tipTimer);
+  tip.hidden=true;
+  hover?.classList.remove('hovered');
+  hover=null;
 }
 function contains(element,x,y) {
   const r=element.getBoundingClientRect();
   return x>=r.left && x<r.right && y>=r.top && y<r.bottom;
 }
+function place(panel,button) {
+  const r=button.getBoundingClientRect(), bar=controls.getBoundingClientRect();
+  const x=fullscreen?(r.left+r.right-panel.offsetWidth)/2:r.right-panel.offsetWidth;
+  panel.style.left=Math.max(8,Math.min(x,innerWidth-8-panel.offsetWidth))+'px';
+  panel.style.top=Math.floor(bar.bottom)+'px';
+}
+function setSubmenu(items) {
+  const scroll=submenu.hidden?0:submenu.scrollTop;
+  submenu.replaceChildren();
+  if(anchor===options) {
+    const back=document.createElement('button');
+    back.textContent='‹  '+source.textContent;
+    submenu.append(back);
+  }
+  for(const item of items) {
+    const row=document.createElement(item.command?'button':item.label?'div':'hr');
+    if(item.command) {
+      row.disabled=!!item.disabled;
+      row.dataset.option=item.command;
+      row.classList.toggle('checked',!!item.checked);
+      const [title,action]=item.label.split('\t');
+      if(action) {
+        row.className+=' device';
+        const name=document.createElement('span'), verb=document.createElement('span');
+        verb.className='action';
+        verb.textContent=action;
+        const id=title.match(/ \(([0-9A-F]{4}:[0-9A-F]{4})\)$/i);
+        name.textContent=(id?title.slice(0,id.index):title).replaceAll('&&','&');
+        if(id) {
+          const detail=document.createElement('small');
+          detail.textContent=id[1];
+          name.append(detail);
+        }
+        row.append(name,verb);
+      } else row.textContent=title;
+    } else row.textContent=item.label;
+    submenu.append(row);
+  }
+  submenu.hidden=false;
+  place(submenu,anchor);
+  submenu.scrollTop=scroll;
+  layout();
+}
 function activate(button) {
-  if(button===options) {
-    if(!fullscreen || !exitVisible) return;
-    const opening=viewerMenu.style.display!=='block';
-    viewerMenu.style.display=opening?'block':'none';
-    if(opening) window.chrome.webview.postMessage('viewer_options');
-    clearInput(); layout(); return;
-  }
-  if(viewerItems.includes(button)) {
-    if(button.disabled || viewerMenu.style.display!=='block') return;
-    window.chrome.webview.postMessage('viewer_option:'+button.dataset.option);
-    viewerMenu.style.display='none'; clearInput(); layout(); return;
-  }
-  if(button===exit) {
-    if(!fullscreen || !exitVisible) return;
-    window.chrome.webview.postMessage('exit_fullscreen');
-    clearInput(); cancelDwell();
+  if(!button||button.disabled) return;
+  if(button===take||button===stop) {
+    if(menu.style.display==='none') return;
+    menu.style.display='none';
+    clearInput();
+    resetAppearance();
+    window.chrome.webview.postMessage(button===take?take.dataset.command:'stop_agent');
     return;
   }
-  if(menu.style.display==='none') return;
-  menu.style.display='none';
-  clearInput();
-  resetAppearance();
-  window.chrome.webview.postMessage(button===take?take.dataset.command:'stop_agent');
+  if(controls.hidden) return;
+  if(submenu.contains(button)&&!button.dataset.option) button=options;
+  const repeat=button===source, nested=viewerMenu.contains(button);
+  const stay=submenu.contains(button)&&source?.dataset.option==='15'&&button.classList.contains('checked');
+  if(stay) clearInput();
+  else closePanels();
+  if(!repeat) {
+    const panel=button===options||button===power;
+    if(panel||button.hasAttribute('aria-haspopup')) {
+      anchor=nested?options:button;
+      anchor.classList.add('expanded');
+      source=button;
+      if(panel) {
+        viewerMenu.classList.toggle('power',button===power);
+        updateMenu();
+        viewerMenu.hidden=false;
+        viewerMenu.scrollTop=0;
+        place(viewerMenu,button);
+      } else setSubmenu([{label:'Loading…'}]);
+    }
+    window.chrome.webview.postMessage(panel?'viewer_options':'viewer_option:'+button.dataset.option);
+  }
+  layout();
 }
 function receiveInput(s) {
-  if(s.kind==='leave' || s.kind==='cancel') {
+  if(s.kind==='leave'||s.kind==='cancel') {
     clearInput();
-    if(s.kind==='cancel') { cancelDwell(); showExit(false); }
+    if(s.kind==='cancel') {
+      cancelDwell();
+      closePanels();
+      if(fullscreen) showBar(false);
+      else layout();
+    }
     return;
   }
   if(!['move','down','up','wheel','hwheel'].includes(s.kind)) return;
-  const onControls=exitVisible && contains(controls,s.x,s.y);
-  const onOptions=viewerMenu.style.display==='block' && contains(viewerMenu,s.x,s.y);
-  if(!onControls && !onOptions && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
-  const target=onControls?(contains(exit,s.x,s.y)?exit:contains(options,s.x,s.y)?options:null):
-    onOptions?viewerItems.find(item=>!item.disabled && contains(item,s.x,s.y)):
-    contains(take,s.x,s.y)?take:contains(stop,s.x,s.y)?stop:null;
-  take.classList.toggle('hovered',target===take);
-  stop.classList.toggle('hovered',target===stop);
-  exit.classList.toggle('hovered',target===exit);
-  options.classList.toggle('hovered',target===options);
-  for(const item of viewerItems) item.classList.toggle('hovered',target===item);
-  if(s.kind==='down' && s.button===0) pressed=target;
-  else if(s.kind==='up' && s.button===0) {
+  const panel=[submenu,viewerMenu,controls,menu].find(p=>contains(p,s.x,s.y));
+  if(!panel) { clearInput(); return; }
+  if(s.kind==='wheel'||s.kind==='hwheel') {
+    if(s.kind==='wheel') panel.scrollTop-=s.delta;
+    else panel.scrollLeft+=s.delta;
+    clearInput(); return;
+  }
+  const target=Array.from(panel.querySelectorAll('button')).find(b=>contains(b,s.x,s.y));
+  if(hover!==target) {
+    clearInput();
+    hover=target;
+    if(hover&&!hover.disabled) hover.classList.add('hovered');
+    if(hover&&panel===controls&&!anchor) {
+      tipTimer=setTimeout(()=>{
+        tip.textContent=hover.title;
+        tip.hidden=false;
+        place(tip,hover);
+      },500);
+    }
+  }
+  if(s.kind==='down'&&s.button===0) pressed=target;
+  else if(s.kind==='up'&&s.button===0) {
     const original=pressed;
     pressed=null;
-    if(target && target===original) activate(target);
-  } else if(s.kind==='wheel') menu.scrollTop-=s.delta;
-  else if(s.kind==='hwheel') menu.scrollLeft+=s.delta;
+    if(target&&target===original) activate(target);
+  }
 }
 for(const type of ['pointerdown','pointerup','pointermove','pointercancel','mousedown','mouseup','mousemove',
   'click','dblclick','auxclick','contextmenu','wheel','touchstart','touchmove','touchend',
@@ -199,33 +430,47 @@ for(const type of ['pointerdown','pointerup','pointermove','pointercancel','mous
 }
 function layout() {
   const m=menu.getBoundingClientRect();
-  const f=controls.getBoundingClientRect(), o=viewerMenu.getBoundingClientRect();
+  const f=(fullscreen?controls:actions).getBoundingClientRect(), o=viewerMenu.getBoundingClientRect(), sub=submenu.getBoundingClientRect();
   const c=cursor.getBoundingClientRect(), l=document.getElementById('label').getBoundingClientRect();
-  window.chrome.webview.postMessage('layout:'+JSON.stringify({x:Math.round(m.x),y:Math.round(m.y),
+  window.chrome.webview.postMessage('layout:'+JSON.stringify({light:lightTheme.matches,x:Math.round(m.x),y:Math.round(m.y),
     width:Math.round(m.width),height:Math.round(m.height),cursor:cursor.style.display!=='none',
     cx:c.x,cy:c.y,cursorPath:cursor.querySelector('path').getAttribute('d'),
     label:{x:l.x,y:l.y,width:l.width,height:l.height},
     fx:Math.round(f.x),fy:Math.round(f.y),fw:Math.round(f.width),fh:Math.round(f.height),
     ox:Math.round(o.x),oy:Math.round(o.y),ow:Math.round(o.width),oh:Math.round(o.height),
-    fullscreen,exitVisible}));
+    sx:Math.round(sub.x),sy:Math.round(sub.y),sw:Math.round(sub.width),sh:Math.round(sub.height),
+    submenu:submenu.hidden?0:Number(source.dataset.option)}));
 }
 new ResizeObserver(layout).observe(menu);
-window.addEventListener('resize',()=>{cancelDwell();showExit(false);});
+lightTheme.addEventListener('change',layout);
+window.addEventListener('resize',()=>{
+  cancelDwell();
+  closePanels();
+  if(fullscreen) showBar(false);
+  else layout();
+});
 window.chrome.webview.addEventListener('message', e => {
   const s=e.data;
-  if(s.type==='viewer_options') {
-    for(const item of viewerItems) {
-      const i=Number(item.dataset.option);
-      item.hidden=item.hasAttribute('data-windows') && !s.windowsGuest;
-      item.disabled=!(s.enabled&(1<<i)); item.classList.toggle('checked',!!(s.checked&(1<<i)));
-    }
-    layout();
+  if(s.type==='viewer_layout') {
+    cancelDwell();
+    closePanels();
+    fullscreen=s.fullscreen;
+    document.documentElement.style.setProperty('--bar-height',s.height+'px');
+    document.documentElement.style.setProperty('--bar-inset',s.inset+'px');
+    document.documentElement.style.setProperty('--caption-width',s.caption+'px');
+    document.getElementById('vm-name').textContent=s.name;
+    controls.classList.toggle('floating',fullscreen);
+    showBar(s.height>0);
     return;
   }
+  if(s.type==='viewer_submenu') {
+    if(!submenu.hidden && Number(source.dataset.option)===s.option) setSubmenu(s.items);
+    return;
+  }
+  if(s.type==='viewer_options') { updateOptions(s); return; }
   if(s.type==='fullscreen_pointer') { fullscreenPointer(s); return; }
   if(s.type==='input') { receiveInput(s); return; }
   if(s.type==='pointer_activity') { pointerActivity(); return; }
-  if(fullscreen!==!!s.fullscreen) { fullscreen=!!s.fullscreen; cancelDwell(); showExit(false); }
   const wasVisible=menu.style.display==='block';
   cursor.style.display=s.showCursor?'block':'none';
   cursor.style.transform=`translate(${s.x}px,${s.y}px)`;
@@ -247,5 +492,11 @@ window.chrome.webview.addEventListener('message', e => {
   take.dataset.command=s.active?'take_control':'return_control';
   requestAnimationFrame(layout);
 });
+if(window.chrome.webview.nativeToolbar) {
+  lightTheme.addEventListener('change',sendToolbarImages);
+  for(const rule of document.styleSheets[0].cssRules)
+    if(rule instanceof CSSMediaRule&&rule.conditionText.includes('max-width'))
+      matchMedia(rule.conditionText).addEventListener('change',sendToolbarImages);
+}
 window.chrome.webview.postMessage('ready');
 </script></body></html>

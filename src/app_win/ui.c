@@ -16,9 +16,11 @@
 #include "headless.h"
 #include "resource.h"
 #include "hcs_vm.h"
+#include "usb_device.h"
 #include "snapshot.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
+#include "viewer_options.h"
 #include "vm_agent.h"
 #include "webview2_bridge.h"
 #include "prereq.h"
@@ -67,7 +69,10 @@ static LONG_PTR g_main_style;
 static wchar_t *g_pending_grid;
 static wchar_t *g_grid_status;
 static wchar_t *g_vm_menu;
+static HMENU g_grid_menu;
+static UINT64 g_grid_menu_vm;
 #define IDT_VIEWER_GRID 1
+#define IDT_GRID_MENU 2
 #define WM_CORE_CHANGED (WM_APP + 32)
 #define WM_VM_MENU (WM_APP + 34)
 
@@ -238,11 +243,12 @@ static void send_disk_space(const wchar_t *json, BOOL query)
 
     /* Preserve the requested path in the reply even when it exceeds MAX_PATH
        and is therefore rejected by the filesystem query. */
-    if (input_len > (((size_t)-1) / sizeof(wchar_t) - 128) / 2) return;
+    const size_t extra = 256 + MAX_PATH * 2;
+    if (input_len > (((size_t)-1) / sizeof(wchar_t) - extra) / 2) return;
     path = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                (input_len + 1) * sizeof(wchar_t));
     response = (wchar_t *)HeapAlloc(GetProcessHeap(), 0,
-                                   (input_len * 2 + 128) * sizeof(wchar_t));
+                                   (input_len * 2 + extra) * sizeof(wchar_t));
     if (!path || !response) {
         if (path) HeapFree(GetProcessHeap(), 0, path);
         if (response) HeapFree(GetProcessHeap(), 0, response);
@@ -251,12 +257,13 @@ static void send_disk_space(const wchar_t *json, BOOL query)
     if (json_get_string(json, L"path", path, input_len + 1) && query)
         free_gb = query_disk_free_gb(path);
     json_get_int(json, L"requestId", &request_id);
-    jb_init(&jb, response, input_len * 2 + 128);
+    jb_init(&jb, response, input_len * 2 + extra);
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"diskSpace");
     jb_string(&jb, L"path", path);
     jb_int(&jb, L"requestId", request_id);
     jb_int(&jb, L"freeGb", free_gb);
+    if (query) asb_api_append_cached_images(&jb);
     jb_object_end(&jb);
     /* WebView2 is apartment-bound; deliver the response on the UI thread. */
     if (!PostMessageW(g_hwnd_main, WM_DISK_SPACE, 0, (LPARAM)response))
@@ -384,6 +391,9 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_bool(jb, L"buildingVhdx", v->building_vhdx);
     jb_bool(jb, L"vhdxStaging", v->vhdx_staging);
     jb_int(jb, L"vhdxProgress", v->vhdx_progress);
+    jb_string(jb, L"imageStage", asb_api_image_stage(v->building_vhdx, v->vhdx_step));
+    jb_int(jb, L"downloadKbps", v->download_kbps);
+    jb_int(jb, L"downloadEta", v->download_eta);
     jb_bool(jb, L"installComplete", v->install_complete);
     jb_bool(jb, L"sshEnabled", v->ssh_enabled);
     jb_int(jb, L"sshPort", (int)v->ssh_port);
@@ -734,18 +744,48 @@ static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
     webview2_post(reply);
 }
 
-static void send_force_stop_check(const VmInstance *vm, BOOL transfers_pending)
+static BOOL usb_storage(AsbVmId id)
 {
-    wchar_t reply[256], id[ASB_TEMPLATE_ID_TEXT_SIZE];
+    for (int i = 0; i < asb_vm_count(); ++i) {
+        VmInstance *vm = asb_vm_instance(asb_vm_get(i));
+        if (!vm || !vm->running || (id && vm->unique_id != id)) continue;
+        BOOL storage = FALSE;
+        if (hcs_get_usb(vm, NULL, &storage) == -1 || storage) return TRUE;
+    }
+    return FALSE;
+}
+
+static void shutdown_warning(wchar_t *warning, BOOL transfers, BOOL storage, BOOL downloading)
+{
+    char text[ASB_SHUTDOWN_WARNING_SIZE];
+    asb_shutdown_warning(text, transfers, storage, downloading);
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, warning, ASB_SHUTDOWN_WARNING_SIZE);
+}
+
+static BOOL stop_confirmed(const VmInstance *vm, const wchar_t *json, BOOL force)
+{
+    BOOL check = FALSE, transfers_confirmed = FALSE, storage_confirmed = FALSE;
+    json_get_bool(json, L"checkOnly", &check);
+    json_get_bool(json, L"fileTransfersConfirmed", &transfers_confirmed);
+    json_get_bool(json, L"usbStorageConfirmed", &storage_confirmed);
+    BOOL transfers = asb_file_pending(vm->unique_id);
+    BOOL storage = usb_storage(vm->unique_id);
+    if (!check && (!transfers || transfers_confirmed) && (!storage || storage_confirmed)) return TRUE;
+    wchar_t reply[640], id[ASB_TEMPLATE_ID_TEXT_SIZE], warning[ASB_SHUTDOWN_WARNING_SIZE];
+    shutdown_warning(warning, transfers, storage, FALSE);
     JsonBuilder jb;
     asb_resource_id_format_w(vm->unique_id,vm->is_template,id);
     jb_init(&jb,reply,ARRAYSIZE(reply));
     jb_object_begin(&jb);
-    jb_string(&jb,L"type",L"forceStopCheck");
+    jb_string(&jb,L"type",L"stopCheck");
     jb_string(&jb,L"vmId",id);
-    jb_bool(&jb,L"transfersPending",transfers_pending);
+    jb_bool(&jb,L"force",force);
+    jb_bool(&jb,L"transfersPending",transfers);
+    jb_bool(&jb,L"usbStorage",storage);
+    jb_string(&jb,L"warning",warning);
     jb_object_end(&jb);
     webview2_post(reply);
+    return FALSE;
 }
 
 /* ---- Display connections ---- */
@@ -1034,7 +1074,7 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     ApiJsonToken tokens[32];
     ApiJson json;
     int x,y,width,height;
-    if (!g_grid_active || !api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
+    if (!g_grid_active || g_grid_menu || !api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
         !api_json_int(&json,api_json_field(&json,0,L"x"),&x) ||
         !api_json_int(&json,api_json_field(&json,0,L"y"),&y) ||
         !api_json_int(&json,api_json_field(&json,0,L"width"),&width) || width<=0 || x<0 || x>width ||
@@ -1046,17 +1086,29 @@ static void show_vm_menu(HWND hwnd,const wchar_t *message)
     UINT64 identity=vm->unique_id;
     VmDisplayIdd *display=viewer_for_vm(identity);
     UINT_PTR token=vm_display_idd_token(display);
-    HMENU menu=vm_display_idd_options_menu(display);
+    int shortcut=0,toolbar=0;
+    if (api_json_int(&json,api_json_field(&json,0,L"shortcut"),&shortcut) && shortcut && shortcut!=ASB_VIEWER_USB) {
+        vm_display_idd_select_option(display,NULL,0,(UINT)shortcut);
+        return;
+    }
+    api_json_int(&json,api_json_field(&json,0,L"toolbar"),&toolbar);
+    HMENU menu=vm_display_idd_options_menu(display,(UINT)toolbar,(UINT)shortcut);
     if (!menu) return;
     RECT bounds;
     GetClientRect(hwnd,&bounds);
     POINT pt={MulDiv(x,bounds.right,width),MulDiv(y,bounds.bottom,height)};
     ClientToScreen(hwnd,&pt);
+    g_grid_menu=menu;
+    g_grid_menu_vm=identity;
+    SetTimer(hwnd,IDT_GRID_MENU,250,NULL);
     int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,NULL);
+    KillTimer(hwnd,IDT_GRID_MENU);
+    g_grid_menu=NULL;
+    if (choice>0 && token && IsWindow(hwnd) && g_grid_active) {
+        display=viewer_for_vm(identity);
+        if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,menu,(UINT)choice,0);
+    }
     DestroyMenu(menu);
-    if (choice<=0 || !token || !IsWindow(hwnd) || !g_grid_active) return;
-    display=viewer_for_vm(identity);
-    if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,(UINT)choice);
 }
 
 static BOOL grid_screen_rect(const ApiJson *json,int item,int width,int height,const RECT *client,RECT *rect)
@@ -1293,22 +1345,63 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
-static BOOL confirm_transfer_shutdown(HWND hwnd, AsbVmId id)
+static BOOL confirm_shutdown(HWND hwnd, AsbVmId id, BOOL force, BOOL viewer)
 {
-    if (!asb_file_pending(id)) return TRUE;
-    TASKDIALOG_BUTTON buttons[]={{IDOK,L"Force Stop"},{IDCANCEL,L"Cancel"}};
+    BOOL transfers = asb_file_pending(id), storage = usb_storage(id);
+    BOOL downloading = FALSE;
+    if (!id) {
+        for (int i = 0; i < asb_vm_count(); i++) {
+            VmInstance *vm = asb_vm_instance(asb_vm_get(i));
+            if (vm && vm->building_vhdx && !wcsncmp(vm->vhdx_step, L"Download", 8)) {
+                downloading = TRUE;
+                break;
+            }
+        }
+    }
+    BOOL warn_force = viewer && force;
+    if (!transfers && !storage && !downloading && !warn_force) return TRUE;
+    TASKDIALOG_BUTTON buttons[]={{IDOK,!id ? L"Quit" : force ? L"Force Stop" : L"Shut Down"},{IDCANCEL,L"Cancel"}};
+    wchar_t warning[ASB_SHUTDOWN_WARNING_SIZE+sizeof(ASB_FORCE_STOP_WARNING)+2];
+    shutdown_warning(warning, transfers, storage, downloading);
+    if (warn_force) {
+        if (*warning) wcscat_s(warning,ARRAYSIZE(warning),L"\n\n");
+        wcscat_s(warning,ARRAYSIZE(warning),TEXT(ASB_FORCE_STOP_WARNING));
+    }
     TASKDIALOGCONFIG tdc={0};
     tdc.cbSize=sizeof(tdc);
     tdc.hwndParent=hwnd;
     tdc.pszWindowTitle=L"App Sandbox";
     tdc.pszMainIcon=TD_WARNING_ICON;
-    tdc.pszMainInstruction=L"File transfers are in progress";
-    tdc.pszContent=L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    tdc.pszMainInstruction=!id ? L"Quit App Sandbox and stop all VMs?" : force ? L"Force stop this VM?" : L"Shut down this VM?";
+    tdc.pszContent=warning;
     tdc.cButtons=ARRAYSIZE(buttons);
     tdc.pButtons=buttons;
     tdc.nDefaultButton=IDCANCEL;
     int button=0;
     return SUCCEEDED(TaskDialogIndirect(&tdc,&button,NULL,NULL)) && button==IDOK;
+}
+
+static void vm_power_action(HWND owner, AsbVmId id, BOOL force, UINT_PTR token)
+{
+    VmInstance *vm=asb_find_vm_by_id(id);
+    if (!vm || (token && (vm->is_template || !vm->running || vm->starting || vm->building_vhdx))) return;
+    GUID run=vm->runtime_id;
+    if (!confirm_shutdown(owner,id,force,token!=0)) return;
+    vm=asb_find_vm_by_id(id);
+    if (!vm || !IsEqualGUID(&vm->runtime_id,&run)) return;
+    if (token) {
+        VmDisplayIdd *viewer=viewer_for_vm(id);
+        if (g_grid_active || vm_display_idd_token(viewer)!=token || !vm_display_idd_is_open(viewer)) return;
+    }
+    if (force) {
+        int idx=asb_vm_index((AsbVm)vm);
+        if (idx<0) return;
+        reconcile_displays();
+        safe_destroy_rdp(idx);
+        safe_destroy_idd(idx);
+        asb_vm_stop((AsbVm)vm);
+    } else if (!vm->shutdown_requested) asb_vm_shutdown((AsbVm)vm);
+    send_vm_list();
 }
 
 typedef struct {
@@ -1423,27 +1516,11 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
         ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
-        DestroyWindow(hwnd);
-    } else if (cmd >= TRAY_CMD_STOP_BASE) {
-        int slot = cmd - TRAY_CMD_STOP_BASE;
-        VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
-        int vi = vm ? asb_vm_index((AsbVm)vm) : -1;
-        if (vi < 0) return;
-        if (!confirm_transfer_shutdown(hwnd,vm->unique_id)) return;
-        vm=asb_find_vm_by_id(vm_ids[slot]);
-        vi=vm?asb_vm_index((AsbVm)vm):-1;
-        if (vi<0) return;
-        reconcile_displays();
-        safe_destroy_rdp(vi);
-        safe_destroy_idd(vi);
-        asb_vm_stop((AsbVm)vm);
-        send_vm_list();
+        if (confirm_shutdown(hwnd, 0, TRUE, FALSE)) DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_SHUTDOWN_BASE) {
-        int slot = cmd - TRAY_CMD_SHUTDOWN_BASE;
-        VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
-        if (!vm) return;
-        asb_vm_shutdown((AsbVm)vm);
-        send_vm_list();
+        BOOL force=cmd>=TRAY_CMD_STOP_BASE;
+        int slot=cmd-(force?TRAY_CMD_STOP_BASE:TRAY_CMD_SHUTDOWN_BASE);
+        if (slot<ASB_MAX_VMS) vm_power_action(hwnd,vm_ids[slot],force,0);
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
         int slot = cmd - TRAY_CMD_CONNECT_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
@@ -1629,30 +1706,16 @@ static void handle_webview2_message(const wchar_t *json)
             asb_vm_start(asb_vm_get(idx), si, bi, bname);
             send_vm_list();
         }
-    } else if (wcscmp(action, L"shutdownVm") == 0) {
+    } else if (wcscmp(action, L"shutdownVm") == 0 || wcscmp(action, L"stopVm") == 0) {
         int idx;
         if (json_vm_index(json, &idx)) {
+            BOOL force = !wcscmp(action, L"stopVm");
+            VmInstance *vm = asb_vm_instance(asb_vm_get(idx));
+            if (!vm || !stop_confirmed(vm, json, force)) return;
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
-            asb_vm_shutdown(asb_vm_get(idx));
-            send_vm_list();
-        }
-    } else if (wcscmp(action, L"stopVm") == 0) {
-        int idx;
-        if (json_vm_index(json, &idx)) {
-            VmInstance *vm=asb_vm_instance(asb_vm_get(idx));
-            BOOL check_only=FALSE,confirmed=FALSE;
-            if (!vm) return;
-            json_get_bool(json,L"checkOnly",&check_only);
-            json_get_bool(json,L"fileTransfersConfirmed",&confirmed);
-            BOOL pending=asb_file_pending(vm->unique_id);
-            if (check_only || (pending && !confirmed)) {
-                send_force_stop_check(vm,pending);
-                return;
-            }
-            safe_destroy_rdp(idx);
-            safe_destroy_idd(idx);
-            asb_vm_stop(asb_vm_get(idx));
+            if (force) asb_vm_stop(asb_vm_get(idx));
+            else asb_vm_shutdown(asb_vm_get(idx));
             send_vm_list();
         }
     } else if (wcscmp(action, L"connectIddVm") == 0) {
@@ -1837,7 +1900,7 @@ static void handle_webview2_message(const wchar_t *json)
         ZeroMemory(&ofn, sizeof(ofn));
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_hwnd_main;
-        ofn.lpstrFilter = L"ISO Files (*.iso)\0*.iso\0All Files\0*.*\0";
+        ofn.lpstrFilter = L"Image Files (*.iso, *.esd)\0*.iso;*.esd\0All Files\0*.*\0";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -2097,6 +2160,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return msg==WM_SETCURSOR || msg==WM_XBUTTONDOWN || msg==WM_XBUTTONUP || msg==WM_XBUTTONDBLCLK;
     switch (msg) {
     case WM_TIMER:
+        if (wp==IDT_GRID_MENU) {
+            if (g_grid_menu) vm_display_idd_refresh_usb(g_grid_menu,g_grid_menu_vm);
+            return 0;
+        }
         if (wp!=IDT_VIEWER_GRID) break;
         if (g_command_depth || asb_api_busy()) return 0;
         KillTimer(hwnd,IDT_VIEWER_GRID);
@@ -2105,6 +2172,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pending_grid=NULL;
             on_webview2_message(pending);
             free(pending);
+        }
+        return 0;
+
+    case WM_VIEWER_POWER:
+        if (g_grid_active || !(wp>>1) || !IsWindow((HWND)lp)) return 0;
+        for (int i=0;i<ASB_MAX_VMS;++i) {
+            if (vm_display_idd_token(g_idd_displays[i])!=(wp>>1)) continue;
+            vm_power_action((HWND)lp,g_display_vm_ids[i],wp&1,wp>>1);
+            break;
+        }
+        return 0;
+
+    case WM_GRID_OPTIONS:
+        if (!g_grid_active || !wp) return 0;
+        for (int i=0;i<ASB_MAX_VMS;++i) {
+            if (vm_display_idd_token(g_idd_displays[i])!=wp) continue;
+            wchar_t id[ASB_VM_ID_TEXT_SIZE],message[144];
+            asb_vm_id_format_w(g_display_vm_ids[i],id);
+            swprintf_s(message,ARRAYSIZE(message),L"{\"type\":\"gridOptions\",\"vmId\":\"%ls\",\"enabled\":%u,\"checked\":%u}",
+                id,(UINT)LOWORD(lp),(UINT)HIWORD(lp));
+            webview2_post(message);
+            break;
         }
         return 0;
 
@@ -2454,7 +2543,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             webview2_post(L"{\"type\":\"gridClosed\"}");
             return 0;
         }
-        DestroyWindow(hwnd);
+        if (confirm_shutdown(hwnd, 0, TRUE, FALSE)) DestroyWindow(hwnd);
         return 0;
     }
 

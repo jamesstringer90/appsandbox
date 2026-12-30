@@ -160,6 +160,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="iso-patch.c" />
+    <ClCompile Include="image_download.c" />
+    <ClCompile Include="windows_media.c" />
+    <ClCompile Include="..\..\src\core\api_json.c" />
     <ClCompile Include="ubuntu_vhdx.c" />
     <ClCompile Include="ubuntu_media.c" />
     <ClCompile Include="ubuntu_archive.c" />
@@ -193,6 +196,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="iso_mount.h" />
     <ClInclude Include="iso_patch_log.h" />
     <ClInclude Include="ubuntu_media.h" />
     <ClInclude Include="ubuntu_root.h" />

@@ -768,8 +768,6 @@ uint64_t ntfs_add_file_deferred(ntfs_writer_t *w, uint64_t parent_ref,
                        const uint16_t *short_name, int short_name_chars,
                        uint32_t attributes, int32_t security_id,
                        uint64_t c,uint64_t a,uint64_t m, uint64_t size, uint64_t *out_byte_off){
-    /* caller guarantees size>700 -> always non-resident; mirrors the else-branch
-     * of ntfs_add_file but emits NO data (a worker writes it via blockio_pwrite). */
     *out_byte_off = 0;
     uint64_t nclu = (size + w->cluster_size - 1)/w->cluster_size;
     uint64_t alloc_size = nclu * w->cluster_size;
@@ -778,12 +776,28 @@ uint64_t ntfs_add_file_deferred(ntfs_writer_t *w, uint64_t parent_ref,
                               attributes, security_id, c,a,m, 0,
                               alloc_size, size, &r);
     if (!ref) return 0;
+    if (size <= 700 && r->used + 0x18 + align8u((uint32_t)size) + 8 <= NTFS_MFT_RECSZ) {
+        static const uint8_t empty[700];
+        return attr_resident(r, NTFS_AT_DATA, NULL, 0, empty, (uint32_t)size, 0) ? 0 : ref;
+    }
     uint64_t lcn = alloc_clusters(w, nclu);
     *out_byte_off = cluster_byte(w, lcn);   /* worker writes `size` bytes here */
     if (attr_nonres(r, NTFS_AT_DATA, NULL,0, lcn, nclu, w->cluster_size, size, size, 0)){
         *out_byte_off = 0; return 0;
     }
     return ref;
+}
+
+uint8_t *ntfs_deferred_resident(ntfs_writer_t *w, uint64_t ref, uint64_t size){
+    uint32_t index = parent_recno(ref);
+    if (index >= w->nrec || size > 700) return NULL;
+    mftrec_t *r = w->rec[index];
+    uint32_t len = 0x18 + align8u((uint32_t)size);
+    if (!r || r->used < len) return NULL;
+    uint8_t *a = r->buf + r->used - len;
+    if (r32(a) != NTFS_AT_DATA || r32(a+4) != len || a[8] || a[9] ||
+        r32(a+0x10) != size || r16(a+0x14) != 0x18) return NULL;
+    return a + 0x18;
 }
 
 /* Add a hard link: a new directory entry (`name` under `parent_ref`) for the

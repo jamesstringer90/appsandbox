@@ -83,22 +83,18 @@ ENDPOINT_MINIPAIR SpeakerEndpoint =
     ENDPOINT_NO_FLAGS,
 };
 
-//=============================================================================
-// Render endpoint array
-//=============================================================================
-
-static
-PENDPOINT_MINIPAIR  g_RenderEndpoints[] =
-{
-    &SpeakerEndpoint,
+static PHYSICALCONNECTIONTABLE MicrophoneConnections[] = {
+    { 1, 1, CONNECTIONTYPE_TOPOLOGY_OUTPUT }
+};
+static ENDPOINT_MINIPAIR MicrophoneEndpoint = {
+    eMicrophoneDevice, L"TopologyMicrophone", CreateVadTopologyMiniport, &MicrophoneTopologyFilter,
+    0, NULL, ASB_VAD_MIC_WAVE, CreateVadWaveMiniport, &MicrophoneWaveFilter, 0, NULL, 1,
+    MicrophoneFormats, SIZEOF_ARRAY(MicrophoneFormats), MicrophoneConnections,
+    SIZEOF_ARRAY(MicrophoneConnections), ENDPOINT_NO_FLAGS
 };
 
-#define g_cRenderEndpoints  (SIZEOF_ARRAY(g_RenderEndpoints))
+static PENDPOINT_MINIPAIR g_Endpoints[] = { &SpeakerEndpoint, &MicrophoneEndpoint };
+#define g_cEndpoints SIZEOF_ARRAY(g_Endpoints)
+#define g_MaxMiniports (g_cEndpoints * 2)
 
-//=============================================================================
-// Total miniports = endpoints * 2 (topology + wave)
-//=============================================================================
-
-#define g_MaxMiniports  (g_cRenderEndpoints * 2)
-
-#endif // _APPSANDBOXVAD_RENDERENDPOINTS_H_
+#endif

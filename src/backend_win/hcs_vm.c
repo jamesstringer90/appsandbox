@@ -1,6 +1,8 @@
 #include <winsock2.h>
 #include "../core/file_transfer.h"
 #include "hcs_vm.h"
+#include "usb_controller.h"
+#include "usb_device.h"
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
@@ -105,6 +107,7 @@ typedef HRESULT (WINAPI *PFN_HcsSetComputeSystemCallback)(
 /* ---- Loaded function pointers ---- */
 
 static HMODULE g_hcs_dll = NULL;
+static PTP_CLEANUP_GROUP g_vm_closes;
 
 static PFN_HcsCreateOperation          pfnCreateOp;
 static PFN_HcsWaitForOperationResult   pfnWaitOp;
@@ -767,12 +770,18 @@ BOOL hcs_init(void)
         return FALSE;
     }
 
+    g_vm_closes = CreateThreadpoolCleanupGroup();
     return TRUE;
 }
 
-void hcs_cleanup(void)
+void hcs_cleanup(BOOL detach)
 {
-    if (g_hcs_dll) {
+    if (g_vm_closes) {
+        CloseThreadpoolCleanupGroupMembers(g_vm_closes, FALSE, NULL);
+        CloseThreadpoolCleanupGroup(g_vm_closes);
+        g_vm_closes = NULL;
+    }
+    if (g_hcs_dll && !detach) {
         FreeLibrary(g_hcs_dll);
         g_hcs_dll = NULL;
     }
@@ -1446,11 +1455,17 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
     return hr;
 }
 
+static HRESULT hcs_update_gpu(VmInstance *instance, const wchar_t *json)
+{
+    HCS_OPERATION op = pfnCreateOp(NULL, NULL);
+    if (!op) return E_OUTOFMEMORY;
+    return hcs_exec_and_wait(pfnModify(instance->handle, op, json, NULL), op);
+}
+
 /* Apply GPU-PV via HcsModifyComputeSystem AFTER VM start.
    Sequence: Create → Start → ModifyGpu. */
 static HRESULT hcs_apply_gpu(VmInstance *instance)
 {
-    HCS_OPERATION op;
     HRESULT hr = E_FAIL;
     wchar_t modify_json[2048];
     wchar_t gpu_id_esc[1024];
@@ -1493,10 +1508,16 @@ static HRESULT hcs_apply_gpu(VmInstance *instance)
                 L"}");
         }
 
-        op = pfnCreateOp(NULL, NULL);
-        if (!op) return E_OUTOFMEMORY;
-        hr = pfnModify(instance->handle, op, modify_json, NULL);
-        hr = hcs_exec_and_wait(hr, op);
+        hr = hcs_update_gpu(instance, modify_json);
+        if (attempt == 0 && hr == (HRESULT)0x80041001L) {
+            ui_log(L"GPU-PV assignment failed for \"%s\". Clearing and retrying in 500 ms.", instance->name);
+            Sleep(500);
+            hr = hcs_update_gpu(instance,
+                L"{\"ResourcePath\":\"VirtualMachine/ComputeTopology/Gpu\","
+                L"\"RequestType\":\"Update\",\"Settings\":{\"AssignmentMode\":\"Disabled\"}}");
+            if (SUCCEEDED(hr))
+                hr = hcs_update_gpu(instance, modify_json);
+        }
         if (SUCCEEDED(hr) || !instance->gpu_id[0] || gpu_is_available(instance->gpu_id))
             break;
         instance->gpu_id[0] = L'\0';
@@ -1522,6 +1543,12 @@ HRESULT hcs_start_vm(VmInstance *instance)
     op = pfnCreateOp(NULL, NULL);
     if (!op) return E_OUTOFMEMORY;
 
+    if (!instance->is_template && pfnModify && !instance->usb) {
+        static LONG64 next_usb_session;
+        HRESULT usb = usb_controller_create(instance->handle, &instance->usb);
+        if (FAILED(usb)) ui_log(L"USB controller unavailable (0x%08X).", usb);
+        else instance->usb_session = InterlockedIncrement64(&next_usb_session);
+    }
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
 
@@ -1532,13 +1559,64 @@ HRESULT hcs_start_vm(VmInstance *instance)
         cache_runtime_id(instance);
         asb_file_activate(instance->unique_id,&instance->runtime_id);
 
+        if (instance->usb) {
+            static const wchar_t attach[] =
+                L"{\"ResourcePath\":\"VirtualMachine/Devices/FlexibleIov/" ASB_USB_INSTANCE
+                L"\",\"RequestType\":\"Add\",\"Settings\":{\"EmulatorId\":\"" ASB_USB_CLASS
+                L"\",\"HostingModel\":\"External\"}}";
+            op = pfnCreateOp(NULL, NULL);
+            HRESULT usb = op ? hcs_exec_and_wait(pfnModify(instance->handle, op, attach, NULL), op) : E_OUTOFMEMORY;
+            if (FAILED(usb)) {
+                ui_log(L"Could not attach the USB controller (0x%08X).", usb);
+                hcs_release_usb(instance);
+            }
+        }
+
         /* Apply GPU-PV after start (Create → Start → ModifyGpu).
            Skip for template VMs (no GPU during template creation). */
         if (instance->gpu_mode != GPU_NONE && !instance->is_template)
             hcs_apply_gpu(instance);
-    }
+    } else hcs_release_usb(instance);
 
     return hr;
+}
+
+ASB_API int hcs_get_usb(VmInstance *vm, UsbSelection *items, BOOL *storage)
+{
+    if (!vm || !TryAcquireSRWLockShared(&vm->usb_lock)) return -1;
+    int active = !vm->running || !vm->usb ? -2 : (int)usb_controller_current(vm->usb, items, vm->usb_eject_supported, storage);
+    ReleaseSRWLockShared(&vm->usb_lock);
+    return active;
+}
+
+ASB_API HRESULT hcs_set_usb(VmInstance *vm, UINT64 session, BOOL connect, const wchar_t *device_id, BOOL force)
+{
+    HRESULT hr = S_OK;
+    if (connect && (!device_id || !*device_id || force)) return E_INVALIDARG;
+    if (!TryAcquireSRWLockShared(&vm->usb_lock)) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    UsbController *usb = vm->usb;
+    BOOL supported = vm->usb_eject_supported;
+    if (!vm->running || !vm->handle || vm->shutdown_requested || vm->is_template || session != vm->usb_session)
+        hr = E_NOT_VALID_STATE;
+    else if (!usb) hr = E_NOTIMPL;
+    else if (!usb_controller_begin_change(usb)) hr = HRESULT_FROM_WIN32(ERROR_BUSY);
+    ReleaseSRWLockShared(&vm->usb_lock);
+    return FAILED(hr) ? hr : usb_controller_change(usb, connect, device_id, supported, force);
+}
+
+static UsbController *take_usb(VmInstance *vm)
+{
+    AcquireSRWLockExclusive(&vm->usb_lock);
+    UsbController *usb = vm->usb;
+    vm->usb = NULL;
+    vm->usb_session = 0;
+    ReleaseSRWLockExclusive(&vm->usb_lock);
+    return usb;
+}
+
+void hcs_release_usb(VmInstance *vm)
+{
+    usb_controller_destroy(take_usb(vm));
 }
 
 /* Hot-detach the network adapter from a running VM so that HCS can
@@ -1658,12 +1736,17 @@ HRESULT hcs_save_vm(VmInstance *instance, const wchar_t *state_path)
     return hr;
 }
 
-static DWORD WINAPI close_vm_thread(LPVOID param)
+typedef struct {
+    HCS_SYSTEM handle;
+    UsbController *usb;
+} ClosingVm;
+
+static void CALLBACK close_vm_thread(PTP_CALLBACK_INSTANCE callback, void *context)
 {
-    HCS_SYSTEM h = (HCS_SYSTEM)param;
-    /* Callback already unregistered by hcs_close_vm before this thread starts */
-    pfnClose(h);
-    return 0;
+    ClosingVm *vm = context;
+    usb_controller_destroy(vm->usb);
+    hcs_close_handle_sync(vm->handle);
+    if (callback) free(vm);
 }
 
 void hcs_close_vm(VmInstance *instance)
@@ -1671,13 +1754,22 @@ void hcs_close_vm(VmInstance *instance)
     /* Unregister callback before closing handle. Must NOT hold any locks
        during unregister (it waits for pending callbacks). */
     hcs_unregister_vm_callback(instance);
-
-    if (g_hcs_dll && pfnClose && instance->handle) {
-        HCS_SYSTEM h = instance->handle;
-        instance->handle = NULL;
-        /* HcsCloseComputeSystem can block — run it off the UI thread */
-        CloseHandle(CreateThread(NULL, 0, close_vm_thread, h, 0, NULL));
+    ClosingVm closing = { instance->handle, take_usb(instance) };
+    instance->handle = NULL;
+    if (!closing.handle && !closing.usb) return;
+    ClosingVm *job = g_vm_closes ? malloc(sizeof(*job)) : NULL;
+    if (job) {
+        *job = closing;
+        TP_CALLBACK_ENVIRON env;
+        InitializeThreadpoolEnvironment(&env);
+        SetThreadpoolCallbackCleanupGroup(&env, g_vm_closes, NULL);
+        SetThreadpoolCallbackRunsLong(&env);
+        BOOL submitted = TrySubmitThreadpoolCallback(close_vm_thread, job, &env);
+        DestroyThreadpoolEnvironment(&env);
+        if (submitted) return;
+        free(job);
     }
+    close_vm_thread(NULL, &closing);
 }
 
 void hcs_close_handle_sync(HCS_SYSTEM handle)
