@@ -84,11 +84,11 @@ App Sandbox automatically downloads **Windows 11 Home**, **Ubuntu 26.04 LTS Desk
 
 Use the **viewer toolbar** at the top of the VM window. If a control doesn't fit, open **Window options**. In fullscreen, move the pointer to the top edge on Windows or use the menu bar on Mac.
 
+- **Host VSync** synchronizes the Windows viewer with your monitor. With VSync on, **Allow 2 queued frames** lets the viewer queue an extra frame for Windows GPU-PV guests when supported. Both settings are saved per VM.
 - **Share microphone** lets you choose an input for calls, recording or dictation. Sharing is off by default. It pauses when you switch away unless you enable background sharing.
 - **USB devices** lets you connect up to 12 supported devices per Windows or Ubuntu VM without a restart. A drive and all its partitions go to one VM at a time. Choose **Eject and disconnect** and wait for the drive to return to the host before stopping the VM.
 - **File transfer** copies files and folders in either direction without networking or clipboard sharing. It never overwrites existing files.
 - **Match window size** adjusts the resolution of a Windows or Ubuntu VM as you resize it. **Transmit Keyboard Hotkeys** sends shortcuts to the guest. Use **Send Ctrl+Alt+Del** for the Windows security screen.
-- **Host VSync** synchronizes presentation in the Windows viewer. With VSync on, **Allow 2 queued frames** lets the viewer queue an extra frame when supported. These options are saved per VM.
 
 USB passthrough is unavailable in macOS VMs and excludes hubs and network adapters.
 
