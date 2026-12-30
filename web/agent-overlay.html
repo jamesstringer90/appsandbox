@@ -110,6 +110,8 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <div id="viewer-menu" class="viewer-panel" hidden>
 <hr>
 <div>Display</div>
+<button data-option="19" data-windows-host hidden>Host VSync</button>
+<button data-option="21" data-windows-host data-windows hidden>Allow 2 queued frames</button>
 <button data-option="6">Use HDR</button>
 <button data-option="8" data-windows>Automatically disable non AppSandbox displays</button>
 <button data-option="16">Show fullscreen menu hint</button>
@@ -245,6 +247,7 @@ function updateOptions(s) {
     return;
   }
   for(const b of document.querySelectorAll('[data-windows]')) b.hidden=!s.windowsGuest;
+  for(const b of document.querySelectorAll('[data-windows-host]')) b.hidden=!s.windowsHost||(b.hasAttribute('data-windows')&&!s.windowsGuest);
   for(const item of viewerMenu.querySelectorAll('button')) {
     const bit=1<<Number(item.dataset.option);
     item.disabled=!(s.enabled&bit);

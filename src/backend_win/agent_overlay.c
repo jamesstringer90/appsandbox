@@ -239,7 +239,7 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
         wchar_t *end;
         unsigned long option=wcstoul(text+14,&end,10);
         if (text[14]>=L'0' && text[14]<=L'9' && !*end &&
-            (option<=18 || (option<=USHRT_MAX && !IsRectEmpty(&s->submenu_bounds))))
+            (option<=ASB_VIEWER_EXTRA_BUFFER_INDEX || (option<=USHRT_MAX && !IsRectEmpty(&s->submenu_bounds))))
             PostMessageW(s->notify,s->options_message,option,0);
     }
     else if (!wcscmp(text,L"take_control") && active(s)) {
@@ -437,6 +437,7 @@ void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked,BOOL
     jb_int(&jb,L"enabled",enabled);
     jb_int(&jb,L"checked",checked);
     jb_bool(&jb,L"windowsGuest",windowsGuest);
+    jb_bool(&jb,L"windowsHost",TRUE);
     if (!s->enabled) {
         jb_array_begin(&jb,L"toolbar");
         for (int i=0;i<ARRAYSIZE(asb_viewer_toolbar_order);i++) {
