@@ -1,0 +1,113 @@
+#!/bin/bash
+set -eo pipefail
+trap 'echo "Omarchy setup failed at line $LINENO"' ERR
+export OMARCHY_PATH=/usr/share/omarchy
+export PATH="$OMARCHY_PATH/bin:/usr/local/bin:/usr/bin"
+user=$(cat /etc/appsandbox-admin-user)
+[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ && $user != root ]]
+if ! id "$user" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G wheel,video,audio "$user"
+fi
+[[ $(id -u "$user") == 1000 ]]
+if [[ -s /etc/appsandbox-admin-hash ]]; then
+    printf '%s:%s\n' "$user" "$(cat /etc/appsandbox-admin-hash)" | chpasswd -e
+    rm /etc/appsandbox-admin-hash
+fi
+install -d /etc/sudoers.d
+if [[ -s /etc/appsandbox-hostname ]]; then
+    hostnamectl set-hostname "$(cat /etc/appsandbox-hostname)"
+fi
+if [[ -s /etc/appsandbox-timezone ]]; then
+    timedatectl set-timezone "$(cat /etc/appsandbox-timezone)"
+fi
+if [[ -s /etc/appsandbox-keyboard ]]; then
+    variant=
+    [[ ! -s /etc/appsandbox-keyboard-variant ]] || variant=$(cat /etc/appsandbox-keyboard-variant)
+    localectl --no-convert set-x11-keymap "$(cat /etc/appsandbox-keyboard)" pc105 "$variant"
+fi
+printf '%%wheel ALL=(ALL:ALL) ALL\n' >/etc/sudoers.d/10-appsandbox
+chmod 440 /etc/sudoers.d/10-appsandbox
+locale=$(cat /etc/appsandbox-locale)
+printf 'LANG=%s\n' "$locale" >/etc/locale.conf
+grep -Fqx "$locale UTF-8" /etc/locale.gen || printf '%s UTF-8\n' "$locale" >>/etc/locale.gen
+locale-gen
+if [[ -s /etc/appsandbox-input-method ]]; then
+    source "$OMARCHY_PATH/install/provisioning/setup-form.sh"
+    case $(cat /etc/appsandbox-input-method) in
+        mozc-jp) keyboard_input_method=mozc ;;
+        libpinyin) keyboard_input_method=pinyin ;;
+        hangul) keyboard_input_method=hangul; keyboard_xkb_layout=kr:kr104 ;;
+        chewing) keyboard_input_method=chewing ;;
+    esac
+    omarchy_persist_input_selection
+fi
+systemctl enable --now systemd-resolved NetworkManager
+ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+install -d /etc/xdg/uwsm/env.d
+cat >/etc/xdg/uwsm/env.d/50-appsandbox <<'EOF'
+if /usr/local/bin/appsandbox-display --session /bin/sh -c 'test "$GALLIUM_DRIVER" = d3d12'; then
+    unset LIBGL_ALWAYS_SOFTWARE
+else
+    unset GALLIUM_DRIVER VK_DRIVER_FILES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH
+    export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+fi
+EOF
+export OMARCHY_INSTALL="$OMARCHY_PATH/install"
+export OMARCHY_INSTALL_USER="$user" OMARCHY_FIRST_INSTALL=1 OMARCHY_UPGRADE=0
+source "$OMARCHY_INSTALL/helpers/logging.sh"
+start_install_log
+if [[ -e /etc/appsandbox-ssh-enabled ]]; then
+    ufw allow 22/tcp
+fi
+for step in pacman-keyring theme-system browser-policy increase-lockout-limit lockscreen-pam ssh-command-path ssh-keepalive docker ntsync locale language region enable-services firewall; do
+    run_logged "$OMARCHY_INSTALL/config/$step.sh"
+done
+omarchy-apply-hardware --install-user "$user"
+source "$OMARCHY_INSTALL/login/all.sh"
+source "$OMARCHY_INSTALL/post-install/all.sh"
+stop_install_log
+omarchy-system-login "$user" --autologin
+runuser -u "$user" -- env HOME="/home/$user" omarchy-provision-user --first-install
+runuser -u "$user" -- bash -c '
+    config="$HOME/.config/hypr/looknfeel.lua"
+    rule="hl.config({ cursor = { use_cpu_buffer = 1 } })"
+    grep -Fqx "$rule" "$config" || printf "\n%s\n" "$rule" >>"$config"
+'
+runuser -u "$user" -- env HOME="/home/$user" omarchy-toggle-idle stay-awake
+install -d /etc/systemd/user
+install -m 755 /opt/appsandbox/omarchy/setup/hyprland-session /usr/local/bin/appsandbox-hyprland-session
+install -m 644 /opt/appsandbox/omarchy/setup/appsandbox-session.service /etc/systemd/user/
+systemctl --global enable appsandbox-session.service
+if [[ -e /etc/appsandbox-ssh-enabled ]]; then
+    ssh-keygen -A
+    systemctl enable --now sshd
+fi
+if [[ ! -d /etc/pacman.d/gnupg ]]; then
+    pacman-key --init
+    pacman-key --populate
+fi
+packages=/opt/appsandbox/packages
+mapfile -t targets <"$packages/targets"
+pacman -Sp --needed --print-format '%f %h %g' "${targets[@]}" | while read -r file hash signature; do
+    if [[ ! -f "$packages/$file" ]]; then
+        echo "Missing ISO dependency: $file" >&2
+        exit 1
+    fi
+    printf '%s  %s\n' "$hash" "$packages/$file" | sha256sum -c -
+    if [[ -n "$signature" ]]; then
+        printf '%s' "$signature" | base64 -d >"$packages/$file.sig"
+    fi
+done
+pacman -S --needed --noconfirm --cachedir "$packages" "${targets[@]}"
+test -d "/usr/lib/modules/$(uname -r)/build"
+install -d /etc/mkinitcpio.d /etc/pacman.d/hooks
+ln -sfn /usr/share/libalpm/hooks/90-mkinitcpio-install.hook /etc/pacman.d/hooks/90-mkinitcpio-install.hook
+for hook in /usr/share/libalpm/hooks/*-limine-*.hook; do
+    ln -sfn /dev/null "/etc/pacman.d/hooks/${hook##*/}"
+done
+printf '%s\n' 'HOOKS=(base udev autodetect modconf block filesystems fsck)' >/etc/mkinitcpio.conf.d/99-appsandbox.conf
+cd /
+printf 'usr/lib/modules/%s/vmlinuz\n' "$(uname -r)" | /usr/share/libalpm/scripts/mkinitcpio install
+test -s /etc/mkinitcpio.d/linux-omarchy.preset
+sed -i -e 's/ disablehooks=.*$//' -e 's/ newc:.*$//' /boot/grub/grub.cfg
+rm -f /boot/{hv_vmbus,scsi_transport_fc,hv_storvsc}.ko.zst

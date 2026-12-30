@@ -12,7 +12,7 @@ int ubuntu_prefetch_mesa(const sqfs_path_char *client, const char *tag,
 
 int do_prefetch_repo(const wchar_t *tag, const wchar_t *mesa_tag,
                      const wchar_t *dxgkrnl_tag, const wchar_t *cache_dir,
-                     const wchar_t *out_dir);
+                     const wchar_t *out_dir, int omarchy);
 
 #endif
 

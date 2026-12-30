@@ -545,7 +545,7 @@ static int stage_kind(const sqfs_path_char *source)
 #endif
 }
 
-static unsigned char *stage_read(const sqfs_path_char *source, size_t limit, size_t *size)
+unsigned char *ubuntu_read_file(const sqfs_path_char *source, size_t limit, size_t *size)
 {
     if (stage_kind(source) != STAGE_FILE) return NULL;
     FILE *file = STAGE_OPEN(source);
@@ -554,7 +554,8 @@ static unsigned char *stage_read(const sqfs_path_char *source, size_t limit, siz
     unsigned char *data = NULL;
     if (length >= 0 && (uint64_t)length <= limit && STAGE_SEEK(file, 0, SEEK_SET) == 0) {
         *size = (size_t)length;
-        data = malloc(*size ? *size : 1);
+        data = malloc(*size + 1);
+        if (data) data[*size] = 0;
         if (data && fread(data, 1, *size, file) != *size) {
             free(data);
             data = NULL;
@@ -578,7 +579,7 @@ int ubuntu_stage_file(ext4_writer_t *ew, const sqfs_path_char *source, const cha
         if (ubuntu_root_mkdirs(ew, parent) != 0) return -1;
     }
     size_t size;
-    unsigned char *data = stage_read(source, SIZE_MAX, &size);
+    unsigned char *data = ubuntu_read_file(source, SIZE_MAX, &size);
     if (!data) {
         LOG_E("staging: could not read the source for %s", target);
         return -1;
@@ -694,7 +695,7 @@ static int stage_valid_account(const sqfs_path_char *source, unsigned account)
     static const char letters[] = "abcdefghijklmnopqrstuvwxyz_";
     static const char allowed[] = "abcdefghijklmnopqrstuvwxyz_0123456789-";
     size_t size;
-    unsigned char *data = stage_read(source, 256, &size);
+    unsigned char *data = ubuntu_read_file(source, 256, &size);
     if (!data) return 0;
     int valid = account == 1 ? (size > 0 && size <= 32 && memchr(letters, data[0], sizeof(letters) - 1))
                              : (size > 3 && memcmp(data, "$6$", 3) == 0);
@@ -821,7 +822,7 @@ int ubuntu_write_boot_config(ext4_writer_t *ew, const char *kernel, int virtio)
     return 0;
 }
 
-int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
+int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio, enum LinuxDistribution distro)
 {
     /* First-boot provisioning script:
      *   - NO `set -e` — we want every step attempted even if earlier ones
@@ -852,6 +853,12 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "echo \"==== appsandbox-firstboot starting $(date -u 2>/dev/null || echo ?) ====\"\n"
         "echo \"================================================================\"\n"
         "\n"
+        "EXTRAS=/opt/appsandbox\n"
+        "if [ \"${2:-}\" = omarchy ]; then\n"
+        "    TGT_KVER=$(uname -r)\n"
+        "    ASB_USER=$(cat /etc/appsandbox-admin-user)\n"
+        "    bash \"$EXTRAS/omarchy/setup/firstboot\" || exit 1\n"
+        "else\n"
         "# diagnostic: what's actually in the rootfs?\n"
         "echo \"---- rootfs sanity check ----\"\n"
         "ls -la /usr/sbin/grub-install /usr/sbin/update-grub /usr/bin/hostnamectl /usr/sbin/useradd 2>&1 || true\n"
@@ -1060,7 +1067,6 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "# ============================================================\n"
         "# AppSandbox guest extras install\n"
         "# ============================================================\n"
-        "EXTRAS=/opt/appsandbox\n"
         "\n"
         "# --- STEP 7.4: isolated apt sources + offline update + install all build tools ---\n"
         "#\n"
@@ -1158,6 +1164,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "    fi\n"
         "fi\n"
         "\n"
+        "fi\n"
         "# --- STEP 8: build agent binaries from source ---\n"
         "# All build tools were installed in STEP 7.4. This step just runs\n"
         "# make + make install against $EXTRAS/agent-src.\n"
@@ -1185,7 +1192,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "    fi\n"
         "    cd /\n"
         "fi\n"
-        "if [ -f /usr/share/gnome-shell/extensions/appsandbox-pointer@appsandbox/metadata.json ]; then\n"
+        "if [ \"${2:-}\" != omarchy ] && [ -f /usr/share/gnome-shell/extensions/appsandbox-pointer@appsandbox/metadata.json ]; then\n"
         "    su \"$ASB_USER\" -c \"dbus-run-session -- python3 -\" <<'PY'\n"
         "from gi.repository import Gio\n"
         "settings = Gio.Settings.new('org.gnome.shell')\n"
@@ -1245,7 +1252,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "    }\n"
         "    {\n"
         "        matches = [ { node.name = \"~alsa_input.platform-snd_aloop.*\" } ]\n"
-        "        actions = { update-props = { node.description = \"App Sandbox Virtual Microphone\" } }\n"
+        "        actions = { update-props = { node.description = \"App Sandbox Virtual Microphone\" node.pause-on-idle = true } }\n"
         "    }\n"
         "]\n"
         "APPSANDBOX_AUDIO\n"
@@ -1318,8 +1325,10 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "        echo /opt/wsl-mesa/lib/" IP_MULTIARCH_A " > /etc/ld.so.conf.d/wsl-mesa.conf\n"
         "        VA_DRIVER=/opt/wsl-mesa/lib/" IP_MULTIARCH_A "/dri/d3d12_drv_video.so\n"
         "        if [ \"$QEMU\" = 1 ] && [ -f \"$VA_DRIVER\" ]; then\n"
-        "            install -d /usr/lib/" IP_MULTIARCH_A "/dri\n"
-        "            ln -sfn \"$VA_DRIVER\" /usr/lib/" IP_MULTIARCH_A "/dri/asb_drm_drv_video.so\n"
+        "            DRI=/usr/lib/" IP_MULTIARCH_A "/dri\n"
+        "            if [ \"${2:-}\" = omarchy ]; then DRI=/usr/lib/dri; fi\n"
+        "            install -d \"$DRI\"\n"
+        "            ln -sfn \"$VA_DRIVER\" \"$DRI/asb_drm_drv_video.so\"\n"
         "        fi\n"
         "        install -d /etc/vulkan/icd.d\n"
         "        if [ -f /opt/wsl-mesa/share/vulkan/icd.d/" IP_DZN_ICD_A " ]; then\n"
@@ -1354,7 +1363,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "        /etc/systemd/user-environment-generators/ \\\n"
         "      && echo \"OK: user-environment-generator\" || echo \"FAIL\"\n"
         "fi\n"
-        "if [ -f \"$EXTRAS/org.gnome.Shell-no-gpu.conf\" ]; then\n"
+        "if [ \"${2:-}\" != omarchy ] && [ -f \"$EXTRAS/org.gnome.Shell-no-gpu.conf\" ]; then\n"
         "    install -d /etc/systemd/user/org.gnome.Shell@.service.d\n"
         "    install -m 0644 \"$EXTRAS/org.gnome.Shell-no-gpu.conf\" \\\n"
         "        /etc/systemd/user/org.gnome.Shell@.service.d/no-gpu.conf \\\n"
@@ -1393,6 +1402,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "HandleLidSwitchExternalPower=ignore\n"
         "IdleAction=ignore\n"
         "EOF\n"
+        "if [ \"${2:-}\" != omarchy ]; then\n"
         "# dconf for no GNOME blank / idle / lock.\n"
         "install -d /etc/dconf/db/local.d /etc/dconf/profile\n"
         "cat > /etc/dconf/profile/user <<'EOF'\n"
@@ -1524,9 +1534,12 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "set -x\n"
         "\n"
         "fi\n"
+        "fi\n"
         "# --- STEP 99: Mark done + reboot ---\n"
         "echo \"==== STEP 99: mark done + reboot ====\"\n"
-        "for b in appsandbox-agent appsandbox-audio appsandbox-clipboard appsandbox-display appsandbox-input; do\n"
+        "bins='appsandbox-agent appsandbox-audio appsandbox-clipboard appsandbox-display appsandbox-input'\n"
+        "if [ \"${2:-}\" = omarchy ]; then bins=\"$bins appsandbox-wayland-text appsandbox-hyprland-session\"; fi\n"
+        "for b in $bins; do\n"
         "    [ -x /usr/local/bin/$b ] || { echo \"FAIL: required binary $b is missing\"; exit 1; }\n"
         "done\n"
         "if [ \"$VIRTIO\" = 1 ]; then\n"
@@ -1535,7 +1548,7 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "    systemctl is-enabled --quiet appsandbox-audio.service || exit 1\n"
         "    [ -s /etc/modules-load.d/snd-aloop.conf ] && modinfo -k \"$TGT_KVER\" snd_aloop >/dev/null || exit 1\n"
         "    if [ -f /etc/appsandbox-ssh-enabled ]; then\n"
-        "        systemctl is-active --quiet ssh.service ssh.socket || exit 1\n"
+        "        systemctl is-active --quiet ssh.service ssh.socket sshd.service || exit 1\n"
         "    fi\n"
         "fi\n"
         "if [ \"$GPU_SETUP\" = 1 ]; then\n"
@@ -1572,13 +1585,15 @@ int ubuntu_install_firstboot(ext4_writer_t *ew, int virtio)
         "[Service]\n"
         "Type=oneshot\n"
         "RemainAfterExit=yes\n"
-        "ExecStart=/usr/local/bin/appsandbox-firstboot.sh%s\n"
+        "ExecStart=/usr/local/bin/appsandbox-firstboot.sh%s%s\n"
         "StandardOutput=journal+console\n"
         "StandardError=journal+console\n"
-        "TimeoutStartSec=300\n"
+        "TimeoutStartSec=%d\n"
         "\n"
         "[Install]\n"
-        "WantedBy=multi-user.target\n", virtio == UBUNTU_BOOT_QEMU ? " qemu" : virtio ? " virtio" : "");
+        "WantedBy=multi-user.target\n", virtio == UBUNTU_BOOT_QEMU ? " qemu" : virtio ? " virtio" : distro == LINUX_OMARCHY ? " hyperv" : "",
+        distro == LINUX_OMARCHY ? " omarchy" : "",
+        distro == LINUX_UBUNTU ? 300 : 1800);
     if (length < 0 || (size_t)length >= sizeof(unit) ||
         ext4_writer_add_file(ew, unit_path, 0644, 0, 0, now, unit, (size_t)length) != 0)
         return -1;
