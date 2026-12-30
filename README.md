@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download for Windows x64"></a>
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download for Apple silicon"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.21/AppSandbox-0.1.21-win-x64.zip"><img src="docs/download-windows.svg" width="230" alt="Download for Windows x64"></a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.21/AppSandbox-0.1.21-mac-arm64.zip"><img src="docs/download-mac.svg" width="230" alt="Download for Apple silicon"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
+  <a href="https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.21/AppSandbox-0.1.21-win-arm64.zip">Windows on Arm</a> · <a href="https://github.com/jamesstringer90/appsandbox/releases">Release notes</a> &nbsp; <a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#quick-tips">Quick&nbsp;tips</a>&nbsp;·&nbsp;<a href="#ai-driven-game-and-app-testing">AI&nbsp;testing</a>
 </p>
 
 [![Codex testing Orbit Studio across three VMs](docs/app-sandbox-demo.gif)](docs/app-sandbox-demo.mp4?raw=true)
@@ -99,7 +99,7 @@ USB passthrough is unavailable in macOS VMs and excludes hubs and network adapte
 
 **Windows and macOS VMs** — Run VM Upgrade for microphone support and, on Windows, USB controls and safe eject. Save your work first. The upgrade restarts the VM automatically.
 
-1. [Download App Sandbox](https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.19) for your computer. Extract it, open the new version and start your VM.
+1. [Download App Sandbox](https://github.com/jamesstringer90/appsandbox/releases/tag/v0.1.21) for your computer. Extract it, open the new version and start your VM.
 2. Copy the downloaded ZIP into the VM. **For a Windows VM on a Mac**, use the **Windows Arm64 ZIP** from the same release instead.
 3. Inside the VM, extract the ZIP, open `vm-upgrade` and extract the ZIP inside.
 4. Run the upgrader inside the VM.
