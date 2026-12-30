@@ -721,11 +721,12 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
 }
 
 + (nullable NSString *)ensureSignedWinPayloadZipCached {
-    return ensure_download_cached(@"AppSandbox-0.1.20-win-arm64.zip",
-        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.20/AppSandbox-0.1.20-win-arm64.zip", 300);
+    return ensure_download_cached(@"AppSandbox-0.1.21-win-arm64.zip",
+        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.21/AppSandbox-0.1.21-win-arm64.zip", 300);
 }
 
-+ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
++ (void)buildLinuxDiskWithISO:(NSURL *)isoURL
+                       omarchy:(BOOL)omarchy
                        outDisk:(NSURL *)diskURL
                         vmName:(NSString *)name
                      adminUser:(NSString *)user
@@ -739,7 +740,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
     const char *plain = password.UTF8String;
     if (!asb_linux_password_hash(plain, [password lengthOfBytesUsingEncoding:NSUTF8StringEncoding], hash, sizeof(hash))) {
         completion([NSError errorWithDomain:@"IsoPatchMac" code:1
-            userInfo:@{NSLocalizedDescriptionKey: @"Could not hash the Ubuntu account password"}]);
+            userInfo:@{NSLocalizedDescriptionKey: @"Could not hash the Linux account password"}]);
         return;
     }
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"asb-linux-stage-XXXXXX"];
@@ -767,7 +768,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
     if (staged != 0) {
         [files removeItemAtPath:directory error:nil];
         completion([NSError errorWithDomain:@"IsoPatchMac" code:1
-           userInfo:@{NSLocalizedDescriptionKey: @"Could not write the Ubuntu provisioning manifest"}]);
+           userInfo:@{NSLocalizedDescriptionKey: @"Could not write the Linux provisioning manifest"}]);
         return;
     }
     NSString *cache = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
@@ -777,6 +778,7 @@ static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
         @"--stage", manifestPath, @"--cache-dir", cache,
         @"--tag", @ASB_LINUX_CLIENT_TAG_A, @"--disk-gb", @(diskGb).stringValue] mutableCopy];
     if (isoURL) [arguments addObjectsFromArray:@[@"--iso", isoURL.path]];
+    if (omarchy) [arguments addObject:@"--omarchy"];
     if ([files fileExistsAtPath:[gpu stringByAppendingPathComponent:@"driver/asb_umd12.so"]])
         [arguments addObject:@"--gpu-runtime"];
     [self runWorkerArgs:arguments

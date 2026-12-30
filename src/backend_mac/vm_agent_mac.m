@@ -312,7 +312,7 @@
                 id hash = [binaries isKindOfClass:NSDictionary.class] ? binaries[name] : nil;
                 if (![hash isKindOfClass:NSString.class] || [hash length] != 64 ||
                     [hash rangeOfCharacterFromSet:invalidHash].location != NSNotFound) {
-                    [self logFmt:@"[%@] Current Ubuntu GPU payload manifest is missing or invalid.", self.vmName];
+                    [self logFmt:@"[%@] Current Linux GPU payload manifest is missing or invalid.", self.vmName];
                     shutdown(fd, SHUT_RDWR);
                     return;
                 }

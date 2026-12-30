@@ -8,7 +8,6 @@
  *   block_size       = 4096
  *   inode_size       = 256
  *   blocks_per_group = 32768  (128 MiB per group)
- *   inodes_per_group = 1024   (per-group default; total inodes = groups * 1024)
  *
  * The writer is two-phase from the caller's perspective:
  *   1. ext4_writer_open(): allocates layout, opens the phys disk, NO I/O yet

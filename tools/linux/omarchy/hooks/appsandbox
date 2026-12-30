@@ -1,0 +1,35 @@
+run_earlyhook() {
+    for driver in hv_vmbus scsi_transport_fc hv_storvsc; do
+        insmod "/$driver.ko.zst" || return 1
+    done
+}
+
+run_latehook() {
+    local image=/sysroot/opt/appsandbox/omarchy-root.sfs
+    [ -f "$image" ] || return 0
+    echo "App Sandbox: expanding Omarchy"
+    . /hooks/omarchy_try
+    mount_image "$image" || boot_failed "cannot mount the Omarchy root image"
+    local src=/run/omarchy-root/image
+    mount --bind /sysroot "$src/mnt" || boot_failed "cannot access the App Sandbox root"
+    chroot "$src" /usr/bin/bash -ec '
+        for path in /*; do
+            case "$path" in /mnt|/boot|/dev|/proc|/sys|/run|/tmp) continue ;; esac
+            cp -ax "$path" /mnt/
+        done
+        mkdir -p /mnt/{mnt,dev,proc,sys,run}
+        install -d -m 1777 /mnt/tmp
+        install -m 644 /mnt/opt/appsandbox/fstab /mnt/etc/fstab
+        test -x /mnt/usr/bin/omarchy-apply-system
+        test -x /mnt/sbin/init
+    ' || boot_failed "cannot install the Omarchy system files"
+    umount "$src/mnt" || boot_failed "cannot release the Omarchy target"
+    local device mountpoint rest loop=
+    while read -r device mountpoint rest; do
+        if [ "$mountpoint" = "$src" ]; then loop=$device; break; fi
+    done </proc/mounts
+    [ -b "$loop" ] && umount "$src" && losetup -d "$loop" || boot_failed "cannot release the Omarchy image"
+    umount /run/omarchy-root/sfs || boot_failed "cannot release the Omarchy source"
+    sync
+    rm "$image" || boot_failed "cannot finalize the Omarchy root"
+}

@@ -1,4 +1,5 @@
 #define _CRT_RAND_S
+#include "../core/api_contract.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
 #include "../core/file_transfer.h"
@@ -61,7 +62,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     UINT32 request=(UINT32)InterlockedIncrement(&request_id);
     InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_UNICODE_VERSION,request,0},
         {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,request,0}};
-    if (!_wcsicmp(session->target.os_type,L"Windows") || !_wcsicmp(session->target.os_type,L"Linux")) {
+    if (!_wcsicmp(session->target.os_type,L"Windows") || asb_api_is_linux(session->target.os_type)) {
         InputPacket query={INPUT_MAGIC,INPUT_PAD_QUERY,INPUT_PAD_VERSION,request,0};
         if (send(fd,(const char *)&query,sizeof(query),0)!=sizeof(query)) return FALSE;
     }
