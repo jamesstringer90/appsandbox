@@ -868,12 +868,13 @@ static HRESULT create_iso_from_dir(const wchar_t *iso_path, const wchar_t *stagi
     BSTR bstrDir = NULL, bstrLabel = NULL;
     HRESULT hr;
 
+    /* Concurrent IMAPI builds can fail at activation or collide on temporary files. */
+    static SRWLOCK imapi_lock = SRWLOCK_INIT;
+    const wchar_t *step = L"CoCreateInstance(MsftFileSystemImage)";
+    AcquireSRWLockExclusive(&imapi_lock);
     hr = CoCreateInstance(&CLSID_MsftFSImage, NULL, CLSCTX_ALL,
                           &IID_IFSImage, (void **)&pImage);
-    if (FAILED(hr)) {
-        ui_log(L"Error: CoCreateInstance(MsftFileSystemImage) failed (0x%08X)", hr);
-        return hr;
-    }
+    if (FAILED(hr)) goto cleanup;
 
     /* ISO 9660 + Joliet (needed for long filenames like autounattend.xml) */
     pImage->lpVtbl->put_FileSystemsToCreate(pImage,
@@ -882,31 +883,24 @@ static HRESULT create_iso_from_dir(const wchar_t *iso_path, const wchar_t *stagi
     bstrLabel = SysAllocString(volume_label);
     pImage->lpVtbl->put_VolumeName(pImage, bstrLabel);
 
+    step = L"get_Root";
     hr = pImage->lpVtbl->get_Root(pImage, &pRoot);
-    if (FAILED(hr)) {
-        ui_log(L"Error: get_Root failed (0x%08X)", hr);
-        goto cleanup;
-    }
+    if (FAILED(hr)) goto cleanup;
 
     bstrDir = SysAllocString(staging_dir);
+    step = L"AddTree";
     hr = pRoot->lpVtbl->AddTree(pRoot, bstrDir, VARIANT_FALSE);
-    if (FAILED(hr)) {
-        ui_log(L"Error: AddTree failed (0x%08X)", hr);
-        goto cleanup;
-    }
+    if (FAILED(hr)) goto cleanup;
 
+    step = L"CreateResultImage";
     hr = pImage->lpVtbl->CreateResultImage(pImage, &pResult);
-    if (FAILED(hr)) {
-        ui_log(L"Error: CreateResultImage failed (0x%08X)", hr);
-        goto cleanup;
-    }
+    if (FAILED(hr)) goto cleanup;
 
+    step = L"get_ImageStream";
     hr = pResult->lpVtbl->get_ImageStream(pResult, &pStream);
-    if (FAILED(hr)) {
-        ui_log(L"Error: get_ImageStream failed (0x%08X)", hr);
-        goto cleanup;
-    }
+    if (FAILED(hr)) goto cleanup;
 
+    step = L"write_stream_to_file";
     hr = write_stream_to_file(pStream, iso_path);
 
 cleanup:
@@ -916,6 +910,8 @@ cleanup:
     if (pImage) pImage->lpVtbl->Release(pImage);
     SysFreeString(bstrDir);
     SysFreeString(bstrLabel);
+    ReleaseSRWLockExclusive(&imapi_lock);
+    if (FAILED(hr)) ui_log(L"Error: %s failed (0x%08X)", step, hr);
     return hr;
 }
 
