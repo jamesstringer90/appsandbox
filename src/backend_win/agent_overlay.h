@@ -11,6 +11,8 @@ BOOL agent_overlay_open_files(AgentOverlay *,const AsbHeadlessTarget *);
 void agent_overlay_set_layout(AgentOverlay *overlay, BOOL fullscreen, int bar_height, int bar_inset, int caption_width);
 BOOL agent_overlay_is_ready(AgentOverlay *overlay);
 BOOL agent_overlay_light(AgentOverlay *overlay);
+/* Called on the viewer thread after WebView has reported its layout. */
+BOOL agent_overlay_detach_fullscreen(AgentOverlay *overlay, BOOL supported);
 void agent_overlay_destroy(AgentOverlay *overlay);
 void agent_overlay_update(AgentOverlay *overlay, int state, int x, int y,
                           UINT frame_width, UINT frame_height, BOOL waiting, BOOL finished);

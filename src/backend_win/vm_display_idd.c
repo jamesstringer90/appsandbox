@@ -158,6 +158,23 @@ static const char g_ps_hlsl[] =
     "    return tex.Sample(samp, uv);\n"
     "}\n";
 
+/* Used only while the fullscreen WebView is detached and its hint is shown. */
+static const char g_hint_ps_hlsl[] =
+    "cbuffer Hint { float center, scale; };\n"
+    "Texture2D tex : register(t0);\n"
+    "SamplerState samp : register(s0);\n"
+    "float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {\n"
+    "    float4 c = tex.Sample(samp, uv);\n"
+    "    [branch] if (pos.y > 12 * scale) return c;\n"
+    "    float2 p = float2(pos.x - center, pos.y) / scale;\n"
+    "    float2 q = float2(max(abs(p.x) - 35, 0), p.y - 5);\n"
+    "    float dist = length(q) - 2;\n"
+    "    float shadow = saturate((4 - dist) / 5) * 0.20;\n"
+    "    c.rgb = lerp(c.rgb, float3(12, 32, 56) / 255, shadow);\n"
+    "    c.rgb = lerp(c.rgb, float3(248, 251, 255) / 255, saturate(0.5 - dist * scale) * (237.0 / 255));\n"
+    "    return c;\n"
+    "}\n";
+
 /* ---- Frame header from wire ---- */
 
 #pragma pack(push, 1)
@@ -262,7 +279,11 @@ struct VmDisplayIdd {
     ID3D11ShaderResourceView *frame_srv;
     ID3D11VertexShader      *vs;
     ID3D11PixelShader       *ps;
+    ID3D11PixelShader       *hint_ps;
     ID3D11SamplerState      *sampler;
+    ID3D11Buffer            *hint_buffer;
+    volatile LONG           hint_supported, hint_dpi;
+    LONG                    hint_uploaded, hint_width;
     AgentOverlay           *agent_overlay;
     UINT                    pending_agent_command;
     UINT32                  pending_agent_work;
@@ -2580,6 +2601,22 @@ static BOOL d3d_init(VmDisplayIdd *d)
         return FALSE;
     }
 
+    /* A missing hint shader or buffer leaves the WebView attached. */
+    if (!d->composition && !d->software_renderer) {
+        D3D11_BUFFER_DESC cb = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER };
+        ID3DBlob *hint_blob = NULL;
+        if (d3d_compile_shader(g_hint_ps_hlsl, "main", "ps_4_0", &hint_blob)) {
+            hr = d->device->lpVtbl->CreatePixelShader(d->device,
+                hint_blob->lpVtbl->GetBufferPointer(hint_blob), hint_blob->lpVtbl->GetBufferSize(hint_blob),
+                NULL, &d->hint_ps);
+            hint_blob->lpVtbl->Release(hint_blob);
+        }
+        if (d->hint_ps && SUCCEEDED(ID3D11Device_CreateBuffer(d->device, &cb, NULL, &d->hint_buffer))) {
+            ID3D11DeviceContext_PSSetConstantBuffers(d->ctx, 0, 1, &d->hint_buffer);
+            d->hint_uploaded = -1;
+        }
+    }
+
     /* Sampler state (linear filtering) */
     ZeroMemory(&sd, sizeof(sd));
     sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -2667,6 +2704,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     float clear_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     BOOL frame_uploaded = FALSE;
     BOOL shared = FALSE;
+    BOOL draw_hint = FALSE;
     IddSharedSlot *retired = NULL;
     ID3D11ShaderResourceView *frame_srv;
     ID3D11ShaderResourceView *null_srv = NULL;
@@ -2802,6 +2840,20 @@ static void d3d_render_frame(VmDisplayIdd *d)
         vp.MaxDepth = 1.0f;
     }
 
+    if (d->hint_buffer) {
+        BOOL supported = shared && format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            vp.TopLeftX < 0.5f && vp.TopLeftY < 0.5f;
+        if (d->hint_supported != supported) InterlockedExchange(&d->hint_supported, supported);
+        LONG dpi = supported && d->fullscreen ? InterlockedCompareExchange(&d->hint_dpi, 0, 0) : 0;
+        draw_hint = dpi > 0;
+        if (draw_hint && (dpi != d->hint_uploaded || rc.right != d->hint_width)) {
+            float data[] = { rc.right * 0.5f, dpi / 96.0f, 0, 0 };
+            ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)d->hint_buffer, 0, NULL, data, 0, 0);
+            d->hint_uploaded = dpi;
+            d->hint_width = rc.right;
+        }
+    }
+
     if (frame_uploaded && d->hwnd) {
         LONG size = MAKELONG(d->frame_width, d->frame_height);
         InterlockedExchange(&d->rendered_size, size);
@@ -2815,7 +2867,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     d->ctx->lpVtbl->IASetInputLayout(d->ctx, NULL);
 
     d->ctx->lpVtbl->VSSetShader(d->ctx, d->vs, NULL, 0);
-    d->ctx->lpVtbl->PSSetShader(d->ctx, d->ps, NULL, 0);
+    d->ctx->lpVtbl->PSSetShader(d->ctx, draw_hint ? d->hint_ps : d->ps, NULL, 0);
     frame_srv = shared && !convert_sdr ? d->shared_slots[d->shared_front].srv : d->frame_srv;
     d->ctx->lpVtbl->PSSetShaderResources(d->ctx, 0, 1, &frame_srv);
     d->ctx->lpVtbl->PSSetSamplers(d->ctx, 0, 1, &d->sampler);
@@ -2850,7 +2902,10 @@ static void d3d_cleanup(VmDisplayIdd *d)
     d->present_ready = FALSE;
     d->render_pending = FALSE;
     idd_shared_release(d);
+    InterlockedExchange(&d->hint_supported, FALSE);
     if (d->ctx) d->ctx->lpVtbl->ClearState(d->ctx);
+    if (d->hint_buffer) { ID3D11Buffer_Release(d->hint_buffer); d->hint_buffer = NULL; }
+    if (d->hint_ps)    { d->hint_ps->lpVtbl->Release(d->hint_ps);       d->hint_ps = NULL; }
     if (d->sampler)    { d->sampler->lpVtbl->Release(d->sampler);       d->sampler = NULL; }
     if (d->ps)         { d->ps->lpVtbl->Release(d->ps);                 d->ps = NULL; }
     if (d->vs)         { d->vs->lpVtbl->Release(d->vs);                 d->vs = NULL; }
@@ -4743,7 +4798,11 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 agent_overlay_update(d->agent_overlay, d->agent_control, d->agent_x, d->agent_y,
                     LOWORD(size), HIWORD(size), d->agent_waiting, d->agent_finished);
             }
-            if ((!d->shared_ready && d->frame_dirty) || !d->device ||
+            BOOL detached = agent_overlay_detach_fullscreen(d->agent_overlay,
+                InterlockedCompareExchange(&d->hint_supported, 0, 0));
+            LONG hint = detached && d->fullscreen_hint ? (LONG)GetDpiForWindow(hwnd) : 0;
+            if (InterlockedExchange(&d->hint_dpi, hint) != hint ||
+                (!d->shared_ready && d->frame_dirty) || !d->device ||
                 (!d->rtv && !IsIconic(hwnd)))
                 idd_request_render(d, FALSE);
         }
