@@ -11,6 +11,7 @@
  * clipboard through format round-trip garbling.
  */
 
+#include "../core/api_contract.h"
 #include "vm_clipboard.h"
 #include "clipboard_file.h"
 #include "../../tools/transport/asb_clipboard_temp.h"
@@ -1049,7 +1050,7 @@ ASB_API void vm_clipboard_set_sync_enabled(VmClipboard clip, BOOL enabled)
     if ((BOOL)clip->sync_enabled == enabled) return;
 
     clip->sync_enabled = enabled;
-    if (enabled && _wcsicmp(clip->os_type, L"Linux") == 0)
+    if (enabled && asb_api_is_linux(clip->os_type))
         InterlockedExchange(&clip->pushed_sequence, 0);
     clip_log(clip, L"CLIP: Window %s — clipboard sync %s.",
              enabled ? L"focused" : L"unfocused",

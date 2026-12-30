@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 int asb_linux_password_hash(const char *utf8, size_t length, char *out, size_t capacity);
-const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t length);
+const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t length, int omarchy);
 
 void asb_linux_locale_from_tag(const char *tag, char *out, size_t capacity);
 const char *asb_linux_xkb_layout(uint32_t klid, const char **variant);

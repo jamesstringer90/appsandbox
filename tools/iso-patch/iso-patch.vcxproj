@@ -165,6 +165,7 @@
     <ClCompile Include="..\..\src\core\api_json.c" />
     <ClCompile Include="ubuntu_vhdx.c" />
     <ClCompile Include="ubuntu_media.c" />
+    <ClCompile Include="omarchy_media.c" />
     <ClCompile Include="ubuntu_archive.c" />
     <ClCompile Include="ubuntu_root.c" />
     <ClCompile Include="prefetch_build_deps.c" />
@@ -199,6 +200,7 @@
     <ClInclude Include="iso_mount.h" />
     <ClInclude Include="iso_patch_log.h" />
     <ClInclude Include="ubuntu_media.h" />
+    <ClInclude Include="omarchy_media.h" />
     <ClInclude Include="ubuntu_root.h" />
     <ClInclude Include="target_arch.h" />
     <ClInclude Include="ubuntu_vhdx.h" />

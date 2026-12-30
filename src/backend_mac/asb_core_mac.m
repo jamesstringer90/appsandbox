@@ -97,14 +97,14 @@ static int available_metal_memory_mb(int ram_mb, AsbVmId exclude) {
     return (int)MAX((int64_t)0, MIN(remaining, metal_memory_ceiling_mb()));
 }
 
-static BOOL ubuntu_metal_installed(void) {
+static BOOL linux_metal_installed(void) {
     return [[NSFileManager defaultManager] fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"linux-gpu/driver/asb_umd12.so"]];
 }
 
 NSArray<NSDictionary *> *asb_mac_gpu_choices(void) {
     int ceiling = metal_memory_ceiling_mb();
     return ceiling >= minimumMetalMemoryMb ? @[@{@"id": ASB_MAC_METAL_GPU_ID, @"name": ASB_MAC_METAL_GPU_NAME,
-        @"defaultFor": ubuntu_metal_installed() ? @[@"windows11", @"ubuntu2604lts"] : @[@"windows11"],
+        @"defaultFor": linux_metal_installed() ? @[@"windows11", @"ubuntu2604lts", @"omarchy"] : @[@"windows11"],
         @"minMemoryMb": @(minimumMetalMemoryMb), @"maxMemoryMb": @(ceiling),
         @"defaultMemoryMb": @(defaultMetalMemoryMb)}] : @[];
 }
@@ -132,10 +132,10 @@ NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_i
     if (![gpu_id isEqualToString:ASB_MAC_METAL_GPU_ID] || mode != 1)
         return @"Invalid GPU selection on macOS.";
     if (([os caseInsensitiveCompare:@"Windows"] != NSOrderedSame &&
-         [os caseInsensitiveCompare:@"Linux"] != NSOrderedSame) || is_template)
-        return @"App Sandbox Metal GPU requires a Windows or Ubuntu VM, not a template build.";
-    if ([os caseInsensitiveCompare:@"Linux"] == NSOrderedSame && !ubuntu_metal_installed())
-        return @"The Ubuntu GPU driver payload is not installed.";
+         !asb_api_is_linux_utf8(os.UTF8String)) || is_template)
+        return @"App Sandbox Metal GPU requires a Windows or Linux VM. Templates use software rendering.";
+    if (asb_api_is_linux_utf8(os.UTF8String) && !linux_metal_installed())
+        return @"The Linux GPU driver payload is not installed.";
     if (!metal_memory_ceiling_mb()) return @"App Sandbox Metal GPU is unavailable on this host.";
     if (!ram_mb) ram_mb = (int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
     return validate_metal_memory(memory_mb, ram_mb, 0);
@@ -154,7 +154,7 @@ static BOOL vm_is_windows_idx(int idx) {
 
 static BOOL vm_is_linux_idx(int idx) {
     return idx >= 0 && idx < g_vm_count &&
-           strcasecmp(g_vms[idx].os_type, "Linux") == 0;
+           asb_api_is_linux_utf8(g_vms[idx].os_type);
 }
 
 static BOOL vm_uses_qemu(int idx) {
@@ -913,6 +913,11 @@ static void start_ssh_proxy_for(int idx) {
     [proxy start];
 }
 
+BOOL asb_mac_vm_display_ready(const AsbVmMac *vm) {
+    return vm && vm->running && vm->agent_online &&
+           (!strcasecmp(vm->os_type, "macOS") || vm->idd_ready);
+}
+
 static int open_display(int idx, NSWindow *host, NSRect frame) {
     /* Reap a window the user closed with the X button: its controller lingers
        (g_display_refs holds the only strong ref) until something clears it.
@@ -933,7 +938,7 @@ static int open_display(int idx, NSWindow *host, NSRect frame) {
     if (host && NSIsEmptyRect(frame)) return BACKEND_OK;
     BOOL qemu = vm_uses_qemu(idx);
     if (qemu ? !g_transport_refs[idx] : !vm->vz_handle) return BACKEND_ERR_NOT_RUNNING;
-    if (qemu && (!vm->agent_online || !vm->idd_ready))
+    if (qemu && !asb_mac_vm_display_ready(vm))
         return BACKEND_ERR_NOT_READY;
     vm->display_suppressed = NO;
     if (display) {
@@ -1572,7 +1577,7 @@ static void start_windows_build_flow(int idx, NSURL *isoURL) {
     });
 }
 
-static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) {
+static void start_linux_build_flow(int idx, NSURL *isoURL, NSString *password) {
     AsbVmId vm_id = g_vms[idx].unique_id;
     NSString *name = @(g_vms[idx].name);
     NSString *user = @(g_vms[idx].admin_user);
@@ -1580,8 +1585,10 @@ static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) 
     int diskGb = g_vms[idx].hdd_gb;
     BOOL ssh = g_vms[idx].ssh_enabled;
 
-    update_install_progress(idx, -1, @"Preparing Ubuntu disk");
-    [IsoPatchMac buildUbuntuDiskWithISO:isoURL outDisk:disk
+    BOOL omarchy = !strcmp(g_vms[idx].os_type, "Omarchy");
+    NSString *configuring = omarchy ? @"Configuring Omarchy" : @"Configuring Ubuntu";
+    update_install_progress(idx, -1, omarchy ? @"Preparing Omarchy disk" : @"Preparing Ubuntu disk");
+    [IsoPatchMac buildLinuxDiskWithISO:isoURL omarchy:omarchy outDisk:disk
         vmName:name adminUser:user adminPass:password diskGb:diskGb sshEnabled:ssh
         keyboardSource:@(g_vms[idx].keyboard_source)
         progress:^(double fraction, NSString *step) {
@@ -1599,9 +1606,9 @@ static void start_ubuntu_build_flow(int idx, NSURL *isoURL, NSString *password) 
             }
             g_vms[j].disk_built = YES;
             g_vms[j].install_progress = -1;
-            strlcpy(g_vms[j].install_status, "Configuring Ubuntu", sizeof(g_vms[j].install_status));
+            strlcpy(g_vms[j].install_status, configuring.UTF8String, sizeof(g_vms[j].install_status));
             if (!save_vm_list()) return;
-            post_event(CORE_VM_EVENT_INSTALL_STATUS, vm_id, 100, "Configuring Ubuntu");
+            post_event(CORE_VM_EVENT_INSTALL_STATUS, vm_id, 100, configuring.UTF8String);
             post_list_changed();
             autostart_after_install(vm_id, disk);
         }];
@@ -1752,11 +1759,11 @@ NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm
         }
     }
 
-    if (os_type && [os_type caseInsensitiveCompare:@"Linux"] == NSOrderedSame) {
+    if (asb_api_is_linux_utf8(os_type.UTF8String)) {
         if (value.length > 32) return @"Username cannot exceed 32 characters (Linux limit).";
         wchar_t user[32];
         for (NSUInteger i = 0; i < value.length; ++i) user[i] = [value characterAtIndex:i];
-        const wchar_t *message = asb_linux_validate_username(user, value.length);
+        const wchar_t *message = asb_linux_validate_username(user, value.length, [os_type caseInsensitiveCompare:@"Omarchy"] == NSOrderedSame);
         return message ? [[NSString alloc] initWithBytes:message length:wcslen(message) * sizeof(*message)
                                                 encoding:NSUTF32LittleEndianStringEncoding] : nil;
     }
@@ -1827,8 +1834,8 @@ NSString *asb_mac_validate_password(NSString *os_type, id password) {
         codePoints++;
     }
 
-    if (os_type && [os_type caseInsensitiveCompare:@"Linux"] == NSOrderedSame) {
-        if (codePoints < 6) return @"Password must be at least 6 characters (Ubuntu minimum).";
+    if (asb_api_is_linux_utf8(os_type.UTF8String)) {
+        if (codePoints < 6) return @"Password must be at least 6 characters (Linux minimum).";
         if ([value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255)
             return @"Password is too long (max 255 bytes).";
     } else if (os_type && [os_type caseInsensitiveCompare:@"Windows"] == NSOrderedSame) {
@@ -1859,7 +1866,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     const AsbApiGuestOs *guest=asb_api_guest_os_utf8(os_type);
     if (!guest) return BACKEND_ERR_INVALID_ARG;
     os_type=guest->backend_utf8;
-    BOOL isLinux = !strcmp(os_type, "Linux");
+    BOOL isLinux = guest->linux_guest;
     if (isLinux && (is_template || template_id || (template_name && template_name[0])))
         return BACKEND_ERR_NOT_IMPLEMENTED;
     if (!name || !os_type || (template_id && template_name && template_name[0]) ||
@@ -2011,7 +2018,7 @@ int asb_mac_vm_create(const char *name, const char *os_type,
     if (isLinux) {
         run_on_main(^{
             int i = vm_index_of(vm_id);
-            if (i >= 0) start_ubuntu_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil, password);
+            if (i >= 0) start_linux_build_flow(i, imagePath.length ? [NSURL fileURLWithPath:imagePath] : nil, password);
         });
         return BACKEND_OK;
     }
@@ -2346,7 +2353,7 @@ int asb_mac_open_display(AsbVmId vm_id) {
     int idx = vm_index_of(vm_id);
     if (idx < 0) return BACKEND_ERR_NOT_FOUND;
     if (!g_vms[idx].running) return BACKEND_ERR_NOT_RUNNING;
-    if (!g_vms[idx].agent_online) return BACKEND_ERR_NOT_READY;
+    if (!asb_mac_vm_display_ready(&g_vms[idx])) return BACKEND_ERR_NOT_READY;
     return open_display(idx, nil, NSZeroRect);
 }
 
@@ -2680,7 +2687,7 @@ void asb_mac_vm_set_disk_size(AsbVmId vm_id, const char *value, void (^completio
     NSURL *disk = [VmDir diskImageURLFor:@(vm->name)];
 
     vm->resizing_disk = YES;
-    [IsoPatchMac growDiskAtURL:disk diskGb:(int)gb guestType:@(vm->os_type)
+    [IsoPatchMac growDiskAtURL:disk diskGb:(int)gb guestType:asb_api_is_linux_utf8(vm->os_type) ? @"linux" : @(vm->os_type)
                    completion:^(NSError *error) {
         AsbVmMac *current = asb_mac_vm_find_by_id(vm_id);
         if (!current) { completion(BACKEND_ERR_NOT_FOUND, nil); return; }
@@ -2729,7 +2736,7 @@ const char *asb_mac_vm_state(const AsbVmMac *vm) {
 
 NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
     BOOL isWindows = strcasecmp(vm->os_type, "Windows") == 0;
-    BOOL isLinux = strcasecmp(vm->os_type, "Linux") == 0;
+    BOOL isLinux = asb_api_is_linux_utf8(vm->os_type);
     BOOL metalSelected = (isWindows || isLinux) && vm->windows_gpu_pv && vm->gpu_mode == 1;
     int index = vm_index_of(vm->unique_id);
     QemuVm *qemu = index >= 0 ? g_qemu_refs[index] : nil;

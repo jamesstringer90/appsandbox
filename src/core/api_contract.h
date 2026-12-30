@@ -71,14 +71,16 @@ static inline const char *asb_api_validate_display_options(int has_monitor,int h
 typedef struct {
     const wchar_t *id,*backend,*name;
     const char *backend_utf8;
+    int linux_guest, mac_only;
 } AsbApiGuestOs;
 
 static inline const AsbApiGuestOs *asb_api_guest_os(const wchar_t *os_type)
 {
     static const AsbApiGuestOs types[]={
-        {L"windows11",L"Windows",L"Windows 11","Windows"},
-        {L"ubuntu2604lts",L"Linux",L"Ubuntu 26.04 LTS","Linux"},
-        {L"macos27",L"macOS",L"macOS 27","macOS"}
+        {L"windows11",L"Windows",L"Windows 11","Windows",0,0},
+        {L"ubuntu2604lts",L"Linux",L"Ubuntu 26.04 LTS","Linux",1,0},
+        {L"omarchy",L"Omarchy",L"Omarchy 4.6.x","Omarchy",1,0},
+        {L"macos27",L"macOS",L"macOS 27","macOS",0,1}
     };
     if (!os_type) return NULL;
     for (unsigned i=0;i<sizeof(types)/sizeof(*types);++i) {
@@ -107,6 +109,18 @@ static inline const AsbApiGuestOs *asb_api_guest_os_utf8(const char *os_type)
     }
     if (os_type[i]) return NULL;
     wide[i]=0;return asb_api_guest_os(wide);
+}
+
+static inline int asb_api_is_linux(const wchar_t *os_type)
+{
+    const AsbApiGuestOs *guest=asb_api_guest_os(os_type);
+    return guest && guest->linux_guest;
+}
+
+static inline int asb_api_is_linux_utf8(const char *os_type)
+{
+    const AsbApiGuestOs *guest=asb_api_guest_os_utf8(os_type);
+    return guest && guest->linux_guest;
 }
 
 static inline const wchar_t *asb_api_guest_os_type(const wchar_t *os_type)

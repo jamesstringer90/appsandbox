@@ -1,0 +1,12 @@
+[Unit]
+Description=App Sandbox Hyprland display and input
+PartOf=graphical-session.target
+After=wayland-session-waitenv.service
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+
+[Service]
+ExecStart=/usr/local/bin/appsandbox-hyprland-session
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
