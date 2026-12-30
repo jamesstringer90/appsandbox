@@ -14,6 +14,18 @@
     X("tools/linux/agent/appsandbox-input.c", "agent-src/appsandbox-input.c") \
     X("src/core/protocol.h", "agent-src/protocol.h")
 
+#define UBUNTU_CLIENT_SESSION_FILES(X) \
+    X("tools/linux/agent/session-socket.h", "agent-src/session-socket.h")
+
+#define UBUNTU_CLIENT_OMARCHY_FILES(X) \
+    X("tools/linux/omarchy/appsandbox-init", "omarchy/appsandbox-init") \
+    X("tools/linux/omarchy/hooks/appsandbox", "omarchy/hooks/appsandbox") \
+    X("tools/linux/omarchy/setup/firstboot", "omarchy/setup/firstboot") \
+    X("tools/linux/omarchy/setup/hyprland-session", "omarchy/setup/hyprland-session") \
+    X("tools/linux/omarchy/setup/appsandbox-session.service", "omarchy/setup/appsandbox-session.service") \
+    X("tools/linux/omarchy/setup/wayland-text.c", "omarchy/setup/wayland-text.c") \
+    X("tools/linux/omarchy/setup/virtual-keyboard.xml", "omarchy/setup/virtual-keyboard.xml")
+
 #define UBUNTU_CLIENT_GAMEPAD_FILES(X) \
     X("tools/transport/asb_gamepad_worker.h", "agent-src/transport/asb_gamepad_worker.h")
 
@@ -52,6 +64,9 @@
     X("tools/transport/asb_files_posix.h", "agent-src/transport/asb_files_posix.h") \
     X("tools/transport/asb_socket_io.h", "agent-src/transport/asb_socket_io.h")
 
+#define UBUNTU_CLIENT_GNOME_FILES(X) \
+    X("tools/linux/wsl-mesa/org.gnome.Shell-no-gpu.conf", "org.gnome.Shell-no-gpu.conf")
+
 #define UBUNTU_CLIENT_POINTER_FILES(X) \
     X("tools/linux/agent/gnome/appsandbox-pointer@appsandbox/metadata.json", "agent-src/gnome/appsandbox-pointer@appsandbox/metadata.json") \
     X("tools/linux/agent/gnome/appsandbox-pointer@appsandbox/extension.js", "agent-src/gnome/appsandbox-pointer@appsandbox/extension.js")
@@ -69,7 +84,6 @@
     X("tools/linux/asb_drm/modules-load.d-asb_drm.conf", "systemd/modules-load.d-asb_drm.conf") \
     X("tools/linux/asb_drm/modprobe.d-asb_drm.conf", "modprobe.d-asb_drm.conf") \
     X("tools/linux/wsl-mesa/50-appsandbox-gpu", "50-appsandbox-gpu") \
-    X("tools/linux/wsl-mesa/appsandbox-gpu", "appsandbox-gpu") \
-    X("tools/linux/wsl-mesa/org.gnome.Shell-no-gpu.conf", "org.gnome.Shell-no-gpu.conf")
+    X("tools/linux/wsl-mesa/appsandbox-gpu", "appsandbox-gpu")
 
 #endif

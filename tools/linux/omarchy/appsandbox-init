@@ -1,0 +1,7 @@
+#!/usr/bin/ash
+export PATH=/usr/bin
+if [ -e /hv_storvsc.ko.zst ]; then
+    printf '\nEARLYHOOKS="appsandbox $EARLYHOOKS"\n' >> /config
+fi
+printf '\nLATEHOOKS="$LATEHOOKS appsandbox"\n' >> /config
+exec /init "$@"

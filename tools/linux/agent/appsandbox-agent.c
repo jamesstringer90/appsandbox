@@ -18,6 +18,7 @@
  */
 
 #include "asb_transport.h"
+#include "session-socket.h"
 #include "protocol.h"
 #include <dirent.h>
 #include <errno.h>
@@ -35,6 +36,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/mount.h>
 #include <sys/inotify.h>
@@ -46,12 +48,13 @@
 #include <linux/vm_sockets.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-device.h>
+#include <systemd/sd-login.h>
 #include "asb_files.h"
 #include "asb_files_posix.h"
 
 /* ---- Constants ---- */
 
-#define ASB_AGENT_VERSION       "0.1.20"
+#define ASB_AGENT_VERSION       "0.1.21"
 #define AGENT_PORT              1
 #define HEARTBEAT_INTERVAL_SEC  5
 #define LINE_BUF_MAX            4096
@@ -224,15 +227,23 @@ static int uid_is_real_user(uid_t uid)
     return 1;
 }
 
-/* Scan /run/user for the UID whose runtime dir has a Mutter XWayland auth
- * cookie AND who looks like a real user (not gdm). That's the user whose
- * graphical session we want to spawn the clipboard helper into. Returns
- * 0 (not found) or a valid uid_t.
- *
- * We can't hardcode a username — the create-VM modal lets the user pick
- * any account name. Looking for the live mutter xauth file is more robust
- * than parsing /etc/passwd because it implicitly filters for "user who
- * actually has a graphical session right now". */
+static int is_user_session_ready(uid_t uid)
+{
+    char xauth[512] = {0};
+    struct stat st;
+    find_mutter_xauth(uid, xauth, sizeof(xauth));
+    if (xauth[0]) return stat(xauth, &st) == 0 && S_ISREG(st.st_mode);
+
+    char *session = NULL, *desktop = NULL;
+    uid_t active;
+    int ready = sd_seat_get_active("seat0", &session, &active) >= 0 && active == uid &&
+                sd_session_get_desktop(session, &desktop) >= 0 && !strcasecmp(desktop, "Hyprland") &&
+                lstat("/tmp/.X11-unix/X0", &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == uid;
+    free(desktop);
+    free(session);
+    return ready;
+}
+
 static uid_t find_graphical_session_uid(void)
 {
     DIR *d = opendir("/run/user");
@@ -245,24 +256,10 @@ static uid_t find_graphical_session_uid(void)
         unsigned long v = strtoul(de->d_name, &end, 10);
         if (!end || *end != '\0' || v < 1000 || v >= 65534) continue;
         if (!uid_is_real_user((uid_t)v)) continue;
-        char xauth[512] = {0};
-        find_mutter_xauth((uid_t)v, xauth, sizeof(xauth));
-        if (xauth[0]) { found = (uid_t)v; break; }
+        if (is_user_session_ready((uid_t)v)) { found = (uid_t)v; break; }
     }
     closedir(d);
     return found;
-}
-
-/* User session is "ready" once Mutter has dropped its XWayland auth
- * cookie. Before that, xcb_connect would fail with the no-auth-protocol
- * error we saw on early spawns. */
-static int is_user_session_ready(uid_t uid)
-{
-    char xauth[512] = {0};
-    find_mutter_xauth(uid, xauth, sizeof(xauth));
-    if (xauth[0] == '\0') return 0;
-    struct stat st;
-    return stat(xauth, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static void kill_clipboard_helper_locked(void)
@@ -301,11 +298,6 @@ static void spawn_clipboard_helper_locked(void)
     if (!pw) {
         agent_log("clipboard: getpwuid(%u) failed: %s",
                   (unsigned)uid, strerror(errno));
-        return;
-    }
-
-    if (!is_user_session_ready(pw->pw_uid)) {
-        /* Will retry on the next monitor tick. */
         return;
     }
 
@@ -372,7 +364,7 @@ static void spawn_clipboard_helper_locked(void)
     close(writer_fd);
     close(reader_fd);
     g_clipboard_helper_pid = pid;
-    agent_log("clipboard helper spawned (pid=%d, uid=%u, xauth_ok=1)",
+    agent_log("clipboard helper spawned (pid=%d, uid=%u)",
               (int)pid, (unsigned)pw->pw_uid);
 }
 
@@ -531,13 +523,22 @@ static int update_display_hdr(struct display_session *session, int fd, uid_t uid
         session->bus = sd_bus_close_unref(session->bus);
         session->uid = uid;
     }
+    int state = -1;
     if (uid && !session->bus && access("/dev/dxg", F_OK) == 0) {
+        int control = asb_session_connect(uid, "hdr");
+        if (control >= 0) {
+            int8_t request = requested, reply;
+            if (send(control, &request, 1, MSG_NOSIGNAL) == 1 &&
+                asb_session_read(control, &reply, 1, 1500) &&
+                (reply == 0 || reply == 1)) state = reply;
+            close(control);
+            goto report;
+        }
         char target[32];
         snprintf(target, sizeof(target), "%u@.host", (unsigned)uid);
         if (sd_bus_open_user_machine(&session->bus, target) >= 0)
             sd_bus_set_method_call_timeout(session->bus, 1000000);
     }
-    int state = -1;
     while (session->bus) {
         sd_bus_message *m = NULL;
         if (sd_bus_call_method(session->bus, MUTTER_DISPLAY, MUTTER_PATH, MUTTER_DISPLAY,
@@ -550,6 +551,7 @@ static int update_display_hdr(struct display_session *session, int fd, uid_t uid
         if (requested < 0 || state < 0 || state == requested) break;
         requested = -1;
     }
+report:
     if (state != session->hdr) {
         send_line(fd, display_hdr_report(state));
         session->hdr = state;
@@ -583,7 +585,7 @@ static void *heartbeat_thread(void *arg)
          * mutex-locked, so this is safe alongside the command thread's replies. */
         {
             uid_t uid = find_graphical_session_uid();
-            int ready = (uid != 0 && is_user_session_ready(uid));
+            int ready = uid != 0;
             if (ready != idd_last) {
                 send_line(fd, ready ? "idd_status:ok" : "idd_status:not_found");
                 idd_last = ready;
@@ -632,9 +634,31 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
     }
     memcpy(ip,     args,        ip_len);  ip[ip_len]   = '\0';
     memcpy(prefix, slash + 1,   pfx_len); prefix[pfx_len] = '\0';
-    snprintf(gw, sizeof(gw), "%s", colon2 + 1);
+    struct in_addr address;
+    if (snprintf(gw, sizeof(gw), "%s", colon2 + 1) >= (int)sizeof(gw) ||
+        inet_pton(AF_INET, ip, &address) != 1 || inet_pton(AF_INET, gw, &address) != 1 ||
+        !pfx_len || strspn(prefix, "0123456789") != pfx_len || atoi(prefix) > 32) {
+        send_reply(fd, tag, "error:bad_format");
+        return;
+    }
 
-    n = snprintf(cmd, sizeof(cmd),
+    int native_nm = access("/usr/sbin/netplan", X_OK) && access("/usr/bin/netplan", X_OK) &&
+                    !access("/usr/bin/nmcli", X_OK);
+    if (native_nm) {
+        n = snprintf(cmd, sizeof(cmd),
+            "set -e; export LC_ALL=C; "
+            "dev=$(nmcli -t -f DEVICE,TYPE device status | awk -F: '$2==\"ethernet\" {print $1; exit}'); "
+            "test -n \"$dev\"; "
+            "profile=appsandbox-nat-$dev; "
+            "nmcli connection show id \"$profile\" >/dev/null 2>&1 || "
+            "nmcli connection add save no type ethernet ifname \"$dev\" con-name \"$profile\" autoconnect no; "
+            "nmcli connection modify --temporary id \"$profile\" ipv4.method manual "
+            "ipv4.addresses %s/%s ipv4.gateway %s ipv4.dns %s,8.8.8.8 ipv6.method disabled; "
+            "nmcli -w 3 connection up id \"$profile\" ifname \"$dev\"; "
+            "ip -4 -o addr show dev \"$dev\" | grep -Fq ' inet %s/%s '",
+            ip, prefix, gw, gw, ip, prefix);
+    } else {
+        n = snprintf(cmd, sizeof(cmd),
         /* Pick the renderer by probing whether the NetworkManager service
          * is active (Ubuntu Desktop); otherwise default to systemd-networkd
          * (Server). Writing a netplan with the wrong renderer makes the
@@ -704,13 +728,14 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
         "done; "
         "echo 'set_ip: address never appeared'; ip -4 addr show; exit 1",
         ip, prefix, gw, gw, ip);
+    }
     if (n < 0 || n >= (int)sizeof(cmd)) {
         send_reply(fd, tag, "error:cmd_too_long");
         return;
     }
     rc = run_sync(cmd);
     agent_log("set_ip: %s/%s via %s → rc=%d", ip, prefix, gw, rc);
-    send_reply(fd, tag, rc == 0 ? "ok" : "error:netplan_failed");
+    send_reply(fd, tag, rc == 0 ? "ok" : native_nm ? "error:networkmanager_failed" : "error:netplan_failed");
 }
 
 /* ---- SSH proxy: AF_VSOCK :7 ↔ localhost:22 ----
@@ -914,13 +939,15 @@ static int deploy_ssh_key(const char *pubkey)
  * calls just confirm state. */
 static void handle_ssh_enable(int fd, const char *tag)
 {
-    if (run_sync("systemctl is-active --quiet ssh") == 0) {
+    if (run_sync("systemctl is-active --quiet ssh.service sshd.service") == 0) {
         agent_log("ssh: already running");
         start_ssh_proxy();
         send_reply(fd, tag, "ssh_ready");
         return;
     }
-    int rc = run_sync("systemctl enable --now ssh 2>&1");
+    int rc = run_sync(access("/usr/lib/systemd/system/ssh.service", F_OK) == 0
+                      ? "systemctl enable --now ssh.service 2>&1"
+                      : "systemctl enable --now sshd.service 2>&1");
     if (rc == 0) {
         agent_log("ssh: enabled and started");
         start_ssh_proxy();
@@ -1148,7 +1175,7 @@ static int copy_metal_driver(const char *share, const char *target, char *filter
         umount2(mount_dir, MNT_DETACH);
     }
     rmdir(mount_dir);
-    agent_log("gpu_copy: Ubuntu Metal driver update %s", rc == 0 ? "complete" : "failed");
+    agent_log("gpu_copy: Linux Metal driver update %s", rc == 0 ? "complete" : "failed");
     return rc;
 }
 
@@ -1209,7 +1236,7 @@ static void handle_gpu_query_response(int fd, int n_shares)
     if (n_ldpaths > 0)
         refresh_ldconfig_for_mounts(ldpaths, n_ldpaths);
     if (asb_transport_is_ivshmem() && n_mounted != n_shares) {
-        send_line(fd, "gpu_copy_error:Ubuntu Metal driver update failed");
+        send_line(fd, "gpu_copy_error:Linux Metal driver update failed");
         shutdown(fd, SHUT_RDWR);
         return;
     }

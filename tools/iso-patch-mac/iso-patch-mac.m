@@ -29,6 +29,8 @@
 #include "engine/wim.h"                    /* WIM XML reader -> install image's default UI language */
 #include "../provision/win_provision.h"    /* shared unattend/setup.cmd/SetupComplete.cmd generators */
 #include "../iso-patch/ubuntu_root.h"
+#include "../iso-patch/omarchy_media.h"
+#include "../iso-patch/image_cache.h"
 #include "../iso-patch/ubuntu_archive.h"
 #include "../iso-patch/prefetch_build_deps.h"
 #include "../iso-patch/prefetch_repo.h"
@@ -1212,7 +1214,7 @@ static void cleanup_worker(void) {
     if (g_ubuntu_disk_pending) unlink(g_ubuntu_disk_pending.fileSystemRepresentation);
 }
 
-static BOOL extract_ubuntu_iso(NSString *iso, NSString *cache) {
+static BOOL extract_linux_iso(NSString *iso, NSString *cache, BOOL omarchy) {
     char temp[PATH_MAX];
     int length = snprintf(temp, sizeof(temp), "%s/asb-ubuntu-XXXXXX",
                           NSTemporaryDirectory().fileSystemRepresentation);
@@ -1224,33 +1226,41 @@ static BOOL extract_ubuntu_iso(NSString *iso, NSString *cache) {
     if (!iso.length) {
         char path[PATH_MAX];
         emit_progress(0, @"Checking image");
-        int result = ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path);
+        int result = omarchy ? omarchy_resolve_iso(cache.fileSystemRepresentation, temp, NULL, path)
+                             : ubuntu_fetch_iso(cache.fileSystemRepresentation, temp, path);
         if (result) {
-            image_download_error(result, "Ubuntu Desktop");
+            image_download_error(result, omarchy ? "Omarchy " OMARCHY_SERIES ".x" : "Ubuntu Desktop");
             return NO;
         }
         iso = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
+    } else if (omarchy && omarchy_resolve_iso(cache.fileSystemRepresentation, temp, iso.fileSystemRepresentation, NULL)) {
+        emit_error(@"Expected an official Omarchy " @OMARCHY_SERIES @".x ARM64 ISO");
+        return NO;
     }
-    NSString *release = @"dists/" @UBUNTU_CODENAME @"/Release";
-    NSString *indexes = @"dists/" @UBUNTU_CODENAME @"/main/binary-*/Packages*";
-    NSArray *args = @[@"-xf", iso, @"-C", g_worker_tmp, @"--no-same-owner", @"--no-same-permissions",
-        @".disk/info", release, indexes, @"casper/minimal.squashfs", @"dists/" @UBUNTU_CODENAME @"/Release.gpg",
-        @"pool/main/*/*/*.deb"];
+    NSArray *files = omarchy ? @[
+        @"EFI/BOOT/BOOTAA64.EFI", @OMARCHY_ROOT, @"boot/grub/grub.cfg", @"boot/*.uuid",
+        @OMARCHY_BOOT @"vmlinuz-linux-omarchy", @OMARCHY_BOOT @"initramfs-linux-omarchy.img"
+    ] : @[
+        @".disk/info", @"dists/" @UBUNTU_CODENAME @"/Release", @"dists/" @UBUNTU_CODENAME @"/main/binary-*/Packages*",
+        @"casper/minimal.squashfs", @"dists/" @UBUNTU_CODENAME @"/Release.gpg", @"pool/main/*/*/*.deb"
+    ];
+    NSArray *args = @[@"-xf", iso, @"-C", g_worker_tmp, @"--no-same-owner", @"--no-same-permissions"];
     NSString *error = nil;
-    emit_status(@"Reading Ubuntu ISO");
-    if (run_tool(@"/usr/bin/tar", args, NULL, &error) != 0) {
-        emit_error([NSString stringWithFormat:@"Could not extract Ubuntu ISO files: %@", error ?: @"tar failed"]);
+    emit_status(omarchy ? @"Reading Omarchy ISO" : @"Reading Ubuntu ISO");
+    if (run_tool(@"/usr/bin/tar", [args arrayByAddingObjectsFromArray:files], NULL, &error) != 0) {
+        emit_error(error ?: @"Cannot extract the Linux ISO");
         return NO;
     }
     return YES;
 }
 
-static int ubuntu_mac_tar(const char *archive, const char *directory, int strip_root) {
+static int ubuntu_mac_tar(const char *archive, const char *directory, int strip_root, const char *member) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *source = [files stringWithFileSystemRepresentation:archive length:strlen(archive)];
     NSString *target = [files stringWithFileSystemRepresentation:directory length:strlen(directory)];
     NSArray *args = @[@"-xf", source, @"-C", target, @"--no-same-owner", @"--no-same-permissions"];
     if (strip_root) args = [args arrayByAddingObject:@"--strip-components=1"];
+    if (member) args = [args arrayByAddingObject:@(member)];
     NSString *error = nil;
     int result = run_tool(@"/usr/bin/tar", args, NULL, &error);
     if (result != 0 && error.length) emit_log(error);
@@ -1262,7 +1272,7 @@ static int stage_guest_source(void *context, const char *source, const char *des
     if (ubuntu_archive_join(target, "/opt/appsandbox", destination) != 0) return -1;
     int result = tree ? ubuntu_stage_tree(context, source, target, check_cancelled)
                       : ubuntu_stage_file(context, source, target, check_cancelled);
-    if (result != 0) emit_log([NSString stringWithFormat:@"Could not stage Ubuntu guest source %s", source]);
+    if (result != 0) emit_log([NSString stringWithFormat:@"Could not stage Linux guest source %s", source]);
     return result;
 }
 
@@ -1329,7 +1339,7 @@ int prefetch_http_attempt(const char *url, const char *path, char *reason, size_
             check_cancelled();
         }
         [task cancel];
-        snprintf(reason, capacity, "Ubuntu download timed out");
+        snprintf(reason, capacity, "Linux download timed out");
         return PREFETCH_TRANSIENT;
     }
 }
@@ -1361,9 +1371,10 @@ static void ubuntu_raw_progress(int percent, const char *step) {
 
 static int cmd_build_ubuntu(int argc, char **argv) {
     NSString *iso = nil, *output = nil, *cache = nil, *tag = nil, *manifest = nil;
-    BOOL gpuRuntime = NO;
+    BOOL gpuRuntime = NO, omarchy = NO;
     unsigned long diskGb = 40;
     for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--omarchy")) { omarchy = YES; continue; }
         if (!strcmp(argv[i], "--gpu-runtime")) {
             gpuRuntime = YES;
             continue;
@@ -1389,38 +1400,40 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:output]) {
-        emit_error(@"Ubuntu destination disk already exists");
+        emit_error(@"Linux destination disk already exists");
         return 1;
     }
     if (ubuntu_stage_manifest(NULL, manifest.fileSystemRepresentation, 1, check_cancelled) != 0) {
-        emit_error(@"Ubuntu staging manifest must provide a valid admin user and a SHA-512 password hash");
+        emit_error(@"Linux staging manifest must provide a valid admin user and a SHA-512 password hash");
         return 1;
     }
-    if (!extract_ubuntu_iso(iso, cache)) return 1;
+    if (!extract_linux_iso(iso, cache, omarchy)) return 1;
 
-    ubuntu_media_t media;
+    ubuntu_media_t media = {0};
     const char *error;
-    if (ubuntu_media_open(g_worker_tmp.fileSystemRepresentation, IP_DEB_ARCH_A, &media, &error) != 0) {
+    if (!omarchy && ubuntu_media_open(g_worker_tmp.fileSystemRepresentation, IP_DEB_ARCH_A, &media, &error) != 0) {
         emit_error(@(error));
         return 1;
     }
 
-    emit_status(@"Preparing Ubuntu guest sources and boot loader");
+    emit_status(@"Preparing Linux guest sources and boot loader");
     NSString *client = [g_worker_tmp stringByAppendingPathComponent:@"appsandbox"];
     NSString *dxgkrnl = [g_worker_tmp stringByAppendingPathComponent:@"dxgkrnl"];
     NSString *grubRoot = [g_worker_tmp stringByAppendingPathComponent:@"grub"];
     NSString *grub = [grubRoot stringByAppendingPathComponent:@UBUNTU_GRUB_MONOLITHIC];
+    if (omarchy) grub = [g_worker_tmp stringByAppendingPathComponent:@"EFI/BOOT/BOOTAA64.EFI"];
+    int sourcePolicy = UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES | (omarchy ? UBUNTU_SOURCE_OMARCHY : 0);
     int saveClient = 0, saveDxg = 0;
     if (![fm createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil] ||
         ubuntu_fetch_source(UBUNTU_SOURCE_CLIENT, tag.UTF8String, cache.fileSystemRepresentation,
-            client.fileSystemRepresentation, UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES, &saveClient, ubuntu_mac_tar, download_ubuntu_source) != 0 ||
+            client.fileSystemRepresentation, sourcePolicy, &saveClient, ubuntu_mac_tar, download_ubuntu_source) != 0 ||
         ubuntu_fetch_source(UBUNTU_SOURCE_DXGKRNL, ASB_LINUX_DXGKRNL_TAG_A, cache.fileSystemRepresentation,
             dxgkrnl.fileSystemRepresentation, 0, &saveDxg, ubuntu_mac_tar, download_ubuntu_source) != 0 ||
-        ubuntu_extract_deb(g_worker_tmp.fileSystemRepresentation, UBUNTU_GRUB_UNSIGNED_POOL,
-            UBUNTU_GRUB_UNSIGNED_PREFIX, grubRoot.fileSystemRepresentation, ubuntu_mac_tar) != 0 ||
+        (!omarchy && ubuntu_extract_deb(g_worker_tmp.fileSystemRepresentation, UBUNTU_GRUB_UNSIGNED_POOL,
+            UBUNTU_GRUB_UNSIGNED_PREFIX, grubRoot.fileSystemRepresentation, ubuntu_mac_tar) != 0) ||
         ![fm fileExistsAtPath:grub]) {
         sqfs_close(media.rootfs);
-        emit_error(@"Could not prepare Ubuntu guest sources or the ISO's GRUB boot loader");
+        emit_error(@"Could not prepare Linux guest sources or the ISO's GRUB boot loader");
         return 1;
     }
     if (saveClient) ubuntu_cache_source(UBUNTU_SOURCE_CLIENT, tag.UTF8String,
@@ -1430,24 +1443,24 @@ static int cmd_build_ubuntu(int argc, char **argv) {
 
     NSString *runtime = [g_worker_tmp stringByAppendingPathComponent:@"wsl-deps"];
     if (gpuRuntime) {
-        emit_status(@"Preparing Ubuntu GPU userspace packages");
+        emit_status(@"Preparing Linux GPU userspace packages");
         if (ubuntu_archive_mkdir(runtime.fileSystemRepresentation) != 0 ||
             ubuntu_prefetch_mesa(client.fileSystemRepresentation, ASB_LINUX_MESA_TAG_A,
                 g_worker_tmp.fileSystemRepresentation, 0, prefetch_http_download, prefetch_sha256_file) != 0 ||
             ubuntu_prefetch_wsl_deps(runtime.fileSystemRepresentation, g_worker_tmp.fileSystemRepresentation,
                 ubuntu_mac_tar, prefetch_http_download) != 0) {
             sqfs_close(media.rootfs);
-            emit_error(@"Could not prepare the Ubuntu GPU userspace packages");
+            emit_error(@"Could not prepare the Linux GPU userspace packages");
             return 1;
         }
     }
 
-    emit_status(@"Preparing Ubuntu guest build packages");
+    if (!omarchy) emit_status(@"Preparing Ubuntu guest build packages");
     NSString *apt = [g_worker_tmp stringByAppendingPathComponent:@"local-apt-extras"];
-    if (![fm createDirectoryAtPath:apt withIntermediateDirectories:NO attributes:nil error:nil] ||
+    if (!omarchy && (![fm createDirectoryAtPath:apt withIntermediateDirectories:NO attributes:nil error:nil] ||
         ubuntu_prefetch_build_deps(UBUNTU_CODENAME, media.kernel_version, apt.fileSystemRepresentation,
             NULL, g_worker_tmp.fileSystemRepresentation, &media, UBUNTU_BOOT_QEMU,
-            prefetch_http_download, prefetch_sha256_file) != 0) {
+            prefetch_http_download, prefetch_sha256_file) != 0)) {
         sqfs_close(media.rootfs);
         emit_error(@"Could not prepare the Ubuntu guest build packages");
         return 1;
@@ -1458,7 +1471,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     int fd = length < 0 || (size_t)length >= sizeof(temp) ? -1 : mkstemp(temp);
     if (fd < 0) {
         sqfs_close(media.rootfs);
-        emit_error(@"Could not create the Ubuntu disk in its output directory");
+        emit_error(@"Could not create the Linux disk in its output directory");
         return 1;
     }
     close(fd);
@@ -1468,17 +1481,17 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     if (!disk || gpt_write_linux(disk, UBUNTU_ESP_MIB, &layout) != 0 || blockio_flush(disk) != 0) {
         sqfs_close(media.rootfs);
         blockio_close(disk);
-        emit_error(@"Could not partition the Ubuntu disk");
+        emit_error(@"Could not partition the Linux disk");
         return 1;
     }
 
-    uint64_t inodes = (uint64_t)sqfs_sb(media.rootfs)->inode_count * 2 + 4096;
+    uint64_t inodes = omarchy ? OMARCHY_INODES : (uint64_t)sqfs_sb(media.rootfs)->inode_count * 2 + 4096;
     ext4_writer_t *root = inodes <= UINT32_MAX ?
         ext4_writer_open(disk, layout.root_start_lba, layout.root_count_lba, (uint32_t)inodes) : NULL;
     if (!root) {
         sqfs_close(media.rootfs);
         blockio_close(disk);
-        emit_error(@"Could not initialize the Ubuntu root filesystem");
+        emit_error(@"Could not initialize the Linux root filesystem");
         return 1;
     }
 
@@ -1486,20 +1499,23 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     ext4_writer_set_label(root, UBUNTU_ROOT_LABEL);
     ext4_writer_get_uuid_text(root, uuid, sizeof(uuid));
     emit_progress(10, @"Building rootfs");
-    BOOL success = ubuntu_ingest_rootfs(root, media.rootfs, ubuntu_raw_progress) == 0;
+    BOOL success = omarchy
+        ? omarchy_stage_root(root, g_worker_tmp.fileSystemRepresentation, cache.fileSystemRepresentation,
+                             g_worker_tmp.fileSystemRepresentation, ubuntu_mac_tar, uuid, UBUNTU_BOOT_QEMU, check_cancelled) == 0
+        : ubuntu_ingest_rootfs(root, media.rootfs, ubuntu_raw_progress) == 0;
     sqfs_close(media.rootfs);
     if (success) {
-        emit_progress(78, @"Staging Ubuntu provisioning");
-        success = ubuntu_stage_iso_apt(root, g_worker_tmp.fileSystemRepresentation, check_cancelled) == 0 &&
-            ubuntu_stage_guest_sources(client.fileSystemRepresentation, dxgkrnl.fileSystemRepresentation,
-                UBUNTU_SOURCE_REQUIRE_ALL_AGENT_FILES, stage_guest_source, root) == 0 &&
+        emit_progress(78, omarchy ? @"Staging Omarchy provisioning" : @"Staging Ubuntu provisioning");
+        success = ubuntu_stage_guest_sources(client.fileSystemRepresentation, dxgkrnl.fileSystemRepresentation,
+                sourcePolicy, stage_guest_source, root) == 0 &&
+            (omarchy || (ubuntu_stage_iso_apt(root, g_worker_tmp.fileSystemRepresentation, check_cancelled) == 0 &&
             ubuntu_stage_tree(root, apt.fileSystemRepresentation, UBUNTU_LOCAL_APT_EXTRAS, check_cancelled) == 0 &&
-            ubuntu_write_boot_config(root, media.kernel_version, UBUNTU_BOOT_QEMU) == 0 &&
-            ubuntu_install_firstboot(root, UBUNTU_BOOT_QEMU) == 0 &&
+            ubuntu_write_boot_config(root, media.kernel_version, UBUNTU_BOOT_QEMU) == 0)) &&
+            ubuntu_install_firstboot(root, UBUNTU_BOOT_QEMU, omarchy ? LINUX_OMARCHY : LINUX_UBUNTU) == 0 &&
             ubuntu_stage_manifest(root, manifest.fileSystemRepresentation, 1, check_cancelled) == 0;
     }
     if (success && gpuRuntime) {
-        emit_progress(89, @"Staging Ubuntu GPU runtime");
+        emit_progress(89, @"Staging Linux GPU runtime");
         NSString *mesa = [g_worker_tmp stringByAppendingPathComponent:@"wsl-mesa.tar.zst"];
         NSString *mesaManifest = [g_worker_tmp stringByAppendingPathComponent:@"mesa-source-version.json"];
         success = ubuntu_stage_tree(root, runtime.fileSystemRepresentation, "/opt/appsandbox/wsl-deps", check_cancelled) == 0 &&
@@ -1510,18 +1526,18 @@ static int cmd_build_ubuntu(int argc, char **argv) {
     }
     if (ext4_writer_close(root) != 0) success = NO;
     if (success) {
-        emit_progress(92, @"Installing Ubuntu boot loader");
+        emit_progress(92, @"Installing Linux boot loader");
         success = write_ubuntu_esp(disk, layout, grub, uuid);
     }
     if (blockio_close(disk) != 0) success = NO;
     if (!success) {
-        emit_error(@"Could not complete the Ubuntu raw disk");
+        emit_error(@"Could not complete the Linux raw disk");
         return 1;
     }
 
     check_cancelled();
     if (renamex_np(temp, output.fileSystemRepresentation, RENAME_EXCL) != 0) {
-        emit_error([NSString stringWithFormat:@"Could not publish the Ubuntu disk: %s", strerror(errno)]);
+        emit_error([NSString stringWithFormat:@"Could not publish the Linux disk: %s", strerror(errno)]);
         return 1;
     }
     g_ubuntu_disk_pending = nil;
@@ -1986,7 +2002,7 @@ static void print_usage(void) {
         "      Mount the VM disk image, apply TSV manifest, unmount.\n"
         "      Must run through the elevated AppSandbox core.\n"
         "\n"
-        "  build-ubuntu [--iso <path>] --out <disk.img> --stage <manifest>\n"
+        "  build-ubuntu [--omarchy] [--iso <path>] --out <disk.img> --stage <manifest>\n"
         "               --cache-dir <dir> --tag <tag> [--disk-gb <n>]\n"
         "\n"
         "  build-windows (--iso <iso-or-esd> | --cache-dir <dir>) --out <disk.img> --signed-payload-zip <zip> [--netkvm-zip <zip>]\n"

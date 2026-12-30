@@ -198,7 +198,7 @@ static int download_repository(const char *url, const wchar_t *output)
 
 int do_prefetch_repo(const wchar_t *tag, const wchar_t *mesa_tag,
                      const wchar_t *dxgkrnl_tag, const wchar_t *cache_dir,
-                     const wchar_t *out_dir)
+                     const wchar_t *out_dir, int omarchy)
 {
     char client_tag[128], mesa_tag_utf8[128], dxg_tag[128];
     if (!tag || !mesa_tag || !dxgkrnl_tag ||
@@ -229,17 +229,18 @@ int do_prefetch_repo(const wchar_t *tag, const wchar_t *mesa_tag,
     if (ubuntu_archive_temp_dir(tmp) != 0) return -1;
 
     wchar_t extracted_root[MAX_PATH], dxg_root[MAX_PATH];
+    int policy = UBUNTU_SOURCE_ALLOW_MAIN | (omarchy ? UBUNTU_SOURCE_OMARCHY : 0);
     int save_client_cache, save_dxg_cache;
     if (swprintf_s(extracted_root, MAX_PATH, L"%ls\\appsandbox", tmp) < 0 ||
         swprintf_s(dxg_root, MAX_PATH, L"%ls\\dxgkrnl", tmp) < 0 ||
-        ubuntu_fetch_source(UBUNTU_SOURCE_CLIENT, client_tag, cache_dir, extracted_root, UBUNTU_SOURCE_ALLOW_MAIN,
+        ubuntu_fetch_source(UBUNTU_SOURCE_CLIENT, client_tag, cache_dir, extracted_root, policy,
                             &save_client_cache, ubuntu_windows_tar, download_repository) != 0 ||
         ubuntu_fetch_source(UBUNTU_SOURCE_DXGKRNL, dxg_tag, cache_dir, dxg_root, UBUNTU_SOURCE_ALLOW_MAIN,
                             &save_dxg_cache, ubuntu_windows_tar, download_repository) != 0) goto failed;
     log_msg(L"prefetch-repo: extracted to %s", extracted_root);
 
     if (ubuntu_archive_mkdirs(out_dir) != 0 ||
-        ubuntu_stage_guest_sources(extracted_root, dxg_root, 0, stage_guest_source, (void *)out_dir) != 0)
+        ubuntu_stage_guest_sources(extracted_root, dxg_root, policy, stage_guest_source, (void *)out_dir) != 0)
         goto failed;
 
 #if !IP_IS_ARM64

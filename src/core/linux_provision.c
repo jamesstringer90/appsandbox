@@ -258,7 +258,7 @@ int asb_linux_password_hash(const char *utf8, size_t length, char *out, size_t c
     return result;
 }
 
-const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t length)
+const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t length, int omarchy)
 {
     if (!length) return L"Username is required.";
     /* Canonical Subiquity 26.04 reserved-usernames. */
@@ -280,6 +280,15 @@ const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t lengt
         L"radvd", L"render", L"saned", L"sbuild", L"scanner", L"sgx", L"slocate",
         L"ssh", L"sshd", L"ssl-cert", L"sslwrap", L"statd", L"syslog", L"telnetd", L"tftpd"
     };
+    static const wchar_t *arch_reserved[] = {
+        L"_talkd", L"alpm", L"avahi", L"clock", L"cups", L"cups-browsed", L"dbus", L"docker",
+        L"empower", L"git", L"greeter", L"http", L"i2c", L"locate", L"lock", L"log", L"mem",
+        L"network", L"optical", L"pcscd", L"polkitd", L"power", L"proc", L"rfkill", L"rtkit",
+        L"seat", L"smmsp", L"storage", L"systemd-coredump", L"systemd-imds", L"systemd-journal",
+        L"systemd-journal-remote", L"systemd-network", L"systemd-oom", L"systemd-resolve",
+        L"systemd-timesync", L"tss", L"uuidd", L"wheel", L"qemu", L"brltty", L"gluster",
+        L"rpc", L"nvidia-persistenced", L"sddm"
+    };
     if (length > 32) return L"Username cannot exceed 32 characters (Linux limit).";
     for (size_t i = 0; i < length; i++) {
         wchar_t ch = username[i];
@@ -287,9 +296,13 @@ const wchar_t *asb_linux_validate_username(const wchar_t *username, size_t lengt
               (i && ((ch >= L'0' && ch <= L'9') || ch == L'-'))))
             return L"Linux username: lowercase letters, digits, _ and - only; start with a letter or _.";
     }
-    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
-        if (wcslen(reserved[i]) == length && wcsncmp(username, reserved[i], length) == 0)
-            return L"Username is a reserved name.";
+    for (int group = 0; group < (omarchy ? 2 : 1); ++group) {
+        const wchar_t *const *names = group ? arch_reserved : reserved;
+        size_t count = (group ? sizeof(arch_reserved) : sizeof(reserved)) / sizeof(*names);
+        for (size_t i = 0; i < count; i++)
+            if (wcslen(names[i]) == length && wcsncmp(username, names[i], length) == 0)
+                return L"Username is a reserved name.";
+    }
     return NULL;
 }
 
