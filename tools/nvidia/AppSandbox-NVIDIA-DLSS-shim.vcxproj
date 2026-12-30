@@ -49,10 +49,12 @@
   <ItemGroup>
     <ClCompile Include="nvapi_shim.c" />
     <ClCompile Include="cuda_opencl_adapter_hooks.c" />
+    <ClCompile Include="compute_cache_hooks.c" />
     <ClCompile Include="adapter_identity.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="cuda_opencl_adapter_hooks.h" />
+    <ClInclude Include="compute_cache_hooks.h" />
     <ClInclude Include="adapter_identity.h" />
     <None Include="nvapi_exports.def" />
   </ItemGroup>

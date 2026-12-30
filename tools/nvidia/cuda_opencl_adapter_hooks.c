@@ -5,6 +5,7 @@
 #if defined(_M_X64)
 #include <intrin.h>
 #include "adapter_identity.h"
+#include "compute_cache_hooks.h"
 
 typedef HRESULT (STDMETHODCALLTYPE *AdapterGetDescFn)(IDXGIAdapter *, DXGI_ADAPTER_DESC *);
 
@@ -109,6 +110,7 @@ static BOOL CALLBACK install_compute_hook(PINIT_ONCE once, PVOID parameter, PVOI
     (void)parameter;
     (void)context;
 
+    nvidia_install_compute_cache_hooks();
     if (!nvidia_adapter_api_load(&api)) return FALSE;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) goto failed;
     for (i = 0; ;) {
