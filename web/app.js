@@ -2245,10 +2245,9 @@ function editVmValues() {
 function editVmValidationError(values) {
     if (!Number.isInteger(values.cpuCores) || values.cpuCores < 1 || values.cpuCores > 2147483647)
         return 'CPU cores must be a whole number of at least 1.';
-    var minRam = 2;
     if (values.ramMb !== editVmState.initial.ramMb &&
-        (!Number.isInteger(values.ramMb) || values.ramMb < minRam || values.ramMb > 2147483647))
-        return 'RAM must be a whole number of at least ' + minRam + ' MB.';
+        (!Number.isInteger(values.ramMb) || values.ramMb < 2 || values.ramMb > 2147483647))
+        return 'RAM must be a positive even number of MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
     if (values.gpuMemoryMb !== undefined) return metalMemoryError('edit-') || '';
