@@ -37,24 +37,23 @@ int main(void)
     CHECK(reserve_session(VM,100,&abandoned) && abandoned==&table[0]);
     CHECK(!find_session(VM,1,&status) && status.id==1 && status.reclaimed);
 
-    /* Quiet but still running: kept far longer, then reclaimed. */
-    fill(0,SSH_RUNNING_IDLE_MS-60*SECOND);
-    CHECK(!reserve_session(VM,100,&abandoned));
-    fill(0,SSH_RUNNING_IDLE_MS);
-    CHECK(reserve_session(VM,100,&abandoned) && abandoned==&table[0]);
+    /* Quiet but still running: never reclaimed. */
+    fill(0,7*24*3600*SECOND);
+    CHECK(!reserve_session(VM,100,&abandoned) && !abandoned);
 
     /* Any request restarts the idle time. */
-    fill(0,SSH_RUNNING_IDLE_MS);
+    fill(1,SSH_EXITED_IDLE_MS);
     for (int i=0;i<ASB_MAX_SSH_SESSIONS;++i) CHECK(find_session(VM,i+1,NULL)==&table[i]);
     CHECK(!reserve_session(VM,100,&abandoned));
 
-    /* Exited goes before running, then the longest idle. */
-    fill(0,2*SSH_RUNNING_IDLE_MS);
+    /* Only exited sessions are taken, the longest idle first. */
+    fill(0,2*SSH_EXITED_IDLE_MS);
     table[4].exited=table[9].exited=1;
     sessions[4].last_request=awake_ms()-SSH_EXITED_IDLE_MS;
     sessions[9].last_request=awake_ms()-SSH_EXITED_IDLE_MS-60*SECOND;
     CHECK(reserve_session(VM,100,&abandoned) && abandoned==&table[9]);
     CHECK(reserve_session(VM,101,&abandoned) && abandoned==&table[4]);
+    CHECK(!reserve_session(VM,102,&abandoned));
 
     /* A session that is still being opened is never taken. */
     fill(1,SSH_EXITED_IDLE_MS);

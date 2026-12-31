@@ -15,11 +15,10 @@ static void registry_unlock(void) { pthread_mutex_unlock(&registry); }
 static uint64_t awake_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000; }
 #endif
 
-/* How long a session must go without a request before a full table may reclaim it.
-   Time asleep does not count. A request lasts at most about 10 seconds (the ssh_read
+/* How long an exited session must go without a request before a full table may reclaim
+   it. Time asleep does not count. A request lasts at most about 10 seconds (the ssh_read
    limit), so a session with a request in progress never qualifies. */
 #define SSH_EXITED_IDLE_MS (5*60*1000ull)
-#define SSH_RUNNING_IDLE_MS (60*60*1000ull)
 
 typedef struct SshSession SshSession;
 static void retain(SshSession *s);
@@ -40,11 +39,12 @@ static SshSlot sessions[ASB_MAX_SSH_SESSIONS];
 static SshExit completed[ASB_MAX_SSH_SESSIONS];
 static unsigned next_exit;
 
-/* When every slot is taken, takes over an abandoned one: exited sessions first, then
-   the longest idle. The caller must stop the session returned in *abandoned. */
+/* When every slot is taken, takes over the exited session that has been idle longest.
+   Running sessions are never taken: a quiet command cannot be told from an abandoned one.
+   The caller must release the session returned in *abandoned with stop_session. */
 static int reserve_session(uint64_t vm,uint64_t id,SshSession **abandoned)
 {
-    int slot=-1,slot_exited=0;
+    int slot=-1;
     uint64_t slot_idle=0;
     *abandoned=NULL;
     registry_lock();
@@ -53,12 +53,8 @@ static int reserve_session(uint64_t vm,uint64_t id,SshSession **abandoned)
     if (slot<0) {
         for (int i=0;i<ASB_MAX_SSH_SESSIONS;++i) {
             uint64_t idle=now-sessions[i].last_request;
-            if (!sessions[i].session || idle<SSH_EXITED_IDLE_MS) continue;
-            int exited=session_exited(sessions[i].session);
-            if (!exited && idle<SSH_RUNNING_IDLE_MS) continue;
-            if (slot<0 || exited>slot_exited || (exited==slot_exited && idle>slot_idle)) {
-                slot=i;slot_exited=exited;slot_idle=idle;
-            }
+            if (!sessions[i].session || idle<SSH_EXITED_IDLE_MS || idle<=slot_idle) continue;
+            if (session_exited(sessions[i].session)) { slot=i;slot_idle=idle; }
         }
         if (slot<0) { registry_unlock();return 0; }
         *abandoned=sessions[slot].session;
