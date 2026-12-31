@@ -352,8 +352,9 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
     NSString *passwordError = asb_mac_validate_password(os, password);
     if (passwordError) return passwordError;
 
-    const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
-    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
+    NSString *ramError = ram_mb ? asb_mac_validate_ram(os, ram_mb) : nil;
+    if (ramError) return ramError;
+    const char *resource_error=hdd_gb?asb_api_validate_hdd_gb(hdd_gb):NULL;
     if (resource_error) return @(resource_error);
     if (cpu_cores != 0 && cpu_cores < 1) return @"CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return @"gpuMode must be 0 (None) or 1 (Default).";
@@ -1387,11 +1388,13 @@ static int handle_request(int fd, HttpReq *r) {
                 NSDictionary *b = requestBody;
                 if (b[@"netAdapter"]) { send_501(fd,@"Network adapter selection");return 0; }
                 __block int conflict = 0;
+                __block NSString *ramError = nil;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (v && asb_mac_vm_is_building(v)) conflict = 2;
                     else if (v && v->running)  conflict = 1;
                     else if (v && !v->install_complete) conflict = 3;
+                    if (v && b[@"ramMb"]) ramError = asb_mac_validate_ram(@(v->os_type), [b[@"ramMb"] intValue]);
                 });
                 if (conflict == 2) {
                     send_err(fd, 409, "Conflict", @"vm_building",
@@ -1408,14 +1411,9 @@ static int handle_request(int fd, HttpReq *r) {
                              @"Finish installing the VM before editing its configuration.");
                     return 0;
                 }
-                if (b[@"ramMb"]) {
-                    int iv = [b[@"ramMb"] intValue];
-                    const char *error=asb_api_validate_ram_mb(iv);
-                    if (error) {
-                        send_err(fd, 400, "Bad Request", @"invalid_arg",
-                                 @(error));
-                        return 0;
-                    }
+                if (ramError) {
+                    send_err(fd, 400, "Bad Request", @"invalid_arg", ramError);
+                    return 0;
                 }
                 if (b[@"cpuCores"] && [b[@"cpuCores"] intValue] < 1) {
                     send_err(fd, 400, "Bad Request", @"invalid_arg",

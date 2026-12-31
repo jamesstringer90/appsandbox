@@ -8,8 +8,8 @@
 #define OS_TYPE "{\"type\":\"string\",\"description\":\"Use capabilities.guestOs. Both hosts support windows11, ubuntu2604lts and omarchy. Mac also supports macos27.\"}"
 #define IMAGE "{\"type\":\"string\",\"description\":\"Host path to a Windows ISO or ESD, an Ubuntu 26.04 Desktop ISO, or an official Omarchy 4.6.x ISO matching the host architecture. Omit for automatic download. Omit when using a template.\"}"
 #define NET_ADAPTER "{\"type\":\"string\",\"description\":\"Windows External networking adapter name or the netAdapter value of an existing switch from host_status. Use an empty string for automatic adapter selection.\"}"
-#define RAM "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Even MB, at least 4096. Omitted or zero uses half host RAM, capped at 12288 MB with a 4096 MB floor. Explicit allocations may exceed the default cap.\"}"
-#define DISK "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Linux: minimum and default 40 GB. Windows/macOS: minimum and default 64 GB. Omitted or zero uses the default or the larger template disk size.\"}"
+#define RAM "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Even MB, 4096 or more recommended. Omitted or zero uses half host RAM, capped at 12288 MB with a 4096 MB floor. Explicit allocations may exceed the default cap.\"}"
+#define DISK "{\"type\":\"integer\",\"minimum\":0,\"description\":\"At least 16 GB. Linux: recommended and default 40 GB. Windows/macOS: recommended and default 64 GB. Omitted or zero uses the default or the larger template disk size.\"}"
 #define GRID_EXPANDED "\"expandedVmId\":{\"type\":\"string\",\"pattern\":\"^(all|vm-[0-9a-f]{16})$\"}"
 #define VM "\"vm_id\":{\"type\":\"string\",\"pattern\":\"^vm-[0-9a-f]{16}$\"}"
 #define USB_DEVICE "\"deviceId\":{\"type\":\"string\",\"pattern\":\"^usb-[0-9a-f]{16}$\"}"
@@ -20,7 +20,7 @@
 #define GPU_MEMORY "{\"type\":\"integer\",\"minimum\":0,\"description\":\"Dedicated GPU memory in MiB for App Sandbox Metal GPU on a Windows VM on macOS. The minimum and default are 2 GB (2048 MiB); 0 selects the default.\"}"
 #define PROGRESS " During creation, imageStage identifies image activity, progress is a percentage, downloadKbps is kilobits per second and downloadEta is seconds remaining."
 #define CONFIG "\"name\":" STR ",\"osType\":" OS_TYPE ",\"imagePath\":" IMAGE ",\"diskDirectory\":" STR ",\"templateName\":" STR ",\"templateId\":" STR ",\"ramMb\":" RAM ",\"hddGb\":" DISK ",\"cpuCores\":" INT ",\"gpuMode\":" INT ",\"gpuId\":" STR ",\"gpuMemoryMb\":" GPU_MEMORY ",\"networkMode\":" INT ",\"netAdapter\":" NET_ADAPTER ",\"adminUser\":" STR ",\"adminPass\":" STR ",\"testMode\":" BOOL ",\"sshEnabled\":" BOOL ",\"sshDeployKey\":" BOOL ",\"isTemplate\":" BOOL
-#define EDIT "\"ramMb\":{\"type\":\"integer\",\"minimum\":4096,\"description\":\"Even MB, at least 4096.\"},\"cpuCores\":" INT ",\"hddGb\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Grow the virtual disk of a stopped VM.\"},\"gpuMode\":" INT ",\"gpuId\":" STR ",\"gpuMemoryMb\":" GPU_MEMORY ",\"networkMode\":" INT ",\"netAdapter\":" NET_ADAPTER
+#define EDIT "\"ramMb\":{\"type\":\"integer\",\"minimum\":2,\"description\":\"Even MB, 4096 or more recommended.\"},\"cpuCores\":" INT ",\"hddGb\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Grow the virtual disk of a stopped VM.\"},\"gpuMode\":" INT ",\"gpuId\":" STR ",\"gpuMemoryMb\":" GPU_MEMORY ",\"networkMode\":" INT ",\"netAdapter\":" NET_ADAPTER
 #define PAD_ACTION ",\"gamepad\""
 #define PAD_AXIS "{\"type\":\"integer\",\"minimum\":-32768,\"maximum\":32767}"
 #define PAD_TRIGGER "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1023}"

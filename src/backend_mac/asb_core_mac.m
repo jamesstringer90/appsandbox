@@ -125,6 +125,19 @@ static NSString *validate_metal_memory(int memory_mb, int ram_mb, AsbVmId exclud
     return nil;
 }
 
+NSString *asb_mac_validate_ram(NSString *os, int ram_mb) {
+    const char *error = asb_api_validate_ram_mb(ram_mb);
+    if (error) return @(error);
+    const AsbApiGuestOs *guest = asb_api_guest_os_utf8(os.UTF8String);
+    if (!guest || !guest->mac_only) return nil;
+    uint64_t bytes = (uint64_t)ram_mb << 20;
+    uint64_t minimum = VZVirtualMachineConfiguration.minimumAllowedMemorySize;
+    uint64_t maximum = VZVirtualMachineConfiguration.maximumAllowedMemorySize;
+    if (bytes >= minimum && bytes <= maximum) return nil;
+    return [NSString stringWithFormat:@"This Mac supports %llu to %llu MB of RAM for a macOS VM.",
+            (minimum + (1ULL << 20) - 1) >> 20, maximum >> 20];
+}
+
 NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_id,
                                           int memory_mb, int ram_mb, BOOL is_template) {
     if (mode < 0 || mode > 1) return @"gpuMode must be 0 (None) or 1 (Default).";
@@ -1881,10 +1894,10 @@ int asb_mac_vm_create(const char *name, const char *os_type,
         return BACKEND_ERR_INVALID_ARG;
     }
     if (!ram_mb) ram_mb=(int)asb_api_default_ram_mb((uint64_t)[HostInfo hostRamMb]);
-    if (!hdd_gb) hdd_gb = source ? MAX(source->hdd_gb, ASB_API_MIN_HDD_GB)
-                                  : isLinux ? ASB_API_MIN_LINUX_HDD_GB : ASB_API_DEFAULT_HDD_GB;
-    const char *resource_error=asb_api_validate_ram_mb(ram_mb);
-    if (!resource_error) resource_error=asb_api_validate_hdd_gb(hdd_gb,isLinux);
+    if (!hdd_gb) hdd_gb = source ? MAX(source->hdd_gb, ASB_API_DEFAULT_HDD_GB)
+                                  : isLinux ? ASB_API_DEFAULT_LINUX_HDD_GB : ASB_API_DEFAULT_HDD_GB;
+    const char *resource_error=asb_mac_validate_ram(@(os_type),ram_mb).UTF8String;
+    if (!resource_error) resource_error=asb_api_validate_hdd_gb(hdd_gb);
     if (resource_error) {
         post_alert(0,"%s",resource_error);
         return BACKEND_ERR_INVALID_ARG;
@@ -2622,7 +2635,7 @@ int asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value) {
     int number = atoi(value);
     int *setting;
     if (strcmp(field, "ramMb") == 0) {
-        if (asb_api_validate_ram_mb(number)) return BACKEND_ERR_INVALID_ARG;
+        if (asb_mac_validate_ram(@(g_vms[idx].os_type), number)) return BACKEND_ERR_INVALID_ARG;
         setting = &g_vms[idx].ram_mb;
     } else if (strcmp(field, "cpuCores") == 0) {
         if (number < 1) return BACKEND_ERR_INVALID_ARG;

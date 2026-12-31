@@ -2874,10 +2874,6 @@ int wmain(int argc, wchar_t *argv[])
                 return 1;
             }
             if (!size_gb) size_gb = 40;
-            if (size_gb < 40) {
-                log_err(L"Omarchy requires at least 40 GB");
-                return 1;
-            }
         } else if (!iso || !output) {
             log_err(L"--ubuntu-to-vhdx requires <ubuntu.iso> and --output <vhdx>");
             return 1;

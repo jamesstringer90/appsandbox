@@ -259,7 +259,7 @@ function alignRamMb(mb) { return mb - (mb % 2); }
 function applySmartDefaults(info) {
     var ram = Math.min(Math.floor(info.hostRamMb / 2), 12288);
     var cores = Math.min(Math.floor(info.hostCores / 2), 8);
-    if (ram < 4096) ram = 4096;
+    if (ram < recommendedRamMb) ram = recommendedRamMb;
     if (cores < 1) cores = 1;
     document.getElementById('ram-size').value = alignRamMb(ram);
     document.getElementById('cpu-cores').value = cores;
@@ -652,14 +652,29 @@ function populateTemplates(templates) {
     revalidateVmName();
 }
 
+/* Recommendations only: smaller values warn but are accepted. */
+var recommendedRamMb = 4096;
+function recommendedDiskGb(osType) { return isLinuxGuest(osType) ? 40 : 64; }
+
+function ramWarning(ramMb) {
+    return ramMb < recommendedRamMb ? 'At least ' + recommendedRamMb + ' MB of RAM is recommended.' : '';
+}
+
+function diskWarning(diskGb, osType) {
+    var recommended = recommendedDiskGb(osType);
+    return diskGb < recommended ? 'A disk of at least ' + recommended + ' GB is recommended.' : '';
+}
+
+var defaultDiskGb = 64;
 function updateDiskMinimum() {
-    var minimum = isLinuxGuest(selectedOsType()) ? 40 : 64;
     var template = selectedTemplate;
-    if (template && template.hddGb) minimum = Math.max(minimum, template.hddGb);
+    var templateGb = template && template.hddGb || 0;
     var disk = document.getElementById('hdd-size');
-    if (Number(disk.value) === Number(disk.min)) disk.value = minimum;
-    disk.min = minimum;
-    if (template) disk.value = Math.max(Number(disk.value), minimum);
+    var previousDefault = defaultDiskGb;
+    defaultDiskGb = Math.max(recommendedDiskGb(selectedOsType()), templateGb);
+    if (Number(disk.value) === previousDefault) disk.value = defaultDiskGb;
+    disk.min = Math.max(16, templateGb);
+    if (template) disk.value = Math.max(Number(disk.value), Number(disk.min));
 }
 
 function closeTemplateDropdown() {
@@ -799,7 +814,7 @@ function createValidationError(isTemplate) {
 
     var numericFields = [
         ['hdd-size', 'Disk size must be a whole number of at least ' + document.getElementById('hdd-size').min + ' GB.'],
-        ['ram-size', 'RAM must be an even number of at least 4096 MB.'],
+        ['ram-size', 'RAM must be a positive even number of MB.'],
         ['cpu-cores', 'CPU cores must be a whole number of at least 1.']
     ];
     for (var i = 0; i < numericFields.length; i++) {
@@ -818,6 +833,12 @@ function createValidationError(isTemplate) {
 function updateCreateButtons() {
     document.getElementById('image-warn').textContent = document.getElementById('image-path').value.trim()
         ? imagePathError() || '' : '';
+    var ram = document.getElementById('ram-size');
+    var disk = document.getElementById('hdd-size');
+    document.getElementById('ram-warn').textContent = ram.validity.valid ? ramWarning(ram.valueAsNumber) : '';
+    document.getElementById('hdd-warn').textContent = disk.validity.rangeUnderflow
+        ? 'Disk size must be at least ' + disk.min + ' GB.'
+        : diskWarning(disk.valueAsNumber, selectedOsType());
     document.getElementById('btn-create').disabled = !!createValidationError(false);
     document.getElementById('btn-create-template').disabled = !!createValidationError(true);
 }
@@ -2167,7 +2188,6 @@ function openEditVmModal(idx) {
     };
     document.getElementById('edit-vm-title').textContent = 'Edit ' + vm.name;
     document.getElementById('edit-ram-size').value = vm.ramMb;
-    document.getElementById('edit-ram-size').min = 4096;
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
@@ -2225,7 +2245,7 @@ function editVmValues() {
 function editVmValidationError(values) {
     if (!Number.isInteger(values.cpuCores) || values.cpuCores < 1 || values.cpuCores > 2147483647)
         return 'CPU cores must be a whole number of at least 1.';
-    var minRam = 4096;
+    var minRam = 2;
     if (values.ramMb !== editVmState.initial.ramMb &&
         (!Number.isInteger(values.ramMb) || values.ramMb < minRam || values.ramMb > 2147483647))
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
@@ -2285,6 +2305,8 @@ function updateEditVmModal() {
     var values = editVmValues();
     var error = disabled ? 'Only fully installed, stopped VMs can be edited.' :
         conflict ? 'These settings changed in another interface. Reopen this editor to review the latest values.' : editVmValidationError(values);
+    document.getElementById('edit-resource-warn').textContent = error ? '' :
+        [ramWarning(values.ramMb), diskWarning(values.hddGb, vm.osType)].filter(Boolean).join(' ');
     document.getElementById('edit-vm-warn').textContent = error;
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }

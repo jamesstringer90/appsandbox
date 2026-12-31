@@ -447,7 +447,9 @@ static void handleEditVm(NSDictionary *msg) {
         }
         NSString *gpuError = [field isEqualToString:@"gpuMemoryMb"] ?
             asb_mac_validate_gpu_memory_edit(vm, value.intValue) : nil;
-        if (gpuError) updateError = gpuError;
+        NSString *ramError = [field isEqualToString:@"ramMb"] ?
+            asb_mac_validate_ram(@(vm->os_type), value.intValue) : nil;
+        if (gpuError || ramError) updateError = gpuError ?: ramError;
         else if (asb_mac_vm_edit(vm_id, field.UTF8String, value.UTF8String) == BACKEND_OK)
             updateError = nil;
     }

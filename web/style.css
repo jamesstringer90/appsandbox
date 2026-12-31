@@ -928,8 +928,8 @@ tr.selected td { background: #1a3a5a; }
 }
 .modal-form-body .form-grid { grid-template-columns: 90px minmax(0, 1fr); }
 .modal-form-body .form-row { min-width: 0; flex-wrap: wrap; }
-#edit-vm-warn, #snapshot-warn { display: block; margin-top: 12px; }
-#edit-vm-warn:empty, #snapshot-warn:empty { display: none; }
+#edit-resource-warn, #edit-vm-warn, #snapshot-warn { display: block; margin-top: 12px; }
+#edit-resource-warn:empty, #edit-vm-warn:empty, #snapshot-warn:empty { display: none; }
 #snapshot-current { overflow-wrap: anywhere; }
 #snapshot-tree {
     border: 1px solid var(--ctrl-border);
@@ -1035,6 +1035,7 @@ tr.selected td { background: #1a3a5a; }
 .library .modal-buttons .primary { background: #326fda; border-color: #4683ef; color: white; }
 .library .modal-buttons .primary:enabled:hover { background: #3d7bea; }
 .library .field-warn { color: #ffa59e; }
+.library .resource-warn { color: var(--warning); }
 .library #create-vm-overlay .modal { max-width: 704px; padding: 0; }
 #create-title { margin: 20px 24px 16px; }
 #create-vm-overlay .modal-form-body { padding: 2px 24px 19px; margin: 0; }

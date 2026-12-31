@@ -374,8 +374,8 @@ For a new Windows or Ubuntu VM, choose graphics by host:
 | `imagePath` | Host path to a Windows or Ubuntu 26.04 LTS installer ISO, required when creating from an image. Omit for `macos27` to automatically download and cache the macOS restore image. Omit when using a template. |
 | `templateName` / `templateId` | Select one ready template matching the guest OS. `templateId` uses the `template-…` identity. Specify only one selector. |
 | `diskDirectory` | Parent directory for the VM's storage; omitted or empty uses the host's `defaultDiskDirectory`. |
-| `ramMb` | At least 4096 MB and an even integer. Omitted or zero uses half the host's RAM, with a 4096 MB floor and a 12288 MB cap. The cap applies only to the automatic default; explicit allocations can be larger. |
-| `hddGb` | Ubuntu 26.04 LTS: at least 40 GB, default 40 GB. Windows/macOS: at least 64 GB, default 64 GB. Omitted or zero selects the default. Template clones default to the larger of the guest minimum and the template's disk capacity, and cannot be smaller than their template. |
+| `ramMb` | A positive even integer. At least 4096 MB is recommended; smaller values are accepted, but the guest may not install or run well. macOS guests must also fit the range Virtualization.framework and the restore image allow. Omitted or zero uses half the host's RAM, with a 4096 MB floor and a 12288 MB cap. The cap applies only to the automatic default; explicit allocations can be larger. |
+| `hddGb` | At least 16 GB. Recommended and default: 40 GB for Ubuntu 26.04 LTS and Omarchy, 64 GB for Windows/macOS. Smaller disks are accepted, but the build or install fails if the image does not fit. Omitted or zero selects the default. Template clones default to the larger of the guest default and the template's disk capacity, and cannot be smaller than their template. |
 | `cpuCores` | At least 1. Omitted or zero uses 4. |
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
 | `gpuId` | Select an ID from `host()["gpus"]`. On Mac, use `appsandbox-metal` when listed for a Windows or Ubuntu VM. Omit it for template builds and macOS guests. |
