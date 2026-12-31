@@ -278,6 +278,13 @@ struct VmDisplayIdd {
     BOOL                    shared_resize;
     BOOL                    shared_small_modes;
     BOOL                    shared_refresh;
+    volatile LONG           rate_caps;
+    BOOL                    exact_rate_rejected;
+    ULONGLONG               rate_deadline;
+    UINT                    requested_width, requested_height, requested_millihertz;
+    UINT                    shared_millihertz;
+    HMONITOR                rate_monitor;
+    UINT                    rate_millihertz;
     BOOL                    shared_screenshot;
     DXGI_FORMAT              shared_format;
     UINT64                  shared_color_flags;
@@ -1694,8 +1701,12 @@ static void idd_shared_release(VmDisplayIdd *d)
     d->shared_queued = -1;
     d->shared_ready = FALSE;
     d->shared_resize = FALSE;
-    d->shared_small_modes = FALSE;
+    /* Match window size stays active while the frame channel reconnects.
+       Preserve the negotiated minimum until we receive fresh capabilities. */
+    if (GetTickCount64() >= d->size_reconnect_until) d->shared_small_modes = FALSE;
     d->shared_refresh = FALSE;
+    InterlockedExchange(&d->rate_caps, 0);
+    d->shared_millihertz = 0;
     d->shared_screenshot = FALSE;
     d->shared_format = DXGI_FORMAT_UNKNOWN;
     d->shared_color_flags = 0;
@@ -2011,6 +2022,12 @@ static BOOL idd_can_match_window(VmDisplayIdd *d)
         (d->shared_front >= 0 || d->shared_pending >= 0);
 }
 
+static BOOL idd_pending_rate(VmDisplayIdd *d, UINT width, UINT height, UINT milli)
+{
+    return d->rate_deadline && d->requested_millihertz == milli &&
+        d->requested_width == width && d->requested_height == height;
+}
+
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
 {
     DisplayGpuPacket packet = {0};
@@ -2018,6 +2035,10 @@ static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s)
     if (!d->input_sizing && idd_can_match_window(d) && d->frame_socket == s && d->size_request.type) {
         packet = d->size_request;
         packet.session = d->shared_session;
+        d->requested_width = packet.width;
+        d->requested_height = packet.height;
+        d->requested_millihertz = (UINT)(packet.handle >> 32);
+        d->rate_deadline = d->requested_millihertz ? GetTickCount64() + 5000 : 0;
         ZeroMemory(&d->size_request, sizeof(d->size_request));
         d->size_reconnect_until = GetTickCount64() + 10000;
     }
@@ -2037,6 +2058,41 @@ static UINT idd_monitor_refresh(HWND hwnd, UINT max_refresh)
     if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &settings))
         refresh = settings.dmDisplayFrequency;
     return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, max_refresh) : 60;
+}
+
+/* Only the viewer thread reads this cache. Resolve the active signal
+   outside frame_cs. A cloned source with mixed timings has no single rate. */
+static UINT idd_signal_millihertz(HMONITOR monitor)
+{
+    MONITORINFOEXW info = {sizeof(info)};
+    UINT32 np = 0, nm = 0;
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info) ||
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) || !np || !nm) return 0;
+    DISPLAYCONFIG_PATH_INFO *paths = calloc(np, sizeof(*paths));
+    DISPLAYCONFIG_MODE_INFO *modes = calloc(nm, sizeof(*modes));
+    UINT rate = 0;
+    if (paths && modes && !QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, NULL)) {
+        for (UINT i = 0; i < np; ++i) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                sizeof(name), paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id}};
+            if (DisplayConfigGetDeviceInfo(&name.header) || _wcsicmp(name.viewGdiDeviceName, info.szDevice)) continue;
+            UINT index = paths[i].targetInfo.modeInfoIdx;
+            DISPLAYCONFIG_RATIONAL r = paths[i].targetInfo.refreshRate;
+            if (index < nm && modes[index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                DISPLAYCONFIG_RATIONAL signal = modes[index].targetMode.targetVideoSignalInfo.vSyncFreq;
+                if (signal.Numerator && signal.Denominator) r = signal;
+            }
+            UINT m = display_millihertz(r.Numerator, r.Denominator);
+            if (!m || (rate && m != rate)) {
+                rate = 0;
+                break;
+            }
+            rate = m;
+        }
+    }
+    free(modes);
+    free(paths);
+    return rate;
 }
 
 static BOOL idd_window_controls_size(VmDisplayIdd *d)
@@ -2168,6 +2224,16 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     UINT width, height, mode, refresh;
     BOOL active, resize_window = FALSE;
     if (!d || !d->hwnd) return;
+    UINT milli = 0;
+    if (d->size_mode == DISPLAY_SIZE_WINDOW && !d->input_sizing && !IsIconic(d->hwnd) &&
+        InterlockedCompareExchange(&d->rate_caps, 0, 0)) {
+        HMONITOR monitor = MonitorFromWindow(d->hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor != d->rate_monitor) {
+            d->rate_millihertz = idd_signal_millihertz(monitor);
+            d->rate_monitor = d->rate_millihertz ? monitor : NULL;
+        }
+        milli = d->rate_millihertz;
+    }
     d->size_update_pending = TRUE;
     if (follow) d->size_follow_pending = TRUE;
     if (!TryEnterCriticalSection(&d->frame_cs)) return;
@@ -2185,14 +2251,21 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             LeaveCriticalSection(&d->frame_cs);
             return;
         }
-        if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
+        if (!d->rate_caps) milli = 0;
+        if (milli) refresh = display_round_hz(milli);
+        else if (d->shared_refresh) {
+            refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
+            if (d->rate_caps) milli = refresh * 1000u;
+        }
     } else if (d->size_follow_pending) {
         resize_window = TRUE;
     }
     d->size_update_pending = FALSE;
     d->size_follow_pending = FALSE;
     ZeroMemory(&d->size_request, sizeof(d->size_request));
-    if (active && ((mode == DISPLAY_SIZE_WINDOW && d->shared_refresh && refresh != d->shared_refresh_rate) ||
+    if (mode == DISPLAY_SIZE_WINDOW && idd_pending_rate(d, width, height, milli)) active = FALSE;
+    if (active && ((mode == DISPLAY_SIZE_WINDOW && d->shared_refresh &&
+        (refresh != d->shared_refresh_rate || milli != d->shared_millihertz)) ||
         mode != d->guest_size_mode || (mode == DISPLAY_SIZE_WINDOW &&
         (width != d->shared_width || height != d->shared_height)))) {
         DisplayGpuPacket *packet = &d->size_request;
@@ -2202,7 +2275,7 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
         packet->width = width;
         packet->height = height;
         packet->slot = mode;
-        packet->handle = d->shared_refresh ? refresh : 0;
+        packet->handle = d->shared_refresh ? refresh | ((UINT64)milli << 32) : 0;
     }
     LeaveCriticalSection(&d->frame_cs);
     if (resize_window && !d->fullscreen && !d->in_grid) {
@@ -3231,10 +3304,14 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
             query.type = DISPLAY_GPU_QUERY;
             query.version = DISPLAY_GPU_VERSION;
             query.reserved = DISPLAY_GPU_CAP_RESIZE | DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_SNAPSHOT;
-            if (_wcsicmp(d->os_type, L"windows") != 0) {
+            BOOL windows = !_wcsicmp(d->os_type, L"windows");
+            if (windows && !d->exact_rate_rejected)
+                query.reserved |= DISPLAY_GPU_CAP_MONITOR_RATE;
+            if (!windows) {
                 query.reserved |= DISPLAY_GPU_CAP_FENCE;
                 query.format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            } else if (d->size_mode == DISPLAY_SIZE_WINDOW && !d->input_sizing && !IsIconic(d->hwnd) &&
+            } else if (!d->rate_deadline && d->size_mode == DISPLAY_SIZE_WINDOW &&
+                       !d->input_sizing && !IsIconic(d->hwnd) &&
                        idd_window_size(d, &query.width, &query.height, &clamped) && !clamped) {
                 query.reserved |= DISPLAY_GPU_CAP_INITIAL_SIZE;
                 query.slot = DISPLAY_SIZE_WINDOW;
@@ -3296,6 +3373,10 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     d->shared_format = (DXGI_FORMAT)packet.format;
                     d->shared_color_flags = packet.reserved & (DISPLAY_GPU_OUTPUT_HDR | DISPLAY_GPU_OUTPUT_SDR);
                     d->shared_refresh_rate = d->shared_refresh ? (UINT)packet.handle : 60;
+                    LONG caps = d->shared_refresh && !d->exact_rate_rejected
+                        ? (LONG)(packet.reserved & query.reserved & DISPLAY_GPU_CAP_MONITOR_RATE) : 0;
+                    InterlockedExchange(&d->rate_caps, caps);
+                    d->shared_millihertz = caps ? (UINT)(packet.handle >> 32) : 0;
                     d->shared_width = packet.width;
                     d->shared_height = packet.height;
                     d->guest_size_mode = packet.slot;
@@ -3346,9 +3427,16 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     packet.status = status;
                     if (!idd_wr_full(s, &packet, sizeof(packet))) break;
                 } else if (packet.type == DISPLAY_GPU_RESIZED) {
-                    if ((packet.status == (UINT32)E_INVALIDARG || packet.status == EINVAL) &&
+                    if (packet.status != S_OK && (packet.handle >> 32)) {
+                        EnterCriticalSection(&d->frame_cs);
+                        if (idd_pending_rate(d, packet.width, packet.height, (UINT)(packet.handle >> 32)))
+                            d->rate_deadline = GetTickCount64();
+                        LeaveCriticalSection(&d->frame_cs);
+                    } else if ((packet.status == (UINT32)E_INVALIDARG || packet.status == EINVAL) &&
                         packet.slot == DISPLAY_SIZE_WINDOW && packet.handle > DISPLAY_MAX_REFRESH) {
                         EnterCriticalSection(&d->frame_cs);
+                        d->exact_rate_rejected = TRUE;
+                        InterlockedExchange(&d->rate_caps, 0);
                         d->max_refresh = DISPLAY_MAX_REFRESH;
                         LeaveCriticalSection(&d->frame_cs);
                         PostMessageW(d->hwnd, WM_IDD_DISPLAY_SIZE, FALSE, 0);
@@ -4666,6 +4754,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_DISPLAYCHANGE:
+        if (d) d->rate_monitor = NULL;
         if (d && d->fullscreen) ui_fit_fullscreen(d->hwnd,MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST));
     case WM_MOVE:
         if (d) agent_overlay_resize(d->agent_overlay);
@@ -4721,6 +4810,22 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ULONGLONG now = GetTickCount64();
             if (now >= d->options_due) {
                 d->options_due = now + 250;
+                /* Require both the negotiated timing and a live frame of the requested size. */
+                if (TryEnterCriticalSection(&d->frame_cs)) {
+                    if (d->rate_deadline) {
+                        if (d->shared_ready && d->shared_front >= 0 &&
+                            idd_pending_rate(d, d->shared_width, d->shared_height, d->shared_millihertz))
+                            d->rate_deadline = 0;
+                        else if (now >= d->rate_deadline) {
+                            d->exact_rate_rejected = TRUE;
+                            d->rate_deadline = 0;
+                            InterlockedExchange(&d->rate_caps, 0);
+                            d->size_update_pending = TRUE;
+                            d->shared_refresh_rate = 0;
+                        }
+                    }
+                    LeaveCriticalSection(&d->frame_cs);
+                }
                 if (agent_overlay_submenu_open(d->agent_overlay, ASB_VIEWER_USB_INDEX) &&
                     vm_display_idd_refresh_usb(d->usb_menu, d->vm_id))
                     agent_overlay_submenu(d->agent_overlay, ASB_VIEWER_USB_INDEX, d->usb_menu);

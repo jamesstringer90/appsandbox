@@ -41,8 +41,8 @@ Environment:
 /* ============================================================================
  *  Display constants
  * ============================================================================ */
-#define VDD_WIDTH            1920
-#define VDD_HEIGHT           1080
+#define VDD_WIDTH            DISPLAY_PV_BASE_WIDTH
+#define VDD_HEIGHT           DISPLAY_PV_BASE_HEIGHT
 #define VDD_BPP              4          /* BGRA 8-bit */
 #define VDD_STRIDE           (VDD_WIDTH * VDD_BPP)
 #define VDD_PIXEL_BYTES      (VDD_STRIDE * VDD_HEIGHT)
@@ -92,10 +92,11 @@ struct ResolutionEntry {
     UINT width = 0;
     UINT height = 0;
     UINT refresh = 60;
+    UINT divisor = 1;
 };
 
 static const ResolutionEntry g_SupportedResolutions[] = {
-    { 1920, 1080 },
+    { VDD_WIDTH, VDD_HEIGHT },
     { 1024, 768 },
     { 1280, 720 },
     { 1280, 800 },
@@ -246,6 +247,7 @@ typedef struct _VDD_SWAP_PROC {
     ID3D11Texture2D*     pGpuPendingTex;
     BOOL                bGpuPendingFrame;
     ULONGLONG           gpuBlockedSince;
+    volatile LONG       requireSdr;
     UINT64              gpuSession;
     UINT                gpuNextSlot;
     UINT                gpuLastSlot;
@@ -258,6 +260,7 @@ typedef struct _VDD_SWAP_PROC {
     BOOL                bGpuSourceCompatible;
     BOOL                gpuTextureSupported;
     BOOL                gpuResizeSupported;
+    BOOL                gpuWindowModes, gpuMonitorRate;
     BOOL                gpuScreenshotSupported;
     BOOL                gpuModeNotified;
     DisplayGpuPacket    initialSize;
@@ -303,7 +306,9 @@ typedef struct _VDD_DEVICE_CONTEXT {
     SRWLOCK             displayWorkLock;
     WDFWORKITEM         hDisplayWork;
     DisplayGpuPacket    displayRequest;
+    UINT                displayRetries; /* guarded by displayLock */
     UINT64              gpuModeSession;
+    volatile LONG64     lastFractionalWindowMode;
     volatile LONG       gpuModes;
     volatile LONG       fullModes;
     volatile LONG       stopping;
@@ -336,6 +341,10 @@ struct MonitorContextWrapper
     VDD_DEVICE_CONTEXT* pContext;
     ResolutionEntry modes[VDD_MAX_MODES];
     UINT modeCount;
+    UINT windowModeCount;
+    volatile LONG temporaryMode;
+    volatile LONG activeMillihertz;
+    volatile LONG64 windowMode; // Width, height, millihertz. Zero selects guest modes.
     BOOL matchWindow;
     BOOL hdr;
     volatile LONG outputRange;
