@@ -28,6 +28,7 @@ static int session_exited(SshSession *s);
 typedef struct {
     uint64_t vm,id,last_request;
     SshSession *session;
+    char command[ASB_SSH_COMMAND_PREVIEW];
 } SshSlot;
 
 typedef struct {
@@ -42,7 +43,7 @@ static unsigned next_exit;
 /* When every slot is taken, takes over the exited session that has been idle longest.
    Running sessions are never taken: a quiet command cannot be told from an abandoned one.
    The caller must release the session returned in *abandoned with stop_session. */
-static int reserve_session(uint64_t vm,uint64_t id,SshSession **abandoned)
+static int reserve_session(uint64_t vm,uint64_t id,const char *command,SshSession **abandoned)
 {
     int slot=-1;
     uint64_t slot_idle=0;
@@ -60,8 +61,29 @@ static int reserve_session(uint64_t vm,uint64_t id,SshSession **abandoned)
         *abandoned=sessions[slot].session;
         completed[next_exit++%ASB_MAX_SSH_SESSIONS]=(SshExit){sessions[slot].vm,sessions[slot].id,0,0,1};
     }
-    sessions[slot]=(SshSlot){vm,id,now,NULL};
+    sessions[slot]=(SshSlot){vm,id,now,NULL,{0}};
+    size_t length=command?strlen(command):0;
+    if (length>=ASB_SSH_COMMAND_PREVIEW) {
+        length=ASB_SSH_COMMAND_PREVIEW-1;
+        while (length && ((unsigned char)command[length]&0xc0)==0x80) --length;
+    }
+    if (length) memcpy(sessions[slot].command,command,length);
     registry_unlock();return 1;
+}
+
+/* Does not count as a request, so listing never keeps a session alive. */
+static int list_sessions(AsbSshInfo out[ASB_MAX_SSH_SESSIONS])
+{
+    int count=0;
+    registry_lock();
+    uint64_t now=awake_ms();
+    for (int i=0;i<ASB_MAX_SSH_SESSIONS;++i) if (sessions[i].id) {
+        AsbSshInfo *info=&out[count++];
+        info->vm=sessions[i].vm;info->id=sessions[i].id;info->idle_ms=now-sessions[i].last_request;
+        info->running=!sessions[i].session || !session_exited(sessions[i].session);
+        memcpy(info->command,sessions[i].command,sizeof(info->command));
+    }
+    registry_unlock();return count;
 }
 
 static int publish_session(uint64_t vm,uint64_t id,SshSession *s)

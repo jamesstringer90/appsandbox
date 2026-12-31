@@ -100,7 +100,7 @@ uint32_t asb_mac_ssh_open(const AsbMacHeadlessTarget *target,const char *command
     if (!target->ssh_port || !target->user[0] || access(target->key,R_OK)) return ASB_NOT_READY;
     uint64_t session=asb_vm_id_new();
     SshSession *abandoned;
-    if (!reserve_session(target->id,session,&abandoned)) return ASB_SSH_SESSION_LIMIT;
+    if (!reserve_session(target->id,session,command,&abandoned)) return ASB_SSH_SESSION_LIMIT;
     if (abandoned) stop_session(abandoned);
     int in[2]={-1,-1},out[2]={-1,-1},err[2]={-1,-1};
     if (!make_pipe(in) || !make_pipe(out) || !make_pipe(err)) goto failed;
@@ -210,6 +210,8 @@ uint32_t asb_mac_ssh_close(uint64_t vm,uint64_t id)
     if (s) stop_session(s);
     return 0;
 }
+
+int asb_mac_ssh_list(AsbSshInfo out[ASB_MAX_SSH_SESSIONS]) { return list_sessions(out); }
 
 void asb_mac_ssh_output_free(AsbMacSshOutput *out)
 {

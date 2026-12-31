@@ -1190,6 +1190,15 @@ static int handle_request(int fd, HttpReq *r) {
         return 0;
     }
 
+    if (isGET && [path isEqualToString:@"/v1/ssh/sessions"]) {
+        AsbSshInfo sessions[ASB_MAX_SSH_SESSIONS];
+        char *json = asb_api_ssh_list_json(sessions, asb_mac_ssh_list(sessions));
+        if (json) send_json(fd, 200, "OK", @(json));
+        else send_err(fd, 500, "Internal Server Error", @"memory", @"Allocation failed.");
+        free(json);
+        return 0;
+    }
+
     if (isGET && [path isEqualToString:@"/v1/templates"]) {
         __block NSArray *templates;
         NSMutableArray *building = [NSMutableArray array];

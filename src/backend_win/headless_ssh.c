@@ -128,8 +128,12 @@ ASB_API DWORD asb_ssh_open_ex(const AsbHeadlessTarget *target,const wchar_t *com
     HANDLE inherited[]={child_in,child_out,child_err};
     if (!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),NULL,NULL)) { error=GetLastError();goto done; }
     startup.StartupInfo.hStdInput=child_in;startup.StartupInfo.hStdOutput=child_out;startup.StartupInfo.hStdError=child_err;
+    char preview[ASB_SSH_COMMAND_PREVIEW*3]={0};
+    int characters=command?(int)wcsnlen(command,ASB_SSH_COMMAND_PREVIEW-1):0;
+    if (characters && IS_HIGH_SURROGATE(command[characters-1])) --characters;
+    if (characters) WideCharToMultiByte(CP_UTF8,0,command,characters,preview,sizeof(preview)-1,NULL,NULL);
     SshSession *abandoned;
-    reserved=reserve_session(target->id,session,&abandoned);
+    reserved=reserve_session(target->id,session,preview,&abandoned);
     if (!reserved) { error=ASB_SSH_SESSION_LIMIT;goto done; }
     if (abandoned) stop_session(abandoned);
     if (!CreateProcessW(executable,line,NULL,NULL,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&startup.StartupInfo,&process)) { error=GetLastError();goto done; }
@@ -220,6 +224,8 @@ ASB_API DWORD asb_ssh_read(AsbVmId vm,UINT64 id,DWORD timeout,AsbSshOutput *out)
     if (error) asb_ssh_output_free(out);
     return error;
 }
+
+ASB_API int asb_ssh_list(AsbSshInfo out[ASB_MAX_SSH_SESSIONS]) { return list_sessions(out); }
 
 ASB_API void asb_ssh_output_free(AsbSshOutput *out)
 {

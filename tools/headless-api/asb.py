@@ -224,6 +224,8 @@ class Client:
         if pty: body['pty']=pty
         return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions',body)
 
+    def ssh_list(self): return self._query('GET','/ssh/sessions')
+
     def ssh_read(self,name=None,ssh_session_id=None,timeout_ms=1000,*,vm_id=None):
         return self._req('POST',self._vm_path(name,vm_id=vm_id)+'/ssh/sessions/'+self._ssh_id(ssh_session_id)+'/read',{'timeoutMs':timeout_ms})
 

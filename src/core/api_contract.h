@@ -187,6 +187,8 @@ static inline int asb_api_parse_port(const wchar_t *value)
 int asb_api_validate_grid(const wchar_t *settings,const wchar_t *state);
 int asb_api_validate_request(const char *method,const char *path,const wchar_t *body);
 char *asb_api_error_json(const char *code,const char *message);
+struct AsbSshInfo;
+char *asb_api_ssh_list_json(const struct AsbSshInfo *sessions,int count);
 typedef struct { int status;const char *code,*message; } AsbApiOperationError;
 AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation);
 int asb_api_validate_start(const wchar_t *body);
