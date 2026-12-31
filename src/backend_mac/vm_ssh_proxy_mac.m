@@ -282,8 +282,16 @@ bound:
     /* Thread arg points at our inline _relays[slot]; it stays valid because
      * -stop joins every relay before the object is torn down. Keep the thread
      * joinable (no detach) so -stop / slot-reuse can join it. */
-    pthread_create(&_relays[slot].thread, NULL, relay_main, &_relays[slot]);
+    int err = pthread_create(&_relays[slot].thread, NULL, relay_main, &_relays[slot]);
+    if (err) {
+        /* Only the relay thread closes these; without it the slot leaks. */
+        _relays[slot].thread   = 0;
+        _relays[slot].tcp_fd   = -1;
+        _relays[slot].vsock_fd = -1;
+        close(tcp_fd); close(vsock_fd);
+    }
     pthread_mutex_unlock(&_relaysLock);
+    if (err) [self logFmt:@"relay thread creation failed (%d)", err];
 }
 
 /* Write ALL len bytes. send() legitimately returns a short count when the

@@ -299,6 +299,14 @@ bound:
             proxy->relays[i].stop     = FALSE;
             proxy->relays[i].thread   = CreateThread(NULL, 0, relay_thread,
                                                       &proxy->relays[i], 0, NULL);
+            if (!proxy->relays[i].thread) {
+                /* Only the relay thread closes these; without it the slot leaks. */
+                ui_log(L"SSH proxy: relay thread creation failed for \"%s\".", proxy->vm->name);
+                closesocket(client);
+                closesocket(hv);
+                proxy->relays[i].tcp_sock = INVALID_SOCKET;
+                proxy->relays[i].hv_sock  = INVALID_SOCKET;
+            }
         } else {
             ui_log(L"SSH proxy: max connections reached for \"%s\".", proxy->vm->name);
             closesocket(client);

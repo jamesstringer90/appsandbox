@@ -14,6 +14,8 @@ struct SshSession {
 };
 
 static void retain(SshSession *s) { InterlockedIncrement(&s->refs); }
+static int session_exited(SshSession *s) { return WaitForSingleObject(s->process,0)==WAIT_OBJECT_0; }
+static DWORD stop_session(SshSession *s);
 
 static void release(SshSession *s)
 {
@@ -126,8 +128,10 @@ ASB_API DWORD asb_ssh_open_ex(const AsbHeadlessTarget *target,const wchar_t *com
     HANDLE inherited[]={child_in,child_out,child_err};
     if (!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),NULL,NULL)) { error=GetLastError();goto done; }
     startup.StartupInfo.hStdInput=child_in;startup.StartupInfo.hStdOutput=child_out;startup.StartupInfo.hStdError=child_err;
-    reserved=reserve_session(target->id,session);
+    SshSession *abandoned;
+    reserved=reserve_session(target->id,session,&abandoned);
     if (!reserved) { error=ASB_SSH_SESSION_LIMIT;goto done; }
+    if (abandoned) stop_session(abandoned);
     if (!CreateProcessW(executable,line,NULL,NULL,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,NULL,NULL,&startup.StartupInfo,&process)) { error=GetLastError();goto done; }
     s->process=process.hProcess;CloseHandle(process.hThread);
     s->stop=CreateEventW(NULL,TRUE,FALSE,NULL);s->ready=CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -152,8 +156,9 @@ done:
 
 ASB_API DWORD asb_ssh_write(AsbVmId vm,UINT64 id,const BYTE *bytes,DWORD count,BOOL close_stdin)
 {
-    SshSession *s=find_session(vm,id,NULL);
-    if (!s) return ERROR_NOT_FOUND;
+    SshExit status={0};
+    SshSession *s=find_session(vm,id,&status);
+    if (!s) return status.reclaimed?ASB_SSH_SESSION_RECLAIMED:ERROR_NOT_FOUND;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->closing?ERROR_NOT_FOUND:s->close_stdin || !s->stdin_pipe?ERROR_BROKEN_PIPE:s->error;
     if (!error && count>sizeof(s->pending)-(s->tail-s->head)) error=ERROR_BUSY;
@@ -189,6 +194,7 @@ ASB_API DWORD asb_ssh_read(AsbVmId vm,UINT64 id,DWORD timeout,AsbSshOutput *out)
     SshSession *s=find_session(vm,id,&status);
     if (!s) {
         if (!status.id) return ERROR_NOT_FOUND;
+        if (status.reclaimed) return ASB_SSH_SESSION_RECLAIMED;
         out->exit_code=status.exit_code;out->stdin_error=status.stdin_error;return 0;
     }
     ULONGLONG deadline=GetTickCount64()+timeout;

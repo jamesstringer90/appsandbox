@@ -767,6 +767,14 @@ timeout, POST to the session's `/read` route with `timeoutMs` (default 1000).
 If `ssh_open` returns `ssh_session_limit_reached`, drain finished sessions or
 close unused ones before opening another.
 
+When all slots are in use, `ssh_open` first tries to reclaim one abandoned
+session. A session qualifies after 5 minutes without an `ssh_read` or
+`ssh_write` if its command has exited, or after 1 hour if it is still running.
+Exited sessions go first, then the longest idle. Reclaiming stops the local SSH
+process and discards unread output; later reads and writes return
+`ssh_session_reclaimed` (410). Idle sessions are left alone while slots are
+free. Poll a long-running command with `ssh_read` to keep its session.
+
 | Python method | Result |
 |---|---|
 | `ssh_open(name, command="", pty=False)` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |

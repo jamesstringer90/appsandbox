@@ -38,6 +38,23 @@ static void release(SshSession *s)
     pthread_mutex_destroy(&s->lock);pthread_cond_destroy(&s->changed);free(s);
 }
 
+static void check_exit(SshSession *s)
+{
+    if (s->exited) return;
+    int code=0;pid_t result=waitpid(s->pid,&code,WNOHANG);
+    if (result==s->pid) {
+        s->exited=1;s->exit_code=WIFEXITED(code)?(uint32_t)WEXITSTATUS(code):(uint32_t)(128+WTERMSIG(code));
+        pthread_cond_broadcast(&s->changed);
+    }
+}
+
+static int session_exited(SshSession *s)
+{
+    if (pthread_mutex_trylock(&s->lock)) return 0;
+    check_exit(s);int exited=s->exited;
+    pthread_mutex_unlock(&s->lock);return exited;
+}
+
 static void *writer(void *context)
 {
     sigset_t blocked;sigemptyset(&blocked);sigaddset(&blocked,SIGPIPE);pthread_sigmask(SIG_BLOCK,&blocked,NULL);
@@ -82,7 +99,9 @@ uint32_t asb_mac_ssh_open(const AsbMacHeadlessTarget *target,const char *command
 {
     if (!target->ssh_port || !target->user[0] || access(target->key,R_OK)) return ASB_NOT_READY;
     uint64_t session=asb_vm_id_new();
-    if (!reserve_session(target->id,session)) return ASB_SSH_SESSION_LIMIT;
+    SshSession *abandoned;
+    if (!reserve_session(target->id,session,&abandoned)) return ASB_SSH_SESSION_LIMIT;
+    if (abandoned) stop_session(abandoned);
     int in[2]={-1,-1},out[2]={-1,-1},err[2]={-1,-1};
     if (!make_pipe(in) || !make_pipe(out) || !make_pipe(err)) goto failed;
     char port[16],destination[160],known[2100];
@@ -148,19 +167,14 @@ uint32_t asb_mac_ssh_read(uint64_t vm,uint64_t id,unsigned timeout,AsbMacSshOutp
     SshSession *s=find_session(vm,id,&status);
     if (!s) {
         if (!status.id) return ASB_NOT_FOUND;
+        if (status.reclaimed) return ASB_SSH_SESSION_RECLAIMED;
         out->exit_code=status.exit_code;out->stdin_error=status.stdin_error;return 0;
     }
     struct pollfd pending[2]={{s->output,POLLIN,0},{s->error,POLLIN,0}};
     if (timeout) poll(pending,2,(int)timeout);
     pthread_mutex_lock(&s->lock);
     uint32_t error=s->closing?ASB_NOT_FOUND:0;
-    if (!s->exited) {
-        int code=0;pid_t result=waitpid(s->pid,&code,WNOHANG);
-        if (result==s->pid) {
-            s->exited=1;s->exit_code=WIFEXITED(code)?(uint32_t)WEXITSTATUS(code):(uint32_t)(128+WTERMSIG(code));
-            pthread_cond_broadcast(&s->changed);
-        }
-    }
+    check_exit(s);
     int drained=s->exited;
     if (!error) error=read_pipe(s->output,&out->stdout_bytes,&out->stdout_size,&drained);
     if (!error) error=read_pipe(s->error,&out->stderr_bytes,&out->stderr_size,&drained);
@@ -176,7 +190,9 @@ uint32_t asb_mac_ssh_read(uint64_t vm,uint64_t id,unsigned timeout,AsbMacSshOutp
 uint32_t asb_mac_ssh_write(uint64_t vm,uint64_t id,const void *data,size_t size,int close_input)
 {
     if ((!data && size) || size>65536) return ASB_INVALID;
-    SshSession *s=find_session(vm,id,NULL);if (!s) return ASB_NOT_FOUND;
+    SshExit status={0};
+    SshSession *s=find_session(vm,id,&status);
+    if (!s) return status.reclaimed?ASB_SSH_SESSION_RECLAIMED:ASB_NOT_FOUND;
     pthread_mutex_lock(&s->lock);
     uint32_t error=s->closing?ASB_NOT_FOUND:s->exited || s->close_input || s->input_error?ASB_PIPE:
         size>sizeof(s->pending)-(s->tail-s->head)?ASB_BUSY:0;
