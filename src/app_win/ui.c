@@ -102,6 +102,7 @@ static UINT64 g_grid_menu_vm;
 #define TRAY_CMD_STOP_BASE     300
 
 static NOTIFYICONDATAW g_nid;
+static UINT g_taskbar_created;
 
 /* UI thread ID for thread-safe log dispatch */
 static DWORD g_ui_thread_id;
@@ -2037,6 +2038,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (webview2_handle_input(hwnd,msg,wp,lp))
         return msg==WM_SETCURSOR || msg==WM_XBUTTONDOWN || msg==WM_XBUTTONUP || msg==WM_XBUTTONDBLCLK;
+    /* Explorer restarted and dropped every tray icon. */
+    if (g_taskbar_created && msg == g_taskbar_created) {
+        tray_add(hwnd);
+        return 0;
+    }
     switch (msg) {
     case WM_TIMER:
         if (wp==IDT_GRID_MENU) {
@@ -2106,6 +2112,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             MessageBoxW(hwnd, L"WebView2 initialization failed.\nPlease install Microsoft Edge WebView2 Runtime.",
                         L"App Sandbox", MB_ICONERROR);
         }
+        /* Explorer runs unelevated, so its broadcast needs an explicit pass. */
+        g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+        ChangeWindowMessageFilterEx(hwnd, g_taskbar_created, MSGFLT_ALLOW, NULL);
         tray_add(hwnd);
         return 0;
 
@@ -2375,54 +2384,46 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
     {
         if (g_command_depth || asb_api_busy()) return 0;
-        int i, count = asb_vm_count();
-        BOOL has_running = FALSE;
-        for (i = 0; i < count; i++) {
-            if (asb_vm_is_running(asb_vm_get(i))) { has_running = TRUE; break; }
-        }
-        if (has_running) {
-            if (!asb_get_suppress_tray_warn()) {
-                int btn = 0;
-                BOOL checked = FALSE;
-                TASKDIALOGCONFIG tdc;
-                TASKDIALOG_BUTTON buttons[2];
+        if (!asb_get_suppress_tray_warn()) {
+            int btn = 0;
+            BOOL checked = FALSE;
+            TASKDIALOGCONFIG tdc;
+            TASKDIALOG_BUTTON buttons[2];
 
-                buttons[0].nButtonID = IDOK;
-                buttons[0].pszButtonText = L"Minimize to Tray";
-                buttons[1].nButtonID = IDCANCEL;
-                buttons[1].pszButtonText = L"Cancel";
+            buttons[0].nButtonID = IDOK;
+            buttons[0].pszButtonText = L"Minimize to Tray";
+            buttons[1].nButtonID = IDCANCEL;
+            buttons[1].pszButtonText = L"Cancel";
 
-                ZeroMemory(&tdc, sizeof(tdc));
-                tdc.cbSize = sizeof(tdc);
-                tdc.hwndParent = hwnd;
-                tdc.pszWindowTitle = L"App Sandbox";
-                tdc.pszMainIcon = TD_INFORMATION_ICON;
-                tdc.pszMainInstruction = L"VMs are still running";
-                tdc.pszContent = L"App Sandbox will minimize to the system tray.\n"
-                                 L"Your VMs will continue running in the background.\n\n"
-                                 L"Click the tray icon to manage VMs or exit.";
-                tdc.pszVerificationText = L"Don't show this again";
-                tdc.cButtons = 2;
-                tdc.pButtons = buttons;
-                tdc.nDefaultButton = IDOK;
+            ZeroMemory(&tdc, sizeof(tdc));
+            tdc.cbSize = sizeof(tdc);
+            tdc.hwndParent = hwnd;
+            tdc.pszWindowTitle = L"App Sandbox";
+            tdc.pszMainIcon = TD_INFORMATION_ICON;
+            tdc.pszMainInstruction = L"App Sandbox will keep running";
+            tdc.pszContent = L"The window will minimize to the system tray.\n"
+                             L"Any running VMs will continue in the background.\n\n"
+                             L"Click the tray icon to reopen App Sandbox, manage VMs or exit.";
+            tdc.pszVerificationText = L"Don't show this again";
+            tdc.cButtons = 2;
+            tdc.pButtons = buttons;
+            tdc.nDefaultButton = IDOK;
 
-                if (FAILED(TaskDialogIndirect(&tdc, &btn, NULL, &checked)) || btn != IDOK)
-                    return 0;
+            if (FAILED(TaskDialogIndirect(&tdc, &btn, NULL, &checked)) || btn != IDOK)
+                return 0;
 
-                if (checked) {
-                    asb_set_suppress_tray_warn(TRUE);
-                    asb_save();
-                }
+            if (checked) {
+                asb_set_suppress_tray_warn(TRUE);
+                /* Saving before asb_init loads vms.cfg would erase its VM list. */
+                if (g_prereq_ok) asb_save();
             }
-            KillTimer(hwnd,IDT_VIEWER_GRID);
-            free(g_pending_grid);
-            g_pending_grid=NULL;
-            exit_viewer_grid();
-            ShowWindow(hwnd, SW_HIDE);
-            webview2_post(L"{\"type\":\"gridClosed\"}");
-            return 0;
         }
-        if (confirm_shutdown(hwnd, 0, TRUE, FALSE)) DestroyWindow(hwnd);
+        KillTimer(hwnd,IDT_VIEWER_GRID);
+        free(g_pending_grid);
+        g_pending_grid=NULL;
+        exit_viewer_grid();
+        ShowWindow(hwnd, SW_HIDE);
+        webview2_post(L"{\"type\":\"gridClosed\"}");
         return 0;
     }
 
