@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Local GPU-accelerated virtual machines for Windows 11 Home or Pro and Apple silicon Macs.</strong><br>
-  <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
+  <a href="https://discord.gg/gzKH2C3yzD"><img src="https://cdn.prod.website-files.com/6257adef93867e50d84d30e2/66e3d80db9971f10a9757c99_Symbol.svg" width="20" align="absmiddle" alt="">&nbsp;Discord</a> &nbsp;<a href="https://github.com/jamesstringer90/appsandbox/releases"><img align="absmiddle" alt="All-time downloads" src="https://img.shields.io/github/downloads/jamesstringer90/appsandbox/total?label=Downloads&amp;color=326fda&amp;cacheSeconds=300"></a> &nbsp; Free&nbsp;and&nbsp;open&nbsp;source&nbsp;·&nbsp;<a href="LICENSE">MIT&nbsp;license</a>
 </p>
 
 <p align="center">
