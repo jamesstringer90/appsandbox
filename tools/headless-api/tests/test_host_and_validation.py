@@ -93,8 +93,8 @@ if IS_MAC:
         ("negative RAM",              dict(MAC, name="okname", ramMb=-2),          ""),
         ("macOS RAM < framework min", dict(MAC, name="okname", ramMb=2),           "for a macOS VM"),
         ("disk < 16 GB",              dict(MAC, name="okname", hddGb=15),          "at least 16"),
-        # Below the recommendations: accepted, so the later gpuMode check is what rejects these.
-        ("small RAM and disk pass",   dict(MAC, name="okname", ramMb=4094, hddGb=63, gpuMode=9), "gpuMode"),
+        # Below the recommendations: accepted, so the later networkMode check is what rejects these.
+        ("small RAM and disk pass",   dict(MAC, name="okname", ramMb=4094, hddGb=63, networkMode=9), "networkMode"),
         ("gpuMode out of range",      dict(MAC, name="okname", gpuMode=9),         "gpuMode"),
         ("networkMode out of range",  dict(MAC, name="okname", networkMode=9),     "networkMode"),
         ("sshDeployKey w/o ssh",      dict(MAC, name="okname", sshDeployKey=True), "requires sshEnabled"),
@@ -117,11 +117,11 @@ else:
         ("odd RAM",                   dict(WIN, name="okwin", ramMb=4097),         "2 MB-aligned"),
         ("negative RAM",              dict(WIN, name="okwin", ramMb=-2),           ""),
         ("disk < 16 GB",              dict(WIN, name="okwin", hddGb=15),           "at least 16"),
-        # Below the recommendations: accepted, so the later gpuMode check is what rejects these.
-        ("small Windows VM passes",   dict(WIN, name="okwin", ramMb=2048, hddGb=32, gpuMode=9), "gpuMode"),
-        ("small Ubuntu VM passes",    dict(LIN, name="oklin", ramMb=2048, hddGb=20, gpuMode=9), "gpuMode"),
-        ("small Omarchy VM passes",   dict(LIN, osType="omarchy", name="oklin", ramMb=2048, hddGb=20, gpuMode=9), "gpuMode"),
-        ("gpuMode out of range",      dict(WIN, name="okwin", gpuMode=9),          "gpuMode"),
+        # Below the recommendations: accepted, so the later networkMode check is what rejects these.
+        ("small Windows VM passes",   dict(WIN, name="okwin", ramMb=2048, hddGb=32, networkMode=9), "networkMode"),
+        ("small Ubuntu VM passes",    dict(LIN, name="oklin", ramMb=2048, hddGb=20, networkMode=9), "networkMode"),
+        ("small Omarchy VM passes",   dict(LIN, osType="omarchy", name="oklin", ramMb=2048, hddGb=20, networkMode=9), "networkMode"),
+        ("gpuMode out of range",      dict(WIN, name="okwin", gpuMode=9),          "GPU mode"),
         ("networkMode out of range",  dict(WIN, name="okwin", networkMode=9),      "networkMode"),
         ("sshDeployKey w/o ssh",      dict(WIN, name="okwin", sshDeployKey=True),  "requires sshEnabled"),
     ]
