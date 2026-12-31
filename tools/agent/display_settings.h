@@ -6,6 +6,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#define ASB_WINDOW_MODES_READY L"Global\\AppSandboxWindowModes"
+
 enum {
     ASB_DISPLAY_STOP,
     ASB_DISPLAY_HDR_OFF,

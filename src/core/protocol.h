@@ -224,6 +224,9 @@ static inline int display_hdr_parse(const char *line, int *state)
 #define DISPLAY_GPU_CAP_TEXTURE 1024u
 #define DISPLAY_GPU_CAP_INITIAL_SIZE 2048u
 #define DISPLAY_GPU_CAP_SMALL_MODES 4096u
+/* For CAPS/RESIZE, handle carries rounded Hz in the low 32 bits and
+   the monitor rate in mHz in the high 32 bits, including whole Hz. */
+#define DISPLAY_GPU_CAP_MONITOR_RATE 32768u
 #define DISPLAY_GPU_FENCE_SLOTS (DISPLAY_GPU_SLOTS * 2)
 #define DISPLAY_SIZE_GUEST    0u
 #define DISPLAY_SIZE_WINDOW   1u
@@ -237,6 +240,25 @@ static inline int display_hdr_parse(const char *line, int *state)
 #define DISPLAY_MIN_REFRESH   24u
 #define DISPLAY_MAX_REFRESH   120u
 #define DISPLAY_MAX_WINDOWS_REFRESH 240u
+
+/* Shared by the Windows IDD and its session helper. The second raw
+   timing keeps a valid path until the requested mode is selected. */
+#define DISPLAY_PV_PRODUCT_ID 3u
+#define DISPLAY_PV_BASE_WIDTH 1920u
+#define DISPLAY_PV_BASE_HEIGHT 1080u
+#define DISPLAY_PV_BASE_REFRESH DISPLAY_MAX_WINDOWS_REFRESH
+
+static inline uint32_t display_millihertz(uint32_t numerator, uint32_t denominator)
+{
+    if (!denominator) return 0;
+    uint64_t rate = ((uint64_t)numerator * 1000 + denominator / 2) / denominator;
+    return rate >= DISPLAY_MIN_REFRESH * 1000u && rate <= UINT32_MAX ? (uint32_t)rate : 0;
+}
+
+static inline uint32_t display_round_hz(uint32_t millihertz)
+{
+    return (uint32_t)(((uint64_t)millihertz + 500) / 1000);
+}
 
 typedef struct {
     uint32_t width, height;

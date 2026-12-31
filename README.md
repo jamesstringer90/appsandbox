@@ -45,7 +45,7 @@ GPU paravirtualization (GPU-PV) shares your NVIDIA, AMD or Intel GPU and its ins
 
 <p align="center"><img src="docs/windows-gpu.png" width="570" alt="Choosing an NVIDIA GeForce RTX 5080 in New Sandbox on Windows"></p>
 
-- **Gaming** — Play fullscreen, turn on HDR and connect up to four gamepads with rumble. The live viewer supports up to **240 Hz**.
+- **Gaming** — Play fullscreen, turn on HDR and connect up to four gamepads with rumble. With **Match window size** enabled, the Windows viewer requests the host monitor's refresh rate, including fractional rates, for compatible Windows GPU-PV guests.
 - **Upscaling** — NVIDIA DLSS, AMD FSR and Intel XeSS in supported games.
 - **3D graphics** — DirectX (D3D9, D3D10, D3D11, D3D12) in Windows, plus Vulkan and OpenGL in Windows and Ubuntu.
 - **Compute and video** — NVIDIA CUDA, OpenCL and hardware video encoding and decoding.
@@ -87,7 +87,7 @@ Use the **viewer toolbar** at the top of the VM window. If a control doesn't fit
 - **Share microphone** lets you choose an input for calls, recording or dictation. Sharing is off by default. It pauses when you switch away unless you enable background sharing.
 - **USB devices** lets you connect up to 12 supported devices per Windows or Ubuntu VM without a restart. A drive and all its partitions go to one VM at a time. Choose **Eject and disconnect** and wait for the drive to return to the host before stopping the VM.
 - **File transfer** copies files and folders in either direction without networking or clipboard sharing. It never overwrites existing files.
-- **Match window size** adjusts the resolution of a Windows or Ubuntu VM as you resize it. **Transmit Keyboard Hotkeys** sends shortcuts to the guest. Use **Send Ctrl+Alt+Del** for the Windows security screen.
+- **Match window size** adjusts the resolution of a Windows or Ubuntu VM as you resize it. For custom aspect ratios and monitor refresh matching on Windows GPU-PV, update both the guest display driver and display helper. With older components the viewer uses the existing display modes and refresh limits. **Transmit Keyboard Hotkeys** sends shortcuts to the guest. Use **Send Ctrl+Alt+Del** for the Windows security screen.
 
 USB passthrough is unavailable in macOS VMs and excludes hubs and network adapters.
 
@@ -203,7 +203,7 @@ Choose **Enlarge viewer** on one VM and [**Take control**](tools/headless-api/RE
 
 **Windows 11 Home or Pro.** Run multiple VMs through [Host Compute System](src/backend_win/hcs_vm.c) and Virtual Machine Platform. Home users don’t need the [Hyper-V role](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/get-started/install-hyper-v) or a Pro upgrade.
 
-**Games and 3D apps on Windows.** [GPU-PV](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization) shares your GPU with VMs while you keep using your PC. Windows 11 guests support D3D12, D3D11, Vulkan, OpenGL, HDR, up to 240 Hz and up to [four controllers with rumble](src/core/gamepad.h). [VirtualBox 7.2](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/guestadditions.html) lists Direct3D 11.0 or 11.1 for those guests. Game compatibility varies.
+**Games and 3D apps on Windows.** [GPU-PV](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-paravirtualization) shares your GPU with VMs while you keep using your PC. Windows 11 guests support D3D12, D3D11, Vulkan, OpenGL, HDR, monitor refresh matching and up to [four controllers with rumble](src/core/gamepad.h). [VirtualBox 7.2](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/guestadditions.html) lists Direct3D 11.0 or 11.1 for those guests. Game compatibility varies.
 
 **Cross-platform testing on Mac.** Run [macOS](src/backend_mac/vz_vm.m), [Windows and Ubuntu](src/backend_mac/qemu_vm.m) side by side on Apple silicon. Our [Windows driver](tools/gpu-umd) sends D3D12 and D3D11 commands to [Metal](tools/gpu-worker-mac). [Parallels Desktop 27](https://www.parallels.com/blogs/parallels-desktop-power-user-tips/) lists up to DirectX 11.1 for Windows 11 on Arm.
 

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <sddl.h>
 #include <dbt.h>
 #include <wtsapi32.h>
 #include <stdlib.h>
@@ -6,8 +7,10 @@
 #include <d3dkmthk.h>
 #include "../transport/gpu-control.h"
 #include "display_settings.h"
+#include "../../src/core/protocol.h"
 
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 static HANDLE g_display_changed;
 static HANDLE g_display_stop;
@@ -16,15 +19,177 @@ static HANDLE g_display_events[ASB_DISPLAY_EVENT_COUNT];
 static BOOL g_monitor_hdr;
 static BOOL g_prune_displays = TRUE;
 
-static BOOL is_appsandbox_display(const DISPLAYCONFIG_PATH_INFO *path)
+static BOOL is_appsandbox_display(const DISPLAYCONFIG_PATH_INFO *path, BOOL *native)
 {
     DISPLAYCONFIG_TARGET_DEVICE_NAME target = {0};
     target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     target.header.size = sizeof(target);
     target.header.adapterId = path->targetInfo.adapterId;
     target.header.id = path->targetInfo.id;
-    return DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS &&
-        !_wcsicmp(target.monitorFriendlyDeviceName, L"AppSandboxVDD");
+    if (DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS ||
+        _wcsicmp(target.monitorFriendlyDeviceName, L"AppSandboxVDD")) return FALSE;
+    if (native) *native = target.flags.edidIdsValid && target.edidProductCodeId == DISPLAY_PV_PRODUCT_ID;
+    return TRUE;
+}
+
+/* Try only an unambiguous fractional mode published for the existing
+   ASB0003 source. Leave ordinary integer modes to ChangeDisplaySettingsEx. */
+static DISPLAYCONFIG_RATIONAL window_timing(const DISPLAYCONFIG_PATH_INFO *path,
+                                             const DEVMODEW *wanted, UINT alias)
+{
+    DISPLAYCONFIG_RATIONAL selected = {0};
+    BOOL found = FALSE, paired = !alias;
+    D3DKMT_OPENADAPTERFROMLUID open = {path->sourceInfo.adapterId};
+    if (D3DKMTOpenAdapterFromLuid(&open) < 0) return selected;
+    D3DKMT_GETDISPLAYMODELIST list = {open.hAdapter, path->sourceInfo.id};
+    if (D3DKMTGetDisplayModeList(&list) >= 0 && list.ModeCount && list.ModeCount <= 65536) {
+        UINT capacity = list.ModeCount;
+        list.pModeList = calloc(capacity, sizeof(*list.pModeList));
+        if (list.pModeList && D3DKMTGetDisplayModeList(&list) >= 0 && list.ModeCount <= capacity) {
+            for (UINT i = 0; i < list.ModeCount; ++i) {
+                const D3DKMT_DISPLAYMODE *m = &list.pModeList[i];
+                UINT n = m->RefreshRate.Numerator, d = m->RefreshRate.Denominator;
+                if (m->Width != wanted->dmPelsWidth || m->Height != wanted->dmPelsHeight ||
+                    (m->IntegerRefreshRate != wanted->dmDisplayFrequency && m->IntegerRefreshRate != alias) ||
+                    !d || !(n % d) || (UINT64)n * 1000u % d || !display_millihertz(n, d)) continue;
+                if (selected.Denominator && (UINT64)selected.Numerator * d != (UINT64)n * selected.Denominator) {
+                    selected.Denominator = 0;
+                    break;
+                }
+                found |= m->IntegerRefreshRate == wanted->dmDisplayFrequency;
+                paired |= m->IntegerRefreshRate == alias;
+                selected.Numerator = n;
+                selected.Denominator = d;
+            }
+        }
+        free(list.pModeList);
+    }
+    D3DKMT_CLOSEADAPTER close = {open.hAdapter};
+    D3DKMTCloseAdapter(&close);
+    if (!found || !paired) selected.Denominator = 0;
+    return selected;
+}
+
+typedef struct {
+    DISPLAYCONFIG_PATH_INFO path;
+    DISPLAYCONFIG_MODE_INFO modes[32];
+    UINT32 count;
+} WindowConfig;
+
+static BOOL read_window_config(WindowConfig *cfg, const DISPLAYCONFIG_PATH_INFO *path,
+                               const DEVMODEW *wanted, DISPLAYCONFIG_RATIONAL *rate)
+{
+    UINT32 paths = 1;
+    cfg->count = ARRAYSIZE(cfg->modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &cfg->path, &cfg->count, cfg->modes, NULL) ||
+        paths != 1) return FALSE;
+    const DISPLAYCONFIG_PATH_SOURCE_INFO *src = &cfg->path.sourceInfo;
+    const DISPLAYCONFIG_PATH_TARGET_INFO *dst = &cfg->path.targetInfo;
+    if (src->id != path->sourceInfo.id || dst->id != path->targetInfo.id ||
+        memcmp(&src->adapterId, &path->sourceInfo.adapterId, sizeof(LUID)) ||
+        memcmp(&dst->adapterId, &path->targetInfo.adapterId, sizeof(LUID)) ||
+        src->modeInfoIdx >= cfg->count || dst->modeInfoIdx >= cfg->count) return FALSE;
+    const DISPLAYCONFIG_MODE_INFO *source = &cfg->modes[src->modeInfoIdx], *target = &cfg->modes[dst->modeInfoIdx];
+    if (source->infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || target->infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET ||
+        source->sourceMode.width != wanted->dmPelsWidth || source->sourceMode.height != wanted->dmPelsHeight) return FALSE;
+    *rate = target->targetMode.targetVideoSignalInfo.vSyncFreq;
+    return rate->Denominator != 0;
+}
+
+static void select_fractional_window_mode(const DISPLAYCONFIG_PATH_INFO *path,
+                                          const DEVMODEW *wanted, DISPLAYCONFIG_RATIONAL selected)
+{
+    WindowConfig before, after;
+    DISPLAYCONFIG_RATIONAL rate;
+    if (!selected.Denominator || !read_window_config(&before, path, wanted, &rate) ||
+        (UINT64)rate.Numerator * selected.Denominator == (UINT64)selected.Numerator * rate.Denominator) return;
+    DISPLAYCONFIG_PATH_INFO active = before.path;
+    active.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    active.targetInfo.refreshRate = selected;
+    active.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+    UINT flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    if (SetDisplayConfig(1, &active, before.count, before.modes, flags | SDC_VALIDATE)) return;
+    if (SetDisplayConfig(1, &active, before.count, before.modes, flags | SDC_APPLY)) return;
+    // A concurrent resize or display change invalidates the saved single-display layout.
+    if (!read_window_config(&after, path, wanted, &rate)) return;
+    if ((UINT64)rate.Numerator * selected.Denominator != (UINT64)selected.Numerator * rate.Denominator)
+        SetDisplayConfig(1, &before.path, before.count, before.modes, flags | SDC_APPLY);
+}
+
+// The IDD publishes two raw timings during a custom resize. Keep 1080p
+// available to Windows until the session can select the other timing.
+static void select_window_mode(const DISPLAYCONFIG_PATH_INFO *path)
+{
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        sizeof(source), path->sourceInfo.adapterId, path->sourceInfo.id}};
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) return;
+
+    LPCWSTR name = source.viewGdiDeviceName;
+    DEVMODEW current = {.dmSize = sizeof(DEVMODEW)}, wanted = {0};
+    if (!EnumDisplaySettingsExW(name, ENUM_CURRENT_SETTINGS, &current, 0)) return;
+    UINT alias = 0;
+    BOOL base = FALSE;
+    for (DWORD i = 0; ; ++i) {
+        DEVMODEW m = {.dmSize = sizeof(m)};
+        if (!EnumDisplaySettingsExW(name, i, &m, EDS_RAWMODE)) break;
+        if (i >= 3) return;
+        if (m.dmPelsWidth == DISPLAY_PV_BASE_WIDTH && m.dmPelsHeight == DISPLAY_PV_BASE_HEIGHT &&
+            m.dmDisplayFrequency == DISPLAY_PV_BASE_REFRESH) base = TRUE;
+        else if (!wanted.dmSize) wanted = m;
+        else {
+            // Windows can expose one fractional timing as two integer rates.
+            if (m.dmPelsWidth != wanted.dmPelsWidth || m.dmPelsHeight != wanted.dmPelsHeight) return;
+            alias = m.dmDisplayFrequency;
+        }
+    }
+    if (!base || !wanted.dmSize) return;
+
+    DISPLAY_DEVICEW adapter = {sizeof(adapter)};
+    for (DWORD i = 0; ; ++i) {
+        if (!EnumDisplayDevicesW(NULL, i, &adapter, 0)) return;
+        if (!_wcsicmp(adapter.DeviceName, name)) break;
+    }
+    if (_wcsicmp(adapter.DeviceString, L"App Sandbox Virtual Display Adapter")) return;
+    BOOL same = wanted.dmPelsWidth == current.dmPelsWidth && wanted.dmPelsHeight == current.dmPelsHeight &&
+        (wanted.dmDisplayFrequency == current.dmDisplayFrequency || alias == current.dmDisplayFrequency);
+    DISPLAYCONFIG_RATIONAL timing = {0};
+    if (alias || same) timing = window_timing(path, &wanted, alias);
+    if (alias && !timing.Denominator) return;
+    if (same) {
+        select_fractional_window_mode(path, &wanted, timing);
+        return;
+    }
+    // Permit only a timing published by this virtual adapter. Do not write
+    // the registry, change another output or accept an arbitrary modeline.
+    if (!(adapter.StateFlags & DISPLAY_DEVICE_UNSAFE_MODES_ON)) {
+        if (ChangeDisplaySettingsExW(name, &current, NULL, CDS_ENABLE_UNSAFE_MODES, NULL)
+            != DISP_CHANGE_SUCCESSFUL) return;
+        SetEvent(g_display_changed);
+        return;
+    }
+    if (ChangeDisplaySettingsExW(name, &wanted, NULL, CDS_TEST, NULL) == DISP_CHANGE_SUCCESSFUL)
+        ChangeDisplaySettingsExW(name, &wanted, NULL, CDS_FULLSCREEN, NULL);
+}
+
+// Only ASB0003 uses in-place target mode changes. Windows can otherwise
+// keep a smaller desktop and stretch it to the new signal resolution.
+static void use_native_resolution(const DISPLAYCONFIG_PATH_INFO *paths, UINT32 count,
+                                  const DISPLAYCONFIG_PATH_INFO *path)
+{
+    for (UINT32 i = 0; i < count; ++i)
+        if (&paths[i] != path && (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) return;
+
+    DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION setting = {{DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION,
+        sizeof(setting), path->targetInfo.adapterId, path->targetInfo.id}};
+    if (DisplayConfigGetDeviceInfo(&setting.header) != ERROR_SUCCESS) return;
+    if (!setting.disableMonitorVirtualResolution) {
+        setting.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION;
+        setting.disableMonitorVirtualResolution = 1;
+        if (DisplayConfigSetDeviceInfo(&setting.header) == ERROR_SUCCESS)
+            SetEvent(g_display_changed);
+        return;
+    }
+    select_window_mode(path);
 }
 
 static BOOL current_metal_mode(const DISPLAYCONFIG_PATH_INFO *path,
@@ -88,7 +253,7 @@ static void publish_metal_mode(const DISPLAYCONFIG_PATH_INFO *paths, UINT32 path
     message.control.type = ASB_GPU_CONTROL_DISPLAY_MODE;
     for (UINT32 i = 0; i < path_count; ++i) {
         if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) ||
-            !is_appsandbox_display(&paths[i])) continue;
+            !is_appsandbox_display(&paths[i], NULL)) continue;
         if (!current_metal_mode(&paths[i], modes, mode_count, &message.mode)) return;
         break;
     }
@@ -221,10 +386,13 @@ static int update_displays(int requested_hdr, BOOL prune)
             if (is_active) active++;
             BOOL candidate = prune && paths[i].targetInfo.targetAvailable;
             if (!candidate && !(query_hdr && is_active)) continue;
-            if (!is_appsandbox_display(&paths[i])) continue;
+            BOOL native = FALSE;
+            if (!is_appsandbox_display(&paths[i], &native)) continue;
             if (query_hdr && is_active) {
                 hdr = update_hdr(&paths[i].targetInfo, requested_hdr);
                 query_hdr = FALSE;
+                if (native && !g_publish_metal_mode && requested_hdr < 0)
+                    use_native_resolution(paths, path_count, &paths[i]);
                 if (!prune) break;
             }
             if (!candidate) continue;
@@ -284,6 +452,19 @@ done:
     return (int)result;
 }
 
+// A session helper running as SYSTEM publishes its lifetime to the UMDF host.
+// The read-only marker carries no data and is never persisted.
+static HANDLE window_modes_ready(void)
+{
+    SECURITY_ATTRIBUTES sa = {sizeof(sa)};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;;GA;;;SY)(A;;GR;;;LS)(A;;GR;;;UD)(A;;GR;;;RC)", SDDL_REVISION_1,
+        &sa.lpSecurityDescriptor, NULL)) return NULL;
+    HANDLE marker = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READONLY, 0, 1, ASB_WINDOW_MODES_READY);
+    LocalFree(sa.lpSecurityDescriptor);
+    return marker;
+}
+
 static DWORD WINAPI display_worker(LPVOID parameter)
 {
     HWND window = (HWND)parameter;
@@ -292,6 +473,7 @@ static DWORD WINAPI display_worker(LPVOID parameter)
     DWORD count = events[2] ? ARRAYSIZE(events) : 2;
     DWORD result = ERROR_SUCCESS;
     DWORD timeout = INFINITE;
+    HANDLE marker = NULL;
     for (;;) {
         DWORD wait = WaitForMultipleObjects(count, events, FALSE, timeout);
         BOOL refresh = wait == WAIT_TIMEOUT;
@@ -299,8 +481,11 @@ static DWORD WINAPI display_worker(LPVOID parameter)
         int requested = refresh || wait == WAIT_OBJECT_0 + 1 ? -1 : wait == WAIT_OBJECT_0 + 3;
         result = (DWORD)update_displays(requested, g_prune_displays && !refresh);
         if (result != ERROR_SUCCESS) break;
+        if (!marker && g_display_events[ASB_DISPLAY_HDR_ON] && !g_publish_metal_mode)
+            marker = window_modes_ready();
         timeout = g_monitor_hdr && !refresh ? 1000 : INFINITE;
     }
+    if (marker) CloseHandle(marker);
     if (result != ERROR_SUCCESS) PostMessageW(window, WM_CLOSE, 0, 0);
     return result;
 }
