@@ -918,8 +918,14 @@ static int cmd_install(int argc, char **argv) {
                 }
 
                 int finalCpus = MAX(cpus, (int)reqs.minimumSupportedCPUCount);
-                uint64_t ramBytes = MAX((uint64_t)ramMb * 1024ULL * 1024ULL,
-                                        reqs.minimumSupportedMemorySize);
+                uint64_t ramBytes = (uint64_t)ramMb * 1024ULL * 1024ULL;
+                if (ramBytes < reqs.minimumSupportedMemorySize) {
+                    emit_error([NSString stringWithFormat:@"This macOS restore image requires at least %llu MB of RAM.",
+                        (reqs.minimumSupportedMemorySize + (1ULL << 20) - 1) >> 20]);
+                    exitCode = 6;
+                    CFRunLoopStop(CFRunLoopGetMain());
+                    return;
+                }
 
                 VZMacHardwareModel *hw = reqs.hardwareModel;
                 [hw.dataRepresentation writeToFile:hwPath atomically:YES];
@@ -1390,7 +1396,7 @@ static int cmd_build_ubuntu(int argc, char **argv) {
         else if (!strcmp(option, "--disk-gb")) {
             char *end;
             diskGb = strtoul(argv[i], &end, 10);
-            if (*argv[i] < '1' || *argv[i] > '9' || *end || diskGb < 40 || diskGb > INT_MAX) return 64;
+            if (*argv[i] < '1' || *argv[i] > '9' || *end || diskGb < 16 || diskGb > INT_MAX) return 64;
         } else return 64;
     }
     if (!output.length || !cache.length || !manifest.length ||

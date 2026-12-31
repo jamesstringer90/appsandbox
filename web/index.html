@@ -208,16 +208,18 @@
                 </div>
                 <div class="create-field">
                     <label for="ram-size">Memory (MB)</label>
-                    <input type="number" id="ram-size" value="12288" min="4096" step="2" aria-describedby="host-ram">
+                    <input type="number" id="ram-size" value="12288" min="2" step="2" aria-describedby="host-ram ram-warn">
                     <span class="host-info" id="host-ram"></span>
+                    <span class="field-warn resource-warn" id="ram-warn" aria-live="polite"></span>
                 </div>
                 <div class="create-field">
                     <div class="disk-heading">
                         <label for="hdd-size">Disk (GB)</label>
                         <button id="btn-disk-location" aria-haspopup="dialog" title="Disk location" onclick="openDiskLocationModal()">Location…</button>
                     </div>
-                    <input type="number" id="hdd-size" value="64" min="64" aria-describedby="host-hdd">
+                    <input type="number" id="hdd-size" value="64" min="16" aria-describedby="host-hdd hdd-warn">
                     <span class="host-info" id="host-hdd"></span>
+                    <span class="field-warn resource-warn" id="hdd-warn" aria-live="polite"></span>
                 </div>
             </div>
             <div class="create-line">
@@ -314,7 +316,7 @@
             <div class="form-grid">
                 <label for="edit-ram-size">RAM Size:</label>
                 <div class="form-row">
-                    <input type="number" id="edit-ram-size" min="4096" step="2" class="input-sm" aria-describedby="edit-vm-warn"> MB
+                    <input type="number" id="edit-ram-size" min="2" step="2" class="input-sm" aria-describedby="edit-vm-warn edit-resource-warn"> MB
                     <span class="host-info" id="edit-host-ram"></span>
                 </div>
 
@@ -326,7 +328,7 @@
 
                 <label for="edit-hdd-size">Disk Size:</label>
                 <div class="form-row">
-                    <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn"> GB
+                    <input type="number" id="edit-hdd-size" class="input-sm" aria-describedby="edit-vm-warn edit-resource-warn"> GB
                 </div>
 
                 <label for="edit-gpu-mode" id="edit-gpu-label">GPU:</label>
@@ -353,6 +355,7 @@
                     <select id="edit-net-adapter" aria-label="Adapter or switch"></select>
                 </div>
             </div>
+            <span id="edit-resource-warn" class="field-warn resource-warn" aria-live="polite"></span>
             <span id="edit-vm-warn" class="field-warn" aria-live="polite"></span>
         </div>
         <div class="modal-buttons">

@@ -102,6 +102,7 @@ NSArray<NSDictionary *> *asb_mac_templates(NSMutableArray *building);
 NSString *asb_mac_validate_username(NSString *os_type, id username, NSString *vm_name);
 
 NSString *asb_mac_validate_password(NSString *os_type, id password);
+NSString *asb_mac_validate_ram(NSString *os, int ram_mb);
 NSArray<NSDictionary *> *asb_mac_gpu_choices(void);
 NSString *asb_mac_validate_gpu_selection(NSString *os, int mode, NSString *gpu_id,
                                           int memory_mb, int ram_mb, BOOL is_template);

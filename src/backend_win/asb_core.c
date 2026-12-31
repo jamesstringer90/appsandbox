@@ -2982,17 +2982,17 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     cfg.is_template = is_template_create;
 
     /* Defaults */
-    DWORD minimum_hdd=asb_api_is_linux(cfg.os_type)?ASB_API_MIN_LINUX_HDD_GB:ASB_API_MIN_HDD_GB;
-    if (cfg.hdd_gb == 0) cfg.hdd_gb = from_template?asb_template_hdd_gb(template_idx):minimum_hdd;
+    DWORD default_hdd=asb_api_is_linux(cfg.os_type)?ASB_API_DEFAULT_LINUX_HDD_GB:ASB_API_DEFAULT_HDD_GB;
+    if (cfg.hdd_gb == 0) cfg.hdd_gb = from_template?asb_template_hdd_gb(template_idx):default_hdd;
     if (!cfg.hdd_gb) return E_FAIL;
-    if (!config->hdd_gb && cfg.hdd_gb<minimum_hdd) cfg.hdd_gb=minimum_hdd;
+    if (!config->hdd_gb && cfg.hdd_gb<default_hdd) cfg.hdd_gb=default_hdd;
     if (cfg.ram_mb == 0) {
         MEMORYSTATUSEX memory={0};memory.dwLength=sizeof(memory);
         if (!GlobalMemoryStatusEx(&memory)) return HRESULT_FROM_WIN32(GetLastError());
         cfg.ram_mb=asb_api_default_ram_mb(memory.ullTotalPhys/(1024ULL*1024ULL));
     }
     const char *resource_error=asb_api_validate_ram_mb((int)cfg.ram_mb);
-    if (!resource_error) resource_error=asb_api_validate_hdd_gb((int)cfg.hdd_gb,asb_api_is_linux(cfg.os_type));
+    if (!resource_error) resource_error=asb_api_validate_hdd_gb((int)cfg.hdd_gb);
     if (resource_error) {
         wchar_t message[128];
         swprintf_s(message,ARRAYSIZE(message),L"%S",resource_error);

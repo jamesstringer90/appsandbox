@@ -1452,7 +1452,7 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     if (is_template && !is_win)              return "Templates are only supported for Windows.";
 
     const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
-    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
+    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb);
     if (resource_error) return resource_error;
     if (cpu_cores != 0 && cpu_cores < 1) return "CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return "gpuMode must be 0 (None) or 1 (Default GPU).";

@@ -28,10 +28,11 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *,int,void *,const AsbApi
 
 #define ASB_API_BODY_MAX 65535
 #define ASB_API_DEFAULT_PORT 51152
-#define ASB_API_MIN_RAM_MB 4096
+#define ASB_API_RECOMMENDED_RAM_MB 4096
 #define ASB_API_DEFAULT_RAM_MAX_MB 12288
-#define ASB_API_MIN_HDD_GB 64
-#define ASB_API_MIN_LINUX_HDD_GB 40
+/* Smallest disk the image builders support. */
+#define ASB_API_MIN_HDD_GB 16
+#define ASB_API_DEFAULT_LINUX_HDD_GB 40
 #define ASB_API_DEFAULT_HDD_GB 64
 #define ASB_API_DEFAULT_CPU_CORES 4
 #define ASB_API_DEFAULT_NETWORK_MODE 1
@@ -40,21 +41,20 @@ static inline unsigned asb_api_default_ram_mb(uint64_t host_ram_mb)
 {
     uint64_t ram=host_ram_mb/2;
     if (ram>ASB_API_DEFAULT_RAM_MAX_MB) ram=ASB_API_DEFAULT_RAM_MAX_MB;
-    if (ram<ASB_API_MIN_RAM_MB) ram=ASB_API_MIN_RAM_MB;
+    if (ram<ASB_API_RECOMMENDED_RAM_MB) ram=ASB_API_RECOMMENDED_RAM_MB;
     return (unsigned)(ram-ram%2);
 }
 
 static inline const char *asb_api_validate_ram_mb(int ram_mb)
 {
-    if (ram_mb<ASB_API_MIN_RAM_MB) return "RAM must be at least 4096 MB.";
+    if (ram_mb<1) return "RAM must be a positive number of MB.";
     if (ram_mb%2) return "RAM must be 2 MB-aligned (an even number of MB).";
     return NULL;
 }
 
-static inline const char *asb_api_validate_hdd_gb(int hdd_gb,int linux_guest)
+static inline const char *asb_api_validate_hdd_gb(int hdd_gb)
 {
-    if (linux_guest) return hdd_gb<ASB_API_MIN_LINUX_HDD_GB?"Disk size must be at least 40 GB.":NULL;
-    return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least 64 GB.":NULL;
+    return hdd_gb<ASB_API_MIN_HDD_GB?"Disk size must be at least 16 GB.":NULL;
 }
 
 #define ASB_GRID_FULLSCREEN_CONFLICT "Use grid_fullscreen or leave Swarm Manager before making an individual viewer fullscreen."
