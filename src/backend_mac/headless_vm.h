@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../core/input_router.h"
+#include "../core/asb_types.h"
 
 
 
@@ -60,6 +61,7 @@ uint32_t asb_mac_ssh_open(const AsbMacHeadlessTarget *,const char *,int,uint64_t
 uint32_t asb_mac_ssh_read(uint64_t,uint64_t,unsigned,AsbMacSshOutput *);
 uint32_t asb_mac_ssh_write(uint64_t,uint64_t,const void *,size_t,int);
 uint32_t asb_mac_ssh_close(uint64_t,uint64_t);
+int asb_mac_ssh_list(AsbSshInfo sessions[ASB_MAX_SSH_SESSIONS]);
 void asb_mac_ssh_output_free(AsbMacSshOutput *);
 void asb_mac_ssh_shutdown(uint64_t);
 

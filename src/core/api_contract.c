@@ -209,6 +209,22 @@ char *asb_api_error_json(const char *code,const char *message)
     memcpy(out,"}}",3);return json;
 }
 
+char *asb_api_ssh_list_json(const AsbSshInfo *sessions,int count)
+{
+    size_t size=64+(size_t)count*(160+6*ASB_SSH_COMMAND_PREVIEW);
+    char *json=malloc(size),*out=json,vm[ASB_VM_ID_TEXT_SIZE];
+    if (!json) return NULL;
+    out+=snprintf(out,size,"{\"limit\":%d,\"sessions\":[",ASB_MAX_SSH_SESSIONS);
+    for (int i=0;i<count;++i) {
+        asb_vm_id_format(sessions[i].vm,vm);
+        out+=snprintf(out,size-(size_t)(out-json),"%s{\"vmId\":\"%s\",\"sshSessionId\":\"ssh-%016llx\",\"running\":%s,\"idleSeconds\":%llu,\"command\":",
+            i?",":"",vm,(unsigned long long)sessions[i].id,sessions[i].running?"true":"false",(unsigned long long)(sessions[i].idle_ms/1000));
+        out=write_string(out,sessions[i].command);
+        *out++='}';
+    }
+    memcpy(out,"]}",3);return json;
+}
+
 AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
 {
     switch (error) {
@@ -218,7 +234,8 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
         (AsbApiOperationError){403,"permission_denied","The guest has not granted access to the requested feature."};
     case 1223:return (AsbApiOperationError){410,"agent_cancelled","The user stopped this work. Finish it and do not start it again without a new user instruction."};
     case 1460:case 258:return (AsbApiOperationError){504,"timeout","The operation timed out waiting for the guest."};
-    case ASB_SSH_SESSION_LIMIT:return (AsbApiOperationError){409,"ssh_session_limit_reached","All host SSH sessions are in use. Read completed sessions through exit or close an unused session with ssh_close."};
+    case ASB_SSH_SESSION_LIMIT:return (AsbApiOperationError){409,"ssh_session_limit_reached","All host SSH sessions are in use. Call ssh_list to see them. Read exited sessions to the end or close them with ssh_close. Before closing a running session, check that you opened it and that its work is done; ask the user if unsure."};
+    case ASB_SSH_SESSION_RECLAIMED:return (AsbApiOperationError){410,"ssh_session_reclaimed","The host closed this SSH session because its command had exited, it was idle and all session slots were in use. Unread output is lost. Open a new session."};
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};

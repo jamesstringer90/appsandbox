@@ -1689,6 +1689,15 @@ static int handle_request(PHTTP_REQUEST req)
         return 0;
     }
 
+    if (verb == HttpVerbGET && wcscmp(path, L"/v1/ssh/sessions") == 0) {
+        AsbSshInfo sessions[ASB_MAX_SSH_SESSIONS];
+        char *json = asb_api_ssh_list_json(sessions, asb_ssh_list(sessions));
+        if (json) send_json(req->RequestId, 200, "OK", json);
+        else send_err(req->RequestId, 500, "Internal Server Error", "memory", "Allocation failed.");
+        free(json);
+        return 0;
+    }
+
     /* ---- Templates ---- */
     if (wcscmp(path, L"/v1/templates") == 0 && verb == HttpVerbGET) {
         int count = asb_template_count();

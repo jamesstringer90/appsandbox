@@ -198,7 +198,7 @@ in `arguments` alongside any other tool options.
 | Files | `file_list`, `file_transfer_start`, `file_transfer_batch`, `file_transfer_list`, `file_transfer_status`, `file_transfer_cancel` |
 | Screenshots | `screenshot` |
 | Desktop input | `input_status`, `input_request_control`, `input_wait_for_control`, `input`, `input_finish` |
-| SSH | `ssh_info`, `ssh_open`, `ssh_read`, `ssh_write`, `ssh_close` |
+| SSH | `ssh_info`, `ssh_open`, `ssh_list`, `ssh_read`, `ssh_write`, `ssh_close` |
 | Snapshots | `snapshot_list`, `snapshot_take`, `snapshot_delete`, `snapshot_rename`, `snapshot_delete_branch` |
 | Events | `events_subscribe`, `events_read`, `events_unsubscribe` |
 | Host | `host_shutdown` |
@@ -767,9 +767,22 @@ timeout, POST to the session's `/read` route with `timeoutMs` (default 1000).
 If `ssh_open` returns `ssh_session_limit_reached`, drain finished sessions or
 close unused ones before opening another.
 
+When all slots are in use, `ssh_open` first tries to reclaim the longest idle
+session whose command has exited and that had no `ssh_read` or `ssh_write` for
+5 minutes. Its unread output is discarded; later reads and writes return
+`ssh_session_reclaimed` (410). Sessions that are still running are never
+reclaimed, so close the ones you no longer need.
+
+`ssh_list` (`GET /v1/ssh/sessions`) shows the open sessions of all VMs, so a
+client can find sessions it forgot to close. Each entry has `running`,
+`idleSeconds` since the last open, read or write, and the start of `command`.
+A high `idleSeconds` does not mean that a running command is done. Close a
+running session only if you opened it and its work is done.
+
 | Python method | Result |
 |---|---|
 | `ssh_open(name, command="", pty=False)` | `(status, body)` with `vmId`, `sshSessionId`, `closed: false` |
+| `ssh_list()` | `limit` and `sessions` with IDs, `running`, `idleSeconds`, `command` |
 | `ssh_read(name, ssh_session_id, timeout_ms=1000)` | `(status, body)` with IDs, `running`, `exitCode`, `stdinError`, `stdoutBase64`, `stderrBase64` |
 | `ssh_write(name, ssh_session_id, data="", close_stdin=False)` | `(status, body)` with IDs, `queuedBytes`, and `stdinClosing` |
 | `ssh_close(name, ssh_session_id)` | `(status, body)` with IDs and `closed: true` |

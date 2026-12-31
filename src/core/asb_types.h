@@ -30,6 +30,14 @@ extern "C" {
 
 #define ASB_MAX_SSH_SESSIONS 16
 #define ASB_SSH_SESSION_LIMIT 1220
+#define ASB_SSH_SESSION_RECLAIMED 0x20002000u
+#define ASB_SSH_COMMAND_PREVIEW 160
+
+typedef struct AsbSshInfo {
+    uint64_t vm,id,idle_ms;   /* idle_ms: since the last open, read or write */
+    int running;
+    char command[ASB_SSH_COMMAND_PREVIEW];   /* UTF-8, truncated */
+} AsbSshInfo;
 
 #define CORE_VM_NAME_MAX       128
 #define CORE_VM_OS_TYPE_MAX     32
