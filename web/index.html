@@ -37,9 +37,17 @@
     <symbol id="i-network" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></symbol>
     <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8v8m0-1q12 0 12-6"/></symbol>
     <symbol id="i-windows11" viewBox="0 0 32 32"><path d="M1 1h14v14H1zM17 1h14v14H17zM1 17h14v14H1zM17 17h14v14H17z"/></symbol>
+    <symbol id="i-omarchy" viewBox="0 0 15 15"><path fill="#9ece6a" d="M0 0H15V15H9V14H14V1H8V3H3V12H12V3H11V2H13V13H8V15H0ZM1 1V7H2V2H7V1ZM2 8H1V14H7V13H2Z"/></symbol>
     <symbol id="i-ubuntu2604lts" viewBox="0 0 32 32">
-        <g id="ubuntu-segment"><circle cx="3.6" cy="16" r="3.15"/><path fill="none" stroke="currentColor" stroke-width="4.1" d="M7.8 10.7A9.8 9.8 0 0 1 20 7.05"/></g>
-        <use href="#ubuntu-segment" transform="rotate(120 16 16)"/><use href="#ubuntu-segment" transform="rotate(240 16 16)"/>
+        <rect width="32" height="32" fill="#e95420"/>
+        <g fill="#fff">
+            <circle cx="7.18" cy="15.82" r="3.35"/>
+            <circle cx="21.1" cy="8.48" r="3.35"/>
+            <path d="M14.73,24.42a8.08,8.08,0,0,1-5.55-4.25,4.83,4.83,0,0,1-2.85.35,10.87,10.87,0,0,0,7.85,6.58,11,11,0,0,0,2.37.25,4.71,4.71,0,0,1-1-2.8A2.89,2.89,0,0,1,14.73,24.42Z"/>
+            <circle cx="20.35" cy="24.45" r="3.35"/>
+            <path d="M25,23.23a11,11,0,0,0,.55-12.83,4.85,4.85,0,0,1-1.88,2.2,8.22,8.22,0,0,1,.78,5.55,8.08,8.08,0,0,1-1.05,2.6A4.58,4.58,0,0,1,25,23.23Z"/>
+            <path d="M6.9,11h.25a4.65,4.65,0,0,1,1,.1,4.84,4.84,0,0,1,1.52.63,8.12,8.12,0,0,1,6.58-3.52,6.42,6.42,0,0,1,.1-.75,4.63,4.63,0,0,1,.92-1.95A11,11,0,0,0,6.9,11Z"/>
+        </g>
     </symbol>
     <symbol id="i-macos27" viewBox="0 0 32 32"><path fill-rule="evenodd" d="M6 2h20q4 0 4 4v20q0 4-4 4H6q-4 0-4-4V6q0-4 4-4Zm10 1q-4 7-4 14h4q0 6 2 12h1.8q-2-6-2-14h-4q.5-6 4-12ZM8 9v5h2V9zm14 0v5h2V9zM7 20q9 8 18 0v-2q-9 7-18 0Z"/></symbol>
 </svg>
@@ -161,6 +169,7 @@
             <div id="os-type" class="create-choices" role="radiogroup" aria-label="Operating system" onchange="applyOsTypeUI()">
                 <label><input type="radio" name="os" value="windows11" checked><svg aria-hidden="true"><use href="#i-windows11"/></svg>Windows 11</label>
                 <label><input type="radio" name="os" value="ubuntu2604lts"><svg aria-hidden="true"><use href="#i-ubuntu2604lts"/></svg>Ubuntu 26.04 LTS</label>
+                <label><input type="radio" name="os" value="omarchy"><svg aria-hidden="true"><use href="#i-omarchy"/></svg>Omarchy 4.6.x</label>
                 <label><input type="radio" name="os" value="macos27"><svg aria-hidden="true"><use href="#i-macos27"/></svg>macOS 27</label>
             </div>
             <div class="create-line">

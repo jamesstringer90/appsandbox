@@ -1610,7 +1610,7 @@ static void handle_webview2_message(const wchar_t *json)
             const wchar_t *error = !json_has_key(json, L"adminUser")
                 ? L"Username is required."
                 : user_buf[0]
-                    ? (_wcsicmp(os_buf, L"Linux") == 0 && !tpl_buf[0]
+                    ? (asb_api_is_linux(os_buf) && !tpl_buf[0]
                         ? L"Username cannot exceed 32 characters (Linux limit)."
                         : L"Username cannot exceed 20 characters.")
                     : L"adminUser must be a valid JSON string without NUL characters.";
@@ -1621,7 +1621,7 @@ static void handle_webview2_message(const wchar_t *json)
             const wchar_t *error = !json_has_key(json, L"adminPass")
                 ? L"Password is required."
                 : pass_buf[0]
-                    ? (_wcsicmp(os_buf, L"Linux") == 0 && !tpl_buf[0]
+                    ? (asb_api_is_linux(os_buf) && !tpl_buf[0]
                         ? L"Password is too long (max 255 bytes)."
                         : L"Password is too long (max 127 characters for Windows).")
                     : L"adminPass must be a valid JSON string without NUL characters.";

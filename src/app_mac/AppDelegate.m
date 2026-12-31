@@ -283,8 +283,7 @@ static NSImage *menuBarLogo(void) {
     switch (item.tag) {
         case VmMenuStart: return vm->disk_built && !vm->template_ready && !vm->running && !vm->starting;
         case VmMenuConnect:
-            return !vm->is_template && vm->running && !vm->shutting_down && vm->agent_online &&
-                   (strcasecmp(vm->os_type, "Windows") != 0 || vm->idd_ready);
+            return !vm->is_template && !vm->shutting_down && asb_mac_vm_display_ready(vm);
         case VmMenuShutdown: return vm->running && !vm->shutting_down;
         case VmMenuForceStop: return vm->running || vm->starting;
         default: return NO;

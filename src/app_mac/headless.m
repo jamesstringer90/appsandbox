@@ -321,20 +321,20 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
                                      NSString *disk_directory,BOOL is_template) {
     BOOL is_mac = [os.lowercaseString isEqualToString:@"macos"];
     BOOL is_win = [os.lowercaseString isEqualToString:@"windows"];
-    BOOL is_linux = [os.lowercaseString isEqualToString:@"linux"];
+    BOOL is_linux = asb_api_is_linux_utf8(os.UTF8String);
     if (!is_mac && !is_win && !is_linux) return @"Unsupported guest operating system.";
 
     if (!name.length) return @"VM name is required.";
     if (is_win) {
         if (name.length > 15) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
     } else if (name.length > 63) {
-        return is_linux ? @"VM name cannot exceed 63 characters (Ubuntu hostname limit)."
+        return is_linux ? @"VM name cannot exceed 63 characters (Linux hostname limit)."
                         : @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
     }
     BOOL all_digits = YES;
     for (NSUInteger i = 0; i < name.length; i++) {
         unichar ch = [name characterAtIndex:i];
-        if (is_linux && ch >= 'A' && ch <= 'Z') return @"Ubuntu hostname must be lowercase.";
+        if (is_linux && ch >= 'A' && ch <= 'Z') return @"Linux hostname must be lowercase.";
         BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                   (ch >= '0' && ch <= '9') || ch == '-';
         if (!ok) return @"VM name can only contain letters, digits, and hyphens.";
@@ -810,7 +810,7 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
         uint32_t devices=asb_api_input_devices(actions,count);
         error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
-            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep,!strcasecmp(target->os_type,"Linux")};
+            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep,asb_api_is_linux_utf8(target->os_type)};
             error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
@@ -1623,7 +1623,7 @@ static int handle_request(int fd, HttpReq *r) {
                              @"VM is not running; start it before opening the display");
                 else if (rc == BACKEND_ERR_NOT_READY)
                     send_err(fd, 409, "Conflict", @"display_not_ready",
-                             @"the VM's guest agent is not online yet; retry shortly");
+                             @"the guest display is not ready yet. Retry shortly.");
                 else if (rc == BACKEND_ERR_NOT_FOUND)
                     send_err(fd, 404, "Not Found", @"not_found", @"no such VM");
                 else
@@ -1650,13 +1650,12 @@ static int handle_request(int fd, HttpReq *r) {
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (!v) return;
-                    BOOL is_win = (strcasecmp(v->os_type, "Windows") == 0);
                     monitor = asb_mac_vm_display_monitor_state(vm_id);
                     hdr = asb_mac_vm_display_hdr_state(vm_id);
                     sas = asb_mac_vm_sas_supported(vm_id);
                     fullscreen=asb_mac_display_fullscreen(vm_id);
                     open = display_is_open(v);
-                    ready = open || (v->running && v->agent_online && (!is_win || v->idd_ready));
+                    ready = open || asb_mac_vm_display_ready(v);
                 });
                 send_json(fd, 200, "OK",
                           json_str(@{ @"open": open ? @YES : @NO,

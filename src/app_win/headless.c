@@ -411,12 +411,12 @@ static CachedImages cached_images(wchar_t *directory)
 
 void asb_api_append_cached_images(JsonBuilder *json)
 {
-    wchar_t directory[MAX_PATH], dates[96];
+    wchar_t directory[MAX_PATH], dates[144];
     CachedImages images = cached_images(directory);
     jb_append(json, L",\"cachedImages\":");
     jb_object_begin(json);
     jb_string(json, L"directory", directory);
-    swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld", images.windows, images.ubuntu);
+    swprintf_s(dates, ARRAYSIZE(dates), L",\"windows11\":%lld,\"ubuntu2604lts\":%lld,\"omarchy\":%lld", images.windows, images.ubuntu, images.omarchy);
     jb_append(json, dates);
     jb_object_end(json);
 }
@@ -1212,7 +1212,7 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         else {
             error=parse_actions(&json,actions,&count,
                 status.keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION || !_wcsicmp(target->os_type,L"Windows"));
-            if (!error) error=perform(session,actions,count,status.generation,!_wcsicmp(target->os_type,L"Linux"));
+            if (!error) error=perform(session,actions,count,status.generation,asb_api_is_linux(target->os_type));
         }
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
@@ -1414,9 +1414,9 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
 {
     int i, len; BOOL is_linux, is_win, all_digits, from_template;
 
-    is_linux = (_wcsicmp(os, L"Linux") == 0);
+    is_linux = (asb_api_is_linux(os));
     is_win   = (_wcsicmp(os, L"Windows") == 0);
-    if (!is_linux && !is_win) return "Only Windows 11 and Ubuntu 26.04 LTS guests are supported on a Windows host.";
+    if (!is_linux && !is_win) return "Only Windows 11, Ubuntu 26.04 LTS and Omarchy 4.6.x guests are supported on a Windows host.";
     from_template = (tpl && tpl[0] != L'\0');
 
     /* name / hostname */
@@ -1783,7 +1783,7 @@ static int handle_request(PHTTP_REQUEST req)
                 const char *error = !api_json_has_key(body, L"adminUser")
                     ? "Username is required."
                     : user[0]
-                        ? (_wcsicmp(os, L"Linux") == 0 && !tpl[0]
+                        ? (asb_api_is_linux(os) && !tpl[0]
                             ? "Username cannot exceed 32 characters (Linux limit)."
                             : "Username cannot exceed 20 characters.")
                         : "adminUser must be a valid JSON string without NUL characters.";
@@ -1794,7 +1794,7 @@ static int handle_request(PHTTP_REQUEST req)
                 const char *error = !api_json_has_key(body, L"adminPass")
                     ? "Password is required."
                     : pass[0]
-                        ? (_wcsicmp(os, L"Linux") == 0 && !tpl[0]
+                        ? (asb_api_is_linux(os) && !tpl[0]
                             ? "Password is too long (max 255 bytes)."
                             : "Password is too long (max 127 characters for Windows).")
                         : "adminPass must be a valid JSON string without NUL characters.";

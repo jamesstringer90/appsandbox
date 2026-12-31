@@ -13,6 +13,7 @@
  */
 
 #include "asb_transport.h"
+#include "session-socket.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +29,6 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <linux/uinput.h>
 #include <linux/vm_sockets.h>
 #include <systemd/sd-login.h>
@@ -423,47 +422,6 @@ static int recv_exact(AsbConn *client, void *buf, int len)
     return len ? -1 : 0;
 }
 
-static int shell_connect(uid_t uid, const char *name)
-{
-    struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    snprintf(addr.sun_path, sizeof(addr.sun_path),
-             "/run/user/%u/appsandbox-%s.sock", (unsigned)uid, name);
-    struct stat st;
-    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != uid) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return -1;
-    struct ucred peer;
-    socklen_t peer_len = sizeof(peer);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != uid) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static int shell_read(int fd, void *reply, size_t size, int timeout)
-{
-    size_t received = 0;
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    while (received < size) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long remaining = timeout - (now.tv_sec - start.tv_sec) * 1000 -
-                         (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (remaining <= 0) break;
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int ready = poll(&pfd, 1, (int)remaining);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0) break;
-        ssize_t n = recv(fd, (char *)reply + received, size - received, 0);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n <= 0) break;
-        received += (size_t)n;
-    }
-    return received == size;
-}
-
 static int commit_text(int *fd, uid_t *owner, uint32_t scalar)
 {
     uid_t uid;
@@ -476,14 +434,14 @@ static int commit_text(int *fd, uid_t *owner, uint32_t scalar)
         }
     }
     if (*fd < 0) {
-        *fd = shell_connect(uid, "text");
+        *fd = asb_session_connect(uid, "text");
         if (*fd < 0) return 0;
         *owner = uid;
     }
     uint32_t value = htole32(scalar);
     uint8_t result;
     if (send(*fd, &value, sizeof(value), MSG_NOSIGNAL) == sizeof(value) &&
-        shell_read(*fd, &result, sizeof(result), 500)) return result == 1;
+        asb_session_read(*fd, &result, sizeof(result), 500)) return result == 1;
     close(*fd);
     *fd = -1;
     return 0;
@@ -493,10 +451,10 @@ static int get_pointer_position(uint32_t *x, uint32_t *y)
 {
     uid_t uid;
     if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
-    int fd = shell_connect(uid, "pointer");
+    int fd = asb_session_connect(uid, "pointer");
     if (fd < 0) return 0;
     uint32_t position[4];
-    int ok = shell_read(fd, position, sizeof(position), 100);
+    int ok = asb_session_read(fd, position, sizeof(position), 100);
     close(fd);
     if (!ok) return 0;
     for (unsigned i = 0; i < 4; i++) position[i] = le32toh(position[i]);

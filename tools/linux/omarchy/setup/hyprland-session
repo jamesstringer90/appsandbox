@@ -1,0 +1,181 @@
+#!/usr/bin/python3 -I
+import asyncio
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+
+
+TEN_BIT_FORMATS = ("XBGR2101010", "ABGR2101010")
+
+
+def query(command, timeout=0.08):
+    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr", os.environ["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+        control.settimeout(timeout)
+        control.connect(path)
+        control.sendall(f"j/{command}".encode())
+        with control.makefile("rb") as reply:
+            return json.load(reply)
+
+
+def position():
+    monitors = query("monitors")
+    if len(monitors) != 1 or monitors[0]["transform"] != 0:
+        return -2147483648, -2147483648, 0, 0
+    monitor = monitors[0]
+    cursor = query("cursorpos")
+    width, height = monitor["width"], monitor["height"]
+    x = int((cursor["x"] - monitor["x"]) * monitor["scale"])
+    y = int((cursor["y"] - monitor["y"]) * monitor["scale"])
+    return max(0, min(width - 1, x)), max(0, min(height - 1, y)), width, height
+
+
+def accepts_text():
+    return not query("locked")["locked"] and query("activewindow").get("acceptsInput")
+
+
+async def type_text(reader, writer):
+    keyboard = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/appsandbox-wayland-text", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        while True:
+            data = await reader.readexactly(4)
+            if await asyncio.to_thread(accepts_text):
+                keyboard.stdin.write(data)
+                writer.write(await asyncio.wait_for(keyboard.stdout.readexactly(1), 0.3))
+            else:
+                writer.write(b"\0")
+            await writer.drain()
+    finally:
+        keyboard.stdin.close()
+        try:
+            await asyncio.wait_for(keyboard.wait(), 0.3)
+        except TimeoutError:
+            keyboard.kill()
+            await keyboard.wait()
+
+
+def display_monitor():
+    monitors = query("monitors", timeout=0.5)
+    if len(monitors) != 1:
+        return None
+    monitor = monitors[0]
+    if monitor["make"] != "ASB" or monitor["model"] != "AppSandbox" or not re.fullmatch(r"Virtual-[0-9]+", monitor["name"]):
+        return None
+    return monitor
+
+
+def hdr_state(monitor):
+    if monitor["colorManagementPreset"] == "hdr":
+        return 1 if monitor["currentFormat"] in TEN_BIT_FORMATS else -1
+    return 0
+
+
+class Display:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.mode = None
+        self.capable = False
+        self.ten_bit_sdr = (os.environ.get("GALLIUM_DRIVER") == "d3d12" and
+                            subprocess.run(["/usr/bin/systemd-detect-virt", "--vm"], capture_output=True, text=True).stdout.strip() == "microsoft")
+
+    def update(self, request):
+        mode = self.mode
+        if request is None:
+            config = subprocess.check_output(["/usr/local/bin/appsandbox-display", "--mode"], timeout=1, text=True).splitlines()
+            self.capable = "hdr" in config
+            mode = next((line for line in config if re.fullmatch(r"[0-9]+x[0-9]+@[0-9]+", line)), None)
+        elif not self.capable:
+            return -1
+        monitor = display_monitor()
+        if not monitor:
+            return -1
+        active = hdr_state(monitor)
+        if request == -1:
+            return active
+        hdr = self.capable and (active == 1 if request is None else request == 1)
+        current = f'{monitor["width"]}x{monitor["height"]}@{round(monitor["refreshRate"])}'
+        reset = self.mode and not mode
+        depth_ok = not self.ten_bit_sdr or monitor["currentFormat"] in TEN_BIT_FORMATS
+        if not reset and (not mode or mode == current) and active == hdr and depth_ok:
+            self.mode = mode
+            return active
+        target = "preferred" if reset else mode or current
+        if hdr:
+            color = 'bitdepth=10, cm="hdr", supports_hdr=1, supports_wide_color=1'
+        else:
+            color = f'bitdepth={10 if self.ten_bit_sdr else 8}, cm="srgb"'
+        luminance = 10000 if hdr else -1
+        color += f', max_luminance={luminance}, max_avg_luminance={luminance}'
+        rule = f'hl.monitor({{output="{monitor["name"]}", mode="{target}", position="auto", scale="auto", {color}}})'
+        subprocess.run(["/usr/bin/hyprctl", "eval", rule], timeout=0.6, check=True)
+        self.mode = mode
+        monitor = display_monitor()
+        return hdr_state(monitor) if monitor else -1
+
+    async def apply(self, request=None):
+        async with self.lock:
+            try:
+                return await asyncio.to_thread(self.update, request)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                print(error, flush=True)
+                return -1
+
+
+display = Display()
+
+
+async def watch_display():
+    netlink_kobject_uevent = 15
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, netlink_kobject_uevent) as events:
+        events.bind((0, 1))
+        events.setblocking(False)
+        loop = asyncio.get_running_loop()
+        while True:
+            for delay in (0, 0.1, 0.2, 0.4, 0.8, 1.6):
+                if delay:
+                    await asyncio.sleep(delay)
+                if await display.apply() >= 0:
+                    break
+            while True:
+                data, (sender, _) = await loop.sock_recvfrom(events, 8192)
+                properties = data.split(b"\0")
+                if sender == 0 and b"SUBSYSTEM=drm" in properties and b"HOTPLUG=1" in properties:
+                    break
+
+
+async def accept(reader, writer):
+    try:
+        client = writer.get_extra_info("socket")
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != 0:
+            return
+        if client.getsockname().endswith("appsandbox-hdr.sock"):
+            request, = struct.unpack("b", await reader.readexactly(1))
+            if request in (-1, 0, 1):
+                writer.write(struct.pack("b", await display.apply(request)))
+                await writer.drain()
+        elif client.getsockname().endswith("appsandbox-pointer.sock"):
+            writer.write(struct.pack("<4i", *await asyncio.to_thread(position)))
+            await writer.drain()
+        else:
+            await type_text(reader, writer)
+    except (asyncio.IncompleteReadError, OSError, subprocess.SubprocessError, ValueError, KeyError):
+        pass
+    finally:
+        writer.close()
+
+
+async def main():
+    os.umask(0o177)
+    runtime = os.environ["XDG_RUNTIME_DIR"]
+    async with await asyncio.start_unix_server(accept, runtime + "/appsandbox-pointer.sock") as pointer, \
+               await asyncio.start_unix_server(accept, runtime + "/appsandbox-text.sock") as text, \
+               await asyncio.start_unix_server(accept, runtime + "/appsandbox-hdr.sock") as hdr:
+        await asyncio.gather(pointer.serve_forever(), text.serve_forever(), hdr.serve_forever(), watch_display())
+
+
+asyncio.run(main())

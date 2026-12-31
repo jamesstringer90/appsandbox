@@ -191,7 +191,7 @@ static void prepare_gpu_driver_shares(VmConfig *config, BOOL for_boot)
     }
 #endif
     gpu_get_driver_shares(gpus, &config->gpu_shares);
-    if (_wcsicmp(config->os_type, L"Linux") == 0)
+    if (asb_api_is_linux(config->os_type))
         gpu_append_lxsslib_share(&config->gpu_shares);
     else if (windows) {
         gpu_append_amd_gl_vk_driver_shares(gpus, &config->gpu_shares);
@@ -2285,8 +2285,10 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
        Host-side install (squashfs -> ext4), no in-guest installer. The
        first-boot service planted inside the rootfs handles per-VM
        configuration. ---- */
+    BOOL omarchy = !_wcsicmp(args->config.os_type, L"Omarchy");
+    const wchar_t *option = omarchy ? L" --omarchy" : L"";
     asb_log(L"Building Linux VHDX from %s (size=%lu GB)...",
-            args->config.image_path[0] ? args->config.image_path : L"Ubuntu Desktop", args->config.hdd_gb);
+            args->config.image_path[0] ? args->config.image_path : omarchy ? L"Omarchy" : L"Ubuntu Desktop", args->config.hdd_gb);
     /* resources_iso_path is unused for the direct-ISO flow but the field
        still exists in the config; clear it so hcs_vm doesn't try to attach. */
     args->config.resources_iso_path[0] = L'\0';
@@ -2310,8 +2312,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         swprintf_s(args_buf, 2048,
             L"--prefetch-repo --tag \"" ASB_LINUX_CLIENT_TAG
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
-            L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"",
-            extras);
+            L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"%s",
+            extras, option);
         if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, NULL, 0))) {
             args->result = E_FAIL;
             wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
@@ -2320,20 +2322,22 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             goto done;
         }
 
-        asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
-        swprintf_s(args_buf, ARRAYSIZE(args_buf),
-            L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
-            args->config.image_path, extras);
-        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
-                                  args->config.image_path[0] ? NULL : args->config.image_path,
-                                  args->error_msg, ARRAYSIZE(args->error_msg));
-        if (FAILED(hr)) {
-            args->result = hr;
-            if (!args->error_msg[0])
-                wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                          L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
-            SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
-            goto done;
+        if (!omarchy) {
+            asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
+            swprintf_s(args_buf, ARRAYSIZE(args_buf),
+                L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
+                args->config.image_path, extras);
+            hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                                      args->config.image_path[0] ? NULL : args->config.image_path,
+                                      args->error_msg, ARRAYSIZE(args->error_msg));
+            if (FAILED(hr)) {
+                args->result = hr;
+                if (!args->error_msg[0])
+                    wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
+                              L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
+                SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
+                goto done;
+            }
         }
 
         /* Prefetch 3: wsl-deps proprietary .so libs from Microsoft NuGet. */
@@ -2389,8 +2393,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     }
 
     if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
-               L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
-               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
+               L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"%s",
+               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras, option) < 0) {
         args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
         goto done;
     }
@@ -2816,7 +2820,7 @@ ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,
     const wchar_t *username, const wchar_t *vm_name, BOOL is_template)
 {
     size_t length, i;
-    BOOL is_linux = os_type && _wcsicmp(os_type, L"Linux") == 0;
+    BOOL is_linux = os_type && asb_api_is_linux(os_type);
     BOOL only_dots_spaces = TRUE;
 
     username = trimmed_username(username, &length);
@@ -2830,7 +2834,7 @@ ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,
             return L"Username contains invalid Unicode.";
         }
     }
-    if (is_linux) return asb_linux_validate_username(username, length);
+    if (is_linux) return asb_linux_validate_username(username, length, !_wcsicmp(os_type, L"Omarchy"));
     if (length > 20) return L"Username cannot exceed 20 characters.";
     for (i = 0; i < length; i++) {
         wchar_t ch = username[i];
@@ -2860,7 +2864,7 @@ ASB_API const wchar_t *asb_validate_password(const wchar_t *os_type,
     const wchar_t *password)
 {
     size_t units = 0, code_points = 0, utf8_bytes = 0;
-    BOOL is_linux = os_type && _wcsicmp(os_type, L"Linux") == 0;
+    BOOL is_linux = os_type && asb_api_is_linux(os_type);
 
     if (!password || !password[0]) return L"Password is required.";
     while (password[units]) {
@@ -2880,7 +2884,7 @@ ASB_API const wchar_t *asb_validate_password(const wchar_t *os_type,
     }
     if (is_linux) {
         if (code_points < 6)
-            return L"Password must be at least 6 characters (Ubuntu minimum).";
+            return L"Password must be at least 6 characters (Linux minimum).";
         if (utf8_bytes > 255)
             return L"Password is too long (max 255 bytes).";
     } else if (units > 127) {
@@ -2926,7 +2930,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     AsbVmConfig selected=*config;
     const AsbApiGuestOs *guest=asb_api_guest_os(selected.os_type);
     if (!guest) return E_INVALIDARG;
-    if (!wcscmp(guest->backend,L"macOS")) return E_NOTIMPL;
+    if (guest->mac_only) return E_NOTIMPL;
     selected.os_type=guest->backend;
     config=&selected;
     if (!selected.template_id && selected.template_name && selected.template_name[0]) {
@@ -3008,7 +3012,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         wcscpy_s(cfg.unattend_path, MAX_PATH, config->unattend_path);
 
     /* Defaults */
-    DWORD minimum_hdd=_wcsicmp(cfg.os_type,L"Linux")==0?ASB_API_MIN_LINUX_HDD_GB:ASB_API_MIN_HDD_GB;
+    DWORD minimum_hdd=asb_api_is_linux(cfg.os_type)?ASB_API_MIN_LINUX_HDD_GB:ASB_API_MIN_HDD_GB;
     if (cfg.hdd_gb == 0) cfg.hdd_gb = from_template?asb_template_hdd_gb(template_idx):minimum_hdd;
     if (!cfg.hdd_gb) return E_FAIL;
     if (!config->hdd_gb && cfg.hdd_gb<minimum_hdd) cfg.hdd_gb=minimum_hdd;
@@ -3018,7 +3022,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         cfg.ram_mb=asb_api_default_ram_mb(memory.ullTotalPhys/(1024ULL*1024ULL));
     }
     const char *resource_error=asb_api_validate_ram_mb((int)cfg.ram_mb);
-    if (!resource_error) resource_error=asb_api_validate_hdd_gb((int)cfg.hdd_gb,_wcsicmp(cfg.os_type,L"Linux")==0);
+    if (!resource_error) resource_error=asb_api_validate_hdd_gb((int)cfg.hdd_gb,asb_api_is_linux(cfg.os_type));
     if (resource_error) {
         wchar_t message[128];
         swprintf_s(message,ARRAYSIZE(message),L"%S",resource_error);
@@ -3032,7 +3036,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
        DKMS-built dxgkrnl + asb_drm). Force test_mode=TRUE so the
        unsigned out-of-tree .ko's load — Secure Boot would otherwise
        reject them, and we don't ship a MOK enrollment flow. */
-    if (_wcsicmp(cfg.os_type, L"Linux") == 0) {
+    if (asb_api_is_linux(cfg.os_type)) {
         cfg.test_mode = TRUE;
     }
 
@@ -3058,7 +3062,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         }
     }
 
-    if (_wcsicmp(cfg.os_type, L"Linux") == 0) {
+    if (asb_api_is_linux(cfg.os_type)) {
         if (is_template_create) {
             asb_log(L"Error: Linux templates are not supported.");
             return E_INVALIDARG;
@@ -3329,7 +3333,7 @@ build_failed:
      * slow, so the whole flow runs on a worker thread (linux_create_thread);
      * the UI thread returns immediately. */
     {
-        BOOL use_linux_cloud = !from_template && !is_template_create && _wcsicmp(cfg.os_type, L"Linux") == 0;
+        BOOL use_linux_cloud = !from_template && !is_template_create && asb_api_is_linux(cfg.os_type);
 
         if (use_linux_cloud) {
             LinuxCreateArgs *args;

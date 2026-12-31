@@ -69,7 +69,12 @@ function selectedOsType() {
     return document.querySelector('#os-type input:checked').value;
 }
 
+function isLinuxGuest(osType) {
+    return osType === 'ubuntu2604lts' || osType === 'omarchy';
+}
+
 var installMedia = {
+    omarchy: { name: 'Omarchy 4.6.x', extensions: /\.iso$/i },
     windows11: { name: 'Windows 11 Home from Microsoft', extensions: /\.(iso|esd)$/i },
     ubuntu2604lts: { name: 'Ubuntu 26.04 LTS from Canonical', extensions: /\.iso$/i },
     macos27: { name: 'macOS 27 from Apple' }
@@ -98,7 +103,7 @@ function applyInstallSource() {
     document.querySelector('.image-row').hidden = source !== 'file';
     document.getElementById('template-dropdown').hidden = !fromTemplate || !available;
     document.getElementById('no-templates').hidden = !fromTemplate || available;
-    document.getElementById('btn-create-template').hidden = fromTemplate || selectedOsType() === 'ubuntu2604lts';
+    document.getElementById('btn-create-template').hidden = fromTemplate || isLinuxGuest(selectedOsType());
     if (!fromTemplate) selectedTemplate = null;
     document.getElementById('template-dropdown-selected').textContent = selectedTemplate
         ? templateLabel(selectedTemplate) : 'Choose a template';
@@ -112,7 +117,7 @@ function applyOsTypeUI() {
     var modal = document.getElementById('create-vm-overlay');
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
-    var isLinux = osType === 'ubuntu2604lts';
+    var isLinux = isLinuxGuest(osType);
     document.getElementById('image-path').value = '';
     updateDownloadChoice();
     const sources = document.getElementById('install-source');
@@ -588,7 +593,7 @@ function updateMacCreateGpu() {
     if (!hostBridge.isMac) return;
     var osType = selectedOsType();
     var isWindows = osType === 'windows11';
-    var isLinux = osType === 'ubuntu2604lts';
+    var isLinux = isLinuxGuest(osType);
     var select = document.getElementById('gpu-mode');
     document.getElementById('template-gpu-hint').hidden = !isWindows || installSource() === 'template';
     select.options[0].hidden = isWindows;
@@ -752,7 +757,7 @@ function populateTemplates(templates) {
 }
 
 function updateDiskMinimum() {
-    var minimum = selectedOsType() === 'ubuntu2604lts' ? 40 : 64;
+    var minimum = isLinuxGuest(selectedOsType()) ? 40 : 64;
     var template = selectedTemplate;
     if (template && template.hddGb) minimum = Math.max(minimum, template.hddGb);
     var disk = document.getElementById('hdd-size');
@@ -1068,9 +1073,9 @@ function validateVmName(name) {
     var osType = selectedOsType();
     if (osType === 'macos27') {
         if (name.length > 63) return 'VM name cannot exceed 63 characters (macOS LocalHostName limit).';
-    } else if (osType === 'ubuntu2604lts') {
-        if (name.length > 63) return 'VM name cannot exceed 63 characters (Ubuntu hostname limit).';
-        if (/[A-Z]/.test(name)) return 'Ubuntu hostname must be lowercase.';
+    } else if (isLinuxGuest(osType)) {
+        if (name.length > 63) return 'VM name cannot exceed 63 characters (Linux hostname limit).';
+        if (/[A-Z]/.test(name)) return 'Linux hostname must be lowercase.';
     } else { /* Windows */
         if (name.length > 15) return 'VM name cannot exceed 15 characters (NetBIOS limit).';
     }
@@ -1102,12 +1107,12 @@ function validateUsername(name, isTemplate) {
         return 'Username contains invalid Unicode.';
     }
     var osType = selectedOsType();
-    if (osType === 'ubuntu2604lts') {
+    if (isLinuxGuest(osType)) {
         /* Ubuntu 26.04's installer grammar and reserved-usernames list.
            https://github.com/canonical/subiquity/tree/26.04 */
-        if (name.length > 32) return 'Username cannot exceed 32 characters (Ubuntu limit).';
+        if (name.length > 32) return 'Username cannot exceed 32 characters (Linux limit).';
         if (!/^[a-z_][a-z0-9_-]*$/.test(name))
-            return 'Ubuntu username: lowercase letters, digits, _ and - only; start with a letter or _.';
+            return 'Linux username: lowercase letters, digits, _ and - only; start with a letter or _.';
         var linuxReserved = (
             'root daemon bin sys sync games man lp mail news uucp proxy www-data backup list irc gnats nobody ' +
             'adm tty disk kmem dialout fax voice cdrom floppy tape sudo audio dip operator src shadow utmp video ' +
@@ -1154,9 +1159,9 @@ function validatePassword(pass) {
         return 'Password contains invalid Unicode.';
     }
     var osType = selectedOsType();
-    if (osType === 'ubuntu2604lts') {
+    if (isLinuxGuest(osType)) {
         if (Array.from(pass).length < 6)
-            return 'Password must be at least 6 characters (Ubuntu minimum).';
+            return 'Password must be at least 6 characters (Linux minimum).';
         if (bytes > 255) return 'Password is too long (max 255 bytes).';
     } else if (osType === 'macos27') {
         if (Array.from(pass).length < 4)
@@ -2288,7 +2293,7 @@ function openEditVmModal(idx) {
     if (!vm || !canEditVm(vm)) return;
     editVmState = {
         id: vm.id, name: vm.name, initial: Object.assign({}, vm), netAdapter: vm.netAdapter || '',
-        gpuEditable: !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts',
+        gpuEditable: !hostBridge.isMac || vm.osType === 'windows11' || isLinuxGuest(vm.osType),
         previousFocus: rowCache[vm.id].querySelector('.edit')
     };
     document.getElementById('edit-vm-title').textContent = 'Edit ' + vm.name;

@@ -54,7 +54,7 @@ int ubuntu_prefetch_wsl_deps(const sqfs_path_char *out_dir, const sqfs_path_char
             ubuntu_archive_join(extracted, temporary, packages[i].name) != 0 ||
             ubuntu_archive_mkdir(extracted) != 0) return -1;
         LOG_I("wsl-deps: downloading %s", packages[i].name);
-        if (download(packages[i].url, archive) != 0 || tar(archive, extracted, 0) != 0) return -1;
+        if (download(packages[i].url, archive) != 0 || tar(archive, extracted, 0, NULL) != 0) return -1;
         for (size_t j = 0; j < 2 && packages[i].files[j]; ++j) {
             sqfs_path_char source[UBUNTU_ARCHIVE_PATH], destination[UBUNTU_ARCHIVE_PATH];
             if (ubuntu_archive_join(source, extracted, packages[i].files[j]) != 0 ||
