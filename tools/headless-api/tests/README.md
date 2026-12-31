@@ -46,7 +46,7 @@ install, can each take 20–45 min) and uses real disk and bandwidth.
 | `test_host_and_validation.py` | No-VM checks: host cores/RAM cross-checked against the exact OS calls the daemon makes (Win32 / sysctl), capability gates, and the create-input-validation rejections matching the GUI's JS guards for the host platform. Builds nothing. |
 | `test_windows_template.py` | Windows-only template lifecycle: create a template (`isTemplate`), wait for sysprep finalization, create a VM from it, then delete the template. Never runs on macOS (`RUN_TEMPLATE = not IS_MAC`). |
 | `helpers.py` | Shared helpers: per-platform paths (`vm_dir`, disk name), `destroy_vm` (guard-aware teardown), `wait_progress` (stall-based waiting driven by the daemon's live progress reporting — no fixed deadlines on phases that report progress), and `ssh_key_login` (key-only BatchMode SSH login). |
-| `ssh_registry_test.c` | Standalone check of how a full SSH session table reclaims abandoned sessions. Needs no VM or daemon. From this folder, run `cl /nologo ssh_registry_test.c && .\ssh_registry_test` (Windows) or `cc ssh_registry_test.c -o /tmp/ssh_registry_test && /tmp/ssh_registry_test` (macOS). |
+| `ssh_registry_test.c` | Standalone check of the SSH session table: reclaiming exited sessions when it is full, and listing sessions. Needs no VM or daemon. From this folder, run `cl /nologo ssh_registry_test.c && .\ssh_registry_test` (Windows) or `cc ssh_registry_test.c -o /tmp/ssh_registry_test && /tmp/ssh_registry_test` (macOS). |
 
 ## Notes
 

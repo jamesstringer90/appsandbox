@@ -1,4 +1,4 @@
-/* ssh_registry_test.c -- a full SSH session table must reclaim abandoned sessions only. */
+/* ssh_registry_test.c -- a full SSH session table must reclaim only idle, exited sessions; listing them. */
 #include "../../../src/core/ssh_registry.h"
 #include <stdio.h>
 #include <stdlib.h>
